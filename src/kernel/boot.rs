@@ -1,11 +1,9 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::fs::File;
+#[cfg(test)]
 use std::io::Read;
 use std::ops::Range;
-#[cfg(test)]
-use std::path::Path;
 
 #[cfg(test)]
 use crate::guest::memory::read_u32;
@@ -333,6 +331,26 @@ fn linked_banner() -> anyhow::Result<&'static [u8]> {
         .context("Truncated version banner")
 }
 
+pub(in crate::kernel) fn linked_uts_name() -> anyhow::Result<&'static [u8]> {
+    const UTS_NAME_BYTES: u64 = 6 * 65;
+    let object = kernel_object(crate::artifacts::bytes!("version.o"))?;
+    let symbol = object
+        .symbol_by_name("init_uts_ns")
+        .context("Missing initial UTS namespace")?;
+    ensure!(
+        symbol.size() >= UTS_NAME_BYTES,
+        "Invalid initial UTS namespace size"
+    );
+    let section = object.section_by_index(
+        symbol
+            .section_index()
+            .context("Missing UTS namespace section")?,
+    )?;
+    section
+        .data_range(symbol.address(), UTS_NAME_BYTES)?
+        .context("Truncated initial UTS name")
+}
+
 struct BootProbe {
     memory: Vec<u8>,
     symbols: Symbols,
@@ -412,6 +430,7 @@ impl BootProbe {
         })
     }
 
+    #[cfg(test)]
     fn attach_initrd(
         &mut self,
         mut source: impl Read,
@@ -452,6 +471,7 @@ impl BootProbe {
         )
     }
 
+    #[cfg(test)]
     fn global(&self, name: &str) -> anyhow::Result<u64> {
         Ok(read_u64(&self.memory, self.symbols.address(name)?)?)
     }
@@ -663,22 +683,22 @@ fn converted_bootconfig_reader_trims_only_valid_trailers() -> anyhow::Result<()>
 }
 
 #[test]
-#[ignore = "requires the prepared Python initrd"]
-fn prepared_python_initrd_survives_real_bootconfig_inspection() -> anyhow::Result<()> {
-    let path = std::env::var_os("KAKUJI_BOOT_INITRD").context("Missing KAKUJI_BOOT_INITRD")?;
-    let (_, range) = retained_python_initrd(Path::new(&path))?;
-    println!(
-        "Converted boot code retained all {} bytes of the Python initrd and its reservation.",
-        range.len()
-    );
+fn gzip_initrd_survives_bootconfig_inspection() -> anyhow::Result<()> {
+    use std::io::Write as _;
+
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gzip.write_all(crate::artifacts::bytes!("guest-init"))?;
+    let archive = gzip.finish()?;
+    let (guest, range) = boot_initrd(archive.as_slice(), archive.len() as u64)?;
+    assert_eq!(&guest.memory[range], archive);
     Ok(())
 }
 
-fn boot_initrd(source: File, workspace: u64) -> anyhow::Result<(BootProbe, Range<usize>)> {
-    let length = u64::try_from(rustix::fs::fstat(&source)?.st_size)?;
+#[cfg(test)]
+fn boot_initrd(source: impl Read, length: u64) -> anyhow::Result<(BootProbe, Range<usize>)> {
     ensure!(length >= 2, "Empty or truncated initrd");
     let mut guest = BootProbe::new(0, b"console=ttyAMA0", b"console=ttyAMA0\0")?;
-    let initrd = guest.attach_initrd(source, length, workspace)?;
+    let initrd = guest.attach_initrd(source, length, 0)?;
     guest.run()?;
     let retained = usize::try_from(initrd.start)?..usize::try_from(initrd.end)?;
     ensure!(
@@ -717,52 +737,39 @@ fn boot_initrd(source: File, workspace: u64) -> anyhow::Result<(BootProbe, Range
     Ok((guest, retained))
 }
 
-#[cfg(test)]
-pub(crate) fn retained_python_initrd(path: &Path) -> anyhow::Result<(Vec<u8>, Range<usize>)> {
-    let (guest, retained) = boot_initrd(File::open(path)?, 0)?;
-    let mut archive = std::fs::File::open(path)?;
-    let mut compare = vec![0; 64 * 1024];
-    for segment in guest.memory[retained.clone()].chunks(compare.len()) {
-        let expected = &mut compare[..segment.len()];
-        archive.read_exact(expected)?;
-        assert_eq!(segment, expected);
-    }
-    Ok((guest.memory, retained))
-}
-
 pub(crate) struct BootMemory {
     pub memory: Vec<u8>,
     pub workspace: Range<usize>,
-    pub archive: Range<usize>,
     pub init_task: u64,
 }
 
-pub(crate) fn boot_with_workspace(initrd: File, work_bytes: usize) -> anyhow::Result<BootMemory> {
+pub(crate) fn boot_with_workspace(work_bytes: usize) -> anyhow::Result<BootMemory> {
     let size = u64::try_from(work_bytes)?
         .checked_next_multiple_of(PAGE_SIZE)
         .context("Boot workspace size overflow")?;
-    let (mut guest, archive) = boot_initrd(initrd, size)?;
+    let mut guest = BootProbe::new(0, b"console=ttyAMA0", b"console=ttyAMA0\0")?;
+    guest.run()?;
+    let ram_end = guest.platform.physical_base + guest.platform.physical_size;
     let start = guest.platform.memblock.allocate(
         &mut guest.memory,
         AllocationRequest {
             size,
             align: PAGE_SIZE,
             start: guest.platform.physical_base + KERNEL_PREFIX_SIZE,
-            end: archive.start as u64,
+            end: ram_end,
         },
     )?;
     let end = start
         .checked_add(size)
         .context("Boot workspace end address overflow")?;
     ensure!(
-        start != 0 && end <= archive.start as u64,
-        "Linux memblock did not allocate the pre-initrd workspace"
+        start != 0 && end <= ram_end,
+        "Linux memblock did not allocate the guest workspace"
     );
     let init_task = guest.symbols.address("init_task")?;
     Ok(BootMemory {
         memory: guest.memory,
         workspace: usize::try_from(start)?..usize::try_from(end)?,
-        archive,
         init_task,
     })
 }

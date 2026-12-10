@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::io::{BufRead, Write};
 use std::path::Path;
 
@@ -153,7 +154,13 @@ const RANDOM_TYPES: &[&str] = &[
     "%struct.iovec",
 ];
 const CLOCK_TYPES: &[&str] = &["%struct.pt_regs", "%struct.timespec64", "%struct.k_clock"];
-const TIME_TYPES: &[&str] = &["%struct.timespec64", "%struct.__kernel_timespec"];
+const TIME_TYPES: &[&str] = &[
+    "%struct.timespec64",
+    "%struct.__kernel_timespec",
+    "%struct.__kernel_old_timeval",
+    "%struct.pt_regs",
+    "%struct.timezone",
+];
 const CWD_TYPES: &[&str] = &[
     "%struct.pt_regs",
     "%struct.path",
@@ -406,6 +413,12 @@ const CLOCK: &[FunctionSpec] = &[
     },
 ];
 const TIME: &[FunctionSpec] = &[
+    FunctionSpec {
+        name: "__arm64_sys_gettimeofday",
+        returns: "i64",
+        params: &["ptr"],
+        takes_memblock: false,
+    },
     FunctionSpec {
         name: "put_timespec64",
         returns: "i32",
@@ -980,6 +993,9 @@ pub(super) fn emit_call(output: &mut impl Write, caller: &str, call: &Call) -> a
             )
         }
         (_, _, _) if call.indirect => bail!("Unexpected syscall indirect call {callee}"),
+        ("ktime_get_real_ts64", [timespec], None) => {
+            format!("loader.read_realtime(memory, {timespec})?")
+        }
         ("llvm.lifetime.start.p0" | "llvm.lifetime.end.p0", [_, _], None) => return Ok(()),
         ("llvm.memset.p0.i64", [dst, value, size, _], None) => {
             ensure!(
@@ -1218,7 +1234,10 @@ pub(super) fn emit_call(output: &mut impl Write, caller: &str, call: &Call) -> a
             args,
             _,
         ) => {
-            format!("loader.futex_call({callee:?}, &[{}])?", args.join(", "))
+            format!(
+                "loader.futex_call(memory, {callee:?}, &[{}])?",
+                args.join(", ")
+            )
         }
         ("__kmalloc_cache_noprof" | "kfree" | "prepend_path" | "prepend", args, _)
             if caller == "__arm64_sys_getcwd" =>
@@ -1344,11 +1363,30 @@ pub(super) fn translate(
             .map(|entry| entry.context("Null entry in the ARM64 syscall table"))
             .collect::<anyhow::Result<_>>()?;
     writeln!(output, "pub const SYS_CALL_TABLE: &[&str] = &{syscalls:?};")?;
-    let brk = syscalls
-        .iter()
-        .position(|entry| entry == "__arm64_sys_brk")
-        .context("Missing brk syscall")?;
-    writeln!(output, "pub const SYS_BRK: u64 = {brk};")?;
+    writeln!(output, "pub mod numbers {{")?;
+    let mut names = BTreeSet::new();
+    for (number, symbol) in syscalls.iter().enumerate() {
+        if symbol == "__arm64_sys_ni_syscall" {
+            continue;
+        }
+        let name = symbol
+            .strip_prefix("__arm64_sys_")
+            .with_context(|| format!("Unexpected ARM64 syscall symbol {symbol}"))?;
+        ensure!(
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'),
+            "Invalid ARM64 syscall name {name}"
+        );
+        ensure!(names.insert(name), "Duplicate ARM64 syscall name {name}");
+        writeln!(
+            output,
+            "    pub const SYS_{}: u64 = {number};",
+            name.to_ascii_uppercase()
+        )?;
+    }
+    writeln!(output, "}}")?;
     let config = std::fs::read_to_string(kernel.join(".config"))?;
     let weak_rseq = config
         .lines()

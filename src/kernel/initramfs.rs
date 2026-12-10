@@ -1,17 +1,23 @@
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 #[cfg(test)]
-use std::io::Cursor;
-use std::io::Read;
+use std::io::{Cursor, Read};
 use std::ops::Range;
-#[cfg(test)]
-use std::path::Path;
+use std::rc::Rc;
 
+#[cfg(test)]
 use crate::guest::memory::{read_c_string, read_u16, read_u32, read_u64, write_u64};
+use crate::guest::shared_memory::SharedMemory;
+use crate::image::{Content, Device, FileData, ImageNode, ImageRootfs};
 use anyhow::{Context as _, bail, ensure};
 
+use super::tmpfs::{TempPath, TmpFs};
+
+#[cfg(test)]
 #[allow(dead_code)]
 mod translated {
     crate::artifacts::source!("initramfs.rs");
@@ -19,18 +25,24 @@ mod translated {
 
 #[path = "boot.rs"]
 mod boot;
+pub(super) use boot::linked_uts_name;
 
 const TYPE_MASK: u16 = 0o170000;
 const REGULAR: u16 = 0o100000;
 const DIRECTORY: u16 = 0o040000;
+#[cfg(test)]
 const SYMLINK: u16 = 0o120000;
+#[cfg(test)]
 const TRUNCATE: u64 = 0x200;
+#[cfg(test)]
 const PATH_MAX: usize = 4096;
-const CHUNK: usize = 64 * 1024;
+#[cfg(test)]
 const PARSER_WORKSPACE: usize = 128 * 1024;
 
+#[cfg(test)]
 struct Symbols(BTreeMap<&'static str, u64>);
 
+#[cfg(test)]
 impl Symbols {
     fn address(&self, name: &str) -> anyhow::Result<u64> {
         self.0
@@ -41,15 +53,27 @@ impl Symbols {
 }
 
 enum Payload {
-    File { bytes: Vec<u8>, size: u64 },
+    Bundled(&'static [u8]),
+    Device(Device),
+    #[cfg(test)]
+    File {
+        bytes: Vec<u8>,
+        size: u64,
+    },
+    ImageFile {
+        offset: u64,
+        size: u64,
+    },
     Symlink(Vec<u8>),
     Directory,
+    #[cfg(test)]
     Special(u32),
 }
 
 struct Node {
     mode: u16,
     owner: (u32, u32),
+    links: u32,
     payload: Payload,
 }
 
@@ -60,11 +84,12 @@ pub(crate) struct FileMetadata {
     pub owner: (u32, u32),
     pub links: u32,
     pub size: u64,
+    pub device: u32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct DirectoryEntry<'a> {
-    pub name: &'a [u8],
+    pub name: Cow<'a, [u8]>,
     pub inode: u64,
     pub kind: u64,
 }
@@ -73,11 +98,18 @@ pub(crate) struct DirectoryEntry<'a> {
 pub(crate) struct Rootfs {
     paths: BTreeMap<Vec<u8>, usize>,
     nodes: Vec<Node>,
+    image: Option<RefCell<File>>,
+    pub(super) temporary: RefCell<TmpFs>,
+    pub(super) shared_memory: Option<Rc<SharedMemory>>,
+    #[cfg(test)]
     hardlinks: BTreeMap<(u64, u64, u64, u16), Vec<u8>>,
+    #[cfg(test)]
     open: Option<usize>,
+    #[cfg(test)]
     file_slot: u64,
 }
 
+#[cfg(test)]
 fn slice(memory: &[u8], address: u64, size: u64) -> anyhow::Result<&[u8]> {
     memory
         .get(usize::try_from(address)?..)
@@ -85,11 +117,13 @@ fn slice(memory: &[u8], address: u64, size: u64) -> anyhow::Result<&[u8]> {
         .context("Initramfs read outside guest memory")
 }
 
+#[cfg(test)]
 fn path(memory: &[u8], address: u64) -> anyhow::Result<&[u8]> {
     let path = read_c_string(memory, address)?;
     Ok(path.strip_prefix(b"./").unwrap_or(path))
 }
 
+#[cfg(test)]
 fn hex_value(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
@@ -100,11 +134,70 @@ fn hex_value(byte: u8) -> Option<u8> {
 }
 
 impl Rootfs {
+    fn from_image(image: ImageRootfs) -> Self {
+        let mut root = Self {
+            image: Some(RefCell::new(image.files)),
+            ..Self::default()
+        };
+        let mut inodes = BTreeMap::new();
+        for (
+            path,
+            ImageNode {
+                inode,
+                mode,
+                owner,
+                content,
+            },
+        ) in image.entries
+        {
+            let id = *inodes.entry(inode).or_insert_with(|| {
+                let payload = match content {
+                    Content::Empty => Payload::Directory,
+                    Content::File { offset, len } => Payload::ImageFile { offset, size: len },
+                    Content::Symlink(target) => Payload::Symlink(target),
+                };
+                let id = root.nodes.len();
+                root.nodes.push(Node {
+                    mode,
+                    owner,
+                    links: 0,
+                    payload,
+                });
+                id
+            });
+            root.paths.insert(path, id);
+        }
+        root.insert(
+            b"init",
+            0o100755,
+            Payload::Bundled(crate::artifacts::bytes!("guest-init")),
+        );
+        if !root
+            .paths
+            .get(b"dev".as_slice())
+            .is_some_and(|&id| matches!(root.nodes[id].payload, Payload::Directory))
+        {
+            root.insert(b"dev", 0o040755, Payload::Directory);
+        }
+        root.insert(b"dev/null", 0o020666, Payload::Device(Device::Null));
+        root.insert(b"dev/urandom", 0o020666, Payload::Device(Device::Urandom));
+        root.insert(b"proc", 0o040555, Payload::Directory);
+        root.count_links();
+        root
+    }
+
+    fn count_links(&mut self) {
+        for &id in self.paths.values() {
+            self.nodes[id].links += 1;
+        }
+    }
+
     fn insert(&mut self, name: &[u8], mode: u16, payload: Payload) -> usize {
         let id = self.nodes.len();
         self.nodes.push(Node {
             mode,
             owner: (0, 0),
+            links: 0,
             payload,
         });
         self.paths.insert(name.to_vec(), id);
@@ -118,6 +211,15 @@ impl Rootfs {
                 String::from_utf8_lossy(path)
             )
         })
+    }
+
+    pub(super) fn path_for_inode(&self, inode: u64) -> Option<Vec<u8>> {
+        let id = usize::try_from(inode.checked_sub(1)?).ok()?;
+        let (path, _) = self.paths.iter().find(|(_, candidate)| **candidate == id)?;
+        if path == b"." {
+            return Some(b"/".to_vec());
+        }
+        Some([b"/".as_slice(), path.as_slice()].concat())
     }
 
     fn resolve(&self, path: &[u8], follow_final: bool) -> anyhow::Result<(&Node, Vec<u8>)> {
@@ -166,25 +268,43 @@ impl Rootfs {
         Ok((&self.nodes[self.id(&name)?], name))
     }
 
-    pub(crate) fn file(&self, name: &[u8]) -> anyhow::Result<&[u8]> {
-        let (bytes, size) = match &self.resolve(name, true)?.0.payload {
-            Payload::File { bytes, size } => (bytes, *size),
+    pub(crate) fn file_data(&self, name: &[u8]) -> anyhow::Result<FileData<'_>> {
+        match &self.resolve(name, true)?.0.payload {
+            Payload::Bundled(bytes) => Ok(FileData::Bytes(bytes)),
+            Payload::Device(device) => Ok(FileData::Device(*device)),
+            Payload::ImageFile { offset, size } => Ok(FileData::File {
+                source: self.image.as_ref().context("Missing image file data")?,
+                offset: *offset,
+                len: *size,
+            }),
+            #[cfg(test)]
+            Payload::File { bytes, size } => {
+                ensure!(
+                    bytes.len() as u64 == *size,
+                    "Guest file contains an unimplemented sparse extent"
+                );
+                Ok(FileData::Bytes(bytes))
+            }
+            #[cfg(test)]
             Payload::Special(device) => {
                 bail!("Guest device {device:#x} has no regular file contents")
             }
             _ => bail!("Expected a guest rootfs regular file"),
-        };
-        ensure!(
-            bytes.len() as u64 == size,
-            "Guest file contains an unimplemented sparse extent"
-        );
-        Ok(bytes)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn file(&self, name: &[u8]) -> anyhow::Result<&[u8]> {
+        match self.file_data(name)? {
+            FileData::Bytes(bytes) => Ok(bytes),
+            _ => bail!("Expected an in-memory initramfs fixture"),
+        }
     }
 
     pub(crate) fn executable_path(&self, name: &[u8]) -> anyhow::Result<Vec<u8>> {
         let (node, path) = self.resolve(name, true)?;
         ensure!(
-            matches!(node.payload, Payload::File { .. }),
+            node.mode & TYPE_MASK == REGULAR,
             "Expected a guest executable"
         );
         let mut absolute = Vec::with_capacity(path.len() + 1);
@@ -193,7 +313,10 @@ impl Rootfs {
         Ok(absolute)
     }
 
-    pub(crate) fn directory(&self, name: &[u8]) -> anyhow::Result<Vec<DirectoryEntry<'_>>> {
+    pub(crate) fn directory(
+        &self,
+        name: &[u8],
+    ) -> anyhow::Result<(Vec<u8>, Vec<DirectoryEntry<'_>>)> {
         let (node, path) = self.resolve(name, true)?;
         ensure!(
             matches!(node.payload, Payload::Directory),
@@ -206,36 +329,68 @@ impl Rootfs {
         let directory_kind = u64::from(DIRECTORY >> 12);
         let mut entries = vec![
             DirectoryEntry {
-                name: b".",
+                name: Cow::Borrowed(b"."),
                 inode: self.id(&path)? as u64 + 1,
                 kind: directory_kind,
             },
             DirectoryEntry {
-                name: b"..",
+                name: Cow::Borrowed(b".."),
                 inode: self.id(parent)? as u64 + 1,
                 kind: directory_kind,
             },
         ];
+        let mut absolute = vec![b'/'];
+        if path != b"." {
+            absolute.extend_from_slice(&path);
+        }
         let mut prefix = path;
         if prefix == b"." {
             prefix.clear();
         } else {
             prefix.push(b'/');
         }
+        let mount = match prefix.as_slice() {
+            b"" => Some((b"tmp".as_slice(), b"/tmp".as_slice())),
+            b"dev/" => Some((b"shm".as_slice(), b"/dev/shm".as_slice())),
+            _ => None,
+        };
         for (name, &id) in self.paths.range(prefix.clone()..) {
             let Some(name) = name.strip_prefix(prefix.as_slice()) else {
                 break;
             };
-            if name == b"." || name.contains(&b'/') {
+            if name == b"." || name.contains(&b'/') || mount.is_some_and(|(mount, _)| name == mount)
+            {
                 continue;
             }
             entries.push(DirectoryEntry {
-                name,
+                name: Cow::Borrowed(name),
                 inode: id as u64 + 1,
                 kind: u64::from(self.nodes[id].mode >> 12),
             });
         }
-        Ok(entries)
+        if let Some((name, path)) = mount {
+            let temporary = self.temporary.borrow();
+            let root = temporary
+                .resolve(path)
+                .and_then(Result::ok)
+                .and_then(|path| path.node)
+                .context("Missing temporary guest filesystem mount")?;
+            entries.push(DirectoryEntry {
+                name: Cow::Borrowed(name),
+                inode: root.metadata().inode,
+                kind: directory_kind,
+            });
+            entries[2..].sort_unstable_by(|left, right| left.name.cmp(&right.name));
+        }
+        Ok((absolute, entries))
+    }
+
+    pub(super) fn temporary_directory(
+        &self,
+        path: &TempPath,
+    ) -> anyhow::Result<Result<Vec<DirectoryEntry<'static>>, i32>> {
+        let root_inode = self.id(path.mount_parent())? as u64 + 1;
+        Ok(self.temporary.borrow().directory(path, root_inode))
     }
 
     #[cfg(test)]
@@ -251,6 +406,9 @@ impl Rootfs {
         let (node, path) = self.resolve(name, follow_final)?;
         let id = self.id(&path)?;
         let (size, link) = match &node.payload {
+            Payload::Bundled(bytes) => (bytes.len() as u64, None),
+            Payload::ImageFile { size, .. } => (*size, None),
+            #[cfg(test)]
             Payload::File { size, .. } => (*size, None),
             Payload::Symlink(target) => (target.len() as u64, Some(target.as_slice())),
             _ => (0, None),
@@ -259,22 +417,23 @@ impl Rootfs {
             inode: u64::try_from(id)? + 1,
             mode: node.mode,
             owner: node.owner,
-            links: u32::try_from(
-                self.paths
-                    .values()
-                    .filter(|&&candidate| candidate == id)
-                    .count(),
-            )?,
+            links: node.links,
             size,
+            device: match node.payload {
+                Payload::Device(device) => device.number(),
+                _ => 0,
+            },
         };
         Ok((metadata, link))
     }
 
+    #[cfg(test)]
     fn handle(&self, file: u64) -> anyhow::Result<usize> {
         ensure!(file == self.file_slot, "Unexpected guest file handle");
         self.open.context("File handle is closed")
     }
 
+    #[cfg(test)]
     fn clean(&mut self, name: &[u8], mode: u16) {
         if let Some(&id) = self.paths.get(name) {
             if (self.nodes[id].mode ^ mode) & TYPE_MASK != 0 {
@@ -283,6 +442,7 @@ impl Rootfs {
         }
     }
 
+    #[cfg(test)]
     fn link(&mut self, memory: &[u8], symbols: &Symbols) -> anyhow::Result<u64> {
         if read_u64(memory, symbols.address("nlink")?)? < 2 {
             return Ok(0);
@@ -305,6 +465,7 @@ impl Rootfs {
         }
     }
 
+    #[cfg(test)]
     fn file_payload(&mut self, id: usize) -> anyhow::Result<(&mut Vec<u8>, &mut u64)> {
         let Payload::File { bytes, size } = &mut self.nodes[id].payload else {
             bail!("Guest handle is not a regular file")
@@ -312,6 +473,7 @@ impl Rootfs {
         Ok((bytes, size))
     }
 
+    #[cfg(test)]
     fn call(
         &mut self,
         memory: &mut [u8],
@@ -456,6 +618,7 @@ impl Rootfs {
     }
 }
 
+#[cfg(test)]
 fn reserve(workspace: &mut Range<usize>, size: usize, alignment: usize) -> anyhow::Result<u64> {
     let start = workspace
         .start
@@ -478,6 +641,7 @@ fn unpack(input: impl Read, chunk_size: usize) -> anyhow::Result<Rootfs> {
     unpack_in(input, chunk_size, &mut memory, 8..PARSER_WORKSPACE)
 }
 
+#[cfg(test)]
 fn unpack_in(
     mut input: impl Read,
     chunk_size: usize,
@@ -550,6 +714,7 @@ fn unpack_in(
     );
     ensure!(rootfs.open.is_none(), "Initramfs left a file open");
     rootfs.hardlinks.clear();
+    rootfs.count_links();
     Ok(rootfs)
 }
 
@@ -611,13 +776,6 @@ fn converted_parser_copies_regular_files_and_links_across_chunks() -> anyhow::Re
     Ok(())
 }
 
-#[cfg(test)]
-fn rootfs_from_initrd(path: &Path) -> anyhow::Result<Rootfs> {
-    let (memory, retained) = boot::retained_python_initrd(path)?;
-    let input = flate2::read::MultiGzDecoder::new(&memory[retained]);
-    unpack(input, CHUNK)
-}
-
 pub(crate) struct BootedRootfs {
     pub rootfs: Rootfs,
     pub memory: Vec<u8>,
@@ -625,112 +783,64 @@ pub(crate) struct BootedRootfs {
     pub init_task: u64,
 }
 
-pub(crate) fn boot_rootfs(initrd: File, exec_bytes: usize) -> anyhow::Result<BootedRootfs> {
-    let work_bytes = PARSER_WORKSPACE
-        .checked_add(exec_bytes)
-        .context("Guest workspace size overflow")?;
+pub(crate) fn boot_rootfs(image: ImageRootfs, exec_bytes: usize) -> anyhow::Result<BootedRootfs> {
     let boot::BootMemory {
-        mut memory,
-        workspace,
-        archive,
-        init_task,
-    } = boot::boot_with_workspace(initrd, work_bytes)?;
-    let exec_start = workspace.start + PARSER_WORKSPACE;
-    let cpio_workspace = workspace.start..exec_start;
-    let (before, after) = memory.split_at_mut(archive.start);
-    let input = flate2::read::MultiGzDecoder::new(&after[..archive.len()]);
-    let rootfs = unpack_in(input, CHUNK, before, cpio_workspace)?;
-    memory.truncate(archive.start);
-    memory.shrink_to_fit();
-    Ok(BootedRootfs {
-        rootfs,
         memory,
-        exec_workspace: exec_start..workspace.end,
+        workspace,
+        init_task,
+    } = boot::boot_with_workspace(exec_bytes)?;
+    Ok(BootedRootfs {
+        rootfs: Rootfs::from_image(image),
+        memory,
+        exec_workspace: workspace,
         init_task,
     })
 }
 
 #[cfg(test)]
 pub(crate) fn python_rootfs() -> anyhow::Result<Rootfs> {
-    let path = std::env::var_os("KAKUJI_BOOT_INITRD").context("Missing KAKUJI_BOOT_INITRD")?;
-    rootfs_from_initrd(Path::new(&path))
+    let path = std::env::var_os("KAKUJI_TEST_IMAGE")
+        .context("Set KAKUJI_TEST_IMAGE to a linux/arm64 Python image tar")?;
+    let (_, image) = crate::image::load(File::open(path)?, tempfile::tempfile()?, None)?;
+    let mut rootfs = Rootfs::from_image(image);
+
+    // The instruction-level tests compare file slices with the bytes in guest memory.
+    let files = rootfs
+        .image
+        .take()
+        .context("Missing Python image file data")?;
+    for node in &mut rootfs.nodes {
+        if let Payload::ImageFile { offset, size } = node.payload {
+            let mut bytes = vec![0; usize::try_from(size)?];
+            FileData::File {
+                source: &files,
+                offset,
+                len: size,
+            }
+            .read_at(0, &mut bytes)?;
+            node.payload = Payload::File { bytes, size };
+        }
+    }
+    Ok(rootfs)
 }
 
 #[test]
-#[ignore = "requires the prepared Python initrd"]
-fn converted_parser_unpacks_python_rootfs() -> anyhow::Result<()> {
-    use object::read::elf::{ElfFile64, ProgramHeader as _};
+fn converted_parser_unpacks_bundled_init() -> anyhow::Result<()> {
+    use object::read::elf::ElfFile64;
     use object::{LittleEndian, Object as _};
-    use sha2::{Digest as _, Sha256};
 
-    let rootfs = python_rootfs()?;
-    let elves = [
-        (
-            b"usr/local/bin/python3.14".as_slice(),
-            67_680,
-            "c73c526e9bfa0d217b548ce27c576f1628a55fa0f4b65b1f6f0a142e2cd530a1",
-        ),
-        (
-            b"usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
-            201_344,
-            "b205e699bb1eba36c7472c19637a01fe79be25e7d16f0ed205b66b5ffed586f2",
-        ),
-    ];
-    for (name, expected_size, digest) in elves {
-        let Payload::File { bytes, size } = &rootfs.nodes[rootfs.id(name)?].payload else {
-            bail!("Expected an ELF file")
-        };
-        assert_eq!(*size, expected_size);
-        assert_eq!(bytes.len() as u64, expected_size);
-        assert_eq!(&bytes[..4], b"\x7fELF");
-        let actual = format!("{:x}", Sha256::digest(bytes));
-        assert_eq!(actual, digest, "{}", String::from_utf8_lossy(name));
-    }
-    assert!(
-        matches!(&rootfs.nodes[rootfs.id(b"usr/local/bin/python3")?].payload, Payload::Symlink(target) if target == b"python3.14")
-    );
-    assert!(
-        matches!(&rootfs.nodes[rootfs.id(b"lib")?].payload, Payload::Symlink(target) if target == b"usr/lib")
-    );
-    assert!(
-        matches!(&rootfs.nodes[rootfs.id(b"init")?].payload, Payload::File { bytes, .. } if bytes.starts_with(b"\x7fELF"))
-    );
-    assert!(matches!(
-        &rootfs.nodes[rootfs.id(b"dev/console")?].payload,
-        Payload::Special(0x501)
-    ));
-    assert_eq!(rootfs.paths.len(), 5673);
-
-    let python = rootfs.file(b"/usr/local/bin/python3")?;
-    let elf = ElfFile64::<LittleEndian>::parse(python)?;
-    assert_eq!(elf.architecture(), object::Architecture::Aarch64);
-    let endian = elf.endian();
-    let interp = elf
-        .elf_program_headers()
-        .iter()
-        .find(|header| header.p_type(endian) == object::elf::PT_INTERP)
-        .context("Python has no ELF interpreter")?;
-    let interp = interp
-        .data(endian, python)
-        .map_err(|()| anyhow::anyhow!("Python ELF interpreter points outside the file"))?;
-    assert_eq!(interp, b"/lib/ld-linux-aarch64.so.1\0");
-    let loader = rootfs.file(
-        interp
-            .strip_suffix(&[0])
-            .context("ELF interpreter path has no terminator")?,
-    )?;
+    let init = crate::artifacts::bytes!("guest-init");
+    let mut archive = Vec::new();
+    newc_member(&mut archive, b".", b"", 1, DIRECTORY | 0o755, 1);
+    newc_member(&mut archive, b"init", init, 2, REGULAR | 0o755, 1);
+    newc_member(&mut archive, b"TRAILER!!!", b"", 0, 0, 1);
+    let rootfs = unpack(Cursor::new(archive), 617)?;
+    let loaded = rootfs.file(b"/init")?;
+    assert_eq!(loaded, init);
+    assert_eq!(rootfs.file_metadata(b"/init")?.mode, REGULAR | 0o755);
     assert_eq!(
-        loader,
-        rootfs.file(b"/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1")?
-    );
-    assert_eq!(
-        ElfFile64::<LittleEndian>::parse(loader)?.architecture(),
+        ElfFile64::<LittleEndian>::parse(loaded)?.architecture(),
         object::Architecture::Aarch64
     );
-    println!(
-        "The converted Linux initramfs state machine populated {} guest rootfs paths.",
-        rootfs.paths.len()
-    );
-    println!("Python's ELF interpreter resolves inside the guest rootfs.");
     Ok(())
 }

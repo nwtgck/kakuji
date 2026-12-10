@@ -1,0 +1,418 @@
+use std::collections::VecDeque;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context as _, ensure};
+
+use super::super::{CpuEvent, Registers};
+use super::{
+    PollWait, SyscallContext, fork, futex, read_u32, read_u64, signal, write_u32, write_u64,
+};
+
+const CLONE_VM: u64 = 0x100;
+const CLONE_FS: u64 = 0x200;
+const CLONE_FILES: u64 = 0x400;
+const CLONE_SIGHAND: u64 = 0x800;
+pub(super) const CLONE_THREAD: u64 = 0x10000;
+const CLONE_SYSVSEM: u64 = 0x40000;
+const CLONE_SETTLS: u64 = 0x80000;
+pub(super) const CLONE_PARENT_SETTID: u64 = 0x100000;
+pub(super) const CLONE_CHILD_CLEARTID: u64 = 0x200000;
+pub(super) const CLONE_CHILD_SETTID: u64 = 0x1000000;
+const SS_DISABLE: u32 = 2;
+
+// Offsets in the kwemu ABI 6 register snapshot.
+const REG_X0: usize = 0;
+const REG_SP: usize = 248;
+const REG_TPIDR_EL0: usize = 280;
+
+#[derive(Default)]
+struct ThreadAttributes {
+    clear_child_tid: u64,
+    robust_list: u64,
+    blocked: u64,
+    alt_stack_pointer: u64,
+    alt_stack_size: u64,
+    alt_stack_flags: u32,
+}
+
+impl ThreadAttributes {
+    // Translated syscalls use a task_struct in the process's kernel workspace.
+    // Swap the per-thread fields that these syscalls access.
+    fn read(memory: &[u8], task: u64) -> anyhow::Result<Self> {
+        Ok(Self {
+            clear_child_tid: read_u64(memory, task + fork::TASK_STRUCT_FIELD_70 as u64)?,
+            robust_list: read_u64(memory, task + futex::TASK_STRUCT_FIELD_124 as u64)?,
+            blocked: read_u64(memory, task + signal::TASK_STRUCT_FIELD_95 as u64)?,
+            alt_stack_pointer: read_u64(memory, task + signal::TASK_STRUCT_FIELD_99 as u64)?,
+            alt_stack_size: read_u64(memory, task + signal::TASK_STRUCT_FIELD_100 as u64)?,
+            alt_stack_flags: read_u32(memory, task + signal::TASK_STRUCT_FIELD_101 as u64)? as u32,
+        })
+    }
+
+    fn write(self, memory: &mut [u8], task: u64) -> anyhow::Result<()> {
+        write_u64(
+            memory,
+            task + fork::TASK_STRUCT_FIELD_70 as u64,
+            self.clear_child_tid,
+        )?;
+        write_u64(
+            memory,
+            task + futex::TASK_STRUCT_FIELD_124 as u64,
+            self.robust_list,
+        )?;
+        write_u64(
+            memory,
+            task + signal::TASK_STRUCT_FIELD_95 as u64,
+            self.blocked,
+        )?;
+        write_u64(
+            memory,
+            task + signal::TASK_STRUCT_FIELD_99 as u64,
+            self.alt_stack_pointer,
+        )?;
+        write_u64(
+            memory,
+            task + signal::TASK_STRUCT_FIELD_100 as u64,
+            self.alt_stack_size,
+        )?;
+        write_u32(
+            memory,
+            task + signal::TASK_STRUCT_FIELD_101 as u64,
+            self.alt_stack_flags,
+        )?;
+        Ok(())
+    }
+}
+
+struct ThreadStart {
+    tid: u64,
+    stack: u64,
+    tls: Option<u64>,
+    set_child_tid: u64,
+    attributes: ThreadAttributes,
+    runnable: bool,
+}
+
+pub(in super::super) struct FutexWait {
+    address: u64,
+    bitset: u32,
+    deadline: Option<Instant>,
+}
+
+pub(in super::super) enum ThreadStop {
+    // Instructions retired since the last syscall.
+    Ready(u64),
+    Retry(Box<CpuEvent>, PollWait),
+    Futex(FutexWait),
+    Complete(u64),
+}
+
+impl ThreadStop {
+    pub(in super::super) fn wait(&self) -> PollWait {
+        match self {
+            Self::Futex(wait) => PollWait {
+                deadline: wait.deadline,
+                ..PollWait::default()
+            },
+            Self::Retry(_, wait) => *wait,
+            _ => PollWait::default(),
+        }
+    }
+
+    pub(in super::super) fn expire(&mut self, now: Instant) {
+        if let Self::Futex(wait) = self
+            && wait.deadline.is_some_and(|deadline| now >= deadline)
+        {
+            *self = Self::Complete(-110i64 as u64);
+        }
+    }
+}
+
+struct SuspendedThread {
+    tid: u64,
+    registers: Registers,
+    attributes: ThreadAttributes,
+    stop: ThreadStop,
+    no_new_privileges: bool,
+    cpu_time: Duration,
+}
+
+pub(in super::super) struct Threads {
+    tid: u64,
+    token: u64,
+    starting: Option<ThreadStart>,
+    suspended: VecDeque<SuspendedThread>,
+    waiting: Option<FutexWait>,
+    pub(in super::super) no_new_privileges: bool,
+    pub(in super::super) cpu_time: Duration,
+    pub(in super::super) process_cpu_time: Duration,
+}
+
+impl Threads {
+    pub(super) fn new(tid: u64, token: u64) -> Self {
+        Self {
+            tid,
+            token,
+            starting: None,
+            suspended: VecDeque::new(),
+            waiting: None,
+            no_new_privileges: false,
+            cpu_time: Duration::ZERO,
+            process_cpu_time: Duration::ZERO,
+        }
+    }
+
+    pub(super) fn tid(&self) -> u64 {
+        self.tid
+    }
+
+    pub(super) fn pending_token(&self, token: u64) -> bool {
+        self.starting.is_some() && self.token == token
+    }
+
+    pub(super) fn starting_tid(&self) -> anyhow::Result<u64> {
+        Ok(self.starting.as_ref().context("Missing guest thread")?.tid)
+    }
+
+    pub(super) fn start(&mut self) -> anyhow::Result<()> {
+        let thread = self.starting.as_mut().context("Missing guest thread")?;
+        ensure!(!thread.runnable, "Guest thread already started");
+        thread.runnable = true;
+        Ok(())
+    }
+
+    pub(in super::super) fn count(&self) -> usize {
+        self.suspended.len() + 1
+    }
+
+    pub(super) fn ids(&self) -> impl Iterator<Item = u64> + '_ {
+        std::iter::once(self.tid).chain(self.suspended.iter().map(|thread| thread.tid))
+    }
+
+    pub(in super::super) fn has_runnable(&self) -> bool {
+        self.suspended
+            .iter()
+            .any(|thread| !matches!(thread.stop, ThreadStop::Futex(_)))
+    }
+
+    pub(in super::super) fn take_wait(&mut self) -> Option<FutexWait> {
+        self.waiting.take()
+    }
+
+    pub(in super::super) fn collect_waits(&self, wait: &mut PollWait) {
+        for thread in &self.suspended {
+            wait.include(thread.stop.wait());
+        }
+    }
+
+    pub(in super::super) fn expire(&mut self, now: Instant) {
+        for thread in &mut self.suspended {
+            thread.stop.expire(now);
+        }
+    }
+
+    pub(super) fn wake(&mut self, address: u64, bitset: u32, count: usize) -> u64 {
+        self.expire(Instant::now());
+        let mut woken = 0;
+        for thread in &mut self.suspended {
+            if woken == count {
+                break;
+            }
+            if let ThreadStop::Futex(wait) = &thread.stop
+                && wait.address == address
+                && wait.bitset & bitset != 0
+            {
+                thread.stop = ThreadStop::Complete(0);
+                woken += 1;
+            }
+        }
+        woken as u64
+    }
+}
+
+impl SyscallContext<'_, '_> {
+    pub(super) fn copy_thread(
+        &mut self,
+        memory: &[u8],
+        request: u64,
+        flags: u64,
+        signal: u64,
+    ) -> anyhow::Result<u64> {
+        const SHARED: u64 = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+        const OPTIONAL: u64 = CLONE_SYSVSEM
+            | CLONE_SETTLS
+            | CLONE_PARENT_SETTID
+            | CLONE_CHILD_CLEARTID
+            | CLONE_CHILD_SETTID;
+        ensure!(
+            flags & !OPTIONAL == SHARED && signal == 0,
+            "Unsupported guest thread clone flags {flags:#x} or exit signal {signal}"
+        );
+        ensure!(
+            self.threads.starting.is_none(),
+            "Guest thread creation already in progress"
+        );
+        let stack = read_u64(memory, request + fork::KERNEL_CLONE_ARGS_FIELD_7 as u64)?;
+        let tls = if flags & CLONE_SETTLS != 0 {
+            Some(read_u64(
+                memory,
+                request + fork::KERNEL_CLONE_ARGS_FIELD_9 as u64,
+            )?)
+        } else {
+            None
+        };
+        let child_tid = read_u64(memory, request + fork::KERNEL_CLONE_ARGS_FIELD_2 as u64)?;
+        let attributes = ThreadAttributes {
+            blocked: read_u64(
+                memory,
+                self.task.current_task + signal::TASK_STRUCT_FIELD_95 as u64,
+            )?,
+            clear_child_tid: if flags & CLONE_CHILD_CLEARTID != 0 {
+                child_tid
+            } else {
+                0
+            },
+            alt_stack_flags: SS_DISABLE,
+            ..ThreadAttributes::default()
+        };
+        let tid = self.next_pid.get();
+        self.next_pid.set(tid + 1);
+        self.threads.starting = Some(ThreadStart {
+            tid,
+            stack,
+            tls,
+            attributes,
+            set_child_tid: if flags & CLONE_CHILD_SETTID != 0 {
+                child_tid
+            } else {
+                0
+            },
+            runnable: false,
+        });
+        Ok(self.threads.token)
+    }
+
+    pub(in super::super) fn install_thread(&mut self, result: u64) -> anyhow::Result<()> {
+        let Some(thread) = self.threads.starting.take() else {
+            return Ok(());
+        };
+        ensure!(
+            thread.runnable && thread.tid == result,
+            "Linux did not return the scheduled TID"
+        );
+        let mut registers = self.cpu.save_registers()?;
+        registers[REG_X0..REG_X0 + 8].fill(0);
+        if thread.stack != 0 {
+            registers[REG_SP..REG_SP + 8].copy_from_slice(&thread.stack.to_le_bytes());
+        }
+        if let Some(tls) = thread.tls {
+            registers[REG_TPIDR_EL0..REG_TPIDR_EL0 + 8].copy_from_slice(&tls.to_le_bytes());
+        }
+        if thread.set_child_tid != 0 {
+            self.cpu.user_write(
+                &mut self.task.user,
+                thread.set_child_tid,
+                &(thread.tid as u32).to_le_bytes(),
+            )?;
+        }
+        self.threads.suspended.push_back(SuspendedThread {
+            tid: thread.tid,
+            registers,
+            attributes: thread.attributes,
+            stop: ThreadStop::Ready(0),
+            no_new_privileges: self.threads.no_new_privileges,
+            cpu_time: Duration::ZERO,
+        });
+        Ok(())
+    }
+
+    pub(in super::super) fn switch_thread(
+        &mut self,
+        memory: &mut [u8],
+        stop: &mut ThreadStop,
+        exiting: bool,
+    ) -> anyhow::Result<bool> {
+        let next = self
+            .threads
+            .suspended
+            .iter()
+            .position(|thread| !matches!(thread.stop, ThreadStop::Futex(_)));
+        let next = if exiting { next.or(Some(0)) } else { next };
+        let Some(thread) = next.and_then(|index| self.threads.suspended.remove(index)) else {
+            return Ok(false);
+        };
+        let task = self.task.current_task;
+        let previous = std::mem::replace(stop, thread.stop);
+        let attributes = ThreadAttributes::read(memory, task)?;
+        if !exiting {
+            self.threads.suspended.push_back(SuspendedThread {
+                tid: self.threads.tid,
+                registers: self.cpu.save_registers()?,
+                attributes,
+                stop: previous,
+                no_new_privileges: self.threads.no_new_privileges,
+                cpu_time: self.threads.cpu_time,
+            });
+        }
+        thread.attributes.write(memory, task)?;
+        self.threads.tid = thread.tid;
+        self.threads.no_new_privileges = thread.no_new_privileges;
+        self.threads.cpu_time = thread.cpu_time;
+        self.cpu
+            .restore_registers(&thread.registers, !matches!(*stop, ThreadStop::Ready(_)))?;
+        Ok(true)
+    }
+
+    pub(in super::super) fn clear_thread_tid(&mut self, memory: &[u8]) -> anyhow::Result<()> {
+        let address = read_u64(
+            memory,
+            self.task.current_task + fork::TASK_STRUCT_FIELD_70 as u64,
+        )?;
+        if address != 0 {
+            self.cpu
+                .user_write(&mut self.task.user, address, &0u32.to_le_bytes())?;
+            self.threads.wake(address, u32::MAX, 1);
+        }
+        Ok(())
+    }
+
+    pub(super) fn wait_on_futex(
+        &mut self,
+        address: u64,
+        expected: u32,
+        bitset: u32,
+        timeout: Option<u64>,
+        realtime: bool,
+    ) -> anyhow::Result<u64> {
+        if address % 4 != 0 || bitset == 0 {
+            return Ok(-22i64 as u64);
+        }
+        let Some(data) = self.cpu.user_read(&self.task.user, address, 4)? else {
+            return Ok(-14i64 as u64);
+        };
+        if data != expected.to_le_bytes() {
+            return Ok(-11i64 as u64);
+        }
+        let deadline = if let Some(nanos) = timeout {
+            let now = Instant::now();
+            let clock = if realtime {
+                SystemTime::now().duration_since(UNIX_EPOCH)?
+            } else {
+                self.clocks.elapsed()
+            };
+            let remaining = Duration::from_nanos(nanos).saturating_sub(clock);
+            if remaining.is_zero() {
+                return Ok(-110i64 as u64);
+            }
+            now.checked_add(remaining)
+        } else {
+            None
+        };
+        self.threads.waiting = Some(FutexWait {
+            address,
+            bitset,
+            deadline,
+        });
+        Ok(0)
+    }
+}

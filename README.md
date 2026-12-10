@@ -11,7 +11,7 @@ Kakuji means "each individually" in Japanese. Its first part, *kaku*, also sound
 
 ## Usage
 
-Kakuji runs a single `linux/arm64` image saved as a local Docker image tar. It runs on Linux AArch64 with Landlock and seccomp. The guest root filesystem is read-only and guest networking is disabled. kwemu executes the guest's CPU instructions.
+Kakuji runs a single local `linux/arm64` image. It runs on Linux AArch64 with Landlock and seccomp. The image is read-only, and each guest has its own writable `/tmp`. TCP is available on `127.0.0.1` within each guest. kwemu executes the guest's CPU instructions.
 
 The image export below uses [Docker API 1.48 or later](https://docs.docker.com/reference/cli/docker/image/save/#save-a-specific-platform---platform).
 
@@ -24,11 +24,31 @@ kakuji run ./app.tar python3
 kakuji run ./app.tar -- ls -la
 ```
 
-The image's default command runs when only the tar is given. Extra arguments replace the image's `Cmd` and are appended to its `Entrypoint` when one is configured.
+Prepare an image once to skip layer decompression on subsequent runs. Use the
+same version of Kakuji to prepare and run the image.
+
+```sh
+kakuji prepare ./app.tar -o ./app.kakuji
+kakuji prepare ./app.tar > ./app.kakuji
+kakuji run ./app.kakuji
+```
+
+The image's default command runs when only the image path is given. Extra arguments replace the image's `Cmd` and are appended to its `Entrypoint` when one is configured.
+
+Use the host shell to pipe input into a guest or redirect its output. Standard output and standard error can be redirected independently.
+
+```sh
+printf 'print("Hello from Kakuji")\n' | kakuji run ./app.tar python3 > output.txt
+kakuji run --tty ./app.tar sh
+```
+
+`--tty` gives the guest an interactive terminal and combines its standard output and standard error. Shell job control requires additional guest process support. Ctrl+C ends the session when terminal signal processing is enabled.
 
 ## Build
 
 The submodules pin the Linux and unkernel sources. The build was tested with Rust 1.100.1, Clang 18.1.3, Zig 0.16.0, and standard Kbuild host tools including Make, Flex, Bison, and M4.
+
+Kbuild produces the LLVM IR and object files. The artifact builder translates the Linux code Kakuji uses into Rust and builds the helper binaries. Cargo reuses those artifacts when compiling and running Kakuji.
 
 ```sh
 git submodule update --init --depth 1
@@ -51,8 +71,15 @@ linux_make -j4 \
   fs/readdir.ll fs/select.ll kernel/signal.ll kernel/exit.ll fs/exec.ll fs/binfmt_elf.ll
 
 cargo run --locked --manifest-path tools/kernel-build/Cargo.toml -- "$kernel_out" "$unkernel_src"
-cargo build --locked
-target/debug/kakuji run ./app.tar
+cargo run --release -- run ./app.tar
 ```
 
 The build tool writes to `target/kakuji-artifacts` by default. To use a different output directory, pass it as the tool's third argument and set `KAKUJI_ARTIFACTS_DIR` when building Kakuji. The executable accepts `kakuji-cpu` from that artifact directory or beside the `kakuji` binary.
+
+## Tests
+
+After building the artifacts, run `cargo test --release --locked`. To also run the tests that execute Python, export `app.tar` from the public `python:3.14-slim` image as shown under Usage and run:
+
+```sh
+KAKUJI_TEST_IMAGE="$PWD/app.tar" cargo test --release --locked -- --include-ignored
+```

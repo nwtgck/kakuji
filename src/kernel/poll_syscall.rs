@@ -1,13 +1,241 @@
+use std::time::{Duration, Instant};
+
 use crate::guest::memory::{read_u32, read_u64};
 use anyhow::{bail, ensure};
+use rustix::event::{PollFlags, Timespec, poll as host_poll};
 
-use super::{POLL_GUEST_STREAM, SyscallContext, poll};
+use super::{FILE_TABLE_SIZE, POLL_GUEST_STREAM, SyscallContext, entry, poll};
 
+const POLLIN: u64 = 0x0001;
+const POLLPRI: u64 = 0x0002;
 const POLLOUT: u64 = 0x0004;
+const POLLERR: u64 = 0x0008;
 const POLLHUP: u64 = 0x0010;
+const POLLRDNORM: u64 = 0x0040;
+const POLLRDBAND: u64 = 0x0080;
 const POLLWRNORM: u64 = 0x0100;
+const POLLWRBAND: u64 = 0x0200;
+const SELECT_EVENTS: [u64; 3] = [
+    POLLIN | POLLRDNORM | POLLRDBAND | POLLHUP | POLLERR,
+    POLLOUT | POLLWRNORM | POLLWRBAND | POLLERR,
+    POLLPRI,
+];
+
+#[derive(Clone, Copy)]
+pub(in super::super) struct PollWait {
+    pub deadline: Option<Instant>,
+    pub stdin: PollFlags,
+}
+
+impl Default for PollWait {
+    fn default() -> Self {
+        Self {
+            deadline: None,
+            stdin: PollFlags::empty(),
+        }
+    }
+}
+
+impl PollWait {
+    pub(in super::super) fn include(&mut self, other: Self) {
+        self.deadline = self.deadline.into_iter().chain(other.deadline).min();
+        self.stdin |= other.stdin;
+    }
+}
 
 impl SyscallContext<'_, '_> {
+    pub(super) fn ppoll(
+        &mut self,
+        memory: &mut [u8],
+        symbols: &super::Symbols,
+        regs: u64,
+    ) -> anyhow::Result<u64> {
+        let fds = read_u64(memory, regs + entry::PT_REGS_FIELD_1 as u64)?;
+        let nfds = read_u32(memory, regs + 8)?;
+        let timeout = read_u64(memory, regs + 16)?;
+        let mask = read_u64(memory, regs + 24)?;
+        if mask != 0 {
+            if read_u64(memory, regs + 32)? != 8 {
+                return Ok(-22i64 as u64);
+            }
+            if self.cpu.user_read(&self.task.user, mask, 8)?.is_none() {
+                return Ok(-14i64 as u64);
+            }
+            // The worker has no asynchronous guest signal delivery.
+        }
+        if timeout != 0 && self.poll_wait.deadline.is_none() {
+            let Some(bytes) = self.cpu.user_read(&self.task.user, timeout, 16)? else {
+                return Ok(-14i64 as u64);
+            };
+            let seconds = read_u64(&bytes, 0)? as i64;
+            let nanos = read_u64(&bytes, 8)?;
+            if seconds < 0 || nanos >= 1_000_000_000 {
+                return Ok(-22i64 as u64);
+            }
+            let duration = Duration::new(seconds as u64, nanos as u32)
+                .min(Duration::from_nanos(i64::MAX as u64));
+            if duration.is_zero() {
+                return poll::do_sys_poll(memory, symbols, self, fds, nfds, self.immediate_poll);
+            }
+            self.poll_wait.deadline = Instant::now().checked_add(duration);
+        }
+
+        // Run the translated descriptor scan with an immediate deadline.
+        // The worker can retry the scan while other guest tasks run.
+        self.poll_wait.stdin = PollFlags::empty();
+        let result = poll::do_sys_poll(memory, symbols, self, fds, nfds, self.immediate_poll)?;
+        let remaining = self
+            .poll_wait
+            .deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        self.waiting = result == 0 && remaining != Some(Duration::ZERO);
+        if !self.waiting
+            && (result as i64) >= 0
+            && let Some(remaining) = remaining
+        {
+            let mut bytes = [0; 16];
+            bytes[..8].copy_from_slice(&remaining.as_secs().to_le_bytes());
+            bytes[8..].copy_from_slice(&u64::from(remaining.subsec_nanos()).to_le_bytes());
+            self.store_user(timeout, &bytes)?;
+        }
+        Ok(result)
+    }
+
+    pub(super) fn pselect(&mut self, memory: &[u8], regs: u64) -> anyhow::Result<u64> {
+        let nfds = read_u32(memory, regs + entry::PT_REGS_FIELD_1 as u64)? as u32;
+        if nfds > FILE_TABLE_SIZE {
+            return Ok(-22i64 as u64);
+        }
+        let sigmask = read_u64(memory, regs + 40)?;
+        if sigmask != 0 {
+            let Some(mask) = self.cpu.user_read(&self.task.user, sigmask, 16)? else {
+                return Ok(-14i64 as u64);
+            };
+            let address = read_u64(&mask, 0)?;
+            if address != 0 {
+                if read_u64(&mask, 8)? != 8 {
+                    return Ok(-22i64 as u64);
+                }
+                // Guest tasks cannot deliver signals while the worker is blocked.
+                // Validate the temporary mask without applying it to the host process.
+                if self.cpu.user_read(&self.task.user, address, 8)?.is_none() {
+                    return Ok(-14i64 as u64);
+                }
+            }
+        }
+        let timeout_pointer = read_u64(memory, regs + 32)?;
+        let timeout = if timeout_pointer == 0 {
+            None
+        } else {
+            let Some(bytes) = self.cpu.user_read(&self.task.user, timeout_pointer, 16)? else {
+                return Ok(-14i64 as u64);
+            };
+            let tv_sec = read_u64(&bytes, 0)? as i64;
+            let tv_nsec = read_u64(&bytes, 8)? as i64;
+            if tv_sec < 0 || !(0..1_000_000_000).contains(&tv_nsec) {
+                return Ok(-22i64 as u64);
+            }
+            Some(Timespec { tv_sec, tv_nsec })
+        };
+
+        let addresses = [
+            read_u64(memory, regs + 8)?,
+            read_u64(memory, regs + 16)?,
+            read_u64(memory, regs + 24)?,
+        ];
+        let len = nfds.div_ceil(64) as usize * 8;
+        let mut sets = [None, None, None];
+        for (address, set) in addresses.into_iter().zip(&mut sets) {
+            if address != 0 && len != 0 {
+                let Some(bytes) = self.cpu.user_read(&self.task.user, address, len)? else {
+                    return Ok(-14i64 as u64);
+                };
+                *set = Some(bytes);
+            }
+        }
+
+        let mut pending = Vec::new();
+        let mut interest = PollFlags::empty();
+        let mut ready = 0;
+        let immediate_input = self.stdin.as_ref().map_or(Ok(POLLHUP), |input| {
+            input.poll_for(PollFlags::IN | PollFlags::PRI, Some(&Timespec::default()))
+        })?;
+        for fd in 0..nfds {
+            let byte = fd as usize / 8;
+            let bit = 1u8 << (fd % 8);
+            for (index, set) in sets.iter_mut().enumerate() {
+                let Some(set) = set else { continue };
+                if set[byte] & bit == 0 {
+                    continue;
+                }
+                let Some(file) = self.descriptor_file(fd) else {
+                    return Ok(-9i64 as u64);
+                };
+                let is_input = self.stream_files.get(&file) == Some(&0);
+                let events = self.descriptor_events(file, immediate_input);
+                if events & SELECT_EVENTS[index] != 0 {
+                    ready += 1;
+                } else {
+                    set[byte] &= !bit;
+                    if is_input && index != 1 {
+                        interest |= if index == 0 {
+                            PollFlags::IN
+                        } else {
+                            PollFlags::PRI
+                        };
+                        pending.push((index, byte, bit));
+                    }
+                }
+            }
+        }
+        if ready == 0 {
+            if let Some(input) = self.stdin.as_ref().filter(|_| !interest.is_empty()) {
+                let events = input.poll_for(interest, timeout.as_ref())?;
+                for (index, byte, bit) in pending {
+                    if events & SELECT_EVENTS[index] != 0
+                        && let Some(set) = &mut sets[index]
+                    {
+                        set[byte] |= bit;
+                        ready += 1;
+                    }
+                }
+            } else {
+                host_poll(&mut [], timeout.as_ref())?;
+            }
+        }
+
+        for (address, set) in addresses.into_iter().zip(sets) {
+            if let Some(mut set) = set {
+                let whole_bytes = nfds as usize / 8;
+                let rest = nfds % 8;
+                if rest != 0 {
+                    set[whole_bytes] &= (1 << rest) - 1;
+                }
+                set[nfds.div_ceil(8) as usize..].fill(0);
+                if self.store_user(address, &set)? != 0 {
+                    return Ok(-14i64 as u64);
+                }
+            }
+        }
+        Ok(ready)
+    }
+
+    fn descriptor_events(&self, file: u64, stdin: u64) -> u64 {
+        if let Some(pipe) = self.pipes.get(&file) {
+            pipe.poll()
+        } else if let Some(socket) = self.sockets.get(&file) {
+            socket.poll_events()
+        } else if let Some(event) = self.event_files.get(&file) {
+            u64::from(event.poll())
+        } else if self.stream_files.get(&file) == Some(&0) {
+            stdin
+        } else if matches!(self.stream_files.get(&file), Some(1 | 2)) {
+            POLLOUT | POLLWRNORM
+        } else {
+            POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM
+        }
+    }
+
     pub(super) fn poll_call(
         &mut self,
         memory: &mut [u8],
@@ -44,7 +272,7 @@ impl SyscallContext<'_, '_> {
     }
 
     pub(super) fn poll_file(
-        &self,
+        &mut self,
         memory: &[u8],
         target: u64,
         file: u64,
@@ -54,15 +282,31 @@ impl SyscallContext<'_, '_> {
             target == POLL_GUEST_STREAM && read_u64(memory, table)? == 0,
             "The poll probe expects immediate polling of a guest stream"
         );
-        self.task.file(file)?;
-        if self.stream_files[0] == Some(file) {
+        let handle = self.task.file(file)?;
+        if matches!(handle.data, crate::image::FileData::Device(_)) {
+            return Ok(POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM);
+        }
+        if let Some(pipe) = self.pipes.get(&file) {
+            return Ok(pipe.poll());
+        }
+        if let Some(socket) = self.sockets.get(&file) {
+            return Ok(socket.poll_events());
+        }
+        if let Some(event) = self.event_files.get(&file) {
+            return Ok(u64::from(event.poll()));
+        }
+        if self.stream_files.get(&file) == Some(&0) {
+            let key = read_u64(memory, table + poll::POLL_TABLE_STRUCT_FIELD_1 as u64)?;
+            let interest = PollFlags::from_bits_truncate(key as u16)
+                & (PollFlags::IN | PollFlags::PRI | PollFlags::RDNORM | PollFlags::RDBAND);
+            self.poll_wait.stdin |= interest;
             return match &self.stdin {
-                Some(stdin) => stdin.poll(),
+                Some(stdin) => stdin.poll_for(interest, Some(&Timespec::default())),
                 None => Ok(POLLHUP),
             };
         }
         ensure!(
-            self.stream_files[1..].contains(&Some(file)),
+            matches!(self.stream_files.get(&file), Some(1 | 2)),
             "Guest poll referenced an unknown stream"
         );
         Ok(POLLOUT | POLLWRNORM)

@@ -1,0 +1,72 @@
+use std::cell::RefCell;
+use std::fs::File;
+use std::io::{Read as _, Seek as _, SeekFrom};
+
+use anyhow::Context as _;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Device {
+    Null,
+    Urandom,
+}
+
+impl Device {
+    pub(crate) fn number(self) -> u32 {
+        let minor = match self {
+            Self::Null => 3,
+            Self::Urandom => 9,
+        };
+        (1 << 20) | minor
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum FileData<'a> {
+    Bytes(&'a [u8]),
+    Device(Device),
+    File {
+        source: &'a RefCell<File>,
+        offset: u64,
+        len: u64,
+    },
+}
+
+impl FileData<'_> {
+    pub(crate) fn len(self) -> u64 {
+        match self {
+            Self::Bytes(bytes) => bytes.len() as u64,
+            Self::Device(_) => 0,
+            Self::File { len, .. } => len,
+        }
+    }
+
+    pub(crate) fn read_at(self, offset: u64, output: &mut [u8]) -> anyhow::Result<usize> {
+        let count = self.len().saturating_sub(offset).min(output.len() as u64) as usize;
+        if count == 0 {
+            return Ok(0);
+        }
+        let output = &mut output[..count];
+        match self {
+            Self::Device(_) => return Ok(0),
+            Self::Bytes(bytes) => {
+                let start = usize::try_from(offset)?;
+                output.copy_from_slice(&bytes[start..start + count]);
+            }
+            Self::File {
+                source,
+                offset: start,
+                ..
+            } => {
+                let position = start.checked_add(offset).context("Image offset overflow")?;
+                let mut source = source.borrow_mut();
+                source
+                    .seek(SeekFrom::Start(position))
+                    .context("Seeking image file data")?;
+                source
+                    .read_exact(output)
+                    .context("Reading image file data")?;
+            }
+        }
+        Ok(count)
+    }
+}

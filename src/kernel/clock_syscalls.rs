@@ -1,12 +1,13 @@
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::guest::memory::write_u64;
+use crate::guest::memory::{fill_guest_bytes, write_u64};
 use anyhow::{Context as _, ensure};
 
 use super::generated::POSIX_CLOCKS;
 use super::{ElfLoader, Symbols, SyscallContext, clock, time};
 
-pub(super) struct GuestClocks(Instant);
+#[derive(Clone, Copy)]
+pub(in super::super) struct GuestClocks(Instant);
 
 impl GuestClocks {
     pub(super) fn elapsed(&self) -> Duration {
@@ -39,11 +40,36 @@ impl GuestClocks {
                 .0
                 .insert(name, task.arena.allocate(clock::K_CLOCK_SIZE)?);
         }
+        let timezone = task.arena.allocate(time::TIMEZONE_SIZE)?;
+        fill_guest_bytes(memory, timezone, time::TIMEZONE_SIZE as u64, 0)?;
+        symbols.0.insert("sys_tz", timezone);
         Ok(Self(Instant::now()))
     }
 }
 
+fn write_timespec(memory: &mut [u8], timespec: u64, time: Duration) -> anyhow::Result<()> {
+    write_u64(
+        memory,
+        timespec + clock::TIMESPEC64_FIELD_0 as u64,
+        time.as_secs(),
+    )?;
+    write_u64(
+        memory,
+        timespec + clock::TIMESPEC64_FIELD_1 as u64,
+        u64::from(time.subsec_nanos()),
+    )?;
+    Ok(())
+}
+
 impl SyscallContext<'_, '_> {
+    pub(super) fn read_realtime(&self, memory: &mut [u8], timespec: u64) -> anyhow::Result<()> {
+        write_timespec(
+            memory,
+            timespec,
+            SystemTime::now().duration_since(UNIX_EPOCH)?,
+        )
+    }
+
     pub(super) fn clock_value(
         &self,
         memory: &mut [u8],
@@ -72,6 +98,8 @@ impl SyscallContext<'_, '_> {
             | "clock_monotonic_raw"
             | "clock_monotonic_coarse"
             | "clock_boottime" => self.clocks.elapsed(),
+            "clock_process" => self.threads.process_cpu_time,
+            "clock_thread" => self.threads.cpu_time,
             _ => return Ok(-22i64 as u64),
         };
         let time = if resolution {
@@ -79,16 +107,7 @@ impl SyscallContext<'_, '_> {
         } else {
             time
         };
-        write_u64(
-            memory,
-            timespec + clock::TIMESPEC64_FIELD_0 as u64,
-            time.as_secs(),
-        )?;
-        write_u64(
-            memory,
-            timespec + clock::TIMESPEC64_FIELD_1 as u64,
-            u64::from(time.subsec_nanos()),
-        )?;
+        write_timespec(memory, timespec, time)?;
         Ok(0)
     }
 }

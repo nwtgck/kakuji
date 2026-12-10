@@ -16,6 +16,14 @@ pub(super) enum ExecEntry {
 }
 
 impl ElfLoader<'_> {
+    pub(super) fn set_parent(&self, memory: &mut [u8], parent: u64) -> anyhow::Result<()> {
+        Ok(write_u64(
+            memory,
+            self.current_task + exec::TASK_STRUCT_FIELD_59 as u64,
+            parent,
+        )?)
+    }
+
     pub(super) fn exec_command(
         &mut self,
         memory: &mut [u8],
@@ -37,7 +45,7 @@ impl ElfLoader<'_> {
         write_u32(memory, fs, 1)?;
         write_u64(memory, task + exec::TASK_STRUCT_FIELD_90 as u64, fs)?;
         write_u64(memory, task + exec::TASK_STRUCT_FIELD_93 as u64, signal)?;
-        write_u64(memory, task + exec::TASK_STRUCT_FIELD_59 as u64, parent)?;
+        self.set_parent(memory, parent)?;
         write_u64(memory, task + exec::TASK_STRUCT_FIELD_62 as u64, task)?;
         write_u64(memory, task + exec::THREAD_INFO_FIELD_1 as u64, 1 << 32)?;
         let thread_head = signal + exec::SIGNAL_STRUCT_FIELD_4 as u64;
@@ -310,11 +318,11 @@ impl ElfLoader<'_> {
                 if metadata.mode & 0o170000 != 0o100000 || metadata.mode & 0o111 == 0 {
                     return Ok(-13i64 as u64);
                 }
-                let Ok(bytes) = self.rootfs.file(path) else {
+                let Ok(data) = self.rootfs.file_data(path) else {
                     return Ok(-13i64 as u64);
                 };
                 self.executable_path = self.rootfs.executable_path(path)?;
-                let file = self.open(memory, bytes)?;
+                let file = self.open(memory, data)?;
                 write_u64(memory, self.bprm + exec::LINUX_BINPRM_FIELD_11 as u64, file)?;
                 write_u64(memory, self.bprm + exec::LINUX_BINPRM_FIELD_17 as u64, name)?;
                 write_u64(

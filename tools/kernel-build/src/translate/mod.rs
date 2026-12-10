@@ -231,6 +231,9 @@ fn emit_expression(expression: &Expression) -> String {
             format!("0u64.wrapping_sub(u64::from({index} < {bound}))")
         }
         Expression::SignedHalf32(value) => format!("u64::from((({value} as i32) / 2) as u32)"),
+        Expression::SignedDiv64(value, divisor) => {
+            format!("(({value} as i64) / {divisor}) as u64")
+        }
         Expression::And32(left, right) => format!("u64::from(({left} as u32) & ({right} as u32))"),
         Expression::Select(condition, yes, no) => {
             format!("if {condition} != 0 {{ {yes} }} else {{ {no} }}")

@@ -85,7 +85,7 @@ fn main() -> anyhow::Result<()> {
         &artifacts.join("kakuji-cpu"),
     )?;
     command::compile_worker_sandbox(&repo, &artifacts.join("worker-sandbox.o"))?;
-    fs::write(artifacts.join("format"), "linux-aarch64-v2\n")?;
+    fs::write(artifacts.join("format"), "linux-aarch64-v6\n")?;
     fs::rename(&artifacts, &output)
         .with_context(|| format!("Publishing artifacts to {}", output.display()))?;
     println!("{}", output.display());

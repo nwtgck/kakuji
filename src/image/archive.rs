@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Take};
 
@@ -7,12 +6,12 @@ use anyhow::{Context as _, ensure};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
-use super::launch::{ImageConfig, Launch};
-use super::rootfs::{Rootfs, guest_path};
+use super::launch::ImageConfig;
+use super::rootfs::{ImageRootfs, Rootfs, guest_path};
 
 const MAX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_ARCHIVE_MEMBERS: usize = 8192;
-const MAX_JSON_BYTES: u64 = 1024 * 1024;
+pub(super) const MAX_JSON_BYTES: u64 = 1024 * 1024;
 const MAX_LAYERS: usize = 64;
 
 #[derive(Deserialize)]
@@ -57,13 +56,19 @@ pub(crate) struct Image {
 
 impl Image {
     pub(crate) fn open(mut archive: File) -> anyhow::Result<Self> {
-        let metadata = rustix::fs::fstat(&archive)?;
-        let size = u64::try_from(metadata.st_size)?;
+        let size = super::regular_file_size(&archive)?;
         ensure!(
-            rustix::fs::FileType::from_raw_mode(metadata.st_mode)
-                == rustix::fs::FileType::RegularFile
-                && size <= MAX_ARCHIVE_BYTES,
-            "Expected a regular image tar of at most 1 GiB"
+            size <= MAX_ARCHIVE_BYTES,
+            "Expected an image tar of at most 1 GiB"
+        );
+        archive.seek(SeekFrom::Start(257))?;
+        let mut magic = [0; 6];
+        archive
+            .read_exact(&mut magic)
+            .context("Reading Docker tar signature")?;
+        ensure!(
+            matches!(&magic, b"ustar\0" | b"ustar "),
+            "Expected a Docker image tar"
         );
         archive.rewind()?;
         let mut tar = tar::Archive::new(&mut archive);
@@ -101,13 +106,7 @@ impl Image {
         Ok(Self { archive, members })
     }
 
-    pub(crate) fn prepare(
-        mut self,
-        command: Option<Vec<OsString>>,
-        init: &[u8],
-        spool: File,
-        initrd: File,
-    ) -> anyhow::Result<(Launch, File)> {
+    pub(super) fn extract(mut self, spool: File) -> anyhow::Result<(ImageConfig, ImageRootfs)> {
         let manifest: Vec<Manifest> = self.json("manifest.json")?;
         let [image] = manifest.as_slice() else {
             anyhow::bail!("Expected exactly one saved image in the tar");
@@ -121,14 +120,12 @@ impl Image {
             image.layers.len() <= MAX_LAYERS,
             "Image has too many layers"
         );
-        let launch = config.config.launch(command)?;
         let mut rootfs = Rootfs::new(spool);
         for name in &image.layers {
             self.with_member(name, |body| rootfs.apply_layer(body))
                 .with_context(|| format!("Reading layer {name}"))?;
         }
-        let initrd = rootfs.finish(init, initrd)?;
-        Ok((launch, initrd))
+        Ok((config.config, rootfs.finish()?))
     }
 
     fn member(&self, name: &str) -> anyhow::Result<Member> {

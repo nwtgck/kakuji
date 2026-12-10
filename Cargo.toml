@@ -7,12 +7,15 @@ publish = false
 [dependencies]
 anyhow = "1"
 clap = { version = "4.6", default-features = false, features = ["derive", "error-context", "help", "std", "usage"] }
-flate2 = "1"
+filedescriptor = "0.8.3"
+flate2 = { version = "1", default-features = false, features = ["runtime_detection", "zlib-rs"] }
 object = { version = "0.37", default-features = false, features = ["read_core", "elf", "std", "unaligned"] }
-rustix = { version = "1", features = ["event", "fs", "net", "rand"] }
+portable-pty = "0.9.0"
+rustix = { version = "1", features = ["event", "fs", "net", "rand", "termios"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+smoltcp = { version = "0.13.0", default-features = false, features = ["alloc", "medium-ip", "proto-ipv4", "socket-tcp"] }
 tar = { version = "0.4", default-features = false }
 tempfile = "3"
 thiserror = "2"

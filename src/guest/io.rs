@@ -6,11 +6,17 @@ use std::rc::Rc;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
 #[derive(Clone)]
-pub(crate) struct GuestInput(Rc<RefCell<BufReader<File>>>);
+pub(crate) struct GuestInput {
+    file: Rc<RefCell<BufReader<File>>>,
+    pub(crate) tty: bool,
+}
 
 impl GuestInput {
-    pub(crate) fn new(input: File) -> Self {
-        Self(Rc::new(RefCell::new(BufReader::new(input))))
+    pub(crate) fn new(input: File, tty: bool) -> Self {
+        Self {
+            file: Rc::new(RefCell::new(BufReader::new(input))),
+            tty,
+        }
     }
 
     pub(crate) fn read(
@@ -18,7 +24,7 @@ impl GuestInput {
         count: usize,
         copy_to_guest: impl FnOnce(&[u8]) -> anyhow::Result<usize>,
     ) -> anyhow::Result<Option<usize>> {
-        let mut input = self.0.borrow_mut();
+        let mut input = self.file.borrow_mut();
         if count == 0 {
             return Ok(Some(0));
         }
@@ -32,13 +38,22 @@ impl GuestInput {
         Ok((copied != 0).then_some(copied))
     }
 
-    pub(crate) fn poll(&self) -> anyhow::Result<u64> {
-        let input = self.0.borrow();
-        if !input.buffer().is_empty() {
-            return Ok(u64::from(PollFlags::IN.bits() as u16));
+    pub(crate) fn poll_for(
+        &self,
+        interest: PollFlags,
+        timeout: Option<&Timespec>,
+    ) -> anyhow::Result<u64> {
+        let input = self.file.borrow();
+        let read = interest & (PollFlags::IN | PollFlags::RDNORM);
+        if !read.is_empty() && !input.buffer().is_empty() {
+            return Ok(u64::from(read.bits() as u16));
         }
-        let mut fd = [PollFd::new(input.get_ref(), PollFlags::IN)];
-        poll(&mut fd, Some(&Timespec::default()))?;
+        let mut fd = [PollFd::new(input.get_ref(), interest)];
+        match poll(&mut fd, timeout) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => return Ok(0),
+            Err(error) => return Err(error.into()),
+        }
         Ok(u64::from(fd[0].revents().bits() as u16))
     }
 }

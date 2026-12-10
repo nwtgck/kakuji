@@ -1,80 +1,46 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{self, BufRead as _, BufReader, BufWriter, Read, Seek, Write};
+use std::io::{self, BufRead as _, BufReader, BufWriter, Read};
 
 use anyhow::{Context as _, ensure};
-use flate2::{Compression, bufread::MultiGzDecoder, write::GzEncoder};
+use flate2::bufread::MultiGzDecoder;
 
-const REGULAR: u32 = 0o100000;
-const DIRECTORY: u32 = 0o040000;
-const SYMLINK: u32 = 0o120000;
-const TYPE_MASK: u32 = 0o170000;
-const MAX_PATH: usize = 4096;
-const MAX_ENTRIES: usize = 100_000;
-const MAX_CONTENT_BYTES: u64 = 512 * 1024 * 1024;
+pub(super) const REGULAR: u16 = 0o100000;
+pub(super) const DIRECTORY: u16 = 0o040000;
+pub(super) const SYMLINK: u16 = 0o120000;
+pub(super) const TYPE_MASK: u16 = 0o170000;
+pub(super) const MAX_PATH: usize = 4096;
+pub(super) const MAX_ENTRIES: usize = 100_000;
+pub(super) const MAX_CONTENT_BYTES: u64 = 1024 * 1024 * 1024;
 const IO_BUFFER_SIZE: usize = 128 * 1024;
 
-struct SpoolReader {
-    input: BufReader<File>,
-    offset: u64,
-}
-
-impl SpoolReader {
-    fn copy_at(&mut self, offset: u64, len: u64, output: &mut impl Write) -> anyhow::Result<()> {
-        let distance = i64::try_from(offset)? - i64::try_from(self.offset)?;
-        self.input.seek_relative(distance)?;
-        ensure!(
-            io::copy(&mut self.input.by_ref().take(len), output)? == len,
-            "Truncated rootfs spool"
-        );
-        self.offset = offset + len;
-        Ok(())
-    }
-}
-
-#[derive(Clone)]
-enum Content {
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum Content {
     Empty,
-    Spool { offset: u64, len: u64 },
-    Inline(Vec<u8>),
+    File { offset: u64, len: u64 },
+    Symlink(Vec<u8>),
 }
 
-impl Content {
-    fn len(&self) -> u64 {
-        match self {
-            Self::Empty => 0,
-            Self::Spool { len, .. } => *len,
-            Self::Inline(bytes) => bytes.len() as u64,
-        }
-    }
-
-    fn write(&self, mut output: impl Write, spool: &mut SpoolReader) -> anyhow::Result<()> {
-        match self {
-            Self::Empty => {}
-            Self::Inline(bytes) => output.write_all(bytes)?,
-            Self::Spool { offset, len } => spool.copy_at(*offset, *len, &mut output)?,
-        }
-        Ok(())
-    }
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ImageNode {
+    pub(crate) inode: u32,
+    pub(crate) mode: u16,
+    pub(crate) owner: (u32, u32),
+    pub(crate) content: Content,
 }
 
-#[derive(Clone)]
-struct Node {
-    inode: u32,
-    mode: u32,
-    uid: u32,
-    gid: u32,
-    mtime: u32,
-    content: Content,
+pub(crate) struct ImageRootfs {
+    pub(crate) files: File,
+    pub(crate) entries: BTreeMap<Vec<u8>, ImageNode>,
 }
 
 enum Update {
-    Node(Node),
+    Node(ImageNode),
     Link(Vec<u8>),
 }
 
 pub(super) struct Rootfs {
-    entries: BTreeMap<Vec<u8>, Node>,
+    entries: BTreeMap<Vec<u8>, ImageNode>,
     spool: BufWriter<File>,
     written: u64,
     next_inode: u32,
@@ -127,12 +93,8 @@ impl Rootfs {
                 updates.insert(path, Update::Link(guest_path(&target)?));
                 continue;
             }
-            let (mode, uid, gid, mtime) = (
-                header.mode()?,
-                header.uid()?,
-                header.gid()?,
-                header.mtime()?,
-            );
+            let mode = (header.mode()? & 0o7777) as u16;
+            let owner = (header.uid()?.try_into()?, header.gid()?.try_into()?);
             let (kind, content) = if kind.is_dir() {
                 (DIRECTORY, Content::Empty)
             } else if kind.is_symlink() {
@@ -143,7 +105,7 @@ impl Rootfs {
                     target.len() <= MAX_PATH && !target.contains(&0),
                     "Invalid symbolic link"
                 );
-                (SYMLINK, Content::Inline(target.into_owned()))
+                (SYMLINK, Content::Symlink(target.into_owned()))
             } else if kind.is_file() {
                 let len = entry.size();
                 let content = self.spool_file(&mut entry, len)?;
@@ -156,12 +118,10 @@ impl Rootfs {
             };
             updates.insert(
                 path,
-                Update::Node(Node {
+                Update::Node(ImageNode {
                     inode: self.inode()?,
-                    mode: kind | (mode & 0o7777),
-                    uid: uid.try_into()?,
-                    gid: gid.try_into()?,
-                    mtime: mtime.try_into()?,
+                    mode: kind | mode,
+                    owner,
                     content,
                 }),
             );
@@ -210,7 +170,7 @@ impl Rootfs {
             "Truncated layer file"
         );
         self.written = end;
-        Ok(Content::Spool { offset, len })
+        Ok(Content::File { offset, len })
     }
 
     fn inode(&mut self) -> anyhow::Result<u32> {
@@ -219,26 +179,20 @@ impl Rootfs {
         Ok(inode)
     }
 
-    pub(super) fn finish(mut self, init: &[u8], output: File) -> anyhow::Result<File> {
+    pub(super) fn finish(mut self) -> anyhow::Result<ImageRootfs> {
         ensure!(
             !self.entries.contains_key(b"init".as_slice()),
             "Image already contains /init"
         );
-        let content = self.spool_file(init, init.len() as u64)?;
-        let inode = self.inode()?;
-        self.entries.insert(
-            b"init".to_vec(),
-            Node {
-                inode,
-                mode: REGULAR | 0o755,
-                uid: 0,
-                gid: 0,
-                mtime: 0,
-                content,
-            },
-        );
-
         let mut missing = BTreeSet::new();
+        if let Some(root) = self.entries.get(b".".as_slice()) {
+            ensure!(
+                root.mode & TYPE_MASK == DIRECTORY,
+                "Expected a root directory"
+            );
+        } else {
+            missing.insert(b".".to_vec());
+        }
         for path in self.entries.keys().filter(|path| path.as_slice() != b".") {
             let mut parent = parent_and_name(path).0;
             loop {
@@ -260,67 +214,34 @@ impl Rootfs {
                 parent = parent_and_name(parent).0;
             }
         }
+        ensure!(
+            !missing.contains(b"init".as_slice()),
+            "Image already contains /init"
+        );
         for path in missing {
             let inode = self.inode()?;
             self.entries.insert(
                 path,
-                Node {
+                ImageNode {
                     inode,
                     mode: DIRECTORY | 0o755,
-                    uid: 0,
-                    gid: 0,
-                    mtime: 0,
+                    owner: (0, 0),
                     content: Content::Empty,
                 },
             );
         }
-        let mut counts = BTreeMap::<u32, u32>::new();
-        for node in self.entries.values() {
-            *counts.entry(node.inode).or_default() += 1;
-        }
-        let mut remaining = counts.clone();
-        let mut spool = SpoolReader {
-            input: BufReader::with_capacity(IO_BUFFER_SIZE, self.spool.into_inner()?),
-            offset: self.written,
-        };
-        let mut output = GzEncoder::new(
-            BufWriter::with_capacity(IO_BUFFER_SIZE, output),
-            Compression::fast(),
-        );
-        for (path, node) in self.entries {
-            let left = remaining
-                .get_mut(&node.inode)
-                .context("Missing guest inode")?;
-            *left -= 1;
-            write_member(
-                &mut output,
-                &mut spool,
-                &path,
-                &node,
-                counts[&node.inode],
-                *left == 0,
-            )?;
-        }
-        let trailer = Node {
-            inode: 0,
-            mode: 0,
-            uid: 0,
-            gid: 0,
-            mtime: 0,
-            content: Content::Empty,
-        };
-        write_member(&mut output, &mut spool, b"TRAILER!!!", &trailer, 1, false)?;
-        let mut output = output.finish()?.into_inner()?;
-        output.rewind()?;
-        Ok(output)
+        Ok(ImageRootfs {
+            files: self.spool.into_inner()?,
+            entries: self.entries,
+        })
     }
 }
 
 fn resolve_hard_link<'a>(
     updates: &'a BTreeMap<Vec<u8>, Update>,
-    entries: &'a BTreeMap<Vec<u8>, Node>,
+    entries: &'a BTreeMap<Vec<u8>, ImageNode>,
     mut target: &'a [u8],
-) -> anyhow::Result<&'a Node> {
+) -> anyhow::Result<&'a ImageNode> {
     let mut seen = BTreeSet::new();
     let node = loop {
         match updates.get(target) {
@@ -339,7 +260,7 @@ fn resolve_hard_link<'a>(
     Ok(node)
 }
 
-fn remove_tree(entries: &mut BTreeMap<Vec<u8>, Node>, path: &[u8], children_only: bool) {
+fn remove_tree(entries: &mut BTreeMap<Vec<u8>, ImageNode>, path: &[u8], children_only: bool) {
     let prefix = if path == b"." {
         Vec::new()
     } else {
@@ -387,7 +308,7 @@ pub(super) fn guest_path(path: &[u8]) -> anyhow::Result<Vec<u8>> {
     Ok(normalized)
 }
 
-fn parent_and_name(path: &[u8]) -> (&[u8], &[u8]) {
+pub(super) fn parent_and_name(path: &[u8]) -> (&[u8], &[u8]) {
     path.iter()
         .rposition(|&byte| byte == b'/')
         .map_or((b".".as_slice(), path), |index| {
@@ -401,37 +322,4 @@ fn joined(parent: &[u8], name: &[u8]) -> Vec<u8> {
     } else {
         [parent, b"/", name].concat()
     }
-}
-
-fn write_member(
-    mut output: impl Write,
-    spool: &mut SpoolReader,
-    path: &[u8],
-    node: &Node,
-    links: u32,
-    include_content: bool,
-) -> anyhow::Result<()> {
-    const PADDING: &[u8; 3] = &[0; 3];
-    let length = if include_content {
-        u32::try_from(node.content.len())?
-    } else {
-        0
-    };
-    let path_bytes = u32::try_from(path.len() + 1)?;
-    let fields = [
-        node.inode, node.mode, node.uid, node.gid, links, node.mtime, length, 0, 0, 0, 0,
-        path_bytes, 0,
-    ];
-    output.write_all(b"070701")?;
-    for field in fields {
-        write!(output, "{field:08x}")?;
-    }
-    output.write_all(path)?;
-    output.write_all(&[0])?;
-    output.write_all(&PADDING[..((110 + path_bytes).wrapping_neg() % 4) as usize])?;
-    if include_content {
-        node.content.write(&mut output, spool)?;
-    }
-    output.write_all(&PADDING[..(length.wrapping_neg() % 4) as usize])?;
-    Ok(())
 }

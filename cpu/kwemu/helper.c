@@ -1,19 +1,28 @@
+#define _GNU_SOURCE
 #include "kw_emu.h"
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 /* Native transport for kwemu ABI 6. All protocol words are little-endian. */
 _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "Expected a little-endian host");
 _Static_assert(KW_ABI_VERSION == 6, "Expected kwemu ABI 6");
 _Static_assert(sizeof(struct kw_regs) == 800, "Unexpected kwemu register snapshot size");
+_Static_assert(offsetof(struct kw_regs, sp) == 248, "Unexpected kwemu stack pointer offset");
+_Static_assert(offsetof(struct kw_regs, tpidr_el0) == 280, "Unexpected kwemu TLS register offset");
 
 enum {
     PAGE_SIZE = 4096,
     TABLE_ENTRIES = 512,
     PHYSICAL_SIZE = 64 * 1024 * 1024,
+    SHARED_SIZE = 64 * 1024 * 1024,
     MAX_BUDGET = 250000,
     PTE_VALID = 1 << 0,
     PTE_READ = 1 << 1,
@@ -66,10 +75,11 @@ static uint64_t take_word(void)
 
 static unsigned char *frame(struct Machine *machine, uint64_t address)
 {
-    if (address < physical_base || address - physical_base >= machine->next_frame ||
-        (address & (PAGE_SIZE - 1)) != 0)
+    uint64_t offset = address - physical_base;
+    if ((offset >= machine->next_frame && offset < PHYSICAL_SIZE) ||
+        offset >= PHYSICAL_SIZE + SHARED_SIZE || (offset & (PAGE_SIZE - 1)) != 0)
         fail("Invalid physical page");
-    return machine->physical + (size_t)(address - physical_base);
+    return machine->physical + (size_t)offset;
 }
 
 static uint64_t allocate_frame(struct Machine *machine)
@@ -118,7 +128,7 @@ static uint64_t pte_permissions(uint64_t permissions)
     return flags;
 }
 
-static void map_page(struct Machine *machine)
+static void map_page(struct Machine *machine, bool shared)
 {
     uint64_t address = take_word();
     uint64_t permissions = take_word();
@@ -127,8 +137,16 @@ static void map_page(struct Machine *machine)
     uint64_t *pte = leaf(machine, address, true);
     if (*pte & PTE_VALID)
         fail("Guest page already mapped");
-    uint64_t physical = allocate_frame(machine);
-    read_exact(frame(machine, physical), PAGE_SIZE);
+    uint64_t physical;
+    if (shared) {
+        uint64_t offset = take_word();
+        if (offset >= SHARED_SIZE || (offset & (PAGE_SIZE - 1)) != 0)
+            fail("Invalid shared page offset");
+        physical = physical_base + PHYSICAL_SIZE + offset;
+    } else {
+        physical = allocate_frame(machine);
+        read_exact(frame(machine, physical), PAGE_SIZE);
+    }
     *pte = ((physical >> 12) << 10) | pte_permissions(permissions);
     kw_flush_tlb_range(machine->cpu, address, address + PAGE_SIZE);
     kw_clear_reservation(machine->cpu);
@@ -148,8 +166,10 @@ static void change_pages(struct Machine *machine, bool remove)
             continue;
         if (remove) {
             uint64_t physical = (*pte >> 10) << 12;
-            memcpy(frame(machine, physical), &machine->free_frame, sizeof(physical));
-            machine->free_frame = physical;
+            if (physical < physical_base + PHYSICAL_SIZE) {
+                memcpy(frame(machine, physical), &machine->free_frame, sizeof(physical));
+                machine->free_frame = physical;
+            }
             *pte = 0;
         } else {
             *pte = ((*pte >> 10) << 10) | pte_permissions(permissions);
@@ -214,16 +234,55 @@ static void reset_machine(struct Machine *machine)
     kw_set_isa(machine->cpu, 0);
 }
 
+static unsigned char *open_physical_memory(void)
+{
+    char marker;
+    struct iovec payload = {.iov_base = &marker, .iov_len = sizeof(marker)};
+    union {
+        struct cmsghdr alignment;
+        unsigned char bytes[CMSG_SPACE(sizeof(int))];
+    } control;
+    struct msghdr message = {
+        .msg_iov = &payload,
+        .msg_iovlen = 1,
+        .msg_control = control.bytes,
+        .msg_controllen = sizeof(control.bytes),
+    };
+    if (recvmsg(STDIN_FILENO, &message, MSG_CMSG_CLOEXEC) != 1 || marker != 'M' ||
+        (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0)
+        fail("Missing guest shared memory descriptor");
+
+    struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+    if (!header || header->cmsg_level != SOL_SOCKET || header->cmsg_type != SCM_RIGHTS ||
+        header->cmsg_len != CMSG_LEN(sizeof(int)) || CMSG_NXTHDR(&message, header))
+        fail("Invalid guest shared memory descriptor");
+    int fd;
+    memcpy(&fd, CMSG_DATA(header), sizeof(fd));
+    struct stat status;
+    if (fstat(fd, &status) != 0 || !S_ISREG(status.st_mode) || status.st_size != SHARED_SIZE)
+        fail("Invalid guest shared memory size");
+
+    unsigned char *physical = mmap(NULL, PHYSICAL_SIZE + SHARED_SIZE, PROT_READ | PROT_WRITE,
+                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (physical == MAP_FAILED)
+        fail("Could not reserve guest physical memory");
+    if (mmap(physical + PHYSICAL_SIZE, SHARED_SIZE, PROT_READ | PROT_WRITE,
+             MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED)
+        fail("Could not map guest shared memory");
+    if (close(fd) != 0)
+        fail("Could not close guest shared memory descriptor");
+    return physical;
+}
+
 int main(void)
 {
     struct Machine machine = {0};
-    machine.physical = aligned_alloc(PAGE_SIZE, PHYSICAL_SIZE);
+    machine.physical = open_physical_memory();
     machine.cpu = malloc(KW_CPU_SIZE);
-    if (!machine.physical || !machine.cpu)
+    if (!machine.cpu)
         fail("Could not allocate CPU state");
     if (kw_abi_version() != KW_ABI_VERSION)
         fail("Mismatched kwemu ABI");
-    reset_machine(&machine);
 
     char input_buffer[8192], output_buffer[8192];
     if (setvbuf(stdin, input_buffer, _IOFBF, sizeof(input_buffer)) != 0 ||
@@ -240,20 +299,27 @@ int main(void)
     while ((command = getchar()) != 'Q' && command != EOF) {
         switch (command) {
         case 'I':
-            if (machine.initialized)
-                reset_machine(&machine);
+            reset_machine(&machine);
             machine.regs.pc = take_word();
             machine.regs.sp = take_word();
             machine.initialized = true;
             break;
         case 'G':
-            if (!machine.awaiting_result)
-                fail("Register snapshot requires a syscall stop");
+            if (!machine.initialized)
+                fail("CPU is not initialized");
             write_exact(&machine.regs, sizeof(machine.regs));
             break;
+        case 'L': {
+            uint64_t awaiting_result = take_word();
+            if (!machine.initialized || awaiting_result > 1)
+                fail("Invalid CPU register restore");
+            read_exact(&machine.regs, sizeof(machine.regs));
+            machine.awaiting_result = awaiting_result != 0;
+            kw_clear_reservation(machine.cpu);
+            break;
+        }
         case 'F': {
-            if (machine.initialized)
-                fail("Cannot restore a fork snapshot into an initialized CPU");
+            reset_machine(&machine);
             uint64_t child_sp = take_word();
             read_exact(&machine.regs, sizeof(machine.regs));
             if (child_sp != 0)
@@ -263,7 +329,10 @@ int main(void)
             break;
         }
         case 'M':
-            map_page(&machine);
+            map_page(&machine, false);
+            break;
+        case 'A':
+            map_page(&machine, true);
             break;
         case 'P':
             read_page(&machine);
@@ -296,6 +365,6 @@ int main(void)
     if (ferror(stdin))
         fail("Could not read request");
     free(machine.cpu);
-    free(machine.physical);
+    munmap(machine.physical, PHYSICAL_SIZE + SHARED_SIZE);
     return EXIT_SUCCESS;
 }

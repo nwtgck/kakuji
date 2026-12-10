@@ -7,6 +7,7 @@
 #include <linux/seccomp.h>
 #include <signal.h>
 #include <stddef.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,6 +16,11 @@
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#ifdef KAKUJI_WORKER
+#include <asm/termbits.h>
+#include <linux/falloc.h>
+#include <sys/ioctl.h>
+#endif
 
 #define ALLOW(nr) \
     BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_##nr, 0, 1), \
@@ -27,8 +33,8 @@
     BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM), \
     BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
 
-/* Both roles operate on explicitly supplied FDs and anonymous, non-executable
- * memory. Only the worker can receive the initial set of FDs over fd 0. */
+/* Both roles operate on explicitly supplied FDs and non-executable memory.
+ * Only the worker can receive FDs after isolation begins. */
 static struct sock_filter filter[] = {
     BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
     BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_AARCH64, 1, 0),
@@ -45,6 +51,8 @@ static struct sock_filter filter[] = {
 #ifdef KAKUJI_WORKER
     ALLOW(readv),
     ALLOW(writev),
+    ALLOW(pread64),
+    ALLOW(pwrite64),
     ALLOW(lseek),
     ALLOW(getrandom),
     ALLOW(clock_gettime),
@@ -60,6 +68,11 @@ static struct sock_filter filter[] = {
     ALLOW(futex),
     ALLOW(gettid),
     ALLOW(getpid),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_fallocate, 0, 4),
+    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[1])),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
     BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_recvmsg, 0, 3),
     BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0])),
     BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, STDIN_FILENO, 0, 1),
@@ -68,7 +81,29 @@ static struct sock_filter filter[] = {
     BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
 };
 
-static int restrict_process(void)
+#ifdef KAKUJI_WORKER
+/* Installed only when stdout is an isolated PTY slave. The filter limit is
+ * independent of which guest descriptor requested a terminal operation. */
+static const struct sock_filter terminal_ioctls[] = {
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_ioctl, 0, 14),
+    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0])),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, STDOUT_FILENO, 0, 10),
+    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[1])),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, TIOCGWINSZ, 9, 0),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, TCGETS, 8, 0),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, TCSETS, 7, 0),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, TCSETSW, 6, 0),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, TCSETSF, 5, 0),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, TCGETS2, 4, 0),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, TCSETS2, 3, 0),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, TCSETSW2, 2, 0),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, TCSETSF2, 1, 0),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+};
+#endif
+
+static int restrict_process(bool tty)
 {
     const char *parent = getenv("KAKUJI_PARENT_PID");
     char *end = NULL;
@@ -111,9 +146,27 @@ static int restrict_process(void)
         errno = saved_errno;
         return -1;
     }
+    size_t count = sizeof(filter) / sizeof(filter[0]);
+#ifdef KAKUJI_WORKER
+    struct sock_filter terminal_filter[
+        sizeof(filter) / sizeof(filter[0]) + sizeof(terminal_ioctls) / sizeof(terminal_ioctls[0])];
+    struct sock_filter *rules = filter;
+    if (tty) {
+        const size_t prefix = 4; /* Architecture check and system call number load. */
+        memcpy(terminal_filter, filter, prefix * sizeof(filter[0]));
+        memcpy(terminal_filter + prefix, terminal_ioctls, sizeof(terminal_ioctls));
+        memcpy(terminal_filter + prefix + sizeof(terminal_ioctls) / sizeof(terminal_ioctls[0]),
+               filter + prefix, (count - prefix) * sizeof(filter[0]));
+        count += sizeof(terminal_ioctls) / sizeof(terminal_ioctls[0]);
+        rules = terminal_filter;
+    }
+#else
+    (void)tty;
+    struct sock_filter *rules = filter;
+#endif
     const struct sock_fprog program = {
-        .len = (unsigned short)(sizeof(filter) / sizeof(filter[0])),
-        .filter = filter,
+        .len = (unsigned short)count,
+        .filter = rules,
     };
     return (int)syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &program);
 }
@@ -125,9 +178,9 @@ __attribute__((constructor))
 static void restrict_run_worker(void)
 {
     const char *worker = getenv("KAKUJI_INTERNAL_WORKER");
-    if (!worker || strcmp(worker, "1") != 0)
+    if (!worker || (strcmp(worker, "1") != 0 && strcmp(worker, "2") != 0))
         return;
-    if (restrict_process() != 0) {
+    if (restrict_process(strcmp(worker, "2") == 0) != 0) {
         perror("Applying Kakuji worker isolation");
         _exit(125);
     }
@@ -137,6 +190,6 @@ static void restrict_run_worker(void)
 #else
 int kakuji_sandbox_cpu(void)
 {
-    return restrict_process();
+    return restrict_process(false);
 }
 #endif

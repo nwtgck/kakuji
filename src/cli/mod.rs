@@ -1,7 +1,9 @@
+mod prepare;
 mod run;
 
 use clap::{ArgAction, Args, Parser, Subcommand};
 
+use self::prepare::PrepareArgs;
 use self::run::{RunArgs, WorkerArgs};
 
 #[derive(Parser)]
@@ -27,10 +29,14 @@ struct GlobalArgs {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run a command from a local Docker image tar.
+    /// Run a command from a local image.
     Run(RunArgs),
+    /// Prepare a local Docker image tar for faster startup.
+    Prepare(PrepareArgs),
     #[command(name = crate::host::process::RUN_WORKER_COMMAND, hide = true)]
     RunWorker(WorkerArgs),
+    #[command(name = crate::host::process::PREPARE_WORKER_COMMAND, hide = true)]
+    PrepareWorker,
 }
 
 pub fn run_cli() -> anyhow::Result<u8> {
@@ -40,7 +46,9 @@ pub fn run_cli() -> anyhow::Result<u8> {
     } = Cli::parse();
     match command {
         Command::Run(args) => run::run(args),
+        Command::Prepare(args) => prepare::prepare(args),
         Command::RunWorker(args) => run::worker(args),
+        Command::PrepareWorker => prepare::worker(),
     }
 }
 

@@ -1,9 +1,9 @@
 use std::ffi::OsString;
 
 use anyhow::{Context as _, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub(crate) struct ImageConfig {
     entrypoint: Option<Vec<String>>,

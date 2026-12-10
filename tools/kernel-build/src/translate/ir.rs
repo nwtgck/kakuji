@@ -166,6 +166,7 @@ pub enum Expression {
     SaturatingSub(Operand, Operand),
     BoundsMask(Operand, Operand),
     SignedHalf32(Operand),
+    SignedDiv64(Operand, i64),
     And32(Operand, Operand),
     Select(Operand, Operand, Operand),
     SelectAddress(Operand, Address, Address),
@@ -553,6 +554,11 @@ fn parse_expression(raw: &str, layout: Option<&Layout>, boot: bool) -> anyhow::R
         }
         ["getelementptr", ..] => Expression::Pointer(parse_address(raw, layout)?),
         ["sdiv", "i32", left, "2"] => Expression::SignedHalf32(operand_before_comma(left)?),
+        ["sdiv", "i64", left, divisor] => {
+            let divisor = divisor.parse::<i64>()?;
+            ensure!(divisor > 0, "Expected a positive constant signed divisor");
+            Expression::SignedDiv64(operand_before_comma(left)?, divisor)
+        }
         ["and", "i32", left, right] => {
             Expression::And32(operand_before_comma(left)?, right.parse()?)
         }

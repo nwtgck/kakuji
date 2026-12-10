@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::guest::memory::{read_byte, read_c_string, read_u32, read_u64, write_u32, write_u64};
+use crate::image::FileData;
 use anyhow::{Context as _, bail, ensure};
 #[cfg(test)]
 use object::{
@@ -18,6 +19,7 @@ mod run;
 pub(crate) use run::run_command;
 #[path = "initramfs.rs"]
 mod initramfs;
+mod tmpfs;
 
 #[allow(dead_code)]
 mod translated {
@@ -93,11 +95,13 @@ impl Arena {
 }
 
 struct FileHandle<'a> {
-    bytes: &'a [u8],
+    data: FileData<'a>,
     open: bool,
     inode: u64,
     metadata: Option<initramfs::FileMetadata>,
     directory: Option<Vec<initramfs::DirectoryEntry<'a>>>,
+    directory_path: Option<Vec<u8>>,
+    temporary: Option<std::rc::Rc<tmpfs::TempNode>>,
 }
 
 #[derive(Default)]
@@ -247,7 +251,7 @@ impl<'a> ElfLoader<'a> {
         })
     }
 
-    fn open(&mut self, memory: &mut [u8], bytes: &'a [u8]) -> anyhow::Result<u64> {
+    fn open(&mut self, memory: &mut [u8], data: FileData<'a>) -> anyhow::Result<u64> {
         let (file, inode) = match self.files.iter().find(|(_, handle)| !handle.open) {
             Some((&file, handle)) => (file, handle.inode),
             None => (
@@ -260,11 +264,13 @@ impl<'a> ElfLoader<'a> {
         self.files.insert(
             file,
             FileHandle {
-                bytes,
+                data,
                 open: true,
                 inode,
                 metadata: None,
                 directory: None,
+                directory_path: None,
+                temporary: None,
             },
         );
         write_u64(memory, file + FILE_FIELD_2 as u64, self.file_ops)?;
@@ -285,7 +291,7 @@ impl<'a> ElfLoader<'a> {
             self.executable_path = self.rootfs.executable_path(path)?;
         }
         let bytes = self.rootfs.file(path)?;
-        let file = self.open(memory, bytes)?;
+        let file = self.open(memory, FileData::Bytes(bytes))?;
         write_u64(memory, self.bprm + LINUX_BINPRM_FIELD_11 as u64, file)?;
         let count = bytes.len().min(LINUX_BINPRM_SIZE - LINUX_BINPRM_FIELD_25);
         destination(memory, self.bprm + LINUX_BINPRM_FIELD_25 as u64, count)?
@@ -308,6 +314,11 @@ impl<'a> ElfLoader<'a> {
         Ok(())
     }
 
+    fn executable_alias(&self, path: &[u8]) -> Option<&[u8]> {
+        matches!(path, b"/proc/self/exe" | b"proc/self/exe")
+            .then_some(self.executable_path.as_slice())
+    }
+
     fn file(&self, file: u64) -> anyhow::Result<&FileHandle<'a>> {
         self.files
             .get(&file)
@@ -323,14 +334,14 @@ impl<'a> ElfLoader<'a> {
         count: u64,
         pos: u64,
     ) -> anyhow::Result<u64> {
-        let bytes = self.file(file)?.bytes;
+        let data = self.file(file)?.data;
         let offset = read_u64(memory, pos)?;
         if (offset as i64) < 0 {
             return Ok(-22i64 as u64);
         }
-        let remaining = bytes.get(usize::try_from(offset)?..).unwrap_or(&[]);
-        let copied = u64::try_from(remaining.len())?.min(count) as usize;
-        destination(memory, dest, copied)?.copy_from_slice(&remaining[..copied]);
+        let count = data.len().saturating_sub(offset).min(count);
+        let output = destination(memory, dest, usize::try_from(count)?)?;
+        let copied = data.read_at(offset, output)?;
         write_u64(memory, pos, offset + copied as u64)?;
         Ok(copied as u64)
     }
@@ -351,13 +362,13 @@ impl<'a> ElfLoader<'a> {
             ("bprm_open_interpreter", &[bprm, address]) => {
                 ensure!(bprm == self.bprm, "Unexpected ELF interpreter bprm");
                 let path = read_c_string(memory, address)?;
-                let bytes = self.rootfs.file(path).with_context(|| {
+                let data = self.rootfs.file_data(path).with_context(|| {
                     format!(
                         "Opening guest ELF interpreter {}",
                         String::from_utf8_lossy(path)
                     )
                 })?;
-                return self.open(memory, bytes);
+                return self.open(memory, data);
             }
             ("kernel_read", &[file, dest, count, pos]) => {
                 return self.kernel_read(memory, file, dest, count, pos);
@@ -443,7 +454,7 @@ impl<'a> ElfLoader<'a> {
                 let backing = if file == 0 {
                     None
                 } else {
-                    Some((self.file(file)?.bytes, offset))
+                    Some((self.file(file)?.data, offset))
                 };
                 return Ok(self
                     .user
@@ -628,7 +639,7 @@ fn check_initial_stack(
 }
 
 #[test]
-#[ignore = "requires the prepared Python initrd"]
+#[ignore = "requires KAKUJI_TEST_IMAGE with a linux/arm64 Python image tar"]
 fn loads_python_interpreter_and_init() -> anyhow::Result<()> {
     let rootfs = initramfs::python_rootfs()?;
     let python_path = b"/usr/local/bin/python3";

@@ -4,6 +4,8 @@ use std::env;
 use std::io;
 use std::path::PathBuf;
 
+const ARTIFACT_FORMAT: &str = "linux-aarch64-v6";
+
 fn main() -> io::Result<()> {
     println!("cargo:rerun-if-env-changed=KAKUJI_ARTIFACTS_DIR");
     let root = PathBuf::from(
@@ -15,10 +17,25 @@ fn main() -> io::Result<()> {
         .unwrap_or_else(|| root.join("target/kakuji-artifacts"));
     let stamp = artifact_dir.join("format");
     println!("cargo:rerun-if-changed={}", stamp.display());
-    if std::fs::read_to_string(&stamp).as_deref().ok() != Some("linux-aarch64-v2\n") {
+    let format = std::fs::read_to_string(&stamp).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "Could not read the Kakuji artifact format at {}. This build requires \
+                 {ARTIFACT_FORMAT}. {error}. Generate artifacts with tools/kernel-build \
+                 or set KAKUJI_ARTIFACTS_DIR to a compatible directory.",
+                stamp.display(),
+            ),
+        )
+    })?;
+    let format = format.trim_end();
+    if format != ARTIFACT_FORMAT {
         return Err(io::Error::other(format!(
-            "Missing or incompatible Kakuji artifacts in {}. Build them with tools/kernel-build.",
-            artifact_dir.display()
+            "Kakuji artifacts in {} have format {}. This build requires \
+             {ARTIFACT_FORMAT}. Choose compatible artifacts with KAKUJI_ARTIFACTS_DIR \
+             or generate them in a fresh directory with tools/kernel-build.",
+            artifact_dir.display(),
+            format.escape_default(),
         )));
     }
     let sandbox = artifact_dir.join("worker-sandbox.o");

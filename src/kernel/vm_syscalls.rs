@@ -1,14 +1,34 @@
 use std::ops::Range;
 
-use crate::guest::memory::{read_u64, write_u64};
+use crate::guest::memory::{read_u32, read_u64, write_u64};
 use anyhow::{Context as _, bail, ensure};
 
 use super::super::super::address_space::{AddressSpace, MAP_FIXED, PAGE, VM_ACCESS};
-use super::{Symbols, SyscallContext, mmap, mprotect};
+use super::{Symbols, SyscallContext, entry, mmap, mprotect};
 
 const VM_SHARED: u64 = 1 << 3;
+const VM_MAYSHARE: u64 = 1 << 7;
 
 impl SyscallContext<'_, '_> {
+    pub(super) fn madvise(&mut self, memory: &[u8], regs: u64) -> anyhow::Result<u64> {
+        const MADV_DONTNEED: u64 = 4;
+        let start = read_u64(memory, regs + entry::PT_REGS_FIELD_1 as u64)?;
+        let length = read_u64(memory, regs + 8)?;
+        let advice = read_u32(memory, regs + 16)?;
+        if advice != MADV_DONTNEED {
+            return Ok(-22i64 as u64); // EINVAL
+        }
+        if length == 0 && start.is_multiple_of(PAGE as u64) {
+            return Ok(0);
+        }
+        let Ok(range) = AddressSpace::range(start, length) else {
+            return Ok(-22i64 as u64);
+        };
+        let mapped = self.task.user.discard(range.clone());
+        self.cpu.invalidate_pages(range)?;
+        Ok(if mapped { 0 } else { -12i64 as u64 })
+    }
+
     pub(super) fn vm_call(
         &mut self,
         memory: &mut [u8],
@@ -67,8 +87,15 @@ impl SyscallContext<'_, '_> {
                     return Ok(error.errno());
                 }
                 self.cpu.protect_pages(range, flags & VM_ACCESS)?;
-                write_u64(memory, iter + mmap::MA_STATE_FIELD_1 as u64, end)?;
-                write_u64(memory, iter + mmap::MA_STATE_FIELD_2 as u64, end - 1)?;
+                // Matching protections can join fragments of one mapping.
+                // The Linux iterator resumes after the resulting range.
+                let (merged, _) = self
+                    .task
+                    .user
+                    .next_mapping(start, end - 1)
+                    .context("Protected range has no guest mapping")?;
+                write_u64(memory, iter + mmap::MA_STATE_FIELD_1 as u64, merged.end)?;
+                write_u64(memory, iter + mmap::MA_STATE_FIELD_2 as u64, merged.end - 1)?;
                 Ok(0)
             }
             _ => bail!("Unsupported Linux VM adapter {call}({args:?})"),
@@ -87,26 +114,47 @@ impl SyscallContext<'_, '_> {
             self.task.stack_lock,
             "Guest mapping requires the mmap write lock"
         );
-        if flags & VM_SHARED != 0 {
-            return Ok(-95i64 as u64);
-        }
         let range = match AddressSpace::range(address, len) {
             Ok(range) => range,
             Err(error) => return Ok(error.errno()),
         };
-        let backing = if file != 0 {
+        let mapping = if file != 0 {
+            let handle = self.task.file(file)?;
             let offset = page_offset
                 .checked_mul(PAGE as u64)
                 .context("Guest mmap file offset overflow")?;
-            Some((self.task.file(file)?.bytes, offset))
+            if let Some(node) = handle.temporary.clone() {
+                if flags & VM_MAYSHARE == 0 || node.is_directory() {
+                    return Ok(-19i64 as u64); // ENODEV
+                }
+                let Some(memory) = &self.task.rootfs.shared_memory else {
+                    return Ok(-95i64 as u64); // EOPNOTSUPP
+                };
+                if let Err(errno) = node.share(memory) {
+                    return Ok((-i64::from(errno)) as u64);
+                }
+                self.task
+                    .user
+                    .install_shared_mapping(range.clone(), flags, node, offset)
+            } else {
+                if matches!(handle.data, crate::image::FileData::Device(_)) {
+                    return Ok(-19i64 as u64); // ENODEV
+                }
+                if flags & VM_SHARED != 0 {
+                    return Ok(-95i64 as u64); // EOPNOTSUPP
+                }
+                let data = handle.data;
+                self.task
+                    .user
+                    .install_mapping(range.clone(), flags, Some((data, offset)))
+            }
         } else {
-            None
+            if flags & VM_SHARED != 0 {
+                return Ok(-95i64 as u64); // EOPNOTSUPP
+            }
+            self.task.user.install_mapping(range.clone(), flags, None)
         };
-        match self
-            .task
-            .user
-            .install_mapping(range.clone(), flags, backing)
-        {
+        match mapping {
             Ok(mapped) => {
                 self.cpu.invalidate_pages(range)?;
                 Ok(mapped)

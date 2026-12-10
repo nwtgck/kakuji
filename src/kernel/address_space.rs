@@ -1,8 +1,13 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::{Context as _, ensure};
+
+use crate::image::FileData;
+
+use super::tmpfs::TempNode;
 
 pub(super) const PAGE: usize = 4096;
 const PAGE_SIZE: u64 = PAGE as u64;
@@ -18,7 +23,8 @@ pub(super) const VM_MAY_ACCESS: u64 = VM_ACCESS << 4;
 pub(super) const VM_GROWSDOWN: u64 = 1 << 8;
 
 const DEFAULT_MAP_BASE: u64 = 0x2000_0000;
-const MAX_MAPPED_PAGES: usize = 16384;
+const MAX_PRIVATE_PAGES: usize = 16384;
+pub(super) const PRIVATE_MEMORY_LIMIT: u64 = (MAX_PRIVATE_PAGES * PAGE) as u64;
 const FIXED_PRIVATE: u64 = MAP_PRIVATE | MAP_FIXED;
 const FIXED_NEW_PRIVATE: u64 = MAP_PRIVATE | MAP_FIXED_NOREPLACE;
 
@@ -28,7 +34,7 @@ pub(super) enum MapError {
     Invalid,
     #[error("Guest mapping already exists")]
     Exists,
-    #[error("Guest mapping exceeds the probe address-space limit")]
+    #[error("Guest mapping exceeds the address-space limit")]
     Limit,
 }
 
@@ -44,61 +50,22 @@ impl MapError {
 
 #[derive(Clone)]
 enum Backing<'a> {
-    Zero,
-    File(&'a [u8], u64),
-    Private(Arc<[u8; PAGE]>),
+    Image(FileData<'a>),
+    Shared(Rc<TempNode>),
 }
 
 #[derive(Clone)]
-struct Page<'a> {
+struct Mapping<'a> {
+    end: u64,
     flags: u64,
-    backing: Backing<'a>,
-    mapping: u64,
-}
-
-impl Page<'_> {
-    fn bytes(&self) -> anyhow::Result<&[u8]> {
-        Ok(match &self.backing {
-            Backing::Zero => &[],
-            Backing::File(bytes, offset) => {
-                let start = usize::try_from(*offset)?;
-                ensure!(
-                    start < bytes.len(),
-                    "Access to a mapped page beyond the end of the guest file"
-                );
-                let end = start.saturating_add(PAGE).min(bytes.len());
-                &bytes[start..end]
-            }
-            Backing::Private(bytes) => bytes.as_slice(),
-        })
-    }
-
-    fn clear(&mut self, range: Range<usize>) -> anyhow::Result<()> {
-        ensure!(self.flags & WRITE != 0, "Guest mapping is not writable");
-        if self.bytes()?.len() > range.start {
-            self.writable_bytes()?[range].fill(0);
-        }
-        Ok(())
-    }
-
-    fn writable_bytes(&mut self) -> anyhow::Result<&mut [u8; PAGE]> {
-        ensure!(self.flags & WRITE != 0, "Guest mapping is not writable");
-        if !matches!(self.backing, Backing::Private(_)) {
-            let original = self.bytes()?;
-            let mut copy = [0; PAGE];
-            copy[..original.len()].copy_from_slice(original);
-            self.backing = Backing::Private(Arc::new(copy));
-        }
-        let Backing::Private(bytes) = &mut self.backing else {
-            unreachable!()
-        };
-        Ok(Arc::make_mut(bytes))
-    }
+    file: Option<(Backing<'a>, u64)>,
+    id: u64,
 }
 
 #[derive(Clone, Default)]
 pub(super) struct AddressSpace<'a> {
-    pages: BTreeMap<u64, Page<'a>>,
+    mappings: BTreeMap<u64, Mapping<'a>>,
+    private_pages: BTreeMap<u64, Arc<[u8; PAGE]>>,
     next_mapping: u64,
 }
 
@@ -117,13 +84,38 @@ impl<'a> AddressSpace<'a> {
         Ok(start..end)
     }
 
+    fn mapping_at(&self, address: u64) -> Option<(u64, &Mapping<'a>)> {
+        let (&start, mapping) = self.mappings.range(..=address).next_back()?;
+        (address < mapping.end).then_some((start, mapping))
+    }
+
+    fn last_overlap(&self, range: &Range<u64>) -> Option<&Mapping<'a>> {
+        let (_, mapping) = self.mappings.range(..range.end).next_back()?;
+        (mapping.end > range.start).then_some(mapping)
+    }
+
+    fn split_at(&mut self, address: u64) {
+        let Some((&start, mapping)) = self.mappings.range_mut(..address).next_back() else {
+            return;
+        };
+        if address >= mapping.end {
+            return;
+        }
+        let mut right = mapping.clone();
+        if let Some((_, offset)) = &mut right.file {
+            *offset += address - start;
+        }
+        mapping.end = address;
+        self.mappings.insert(address, right);
+    }
+
     pub fn map(
         &mut self,
         hint: u64,
         bytes: u64,
         prot: u64,
         flags: u64,
-        file: Option<(&'a [u8], u64)>,
+        file: Option<(FileData<'a>, u64)>,
     ) -> Result<u64, MapError> {
         if prot & !VM_ACCESS != 0
             || !matches!(flags, MAP_PRIVATE | FIXED_PRIVATE | FIXED_NEW_PRIVATE)
@@ -136,7 +128,7 @@ impl<'a> AddressSpace<'a> {
         } else {
             range
         };
-        if flags & MAP_FIXED_NOREPLACE != 0 && self.pages.range(range.clone()).next().is_some() {
+        if flags & MAP_FIXED_NOREPLACE != 0 && self.last_overlap(&range).is_some() {
             return Err(MapError::Exists);
         }
         self.install_mapping(range, prot | VM_MAY_ACCESS, file)
@@ -146,8 +138,8 @@ impl<'a> AddressSpace<'a> {
         let mut start = if hint == 0 { DEFAULT_MAP_BASE } else { hint };
         loop {
             let range = Self::range(start, bytes)?;
-            match self.pages.range(range.clone()).next_back() {
-                Some((&used, _)) => start = used + PAGE_SIZE,
+            match self.last_overlap(&range) {
+                Some(mapping) => start = mapping.end,
                 None => return Ok(range),
             }
         }
@@ -157,53 +149,101 @@ impl<'a> AddressSpace<'a> {
         &mut self,
         range: Range<u64>,
         flags: u64,
-        file: Option<(&'a [u8], u64)>,
+        file: Option<(FileData<'a>, u64)>,
+    ) -> Result<u64, MapError> {
+        self.install(
+            range,
+            flags,
+            file.map(|(data, offset)| (Backing::Image(data), offset)),
+        )
+    }
+
+    pub(super) fn install_shared_mapping(
+        &mut self,
+        range: Range<u64>,
+        flags: u64,
+        file: Rc<TempNode>,
+        offset: u64,
+    ) -> Result<u64, MapError> {
+        self.install(range, flags, Some((Backing::Shared(file), offset)))
+    }
+
+    fn install(
+        &mut self,
+        range: Range<u64>,
+        flags: u64,
+        file: Option<(Backing<'a>, u64)>,
     ) -> Result<u64, MapError> {
         let size = range
             .end
             .checked_sub(range.start)
             .ok_or(MapError::Invalid)?;
         if Self::range(range.start, size)? != range
-            || file.is_some_and(|(_, offset)| {
+            || file.as_ref().is_some_and(|&(_, offset)| {
                 offset % PAGE_SIZE != 0 || offset.checked_add(size).is_none()
             })
         {
             return Err(MapError::Invalid);
         }
-        let count = usize::try_from(size / PAGE_SIZE).map_err(|_| MapError::Limit)?;
-        let replaced = self.pages.range(range.clone()).count();
-        if count > MAX_MAPPED_PAGES - (self.pages.len() - replaced) {
-            return Err(MapError::Limit);
+        let id = self.next_mapping;
+        self.next_mapping = id.checked_add(1).ok_or(MapError::Limit)?;
+        if self.last_overlap(&range).is_some() {
+            self.remove_mappings(range.clone());
         }
-        let mapping = {
-            let id = self.next_mapping;
-            self.next_mapping = id.checked_add(1).ok_or(MapError::Limit)?;
-            id
-        };
-        for start in range.clone().step_by(PAGE) {
-            let backing = match file {
-                Some((data, offset)) => Backing::File(data, offset + (start - range.start)),
-                None => Backing::Zero,
-            };
-            self.pages.insert(
-                start,
-                Page {
-                    flags,
-                    backing,
-                    mapping,
-                },
-            );
-        }
+        self.mappings.insert(
+            range.start,
+            Mapping {
+                end: range.end,
+                flags,
+                file,
+                id,
+            },
+        );
         Ok(range.start)
     }
 
     pub fn unmap(&mut self, address: u64, bytes: u64) -> Result<(), MapError> {
         let range = Self::range(address, bytes)?;
-        let mapped: Vec<_> = self.pages.range(range).map(|(&start, _)| start).collect();
-        for start in mapped {
-            self.pages.remove(&start);
-        }
+        self.remove_mappings(range);
         Ok(())
+    }
+
+    fn remove_mappings(&mut self, range: Range<u64>) {
+        self.split_at(range.start);
+        self.split_at(range.end);
+        let starts: Vec<_> = self
+            .mappings
+            .range(range.clone())
+            .map(|(&start, _)| start)
+            .collect();
+        for start in starts {
+            self.mappings.remove(&start);
+        }
+        self.remove_private_pages(range);
+    }
+
+    fn remove_private_pages(&mut self, range: Range<u64>) {
+        let pages: Vec<_> = self
+            .private_pages
+            .range(range)
+            .map(|(&base, _)| base)
+            .collect();
+        for base in pages {
+            self.private_pages.remove(&base);
+        }
+    }
+
+    pub fn discard(&mut self, range: Range<u64>) -> bool {
+        let mut cursor = range.start;
+        while cursor < range.end {
+            let Some((_, mapping)) = self.mapping_at(cursor) else {
+                break;
+            };
+            cursor = mapping.end;
+        }
+        let covered = cursor >= range.end;
+        self.remove_private_pages(range);
+        covered
     }
 
     pub fn protect(&mut self, range: Range<u64>, flags: u64) -> Result<(), MapError> {
@@ -214,24 +254,64 @@ impl<'a> AddressSpace<'a> {
         if Self::range(range.start, size)? != range {
             return Err(MapError::Invalid);
         }
-        if self.pages.range(range.clone()).count() as u64 != size / PAGE_SIZE {
-            return Err(MapError::Limit);
+        let mut cursor = range.start;
+        while cursor < range.end {
+            let (_, mapping) = self.mapping_at(cursor).ok_or(MapError::Limit)?;
+            cursor = mapping.end;
         }
-        for (_, page) in self.pages.range_mut(range) {
-            page.flags = flags;
+        self.split_at(range.start);
+        self.split_at(range.end);
+        for (_, mapping) in self.mappings.range_mut(range) {
+            mapping.flags = flags;
         }
         Ok(())
     }
 
+    fn writable_page(&mut self, base: u64) -> anyhow::Result<&mut [u8; PAGE]> {
+        let (_, mapping) = self.mapping_at(base).context("Guest page is not mapped")?;
+        ensure!(mapping.flags & WRITE != 0, "Guest mapping is not writable");
+        if !self.private_pages.contains_key(&base) {
+            ensure!(
+                self.private_pages.len() < MAX_PRIVATE_PAGES,
+                "Guest private page limit reached"
+            );
+            let page = self.materialize(base)?;
+            self.private_pages.insert(base, Arc::new(page));
+        }
+        let bytes = self
+            .private_pages
+            .get_mut(&base)
+            .context("Missing private guest page")?;
+        Ok(Arc::make_mut(bytes))
+    }
+
     pub fn clear_user(&mut self, mut address: u64, mut remaining: u64) -> u64 {
         while remaining != 0 {
-            let start = address & !(PAGE_SIZE - 1);
-            let offset = (address - start) as usize;
+            let base = address & !(PAGE_SIZE - 1);
+            let offset = (address - base) as usize;
             let count = remaining.min((PAGE - offset) as u64);
-            let Some(page) = self.pages.get_mut(&start) else {
+            let Some((start, mapping)) = self.mapping_at(base) else {
                 break;
             };
-            if page.clear(offset..offset + count as usize).is_err() {
+            if mapping.flags & WRITE == 0 {
+                break;
+            }
+            let clear = if self.private_pages.contains_key(&base) {
+                true
+            } else {
+                match &mapping.file {
+                    Some((Backing::Image(data), file_offset)) => {
+                        let at = file_offset + (base - start);
+                        if at >= data.len() {
+                            break;
+                        }
+                        data.len() - at > offset as u64
+                    }
+                    Some((Backing::Shared(_), _)) => true,
+                    None => false,
+                }
+            };
+            if clear && self.write(address, &[0; PAGE][..count as usize]) != 0 {
                 break;
             }
             address += count;
@@ -242,16 +322,28 @@ impl<'a> AddressSpace<'a> {
 
     pub fn write(&mut self, mut address: u64, mut data: &[u8]) -> u64 {
         while !data.is_empty() {
-            let start = address & !(PAGE_SIZE - 1);
-            let offset = (address - start) as usize;
+            let base = address & !(PAGE_SIZE - 1);
+            let offset = (address - base) as usize;
             let count = data.len().min(PAGE - offset);
-            let Some(page) = self.pages.get_mut(&start) else {
-                break;
-            };
-            let Ok(bytes) = page.writable_bytes() else {
-                break;
-            };
-            bytes[offset..offset + count].copy_from_slice(&data[..count]);
+            if let Some((node, file_offset)) = self.shared_mapping(base) {
+                if !self
+                    .permissions(base)
+                    .is_some_and(|flags| flags & WRITE != 0)
+                {
+                    break;
+                }
+                let Ok(page) = node.shared_page(file_offset) else {
+                    break;
+                };
+                if page.write(offset, &data[..count]).is_err() {
+                    break;
+                }
+            } else {
+                let Ok(bytes) = self.writable_page(base) else {
+                    break;
+                };
+                bytes[offset..offset + count].copy_from_slice(&data[..count]);
+            }
             address += count as u64;
             data = &data[count..];
         }
@@ -261,17 +353,23 @@ impl<'a> AddressSpace<'a> {
     pub fn strnlen_user(&self, mut address: u64, mut limit: u64) -> u64 {
         let mut scanned = 0;
         while limit != 0 {
-            let start = address & !(PAGE_SIZE - 1);
-            let offset = (address - start) as usize;
+            let base = address & !(PAGE_SIZE - 1);
+            let offset = (address - base) as usize;
             let count = limit.min((PAGE - offset) as u64) as usize;
-            let Some(page) = self.pages.get(&start).filter(|page| page.flags & READ != 0) else {
+            if !self
+                .permissions(base)
+                .is_some_and(|flags| flags & READ != 0)
+            {
+                return 0;
+            }
+            let Ok(bytes) = self.materialize(base) else {
                 return 0;
             };
-            let Ok(bytes) = page.bytes() else { return 0 };
-            for i in offset..offset + count {
-                if bytes.get(i).copied().unwrap_or(0) == 0 {
-                    return scanned + (i - offset) as u64 + 1;
-                }
+            if let Some(end) = bytes[offset..offset + count]
+                .iter()
+                .position(|&byte| byte == 0)
+            {
+                return scanned + end as u64 + 1;
             }
             address += count as u64;
             scanned += count as u64;
@@ -281,47 +379,76 @@ impl<'a> AddressSpace<'a> {
     }
 
     pub fn permissions(&self, address: u64) -> Option<u64> {
-        self.pages
-            .get(&(address & !(PAGE_SIZE - 1)))
-            .map(|page| page.flags & VM_ACCESS)
+        self.mapping_at(address)
+            .map(|(_, mapping)| mapping.flags & VM_ACCESS)
+    }
+
+    pub(super) fn shared_mapping(&self, base: u64) -> Option<(&Rc<TempNode>, u64)> {
+        let (start, mapping) = self.mapping_at(base)?;
+        let (Backing::Shared(node), offset) = mapping.file.as_ref()? else {
+            return None;
+        };
+        Some((node, offset + (base - start)))
     }
 
     pub fn materialize(&self, base: u64) -> anyhow::Result<[u8; PAGE]> {
-        let page = self
-            .pages
-            .get(&base)
+        ensure!(
+            base.is_multiple_of(PAGE_SIZE),
+            "Unaligned guest page address"
+        );
+        let (start, mapping) = self
+            .mapping_at(base)
             .with_context(|| format!("Guest page is not mapped at {base:#x}"))?;
-        let bytes = page.bytes()?;
-        let mut image = [0; PAGE];
-        image[..bytes.len()].copy_from_slice(bytes);
-        Ok(image)
+        if let Some(bytes) = self.private_pages.get(&base) {
+            return Ok(**bytes);
+        }
+        let mut page = [0; PAGE];
+        if let Some((data, offset)) = &mapping.file {
+            let offset = offset + (base - start);
+            match data {
+                Backing::Image(data) => {
+                    ensure!(
+                        offset < data.len(),
+                        "Access to a mapped page beyond the end of the guest file"
+                    );
+                    data.read_at(offset, &mut page)?;
+                }
+                Backing::Shared(node) => node
+                    .read_mapped_page(offset, &mut page)
+                    .map_err(std::io::Error::from_raw_os_error)
+                    .context("Reading a shared guest mapping")?,
+            }
+        }
+        Ok(page)
     }
 
     pub fn snapshot_resident_page(&mut self, base: u64, bytes: [u8; PAGE]) -> anyhow::Result<()> {
-        let page = self
-            .pages
-            .get_mut(&base)
-            .context("CPU snapshot included an unmapped page")?;
-        let backed = page.bytes()?;
-        if bytes[..backed.len()] != *backed || bytes[backed.len()..].iter().any(|&byte| byte != 0) {
-            page.backing = Backing::Private(Arc::new(bytes));
+        if self.materialize(base)? != bytes {
+            ensure!(
+                self.private_pages.contains_key(&base)
+                    || self.private_pages.len() < MAX_PRIVATE_PAGES,
+                "Guest private page limit reached"
+            );
+            self.private_pages.insert(base, Arc::new(bytes));
         }
         Ok(())
     }
 
     #[cfg(test)]
     pub fn executable_file_offset(&self, address: u64, file: &[u8]) -> Option<u64> {
-        let base = address & !(PAGE_SIZE - 1);
-        let page = self.pages.get(&base)?;
-        match page.backing {
-            Backing::File(bytes, offset)
-                if page.flags & EXECUTE != 0 && std::ptr::eq(bytes, file) =>
-            {
-                let offset = offset + (address - base);
-                (offset < bytes.len() as u64).then_some(offset)
-            }
-            _ => None,
+        let (start, mapping) = self.mapping_at(address)?;
+        if self
+            .private_pages
+            .contains_key(&(address & !(PAGE_SIZE - 1)))
+        {
+            return None;
         }
+        let (Backing::Image(FileData::Bytes(bytes)), offset) = mapping.file.as_ref()? else {
+            return None;
+        };
+        let offset = offset + (address - start);
+        (mapping.flags & EXECUTE != 0 && std::ptr::eq(*bytes, file) && offset < bytes.len() as u64)
+            .then_some(offset)
     }
 
     pub fn next_mapping(&self, start: u64, limit: u64) -> Option<(Range<u64>, u64)> {
@@ -329,23 +456,28 @@ impl<'a> AddressSpace<'a> {
         if start > limit {
             return None;
         }
-        let (&at, page) = self.pages.range(start..=limit).next()?;
-        let belongs = |other: &Page<'_>| other.mapping == page.mapping && other.flags == page.flags;
+        let (at, mapping) = self.mapping_at(start).or_else(|| {
+            self.mappings
+                .range(start..=limit)
+                .next()
+                .map(|(&at, mapping)| (at, mapping))
+        })?;
+        let belongs = |other: &Mapping<'_>| other.id == mapping.id && other.flags == mapping.flags;
         let mut low = at;
-        for (&previous, other) in self.pages.range(..at).rev() {
-            if previous + PAGE_SIZE != low || !belongs(other) {
+        for (&previous, other) in self.mappings.range(..at).rev() {
+            if other.end != low || !belongs(other) {
                 break;
             }
             low = previous;
         }
-        let mut high = at + PAGE_SIZE;
-        for (&next, other) in self.pages.range(high..) {
+        let mut high = mapping.end;
+        for (&next, other) in self.mappings.range(high..) {
             if next != high || !belongs(other) {
                 break;
             }
-            high += PAGE_SIZE;
+            high = other.end;
         }
-        Some((low..high, page.flags))
+        Some((low..high, mapping.flags))
     }
 
     #[cfg(test)]
@@ -356,19 +488,60 @@ impl<'a> AddressSpace<'a> {
         let mut data = Vec::with_capacity(size);
         let mut cursor = address;
         while cursor < end {
-            let start = cursor & !(PAGE_SIZE - 1);
-            let page = self
-                .pages
-                .get(&start)
-                .with_context(|| format!("Guest page is not mapped at {start:#x}"))?;
-            ensure!(page.flags & READ != 0, "Guest mapping is not readable");
-            let offset = (cursor - start) as usize;
+            let base = cursor & !(PAGE_SIZE - 1);
+            ensure!(
+                self.permissions(base)
+                    .is_some_and(|flags| flags & READ != 0),
+                "Guest mapping is not readable at {base:#x}"
+            );
+            let offset = (cursor - base) as usize;
             let count = (end - cursor).min((PAGE - offset) as u64) as usize;
-            let available = page.bytes()?.get(offset..).unwrap_or(&[]);
-            data.extend_from_slice(&available[..available.len().min(count)]);
-            data.resize(data.len() + count.saturating_sub(available.len()), 0);
+            let page = self.materialize(base)?;
+            data.extend_from_slice(&page[offset..offset + count]);
             cursor += count as u64;
         }
         Ok(data)
     }
+}
+
+#[test]
+fn large_file_mapping_reads_by_range_and_preserves_offsets_after_splitting() -> anyhow::Result<()> {
+    use std::cell::RefCell;
+    use std::io::Write as _;
+
+    let mut file = tempfile::tempfile()?;
+    file.write_all(b"prefix")?;
+    file.write_all(&[1; PAGE])?;
+    file.write_all(&[2; PAGE])?;
+    file.write_all(&[3; 3])?;
+    file.write_all(b"outside the file extent")?;
+    let file = RefCell::new(file);
+    let data = FileData::File {
+        source: &file,
+        offset: 6,
+        len: 2 * PAGE_SIZE + 3,
+    };
+
+    let mut vm = AddressSpace::default();
+    let length = 256 * 1024 * 1024;
+    let base = vm.map(0, length, READ | WRITE, MAP_PRIVATE, Some((data, 0)))?;
+    assert_eq!(vm.mappings.len(), 1);
+    assert!(vm.private_pages.is_empty());
+
+    let second = base + PAGE_SIZE;
+    let third = second + PAGE_SIZE;
+    vm.protect(second..third, READ | VM_MAY_ACCESS)?;
+    assert_eq!(vm.materialize(second)?, [2; PAGE]);
+    assert_eq!(&vm.materialize(third)?[..4], &[3, 3, 3, 0]);
+    assert_eq!(vm.write(second, &[7]), 1);
+    assert_eq!(vm.write(base, &[7]), 0);
+    assert_eq!(vm.private_pages.len(), 1);
+
+    vm.unmap(second, PAGE_SIZE)?;
+    assert!(vm.permissions(second).is_none());
+    assert_eq!(vm.materialize(third)?[0], 3);
+    vm.map(base, PAGE_SIZE, READ, MAP_PRIVATE | MAP_FIXED, None)?;
+    assert_eq!(vm.materialize(base)?, [0; PAGE]);
+    assert!(vm.private_pages.is_empty());
+    Ok(())
 }

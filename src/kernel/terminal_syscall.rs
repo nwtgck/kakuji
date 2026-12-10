@@ -1,0 +1,169 @@
+use std::io;
+
+use anyhow::{Context as _, ensure};
+use rustix::termios::{self, OptionalActions, SpecialCodeIndex};
+
+use super::{GuestInput, S_IFCHR, SyscallContext, entry, read_u32, read_u64, write_u16};
+
+const TCGETS: u32 = 0x5401;
+const TCSETS: u32 = 0x5402;
+const TCSETSW: u32 = 0x5403;
+const TCSETSF: u32 = 0x5404;
+const TIOCGWINSZ: u32 = 0x5413;
+const FIONBIO: u32 = 0x5421;
+
+impl SyscallContext<'_, '_> {
+    pub(in super::super) fn attach_input(
+        &mut self,
+        memory: &mut [u8],
+        stdin: GuestInput,
+    ) -> anyhow::Result<()> {
+        if stdin.tty {
+            for file in self.stream_files.keys().copied() {
+                let handle = self
+                    .task
+                    .files
+                    .get_mut(&file)
+                    .context("Missing guest terminal file")?;
+                let metadata = handle
+                    .metadata
+                    .as_mut()
+                    .context("Missing guest terminal metadata")?;
+                metadata.mode = S_IFCHR | 0o600;
+                write_u16(memory, handle.inode, metadata.mode)?;
+            }
+        }
+        self.stdin = Some(stdin);
+        Ok(())
+    }
+
+    pub(super) fn ioctl(&mut self, memory: &[u8], regs: u64) -> anyhow::Result<u64> {
+        let fd = read_u64(memory, regs + entry::PT_REGS_FIELD_1 as u64)? as u32;
+        let command = read_u64(memory, regs + 8)? as u32;
+        let Some(file) = self.descriptor_file(fd) else {
+            return Ok(-9i64 as u64);
+        };
+        let address = read_u64(memory, regs + 16)?;
+        if command == FIONBIO
+            && let Some(socket) = self.sockets.get(&file)
+        {
+            let Some(bytes) = self.cpu.user_read(&self.task.user, address, 4)? else {
+                return Ok(-14i64 as u64);
+            };
+            socket.nonblocking().set(read_u32(&bytes, 0)? != 0);
+            return Ok(0);
+        }
+        if !self.stdin.as_ref().is_some_and(|stdin| stdin.tty)
+            || !self.stream_files.contains_key(&file)
+        {
+            return Ok(-25i64 as u64);
+        }
+        match command {
+            TCGETS => match guest_termios() {
+                Ok(bytes) => self.write_ioctl_result(address, &bytes),
+                Err(error) => Ok((-i64::from(error.raw_os_error())) as u64),
+            },
+            TIOCGWINSZ => match guest_winsize() {
+                Ok(bytes) => self.write_ioctl_result(address, &bytes),
+                Err(error) => Ok((-i64::from(error.raw_os_error())) as u64),
+            },
+            TCSETS | TCSETSW | TCSETSF => {
+                let Some(bytes) = self.cpu.user_read(&self.task.user, address, TERMIOS_SIZE)?
+                else {
+                    return Ok(-14i64 as u64);
+                };
+                let actions = match command {
+                    TCSETS => OptionalActions::Now,
+                    TCSETSW => OptionalActions::Drain,
+                    _ => OptionalActions::Flush,
+                };
+                Ok(set_guest_termios(&bytes, actions)?
+                    .map_or_else(|error| (-i64::from(error.raw_os_error())) as u64, |_| 0))
+            }
+            _ => Ok(-25i64 as u64),
+        }
+    }
+
+    fn write_ioctl_result(&mut self, address: u64, bytes: &[u8]) -> anyhow::Result<u64> {
+        Ok(if self.store_user(address, bytes)? == 0 {
+            0
+        } else {
+            -14i64 as u64
+        })
+    }
+}
+
+// Linux AArch64 uses the asm-generic termios layout for TCGETS and TCSETS.
+const TERMIOS_SIZE: usize = 36;
+const SPECIAL_CODES: [SpecialCodeIndex; 17] = [
+    SpecialCodeIndex::VINTR,
+    SpecialCodeIndex::VQUIT,
+    SpecialCodeIndex::VERASE,
+    SpecialCodeIndex::VKILL,
+    SpecialCodeIndex::VEOF,
+    SpecialCodeIndex::VTIME,
+    SpecialCodeIndex::VMIN,
+    SpecialCodeIndex::VSWTC,
+    SpecialCodeIndex::VSTART,
+    SpecialCodeIndex::VSTOP,
+    SpecialCodeIndex::VSUSP,
+    SpecialCodeIndex::VEOL,
+    SpecialCodeIndex::VREPRINT,
+    SpecialCodeIndex::VDISCARD,
+    SpecialCodeIndex::VWERASE,
+    SpecialCodeIndex::VLNEXT,
+    SpecialCodeIndex::VEOL2,
+];
+
+fn guest_winsize() -> rustix::io::Result<[u8; 8]> {
+    let size = termios::tcgetwinsize(io::stdout())?;
+    let mut bytes = [0; 8];
+    for (slot, value) in
+        bytes
+            .chunks_exact_mut(2)
+            .zip([size.ws_row, size.ws_col, size.ws_xpixel, size.ws_ypixel])
+    {
+        slot.copy_from_slice(&value.to_le_bytes());
+    }
+    Ok(bytes)
+}
+
+fn guest_termios() -> rustix::io::Result<[u8; TERMIOS_SIZE]> {
+    let termios = termios::tcgetattr(io::stdout())?;
+    let mut bytes = [0; TERMIOS_SIZE];
+    for (slot, value) in bytes[..16].chunks_exact_mut(4).zip([
+        termios.input_modes.bits(),
+        termios.output_modes.bits(),
+        termios.control_modes.bits(),
+        termios.local_modes.bits(),
+    ]) {
+        slot.copy_from_slice(&value.to_le_bytes());
+    }
+    bytes[16] = termios.line_discipline;
+    for (byte, code) in bytes[17..].iter_mut().zip(SPECIAL_CODES) {
+        *byte = termios.special_codes[code];
+    }
+    Ok(bytes)
+}
+
+fn set_guest_termios(
+    bytes: &[u8],
+    actions: OptionalActions,
+) -> anyhow::Result<rustix::io::Result<()>> {
+    ensure!(bytes.len() == TERMIOS_SIZE, "Invalid guest termios size");
+    let stdout = io::stdout();
+    let mut termios = match termios::tcgetattr(&stdout) {
+        Ok(termios) => termios,
+        Err(error) => return Ok(Err(error)),
+    };
+    let flags = |offset| crate::guest::memory::read_u32(bytes, offset).map(|flags| flags as u32);
+    termios.input_modes = termios::InputModes::from_bits_retain(flags(0)?);
+    termios.output_modes = termios::OutputModes::from_bits_retain(flags(4)?);
+    termios.control_modes = termios::ControlModes::from_bits_retain(flags(8)?);
+    termios.local_modes = termios::LocalModes::from_bits_retain(flags(12)?);
+    // The worker retains the host PTY's line discipline.
+    for (&byte, code) in bytes[17..].iter().zip(SPECIAL_CODES) {
+        termios.special_codes[code] = byte;
+    }
+    Ok(termios::tcsetattr(stdout, actions, &termios))
+}
