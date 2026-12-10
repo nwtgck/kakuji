@@ -1,0 +1,736 @@
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fs::File;
+#[cfg(test)]
+use std::io::Cursor;
+use std::io::Read;
+use std::ops::Range;
+#[cfg(test)]
+use std::path::Path;
+
+use crate::guest::memory::{read_c_string, read_u16, read_u32, read_u64, write_u64};
+use anyhow::{Context as _, bail, ensure};
+
+#[allow(dead_code)]
+mod translated {
+    crate::artifacts::source!("initramfs.rs");
+}
+
+#[path = "boot.rs"]
+mod boot;
+
+const TYPE_MASK: u16 = 0o170000;
+const REGULAR: u16 = 0o100000;
+const DIRECTORY: u16 = 0o040000;
+const SYMLINK: u16 = 0o120000;
+const TRUNCATE: u64 = 0x200;
+const PATH_MAX: usize = 4096;
+const CHUNK: usize = 64 * 1024;
+const PARSER_WORKSPACE: usize = 128 * 1024;
+
+struct Symbols(BTreeMap<&'static str, u64>);
+
+impl Symbols {
+    fn address(&self, name: &str) -> anyhow::Result<u64> {
+        self.0
+            .get(name)
+            .copied()
+            .with_context(|| format!("Unresolved initramfs symbol: {name}"))
+    }
+}
+
+enum Payload {
+    File { bytes: Vec<u8>, size: u64 },
+    Symlink(Vec<u8>),
+    Directory,
+    Special(u32),
+}
+
+struct Node {
+    mode: u16,
+    owner: (u32, u32),
+    payload: Payload,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FileMetadata {
+    pub inode: u64,
+    pub mode: u16,
+    pub owner: (u32, u32),
+    pub links: u32,
+    pub size: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DirectoryEntry<'a> {
+    pub name: &'a [u8],
+    pub inode: u64,
+    pub kind: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct Rootfs {
+    paths: BTreeMap<Vec<u8>, usize>,
+    nodes: Vec<Node>,
+    hardlinks: BTreeMap<(u64, u64, u64, u16), Vec<u8>>,
+    open: Option<usize>,
+    file_slot: u64,
+}
+
+fn slice(memory: &[u8], address: u64, size: u64) -> anyhow::Result<&[u8]> {
+    memory
+        .get(usize::try_from(address)?..)
+        .and_then(|tail| tail.get(..usize::try_from(size).ok()?))
+        .context("Initramfs read outside guest memory")
+}
+
+fn path(memory: &[u8], address: u64) -> anyhow::Result<&[u8]> {
+    let path = read_c_string(memory, address)?;
+    Ok(path.strip_prefix(b"./").unwrap_or(path))
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+impl Rootfs {
+    fn insert(&mut self, name: &[u8], mode: u16, payload: Payload) -> usize {
+        let id = self.nodes.len();
+        self.nodes.push(Node {
+            mode,
+            owner: (0, 0),
+            payload,
+        });
+        self.paths.insert(name.to_vec(), id);
+        id
+    }
+
+    fn id(&self, path: &[u8]) -> anyhow::Result<usize> {
+        self.paths.get(path).copied().with_context(|| {
+            format!(
+                "Missing guest rootfs path: {}",
+                String::from_utf8_lossy(path)
+            )
+        })
+    }
+
+    fn resolve(&self, path: &[u8], follow_final: bool) -> anyhow::Result<(&Node, Vec<u8>)> {
+        let mut pending: VecDeque<_> = path.split(|&byte| byte == b'/').collect();
+        let mut current = Vec::<&[u8]>::new();
+        let mut followed = 0;
+        while let Some(component) = pending.pop_front() {
+            match component {
+                b"" | b"." => continue,
+                b".." => {
+                    current.pop();
+                    continue;
+                }
+                _ => {}
+            }
+            current.push(component);
+            let name = current.join(&b'/');
+            let node = &self.nodes[self.id(&name)?];
+            if let Payload::Symlink(target) = &node.payload {
+                if !follow_final && pending.is_empty() {
+                    return Ok((node, name));
+                }
+                followed += 1;
+                ensure!(followed <= 40, "Too many guest rootfs symlinks");
+                current.pop();
+                if target.starts_with(b"/") {
+                    current.clear();
+                }
+                for part in target.rsplit(|&byte| byte == b'/') {
+                    pending.push_front(part);
+                }
+            } else if pending.is_empty() {
+                return Ok((node, name));
+            } else {
+                ensure!(
+                    matches!(node.payload, Payload::Directory),
+                    "Non-directory in guest rootfs path"
+                );
+            }
+        }
+        let name = if current.is_empty() {
+            b".".to_vec()
+        } else {
+            current.join(&b'/')
+        };
+        Ok((&self.nodes[self.id(&name)?], name))
+    }
+
+    pub(crate) fn file(&self, name: &[u8]) -> anyhow::Result<&[u8]> {
+        let (bytes, size) = match &self.resolve(name, true)?.0.payload {
+            Payload::File { bytes, size } => (bytes, *size),
+            Payload::Special(device) => {
+                bail!("Guest device {device:#x} has no regular file contents")
+            }
+            _ => bail!("Expected a guest rootfs regular file"),
+        };
+        ensure!(
+            bytes.len() as u64 == size,
+            "Guest file contains an unimplemented sparse extent"
+        );
+        Ok(bytes)
+    }
+
+    pub(crate) fn executable_path(&self, name: &[u8]) -> anyhow::Result<Vec<u8>> {
+        let (node, path) = self.resolve(name, true)?;
+        ensure!(
+            matches!(node.payload, Payload::File { .. }),
+            "Expected a guest executable"
+        );
+        let mut absolute = Vec::with_capacity(path.len() + 1);
+        absolute.push(b'/');
+        absolute.extend_from_slice(&path);
+        Ok(absolute)
+    }
+
+    pub(crate) fn directory(&self, name: &[u8]) -> anyhow::Result<Vec<DirectoryEntry<'_>>> {
+        let (node, path) = self.resolve(name, true)?;
+        ensure!(
+            matches!(node.payload, Payload::Directory),
+            "Expected a guest rootfs directory"
+        );
+        let parent = path
+            .iter()
+            .rposition(|&byte| byte == b'/')
+            .map_or(b".".as_slice(), |index| &path[..index]);
+        let directory_kind = u64::from(DIRECTORY >> 12);
+        let mut entries = vec![
+            DirectoryEntry {
+                name: b".",
+                inode: self.id(&path)? as u64 + 1,
+                kind: directory_kind,
+            },
+            DirectoryEntry {
+                name: b"..",
+                inode: self.id(parent)? as u64 + 1,
+                kind: directory_kind,
+            },
+        ];
+        let mut prefix = path;
+        if prefix == b"." {
+            prefix.clear();
+        } else {
+            prefix.push(b'/');
+        }
+        for (name, &id) in self.paths.range(prefix.clone()..) {
+            let Some(name) = name.strip_prefix(prefix.as_slice()) else {
+                break;
+            };
+            if name == b"." || name.contains(&b'/') {
+                continue;
+            }
+            entries.push(DirectoryEntry {
+                name,
+                inode: id as u64 + 1,
+                kind: u64::from(self.nodes[id].mode >> 12),
+            });
+        }
+        Ok(entries)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn file_metadata(&self, name: &[u8]) -> anyhow::Result<FileMetadata> {
+        Ok(self.lookup_metadata(name, true)?.0)
+    }
+
+    pub(crate) fn lookup_metadata(
+        &self,
+        name: &[u8],
+        follow_final: bool,
+    ) -> anyhow::Result<(FileMetadata, Option<&[u8]>)> {
+        let (node, path) = self.resolve(name, follow_final)?;
+        let id = self.id(&path)?;
+        let (size, link) = match &node.payload {
+            Payload::File { size, .. } => (*size, None),
+            Payload::Symlink(target) => (target.len() as u64, Some(target.as_slice())),
+            _ => (0, None),
+        };
+        let metadata = FileMetadata {
+            inode: u64::try_from(id)? + 1,
+            mode: node.mode,
+            owner: node.owner,
+            links: u32::try_from(
+                self.paths
+                    .values()
+                    .filter(|&&candidate| candidate == id)
+                    .count(),
+            )?,
+            size,
+        };
+        Ok((metadata, link))
+    }
+
+    fn handle(&self, file: u64) -> anyhow::Result<usize> {
+        ensure!(file == self.file_slot, "Unexpected guest file handle");
+        self.open.context("File handle is closed")
+    }
+
+    fn clean(&mut self, name: &[u8], mode: u16) {
+        if let Some(&id) = self.paths.get(name) {
+            if (self.nodes[id].mode ^ mode) & TYPE_MASK != 0 {
+                self.paths.remove(name);
+            }
+        }
+    }
+
+    fn link(&mut self, memory: &[u8], symbols: &Symbols) -> anyhow::Result<u64> {
+        if read_u64(memory, symbols.address("nlink")?)? < 2 {
+            return Ok(0);
+        }
+        let key = (
+            read_u64(memory, symbols.address("major")?)?,
+            read_u64(memory, symbols.address("minor")?)?,
+            read_u64(memory, symbols.address("ino")?)?,
+            read_u16(memory, symbols.address("mode")?)? as u16 & TYPE_MASK,
+        );
+        let name = path(memory, read_u64(memory, symbols.address("collected")?)?)?;
+        if let Some(old) = self.hardlinks.get(&key) {
+            let id = self.id(old)?;
+            self.clean(name, 0);
+            self.paths.insert(name.to_vec(), id);
+            Ok(1)
+        } else {
+            self.hardlinks.insert(key, name.to_vec());
+            Ok(0)
+        }
+    }
+
+    fn file_payload(&mut self, id: usize) -> anyhow::Result<(&mut Vec<u8>, &mut u64)> {
+        let Payload::File { bytes, size } = &mut self.nodes[id].payload else {
+            bail!("Guest handle is not a regular file")
+        };
+        Ok((bytes, size))
+    }
+
+    fn call(
+        &mut self,
+        memory: &mut [u8],
+        symbols: &Symbols,
+        function: &str,
+        args: &[u64],
+    ) -> anyhow::Result<u64> {
+        match (function, args) {
+            ("clean_path", &[name, mode]) => self.clean(path(memory, name)?, mode as u16),
+            ("free_hash", []) => self.hardlinks.clear(),
+            ("maybe_link", []) => return self.link(memory, symbols),
+            ("filp_open", &[name, flags, mode]) => {
+                ensure!(
+                    self.open.is_none(),
+                    "The initramfs extractor already has an open file"
+                );
+                let name = path(memory, name)?;
+                let id = if let Some(&id) = self.paths.get(name) {
+                    id
+                } else {
+                    self.insert(
+                        name,
+                        REGULAR | mode as u16,
+                        Payload::File {
+                            bytes: Vec::new(),
+                            size: 0,
+                        },
+                    )
+                };
+                if flags & TRUNCATE != 0 {
+                    let (file, size) = self.file_payload(id)?;
+                    file.clear();
+                    *size = 0;
+                }
+                self.open = Some(id);
+                return Ok(self.file_slot);
+            }
+            ("fput", &[file]) => {
+                self.handle(file)?;
+                self.open = None;
+            }
+            ("vfs_truncate", &[path_slot, size]) => {
+                let file = path_slot
+                    .checked_sub(translated::FILE_FIELD_10 as u64)
+                    .context("Bad file path pointer")?;
+                let id = self.handle(file)?;
+                let (bytes, length) = self.file_payload(id)?;
+                if size < *length {
+                    bytes.truncate(usize::try_from(size)?);
+                }
+                *length = size;
+            }
+            ("kernel_write", &[file, source, length, position]) => {
+                let id = self.handle(file)?;
+                let bytes = slice(memory, source, length)?;
+                let offset = usize::try_from(read_u64(memory, position)?)?;
+                let end = offset
+                    .checked_add(bytes.len())
+                    .context("Guest file offset overflow")?;
+                let (file, size) = self.file_payload(id)?;
+                if end > file.len() {
+                    file.try_reserve(end - file.len())?;
+                    file.resize(end, 0);
+                }
+                file[offset..end].copy_from_slice(bytes);
+                *size = (*size).max(end as u64);
+                write_u64(memory, position, end as u64)?;
+                return Ok(length);
+            }
+            ("vfs_fchown", &[file, uid, gid]) => {
+                let id = self.handle(file)?;
+                self.nodes[id].owner = (uid as u32, gid as u32);
+            }
+            ("vfs_fchmod", &[file, mode]) => {
+                let id = self.handle(file)?;
+                self.nodes[id].mode =
+                    (self.nodes[id].mode & TYPE_MASK) | (mode as u16 & !TYPE_MASK);
+            }
+            ("init_mkdir", &[name, mode]) => {
+                let name = path(memory, name)?;
+                if !self.paths.contains_key(name) {
+                    self.insert(name, DIRECTORY | mode as u16, Payload::Directory);
+                }
+            }
+            ("init_mknod", &[name, mode, device]) => {
+                self.insert(
+                    path(memory, name)?,
+                    mode as u16,
+                    Payload::Special(device as u32),
+                );
+            }
+            ("init_symlink", &[target, name]) => {
+                self.insert(
+                    path(memory, name)?,
+                    SYMLINK | 0o777,
+                    Payload::Symlink(read_c_string(memory, target)?.to_vec()),
+                );
+            }
+            ("init_chown", &[name, uid, gid, _flags]) => {
+                let id = self.id(path(memory, name)?)?;
+                self.nodes[id].owner = (uid as u32, gid as u32);
+            }
+            ("init_chmod", &[name, mode]) => {
+                let id = self.id(path(memory, name)?)?;
+                self.nodes[id].mode =
+                    (self.nodes[id].mode & TYPE_MASK) | (mode as u16 & !TYPE_MASK);
+            }
+            ("hex2bin", &[destination, source, length]) => {
+                let length = usize::try_from(length)?;
+                let source_len = length
+                    .checked_mul(2)
+                    .context("Hexadecimal source size overflow")?;
+                let encoded = slice(memory, source, source_len as u64)?;
+                let mut header = [0; translated::PARSE_HEADER_FRAME_BYTES];
+                let decoded = header
+                    .get_mut(..length)
+                    .context("Hexadecimal input exceeds the CPIO header size")?;
+                for (byte, pair) in decoded.iter_mut().zip(encoded.chunks_exact(2)) {
+                    let (Some(a), Some(b)) = (hex_value(pair[0]), hex_value(pair[1])) else {
+                        return Ok((-22i32) as u32 as u64);
+                    };
+                    *byte = a << 4 | b;
+                }
+                memory
+                    .get_mut(usize::try_from(destination)?..)
+                    .and_then(|tail| tail.get_mut(..length))
+                    .context("Hexadecimal destination outside guest memory")?
+                    .copy_from_slice(decoded);
+            }
+            ("_printk", &[format, ..]) => {
+                eprintln!(
+                    "Initramfs printk format: {}",
+                    String::from_utf8_lossy(read_c_string(memory, format)?)
+                );
+            }
+            _ => bail!(
+                "Unsupported initramfs platform call {function} with {} arguments",
+                args.len()
+            ),
+        }
+        Ok(0)
+    }
+}
+
+fn reserve(workspace: &mut Range<usize>, size: usize, alignment: usize) -> anyhow::Result<u64> {
+    let start = workspace
+        .start
+        .checked_next_multiple_of(alignment)
+        .context("Guest layout overflow")?;
+    let end = start
+        .checked_add(size)
+        .context("Guest allocation overflow")?;
+    ensure!(
+        end <= workspace.end,
+        "Linux initramfs parser exhausted its boot workspace"
+    );
+    workspace.start = end;
+    Ok(start as u64)
+}
+
+#[cfg(test)]
+fn unpack(input: impl Read, chunk_size: usize) -> anyhow::Result<Rootfs> {
+    let mut memory = vec![0; PARSER_WORKSPACE];
+    unpack_in(input, chunk_size, &mut memory, 8..PARSER_WORKSPACE)
+}
+
+fn unpack_in(
+    mut input: impl Read,
+    chunk_size: usize,
+    memory: &mut [u8],
+    mut workspace: Range<usize>,
+) -> anyhow::Result<Rootfs> {
+    memory
+        .get_mut(workspace.clone())
+        .context("Initramfs parser workspace lies outside guest RAM")?
+        .fill(0);
+    let mut symbols = BTreeMap::new();
+    for &(name, size, value) in translated::INITRAMFS_SCALARS {
+        let address = reserve(&mut workspace, size, size)?;
+        memory[address as usize..address as usize + size]
+            .copy_from_slice(&value.to_le_bytes()[..size]);
+        symbols.insert(name, address);
+    }
+    for &(name, bytes) in translated::INITRAMFS_LITERALS {
+        let address = reserve(&mut workspace, bytes.len(), 1)?;
+        memory[address as usize..address as usize + bytes.len()].copy_from_slice(bytes);
+        symbols.insert(name, address);
+    }
+    let actions = reserve(&mut workspace, translated::ACTIONS * 8, 8)?;
+    for slot in 0..translated::ACTIONS {
+        write_u64(memory, actions + slot as u64 * 8, slot as u64 + 1)?;
+    }
+    symbols.insert("actions", actions);
+    symbols.insert(
+        "parse_header.frame",
+        reserve(&mut workspace, translated::PARSE_HEADER_FRAME_BYTES, 4)?,
+    );
+    let symbols = Symbols(symbols);
+    let aligned_name = ((PATH_MAX + 1) & !3) + 2;
+    for (name, size) in [
+        ("header_buf", 110),
+        ("name_buf", aligned_name),
+        ("symlink_buf", PATH_MAX + aligned_name + 1),
+    ] {
+        let buffer = reserve(&mut workspace, size, 8)?;
+        write_u64(memory, symbols.address(name)?, buffer)?;
+    }
+    let file_slot = reserve(&mut workspace, translated::FILE_SIZE, 8)?;
+    let mut rootfs = Rootfs {
+        file_slot,
+        ..Rootfs::default()
+    };
+    let chunk = reserve(&mut workspace, chunk_size, 8)?;
+    let chunk_range = chunk as usize..workspace.start;
+    loop {
+        let length = input.read(&mut memory[chunk_range.clone()])?;
+        if length == 0 {
+            break;
+        }
+        ensure!(
+            translated::flush_buffer(memory, &symbols, &mut rootfs, chunk, length as u64)?
+                == length as u64,
+            "The converted initramfs parser stopped before accepting the chunk"
+        );
+        let message = read_u64(&memory, symbols.address("message")?)?;
+        if message != 0 {
+            bail!(
+                "Initramfs parser: {}",
+                String::from_utf8_lossy(read_c_string(&memory, message)?)
+            );
+        }
+    }
+    ensure!(
+        read_u32(&memory, symbols.address("state")?)? == translated::ACTIONS as u64 - 1,
+        "Truncated CPIO archive at end of initramfs"
+    );
+    ensure!(rootfs.open.is_none(), "Initramfs left a file open");
+    rootfs.hardlinks.clear();
+    Ok(rootfs)
+}
+
+#[cfg(test)]
+fn newc_member(output: &mut Vec<u8>, name: &[u8], data: &[u8], ino: u32, mode: u16, links: u32) {
+    output.extend_from_slice(b"070702");
+    for word in [
+        ino,
+        u32::from(mode),
+        0,
+        0,
+        links,
+        0,
+        data.len() as u32,
+        0,
+        0,
+        0,
+        0,
+        name.len() as u32 + 1,
+        data.iter().map(|&byte| u32::from(byte)).sum(),
+    ] {
+        output.extend_from_slice(format!("{word:08x}").as_bytes());
+    }
+    output.extend_from_slice(name);
+    output.push(0);
+    output.resize(output.len().next_multiple_of(4), 0);
+    output.extend_from_slice(data);
+    output.resize(output.len().next_multiple_of(4), 0);
+}
+
+#[test]
+fn converted_parser_copies_regular_files_and_links_across_chunks() -> anyhow::Result<()> {
+    let mut data = Vec::new();
+    newc_member(&mut data, b"file", b"first line\n", 1, REGULAR | 0o644, 1);
+    newc_member(&mut data, b"link1", b"", 2, REGULAR | 0o644, 2);
+    newc_member(&mut data, b"link2", b"same inode\n", 2, REGULAR | 0o644, 2);
+    newc_member(&mut data, b"symbolic", b"file", 3, SYMLINK | 0o777, 1);
+    newc_member(&mut data, b"TRAILER!!!", b"", 0, 0, 1);
+    let rootfs = unpack(Cursor::new(&data), 13)?;
+    let first = rootfs.id(b"link1")?;
+    assert_eq!(first, rootfs.id(b"link2")?);
+    assert!(
+        matches!(&rootfs.nodes[first].payload, Payload::File { bytes, .. } if bytes == b"same inode\n")
+    );
+    assert!(
+        matches!(&rootfs.nodes[rootfs.id(b"symbolic")?].payload, Payload::Symlink(target) if target == b"file")
+    );
+
+    let file_offset = data
+        .windows(b"first line\n".len())
+        .position(|bytes| bytes == b"first line\n")
+        .context("Missing checksum test payload")?;
+    data[file_offset] = b'F';
+    let result = unpack(Cursor::new(data), 13);
+    let error = result
+        .err()
+        .context("Expected the checksum mismatch to fail extraction")?;
+    assert!(error.to_string().contains("bad data checksum"));
+    Ok(())
+}
+
+#[cfg(test)]
+fn rootfs_from_initrd(path: &Path) -> anyhow::Result<Rootfs> {
+    let (memory, retained) = boot::retained_python_initrd(path)?;
+    let input = flate2::read::MultiGzDecoder::new(&memory[retained]);
+    unpack(input, CHUNK)
+}
+
+pub(crate) struct BootedRootfs {
+    pub rootfs: Rootfs,
+    pub memory: Vec<u8>,
+    pub exec_workspace: Range<usize>,
+    pub init_task: u64,
+}
+
+pub(crate) fn boot_rootfs(initrd: File, exec_bytes: usize) -> anyhow::Result<BootedRootfs> {
+    let work_bytes = PARSER_WORKSPACE
+        .checked_add(exec_bytes)
+        .context("Guest workspace size overflow")?;
+    let boot::BootMemory {
+        mut memory,
+        workspace,
+        archive,
+        init_task,
+    } = boot::boot_with_workspace(initrd, work_bytes)?;
+    let exec_start = workspace.start + PARSER_WORKSPACE;
+    let cpio_workspace = workspace.start..exec_start;
+    let (before, after) = memory.split_at_mut(archive.start);
+    let input = flate2::read::MultiGzDecoder::new(&after[..archive.len()]);
+    let rootfs = unpack_in(input, CHUNK, before, cpio_workspace)?;
+    memory.truncate(archive.start);
+    memory.shrink_to_fit();
+    Ok(BootedRootfs {
+        rootfs,
+        memory,
+        exec_workspace: exec_start..workspace.end,
+        init_task,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn python_rootfs() -> anyhow::Result<Rootfs> {
+    let path = std::env::var_os("KAKUJI_BOOT_INITRD").context("Missing KAKUJI_BOOT_INITRD")?;
+    rootfs_from_initrd(Path::new(&path))
+}
+
+#[test]
+#[ignore = "requires the prepared Python initrd"]
+fn converted_parser_unpacks_python_rootfs() -> anyhow::Result<()> {
+    use object::read::elf::{ElfFile64, ProgramHeader as _};
+    use object::{LittleEndian, Object as _};
+    use sha2::{Digest as _, Sha256};
+
+    let rootfs = python_rootfs()?;
+    let elves = [
+        (
+            b"usr/local/bin/python3.14".as_slice(),
+            67_680,
+            "c73c526e9bfa0d217b548ce27c576f1628a55fa0f4b65b1f6f0a142e2cd530a1",
+        ),
+        (
+            b"usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
+            201_344,
+            "b205e699bb1eba36c7472c19637a01fe79be25e7d16f0ed205b66b5ffed586f2",
+        ),
+    ];
+    for (name, expected_size, digest) in elves {
+        let Payload::File { bytes, size } = &rootfs.nodes[rootfs.id(name)?].payload else {
+            bail!("Expected an ELF file")
+        };
+        assert_eq!(*size, expected_size);
+        assert_eq!(bytes.len() as u64, expected_size);
+        assert_eq!(&bytes[..4], b"\x7fELF");
+        let actual = format!("{:x}", Sha256::digest(bytes));
+        assert_eq!(actual, digest, "{}", String::from_utf8_lossy(name));
+    }
+    assert!(
+        matches!(&rootfs.nodes[rootfs.id(b"usr/local/bin/python3")?].payload, Payload::Symlink(target) if target == b"python3.14")
+    );
+    assert!(
+        matches!(&rootfs.nodes[rootfs.id(b"lib")?].payload, Payload::Symlink(target) if target == b"usr/lib")
+    );
+    assert!(
+        matches!(&rootfs.nodes[rootfs.id(b"init")?].payload, Payload::File { bytes, .. } if bytes.starts_with(b"\x7fELF"))
+    );
+    assert!(matches!(
+        &rootfs.nodes[rootfs.id(b"dev/console")?].payload,
+        Payload::Special(0x501)
+    ));
+    assert_eq!(rootfs.paths.len(), 5673);
+
+    let python = rootfs.file(b"/usr/local/bin/python3")?;
+    let elf = ElfFile64::<LittleEndian>::parse(python)?;
+    assert_eq!(elf.architecture(), object::Architecture::Aarch64);
+    let endian = elf.endian();
+    let interp = elf
+        .elf_program_headers()
+        .iter()
+        .find(|header| header.p_type(endian) == object::elf::PT_INTERP)
+        .context("Python has no ELF interpreter")?;
+    let interp = interp
+        .data(endian, python)
+        .map_err(|()| anyhow::anyhow!("Python ELF interpreter points outside the file"))?;
+    assert_eq!(interp, b"/lib/ld-linux-aarch64.so.1\0");
+    let loader = rootfs.file(
+        interp
+            .strip_suffix(&[0])
+            .context("ELF interpreter path has no terminator")?,
+    )?;
+    assert_eq!(
+        loader,
+        rootfs.file(b"/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1")?
+    );
+    assert_eq!(
+        ElfFile64::<LittleEndian>::parse(loader)?.architecture(),
+        object::Architecture::Aarch64
+    );
+    println!(
+        "The converted Linux initramfs state machine populated {} guest rootfs paths.",
+        rootfs.paths.len()
+    );
+    println!("Python's ELF interpreter resolves inside the guest rootfs.");
+    Ok(())
+}

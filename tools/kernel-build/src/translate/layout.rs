@@ -1,0 +1,282 @@
+use std::fmt::Write as _;
+use std::io::BufRead;
+
+use anyhow::{Context as _, ensure};
+use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
+
+use super::ir::{Address, Operand};
+
+pub const MEMBLOCK_STRUCTURES: &[&str] = &[
+    "%struct.memblock",
+    "%struct.memblock_type",
+    "%struct.memblock_region",
+];
+pub const TASK_STRUCTURES: &[&str] = &["%struct.task_struct"];
+
+struct Structure {
+    ir_name: &'static str,
+    constant: String,
+    fields: Vec<String>,
+    size: u64,
+    offsets: Vec<u64>,
+}
+
+pub struct Layout {
+    structures: Vec<Structure>,
+    private_globals: Vec<(String, String)>,
+    unit: Option<&'static str>,
+}
+
+impl Layout {
+    pub fn from_ir(reader: impl BufRead, names: &[&'static str]) -> anyhow::Result<(Self, String)> {
+        let mut source = String::new();
+        let mut structures = Vec::new();
+        let mut private_globals = Vec::new();
+        let mut little_endian = false;
+        let mut aarch64 = false;
+        for line in reader.lines() {
+            let line = line?;
+            if line.starts_with("define ") {
+                break;
+            }
+            if line.starts_with("target ") {
+                little_endian |= line.starts_with("target datalayout = \"e-");
+                aarch64 |= line.starts_with("target triple = \"aarch64-");
+                writeln!(source, "{line}")?;
+            }
+            if let Some((name, declaration)) = line
+                .strip_prefix('@')
+                .and_then(|line| line.split_once(" = "))
+            {
+                if declaration.starts_with("private ") || declaration.starts_with("internal ") {
+                    private_globals.push((name.to_owned(), declaration.to_owned()));
+                }
+            }
+            let Some((name, definition)) = line.split_once(" = type ") else {
+                continue;
+            };
+            // Include the named type definitions needed by the selected structures.
+            writeln!(source, "{line}")?;
+            let Some(&ir_name) = names.iter().find(|&&candidate| candidate == name) else {
+                continue;
+            };
+            let fields = definition
+                .strip_prefix("{ ")
+                .context("Expected a regular structure type")?;
+            let fields = fields
+                .strip_suffix(" }")
+                .context("Unclosed structure type")?;
+            let fields = fields.split(", ").map(str::to_owned).collect();
+            structures.push(Structure {
+                ir_name,
+                constant: ir_name
+                    .trim_start_matches('%')
+                    .trim_start_matches("struct.")
+                    .replace('.', "_")
+                    .to_ascii_uppercase(),
+                fields,
+                size: 0,
+                offsets: Vec::new(),
+            });
+        }
+        ensure!(
+            little_endian && aarch64,
+            "Expected little-endian AArch64 LLVM IR"
+        );
+        ensure!(
+            structures.len() == names.len(),
+            "Missing layout type definitions"
+        );
+        for Structure {
+            ir_name,
+            constant,
+            fields,
+            ..
+        } in &structures
+        {
+            writeln!(
+                source,
+                "@{constant}_SIZE = constant i64 ptrtoint (ptr getelementptr ({ir_name}, ptr null, i64 1) to i64)"
+            )?;
+            for index in 0..fields.len() {
+                writeln!(
+                    source,
+                    "@{constant}_FIELD_{index} = constant i64 ptrtoint (ptr getelementptr ({ir_name}, ptr null, i64 0, i32 {index}) to i64)"
+                )?;
+            }
+        }
+
+        Ok((
+            Self {
+                structures,
+                private_globals,
+                unit: None,
+            },
+            source,
+        ))
+    }
+
+    pub fn link_unit(&mut self, unit: &'static str) {
+        self.unit = Some(unit);
+    }
+
+    pub fn qualified_symbol(&self, name: &str) -> Option<String> {
+        let unit = self.unit?;
+        self.private_globals
+            .iter()
+            .any(|(candidate, _)| candidate == name)
+            .then(|| format!("{unit}::{name}"))
+    }
+
+    pub fn private_globals(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.private_globals
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+    }
+
+    pub fn read_constants(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
+        let object = object::File::parse(bytes)?;
+        ensure!(
+            object.architecture() == object::Architecture::Aarch64,
+            "Expected AArch64 layout constants"
+        );
+        ensure!(
+            object.is_little_endian(),
+            "Expected little-endian layout constants"
+        );
+        let read_constant = |name: &str| -> anyhow::Result<u64> {
+            let symbol = object
+                .symbol_by_name(name)
+                .with_context(|| format!("Missing layout constant: {name}"))?;
+            let section = object
+                .section_by_index(symbol.section_index().context("Missing layout section")?)?;
+            let bytes = section
+                .data_range(symbol.address(), 8)?
+                .context("Truncated layout constant")?;
+            Ok(u64::from_le_bytes(bytes.try_into()?))
+        };
+        for structure in &mut self.structures {
+            structure.size = read_constant(&format!("{}_SIZE", structure.constant))?;
+            for index in 0..structure.fields.len() {
+                structure.offsets.push(read_constant(&format!(
+                    "{}_FIELD_{index}",
+                    structure.constant
+                ))?);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn emit_constants(&self, output: &mut impl std::io::Write) -> std::io::Result<()> {
+        for Structure {
+            constant,
+            size,
+            offsets,
+            ..
+        } in &self.structures
+        {
+            writeln!(output, "pub const {constant}_SIZE: usize = {size};")?;
+            for (field, offset) in offsets.iter().enumerate() {
+                writeln!(
+                    output,
+                    "pub const {constant}_FIELD_{field}: usize = {offset};"
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn structure(&self, name: &str) -> anyhow::Result<&Structure> {
+        self.structures
+            .iter()
+            .find(|structure| structure.ir_name == name)
+            .with_context(|| format!("Unknown structure: {name}"))
+    }
+
+    pub fn size(&self, name: &str) -> anyhow::Result<u64> {
+        Ok(self.structure(name)?.size)
+    }
+
+    pub fn address(&self, arguments: &str) -> anyhow::Result<Address> {
+        let arguments = arguments.strip_prefix("inbounds ").unwrap_or(arguments);
+        let arguments = arguments
+            .strip_prefix('(')
+            .and_then(|inner| inner.strip_suffix(')'))
+            .unwrap_or(arguments);
+        let mut arguments = arguments.split(", ");
+        let mut element = arguments.next().context("Missing address type")?;
+        let stride = if element.starts_with('%') {
+            self.size(element)?
+        } else {
+            super::ir::scalar_size(element)?
+        };
+        let base = arguments
+            .next()
+            .and_then(|term| term.strip_prefix("ptr "))
+            .context("Missing address base")?;
+        let base = if base == "@memblock" {
+            Operand::Memblock
+        } else {
+            super::ir::linked_operand(base, Some(self))?
+        };
+        let index: Operand = arguments
+            .next()
+            .and_then(|term| term.strip_prefix("i64 "))
+            .context("Missing address index")?
+            .parse()?;
+        let (mut offset, mut dynamic) = match index {
+            Operand::Bits(value) => (value.wrapping_mul(stride), None),
+            value => (0, Some((value, stride))),
+        };
+        for field in arguments {
+            let (delta, next) = if element.starts_with('[') {
+                let index: Operand = field
+                    .strip_prefix("i64 ")
+                    .context("Unsupported array field index type")?
+                    .parse()?;
+                let (length, child) = super::ir::array_type(element)?;
+                let stride = if child.starts_with('%') {
+                    self.size(child)?
+                } else {
+                    super::ir::scalar_size(child)?
+                };
+                let delta = match index {
+                    Operand::Bits(value) => {
+                        ensure!(value < length, "Array field index out of bounds");
+                        value
+                            .checked_mul(stride)
+                            .context("Array field offset overflow")?
+                    }
+                    value => {
+                        ensure!(dynamic.is_none(), "Multiple dynamic indices in one address");
+                        dynamic = Some((value, stride));
+                        0
+                    }
+                };
+                (delta, child)
+            } else {
+                let structure = self.structure(element)?;
+                let field = field
+                    .strip_prefix("i32 ")
+                    .context("Unsupported field index type")?
+                    .parse::<usize>()?;
+                (
+                    *structure
+                        .offsets
+                        .get(field)
+                        .context("Field index out of bounds")?,
+                    structure.fields[field].as_str(),
+                )
+            };
+            offset = offset.wrapping_add(delta);
+            element = next;
+        }
+        let (index, stride) = dynamic.unwrap_or((Operand::Bits(0), 1));
+        Ok(Address::Indexed {
+            base,
+            index,
+            stride,
+            offset,
+        })
+    }
+}

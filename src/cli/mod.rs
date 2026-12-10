@@ -1,0 +1,100 @@
+mod run;
+
+use clap::{ArgAction, Args, Parser, Subcommand};
+
+use self::run::{RunArgs, WorkerArgs};
+
+#[derive(Parser)]
+#[command(
+    name = "kakuji",
+    version,
+    about = "Run Linux environments from local images",
+    disable_version_flag = true,
+    disable_help_subcommand = true
+)]
+struct Cli {
+    #[command(flatten)]
+    global_args: GlobalArgs,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Args)]
+struct GlobalArgs {
+    #[arg(long, action = ArgAction::Version, help = "Print version")]
+    version: Option<bool>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run a command from a local Docker image tar.
+    Run(RunArgs),
+    #[command(name = crate::host::process::RUN_WORKER_COMMAND, hide = true)]
+    RunWorker(WorkerArgs),
+}
+
+pub fn run_cli() -> anyhow::Result<u8> {
+    let Cli {
+        global_args: _global_args,
+        command,
+    } = Cli::parse();
+    match command {
+        Command::Run(args) => run::run(args),
+        Command::RunWorker(args) => run::worker(args),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::error::ErrorKind;
+
+    use super::*;
+
+    #[test]
+    fn version_has_a_long_flag_only() {
+        let Err(version) = Cli::try_parse_from(["kakuji", "--version"]) else {
+            panic!("Expected version output");
+        };
+        assert_eq!(version.kind(), ErrorKind::DisplayVersion);
+        assert_eq!(
+            version.to_string(),
+            concat!("kakuji ", env!("CARGO_PKG_VERSION"), "\n")
+        );
+        for flag in ["-v", "-V"] {
+            let Err(error) = Cli::try_parse_from(["kakuji", flag]) else {
+                panic!("Unexpectedly accepted {flag}");
+            };
+            assert_eq!(error.kind(), ErrorKind::UnknownArgument);
+        }
+    }
+
+    #[test]
+    fn help_flags_work_at_both_levels() {
+        for flag in ["-h", "--help"] {
+            for args in [vec!["kakuji", flag], vec!["kakuji", "run", flag]] {
+                let Err(help) = Cli::try_parse_from(args) else {
+                    panic!("Expected help output");
+                };
+                assert_eq!(help.kind(), ErrorKind::DisplayHelp);
+                assert!(
+                    !help
+                        .to_string()
+                        .contains(crate::host::process::RUN_WORKER_COMMAND)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn run_accepts_a_command_with_or_without_the_separator() -> anyhow::Result<()> {
+        for suffix in [vec!["ls", "-la"], vec!["--", "ls", "-la"]] {
+            let cli =
+                Cli::try_parse_from(["kakuji", "run", "./hoge.tar"].into_iter().chain(suffix))?;
+            let Command::Run(args) = cli.command else {
+                panic!("Expected run");
+            };
+            assert_eq!(args.command, ["ls", "-la"]);
+        }
+        Ok(())
+    }
+}
