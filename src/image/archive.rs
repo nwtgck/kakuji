@@ -3,7 +3,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Take};
 
 use anyhow::{Context as _, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use super::launch::ImageConfig;
@@ -12,19 +12,19 @@ use super::rootfs::{ImageRootfs, Rootfs, guest_path};
 pub(crate) const MAX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_ARCHIVE_MEMBERS: usize = 8192;
 pub(super) const MAX_JSON_BYTES: u64 = 1024 * 1024;
-const MAX_LAYERS: usize = 64;
+pub(super) const MAX_LAYERS: usize = 64;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
-struct Manifest {
-    config: String,
-    layers: Vec<String>,
+pub(super) struct Manifest {
+    pub(super) config: String,
+    pub(super) layers: Vec<String>,
 }
 
 #[derive(Deserialize)]
-struct Config {
-    architecture: String,
-    os: String,
+pub(super) struct Config {
+    pub(super) architecture: String,
+    pub(super) os: String,
     config: ImageConfig,
 }
 

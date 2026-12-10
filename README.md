@@ -69,6 +69,22 @@ Kakuji serves its embedded viewer and connects it to the wland session relay
 on guest port 8080. The [asset notice](assets/gui/NOTICE) identifies the
 embedded npm package, its licenses, and its corresponding sources.
 
+### Run a named image
+
+Use `container` or its alias `cont` to pull and run public `linux/arm64` images from Docker Hub by tag or digest.
+
+```sh
+kakuji container pull --platform linux/arm64 alpine:3
+kakuji cont run --pull=never alpine:3 ls -la
+kakuji cont run -it alpine:3 sh
+```
+
+`container run` uses `--pull=missing` by default. `--pull=always` refreshes the stored image and `--pull=never` uses the local copy. `-i` attaches standard input and `-t` allocates a pseudoterminal. A pull prepares the image for direct file-range reads on subsequent runs.
+
+Pull progress goes to standard error. With `container pull -q`, standard output contains only the resolved image name.
+
+On Linux, named images are stored under `$XDG_DATA_HOME/kakuji/`, with `~/.local/share/kakuji/` as the default. The same directory holds all persistent Kakuji data so it can be backed up or removed together.
+
 ## Build
 
 The submodules pin the Linux and unkernel sources. The build was tested with Rust 1.100.1, Clang 18.1.3, Zig 0.16.0, and standard Kbuild host tools including Make, Flex, Bison, and M4.

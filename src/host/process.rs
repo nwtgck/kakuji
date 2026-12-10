@@ -5,7 +5,7 @@ use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 
 use anyhow::{Context as _, ensure};
@@ -15,13 +15,12 @@ use rustix::net::{
     SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
 };
 
+use super::environment;
 use super::gui::{GuiAddress, GuiListener, bridge::GuiChannel};
 use super::terminal::Terminal;
 
 pub(crate) const RUN_WORKER_COMMAND: &str = "__run-worker";
 pub(crate) const PREPARE_WORKER_COMMAND: &str = "__prepare-worker";
-const WORKER_ENV: &str = "KAKUJI_INTERNAL_WORKER";
-const PARENT_ENV: &str = "KAKUJI_PARENT_PID";
 const DEFAULT_PROCESS_LIMIT: u8 = 8;
 pub(crate) const MAX_PROCESS_LIMIT: u8 = 24;
 const WORKER_FD_COUNT: usize = 4 + 2 * MAX_PROCESS_LIMIT as usize;
@@ -36,6 +35,7 @@ pub(crate) fn default_process_limit(gui: bool) -> u8 {
 
 pub(crate) struct RunOptions {
     pub(crate) tty: bool,
+    pub(crate) stdin: bool,
     pub(crate) rust_cpu: bool,
     pub(crate) gui: Option<GuiAddress>,
     pub(crate) process_limit: u8,
@@ -84,10 +84,12 @@ impl Drop for RunProcess {
 
 fn command(executable: &Path) -> Command {
     let mut command = Command::new(executable);
+    environment::clear_for_child(&mut command);
     command
-        .env_clear()
-        .env(PARENT_ENV, std::process::id().to_string());
-    command
+}
+
+pub(crate) fn current_executable() -> anyhow::Result<PathBuf> {
+    std::env::current_exe().context("Locating the Kakuji executable")
 }
 
 pub(crate) fn new_shared_memory() -> anyhow::Result<File> {
@@ -153,6 +155,7 @@ pub(crate) fn run_worker(
 ) -> anyhow::Result<u8> {
     let RunOptions {
         tty,
+        stdin: attach_input,
         rust_cpu,
         gui,
         process_limit,
@@ -191,8 +194,8 @@ pub(crate) fn run_worker(
         .context("Allocating a guest PTY")?;
     let (mut control, endpoint) = UnixStream::pair().context("Creating worker control socket")?;
     let mut worker = command(executable);
+    environment::set_worker_mode(&mut worker, tty);
     worker
-        .env(WORKER_ENV, if tty { "2" } else { "1" })
         .stdin(Stdio::from(OwnedFd::from(endpoint)))
         .arg(RUN_WORKER_COMMAND)
         .arg("--process-limit")
@@ -213,14 +216,17 @@ pub(crate) fn run_worker(
     drop(worker);
     ready(&mut control).context("Waiting for the isolated Kakuji worker")?;
     let stdin = io::stdin();
+    let null_input = (!attach_input && terminal.is_none())
+        .then(|| File::open("/dev/null"))
+        .transpose()
+        .context("Opening closed guest input")?;
+    let input = terminal
+        .as_ref()
+        .map(|terminal| terminal.slave.as_fd())
+        .or_else(|| null_input.as_ref().map(AsFd::as_fd))
+        .unwrap_or_else(|| stdin.as_fd());
     let mut fds = Vec::with_capacity(WORKER_FD_COUNT);
-    fds.extend([
-        image.as_fd(),
-        spool.as_fd(),
-        terminal
-            .as_ref()
-            .map_or_else(|| stdin.as_fd(), |terminal| terminal.slave.as_fd()),
-    ]);
+    fds.extend([image.as_fd(), spool.as_fd(), input]);
     if let WorkerCpu::Kwemu {
         shared_memory,
         pipes,
@@ -241,7 +247,7 @@ pub(crate) fn run_worker(
     drop((image, spool, cpu));
     if let Some(terminal) = terminal {
         terminal
-            .relay(&mut control)
+            .relay(&mut control, attach_input)
             .context("Relaying the guest PTY")?;
     }
     worker_status(&mut child)
@@ -259,8 +265,8 @@ pub(crate) fn prepare_worker(
     let spool = tempfile::tempfile().context("Creating rootfs spool")?;
     let (mut control, endpoint) = UnixStream::pair().context("Creating worker control socket")?;
     let mut worker = command(executable);
+    environment::set_worker_mode(&mut worker, false);
     worker
-        .env(WORKER_ENV, "1")
         .stdin(Stdio::from(OwnedFd::from(endpoint)))
         .arg(PREPARE_WORKER_COMMAND);
     let staged = if let Some(path) = output {
@@ -408,7 +414,7 @@ fn receive_file_list(kind: u8, count: usize) -> anyhow::Result<Vec<File>> {
 
 pub(crate) fn receive_prepare_files() -> anyhow::Result<[File; 2]> {
     ensure!(
-        std::env::var(WORKER_ENV).as_deref() == Ok("1"),
+        environment::worker_mode() == Some(false),
         "Prepare an image with kakuji prepare"
     );
     receive_files(b'P')
@@ -419,12 +425,7 @@ pub(crate) fn receive_worker_files(
     gui: bool,
     process_limit: u8,
 ) -> anyhow::Result<WorkerFiles> {
-    let mode = std::env::var(WORKER_ENV);
-    let tty = match mode.as_deref() {
-        Ok("1") => false,
-        Ok("2") => true,
-        _ => anyhow::bail!("Start a guest with kakuji run"),
-    };
+    let tty = environment::worker_mode().context("Start a guest with kakuji run")?;
     let marker = if tty { b'T' } else { b'F' };
     if rust_cpu {
         let [image, spool, stdin] = receive_files(marker)?;

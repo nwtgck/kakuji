@@ -1,3 +1,4 @@
+mod container;
 mod prepare;
 mod run;
 
@@ -6,13 +7,16 @@ use clap::{ArgAction, Args, Parser, Subcommand};
 use self::prepare::PrepareArgs;
 use self::run::{RunArgs, WorkerArgs};
 
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 #[derive(Parser)]
 #[command(
     name = "kakuji",
-    version,
-    about = "Run Linux environments from local images",
+    version = VERSION,
+    about = "Run Linux environments from container images",
     disable_version_flag = true,
-    disable_help_subcommand = true
+    disable_help_subcommand = true,
+    infer_subcommands = false
 )]
 struct Cli {
     #[command(flatten)]
@@ -31,6 +35,9 @@ struct GlobalArgs {
 enum Command {
     /// Run a command from a local image.
     Run(RunArgs),
+    /// Pull and run named container images.
+    #[command(visible_alias = "cont")]
+    Container(container::ContainerArgs),
     /// Prepare a local Docker image tar for faster startup.
     Prepare(PrepareArgs),
     #[command(name = crate::host::process::RUN_WORKER_COMMAND, hide = true)]
@@ -46,6 +53,7 @@ pub fn run_cli() -> anyhow::Result<u8> {
     } = Cli::parse();
     match command {
         Command::Run(args) => run::run(args),
+        Command::Container(args) => container::dispatch(args),
         Command::Prepare(args) => prepare::prepare(args),
         Command::RunWorker(args) => run::worker(args),
         Command::PrepareWorker => prepare::worker(),
@@ -64,10 +72,7 @@ mod tests {
             panic!("Expected version output");
         };
         assert_eq!(version.kind(), ErrorKind::DisplayVersion);
-        assert_eq!(
-            version.to_string(),
-            concat!("kakuji ", env!("CARGO_PKG_VERSION"), "\n")
-        );
+        assert_eq!(version.to_string(), format!("kakuji {VERSION}\n"));
         for flag in ["-v", "-V"] {
             let Err(error) = Cli::try_parse_from(["kakuji", flag]) else {
                 panic!("Unexpectedly accepted {flag}");

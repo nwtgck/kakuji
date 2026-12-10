@@ -1,15 +1,21 @@
+macro_rules! artifact_path {
+    ($file:literal) => {
+        concat!(env!("KAKUJI_ARTIFACTS_DIR"), "/", $file)
+    };
+}
+
 macro_rules! source {
     ($file:literal) => {
-        include!(concat!(env!("KAKUJI_ARTIFACTS_DIR"), "/", $file));
+        include!($crate::artifacts::artifact_path!($file));
     };
 }
 
 macro_rules! bytes {
     ($file:literal) => {
-        include_bytes!(concat!(env!("KAKUJI_ARTIFACTS_DIR"), "/", $file))
+        include_bytes!($crate::artifacts::artifact_path!($file))
     };
 }
 
-pub(crate) use {bytes, source};
+pub(crate) use {artifact_path, bytes, source};
 
-pub(crate) const CPU_HELPER: &str = concat!(env!("KAKUJI_ARTIFACTS_DIR"), "/kakuji-cpu");
+pub(crate) const CPU_HELPER: &str = artifact_path!("kakuji-cpu");

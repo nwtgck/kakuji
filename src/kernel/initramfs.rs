@@ -914,7 +914,7 @@ pub(crate) fn boot_rootfs(image: ImageRootfs, exec_bytes: usize) -> anyhow::Resu
 
 #[cfg(test)]
 pub(crate) fn python_rootfs() -> anyhow::Result<Rootfs> {
-    let path = std::env::var_os("KAKUJI_TEST_IMAGE")
+    let path = crate::host::environment::test_image()
         .context("Set KAKUJI_TEST_IMAGE to a linux/arm64 Python image tar")?;
     let (_, image) = crate::image::load(File::open(path)?, tempfile::tempfile()?, None)?;
     let mut rootfs = Rootfs::from_image(image);

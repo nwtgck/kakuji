@@ -5,9 +5,10 @@ use std::io;
 use std::path::PathBuf;
 
 const ARTIFACT_FORMAT: &str = "linux-aarch64-v7";
+const ARTIFACTS_DIR_ENV: &str = "KAKUJI_ARTIFACTS_DIR";
 
 fn main() -> io::Result<()> {
-    println!("cargo:rerun-if-env-changed=KAKUJI_ARTIFACTS_DIR");
+    println!("cargo:rerun-if-env-changed={ARTIFACTS_DIR_ENV}");
     let root = PathBuf::from(
         env::var_os("CARGO_MANIFEST_DIR")
             .ok_or_else(|| io::Error::other("Missing package directory"))?,
@@ -19,7 +20,7 @@ fn main() -> io::Result<()> {
             "Missing wland GUI assets. Run npm ci --prefix assets/gui --ignore-scripts from the repository root.",
         ));
     }
-    let artifact_dir = env::var_os("KAKUJI_ARTIFACTS_DIR")
+    let artifact_dir = env::var_os(ARTIFACTS_DIR_ENV)
         .map(|value| root.join(value))
         .unwrap_or_else(|| root.join("target/kakuji-artifacts"));
     let stamp = artifact_dir.join("format");
@@ -56,7 +57,7 @@ fn main() -> io::Result<()> {
     println!("cargo:rustc-link-arg-bin=kakuji={}", sandbox.display());
 
     println!(
-        "cargo:rustc-env=KAKUJI_ARTIFACTS_DIR={}",
+        "cargo:rustc-env={ARTIFACTS_DIR_ENV}={}",
         artifact_dir.display()
     );
     for file in [

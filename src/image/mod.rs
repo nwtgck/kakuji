@@ -2,6 +2,7 @@ mod archive;
 mod data;
 mod launch;
 mod prepared;
+pub(crate) mod registry;
 mod rootfs;
 
 use std::ffi::OsString;

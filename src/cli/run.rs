@@ -1,7 +1,6 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use anyhow::Context as _;
 use clap::Args;
 
 use crate::guest::run_image;
@@ -46,7 +45,7 @@ pub(super) struct WorkerArgs {
 }
 
 pub(super) fn run(args: RunArgs) -> anyhow::Result<u8> {
-    let executable = std::env::current_exe().context("Locating the Kakuji executable")?;
+    let executable = process::current_executable()?;
     let tty = args.tty || (!args.no_tty && process::stdio_shares_terminal());
     let process_limit = args
         .process_limit
@@ -57,6 +56,7 @@ pub(super) fn run(args: RunArgs) -> anyhow::Result<u8> {
         &args.command,
         process::RunOptions {
             tty,
+            stdin: true,
             rust_cpu: args.experimental_rust_cpu,
             gui: args.gui,
             process_limit,

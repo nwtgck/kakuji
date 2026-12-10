@@ -16,7 +16,7 @@ pub(super) struct PrepareArgs {
 }
 
 pub(super) fn prepare(args: PrepareArgs) -> anyhow::Result<u8> {
-    let executable = std::env::current_exe().context("Locating the Kakuji executable")?;
+    let executable = process::current_executable()?;
     let image = args.image.as_deref().filter(|path| path.as_os_str() != "-");
     process::prepare_worker(&executable, image, args.output.as_deref())
 }

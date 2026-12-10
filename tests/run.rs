@@ -6,12 +6,14 @@ use std::process::{Command, Output, Stdio};
 use anyhow::Context as _;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
+const KAKUJI_BIN: &str = env!("CARGO_BIN_EXE_kakuji");
+
 fn test_rust_cpu() -> bool {
     std::env::var("KAKUJI_TEST_RUST_CPU").as_deref() == Ok("1")
 }
 
 fn runner() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_kakuji"));
+    let mut command = Command::new(KAKUJI_BIN);
     command.arg("run");
     if test_rust_cpu() {
         command.arg("--experimental-rust-cpu");
@@ -165,7 +167,7 @@ fn image_commands_use_the_guest_path() -> anyhow::Result<()> {
 fn prepared_images_run_from_named_and_piped_inputs() -> anyhow::Result<()> {
     let image = image()?;
     let directory = tempfile::tempdir()?;
-    let binary = env!("CARGO_BIN_EXE_kakuji");
+    let binary = KAKUJI_BIN;
     let named = directory.path().join("prepared-without-extension");
     let output = Command::new(binary)
         .arg("prepare")

@@ -64,16 +64,16 @@ impl Terminal {
         Ok(())
     }
 
-    pub(super) fn relay(self, control: &mut UnixStream) -> anyhow::Result<()> {
+    pub(super) fn relay(self, control: &mut UnixStream, attach_input: bool) -> anyhow::Result<()> {
         let Self { master, pty, slave } = self;
         drop(slave);
-        let _raw_mode = RawInput::start()?;
+        let _raw_mode = attach_input.then(RawInput::start).transpose()?;
         let stdin = io::stdin();
         let mut output = io::stdout().lock();
         let mut to_guest = [0; 4096];
         let mut to_host = [0; 8192];
         let (mut start, mut end) = (0, 0);
-        let mut input_open = true;
+        let mut input_open = attach_input;
         let mut last_size = pty.get_size()?;
         let timeout = Timespec {
             tv_sec: 0,
