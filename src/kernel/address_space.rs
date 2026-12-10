@@ -5,9 +5,12 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, ensure};
 
+#[cfg(test)]
 use crate::image::FileData;
 
-use super::tmpfs::TempNode;
+use super::FileSource;
+use super::sysv_shm::{Attachment, Segment};
+use super::tmpfs::{TempNode, WritableMapping};
 
 pub(super) const PAGE: usize = 4096;
 const PAGE_SIZE: u64 = PAGE as u64;
@@ -21,6 +24,8 @@ pub(super) const MAP_FIXED_NOREPLACE: u64 = 0x100000;
 pub(super) const VM_ACCESS: u64 = READ | WRITE | EXECUTE;
 pub(super) const VM_MAY_ACCESS: u64 = VM_ACCESS << 4;
 pub(super) const VM_GROWSDOWN: u64 = 1 << 8;
+pub(super) const VM_SHARED: u64 = 1 << 3;
+pub(super) const VM_MAYSHARE: u64 = 1 << 7;
 
 const DEFAULT_MAP_BASE: u64 = 0x2000_0000;
 const MAX_PRIVATE_PAGES: usize = 16384;
@@ -50,8 +55,12 @@ impl MapError {
 
 #[derive(Clone)]
 enum Backing<'a> {
-    Image(FileData<'a>),
-    Shared(Rc<TempNode>),
+    Private(FileSource<'a>),
+    Shared {
+        node: Rc<TempNode>,
+        _writable: Option<Rc<WritableMapping>>,
+        attachment: Option<Rc<Attachment>>,
+    },
 }
 
 #[derive(Clone)]
@@ -115,7 +124,7 @@ impl<'a> AddressSpace<'a> {
         bytes: u64,
         prot: u64,
         flags: u64,
-        file: Option<(FileData<'a>, u64)>,
+        file: Option<(FileSource<'a>, u64)>,
     ) -> Result<u64, MapError> {
         if prot & !VM_ACCESS != 0
             || !matches!(flags, MAP_PRIVATE | FIXED_PRIVATE | FIXED_NEW_PRIVATE)
@@ -149,12 +158,12 @@ impl<'a> AddressSpace<'a> {
         &mut self,
         range: Range<u64>,
         flags: u64,
-        file: Option<(FileData<'a>, u64)>,
+        file: Option<(FileSource<'a>, u64)>,
     ) -> Result<u64, MapError> {
         self.install(
             range,
             flags,
-            file.map(|(data, offset)| (Backing::Image(data), offset)),
+            file.map(|(data, offset)| (Backing::Private(data), offset)),
         )
     }
 
@@ -165,7 +174,93 @@ impl<'a> AddressSpace<'a> {
         file: Rc<TempNode>,
         offset: u64,
     ) -> Result<u64, MapError> {
-        self.install(range, flags, Some((Backing::Shared(file), offset)))
+        let writable = if flags & (WRITE << 4) != 0 {
+            file.writable_mapping()
+        } else {
+            None
+        };
+        let backing = Backing::Shared {
+            node: file,
+            _writable: writable,
+            attachment: None,
+        };
+        self.install(range, flags, Some((backing, offset)))
+    }
+
+    pub(super) fn attach_shared_segment(
+        &mut self,
+        address: u64,
+        permissions: u64,
+        replace: bool,
+        segment: &Rc<Segment>,
+        pid: u32,
+    ) -> Result<Range<u64>, MapError> {
+        let range = if address == 0 {
+            self.find_free(0, segment.size)?
+        } else {
+            AddressSpace::range(address, segment.size)?
+        };
+        if !replace && self.last_overlap(&range).is_some() {
+            return Err(MapError::Invalid);
+        }
+        let mut allowed = READ | EXECUTE;
+        if permissions & WRITE != 0 {
+            allowed |= WRITE;
+        }
+        let flags = permissions | (allowed << 4) | VM_SHARED | VM_MAYSHARE;
+        let backing = Backing::Shared {
+            node: segment.node.clone(),
+            _writable: None,
+            attachment: Some(segment.attach(range.start, pid)),
+        };
+        self.install(range.clone(), flags, Some((backing, 0)))?;
+        Ok(range)
+    }
+
+    pub(super) fn detach_shared_segment(&mut self, base: u64) -> Vec<Range<u64>> {
+        // Fragments retain the original mapping ID after mprotect and munmap.
+        let mut fragments = self.mappings.range(base..).filter(|(_, mapping)| {
+            matches!(
+                &mapping.file,
+                Some((Backing::Shared { attachment: Some(attachment), .. }, _))
+                    if attachment.base == base
+            )
+        });
+        let Some((&start, mapping)) = fragments.next() else {
+            return Vec::new();
+        };
+        let id = mapping.id;
+        let mut ranges = vec![start..mapping.end];
+        ranges.extend(
+            fragments
+                .filter_map(|(&start, mapping)| (mapping.id == id).then_some(start..mapping.end)),
+        );
+        for range in &ranges {
+            self.mappings.remove(&range.start);
+            self.remove_private_pages(range.clone());
+        }
+        ranges
+    }
+
+    pub(super) fn fork(&self, pid: u32) -> Self {
+        let mut child = self.clone();
+        let mut inherited = BTreeMap::new();
+        for mapping in child.mappings.values_mut() {
+            if let Some((
+                Backing::Shared {
+                    attachment: Some(attachment),
+                    ..
+                },
+                _,
+            )) = &mut mapping.file
+            {
+                *attachment = inherited
+                    .entry(mapping.id)
+                    .or_insert_with(|| attachment.inherit(pid))
+                    .clone();
+            }
+        }
+        child
     }
 
     fn install(
@@ -300,14 +395,15 @@ impl<'a> AddressSpace<'a> {
                 true
             } else {
                 match &mapping.file {
-                    Some((Backing::Image(data), file_offset)) => {
+                    Some((Backing::Private(source), file_offset)) => {
                         let at = file_offset + (base - start);
-                        if at >= data.len() {
+                        let len = source.len();
+                        if at >= len {
                             break;
                         }
-                        data.len() - at > offset as u64
+                        len - at > offset as u64
                     }
-                    Some((Backing::Shared(_), _)) => true,
+                    Some((Backing::Shared { .. }, _)) => true,
                     None => false,
                 }
             };
@@ -383,9 +479,18 @@ impl<'a> AddressSpace<'a> {
             .map(|(_, mapping)| mapping.flags & VM_ACCESS)
     }
 
+    pub(super) fn private_file_can_change(&self, base: u64) -> bool {
+        self.mapping_at(base).is_some_and(|(_, mapping)| {
+            matches!(
+                mapping.file,
+                Some((Backing::Private(FileSource::Temporary(_)), _))
+            )
+        })
+    }
+
     pub(super) fn shared_mapping(&self, base: u64) -> Option<(&Rc<TempNode>, u64)> {
         let (start, mapping) = self.mapping_at(base)?;
-        let (Backing::Shared(node), offset) = mapping.file.as_ref()? else {
+        let (Backing::Shared { node, .. }, offset) = mapping.file.as_ref()? else {
             return None;
         };
         Some((node, offset + (base - start)))
@@ -406,14 +511,21 @@ impl<'a> AddressSpace<'a> {
         if let Some((data, offset)) = &mapping.file {
             let offset = offset + (base - start);
             match data {
-                Backing::Image(data) => {
+                Backing::Private(FileSource::Image(data)) => {
                     ensure!(
                         offset < data.len(),
                         "Access to a mapped page beyond the end of the guest file"
                     );
                     data.read_at(offset, &mut page)?;
                 }
-                Backing::Shared(node) => node
+                Backing::Private(FileSource::Temporary(node)) => {
+                    let count = node
+                        .read_at(offset, &mut page)
+                        .map_err(std::io::Error::from_raw_os_error)
+                        .context("Reading a private guest mapping")?;
+                    ensure!(count != 0, "Access beyond the end of the guest file");
+                }
+                Backing::Shared { node, .. } => node
                     .read_mapped_page(offset, &mut page)
                     .map_err(std::io::Error::from_raw_os_error)
                     .context("Reading a shared guest mapping")?,
@@ -443,7 +555,9 @@ impl<'a> AddressSpace<'a> {
         {
             return None;
         }
-        let (Backing::Image(FileData::Bytes(bytes)), offset) = mapping.file.as_ref()? else {
+        let (Backing::Private(FileSource::Image(FileData::Bytes(bytes))), offset) =
+            mapping.file.as_ref()?
+        else {
             return None;
         };
         let offset = offset + (address - start);
@@ -524,7 +638,13 @@ fn large_file_mapping_reads_by_range_and_preserves_offsets_after_splitting() -> 
 
     let mut vm = AddressSpace::default();
     let length = 256 * 1024 * 1024;
-    let base = vm.map(0, length, READ | WRITE, MAP_PRIVATE, Some((data, 0)))?;
+    let base = vm.map(
+        0,
+        length,
+        READ | WRITE,
+        MAP_PRIVATE,
+        Some((FileSource::Image(data), 0)),
+    )?;
     assert_eq!(vm.mappings.len(), 1);
     assert!(vm.private_pages.is_empty());
 

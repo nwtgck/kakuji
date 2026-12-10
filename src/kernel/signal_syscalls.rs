@@ -1,0 +1,428 @@
+use crate::image::FileData;
+use crate::kernel::FileSource;
+use crate::kernel::address_space::{EXECUTE, PAGE, READ, USER_END, VM_MAY_ACCESS};
+use crate::kernel::cpu::Registers;
+use crate::kernel::job_control::{SIGCHLD, SIGCONT, SIGKILL, SIGSTOP, SignalInfo, signal_bit};
+use anyhow::Context as _;
+
+use super::generated::{numbers, signal};
+use super::{SyscallContext, ThreadStop, read_u32, read_u64, write_u32, write_u64};
+
+const SA_SIGINFO: u64 = 4;
+const SA_RESTORER: u64 = 0x0400_0000;
+const SA_ONSTACK: u64 = 0x0800_0000;
+const SA_RESTART: u64 = 0x1000_0000;
+const SA_NODEFER: u64 = 0x4000_0000;
+const SA_RESETHAND: u64 = 0x8000_0000;
+const SS_ONSTACK: u32 = 1;
+const SS_DISABLE: u32 = 2;
+const SS_AUTODISARM: u32 = 1 << 31;
+const UNBLOCKABLE: u64 = signal_bit(SIGKILL) | signal_bit(SIGSTOP);
+
+// Native AArch64 rt_sigframe consists of siginfo_t and ucontext, with a
+// 16-byte unwind record above it. The generated rt_sigaction uses the same ABI.
+const UCONTEXT: u64 = 128;
+const STACK: u64 = UCONTEXT + 16;
+const MASK: u64 = UCONTEXT + 40;
+const GENERAL_REGS: u64 = UCONTEXT + 176 + 8;
+const SP: u64 = GENERAL_REGS + 31 * 8;
+const PC: u64 = SP + 8;
+const PSTATE: u64 = PC + 8;
+const FPSIMD: u64 = UCONTEXT + 176 + 288;
+const FPSIMD_MAGIC: u32 = 0x4650_8001;
+const FPSIMD_SIZE: u32 = 528;
+const UNWIND: u64 = FPSIMD + 4096;
+const FRAME_SIZE: usize = (UNWIND + 16) as usize;
+const SIGRETURN: [u8; 8] = [0x68, 0x11, 0x80, 0xd2, 1, 0, 0, 0xd4]; // mov x8, #139; svc #0
+
+pub(in super::super) enum Delivery {
+    Default(u8),
+    Handler(SignalInfo, SignalAction),
+}
+
+pub(in super::super) struct SignalAction {
+    handler: u64,
+    flags: u64,
+    restorer: u64,
+    mask: u64,
+}
+
+pub(in super::super) struct ExecSignals {
+    mask: u64,
+    ignored: u64,
+}
+
+struct SignalStack {
+    pointer: u64,
+    flags: u32,
+    size: u64,
+}
+
+impl SignalStack {
+    fn contains(&self, sp: u64) -> bool {
+        self.flags & SS_DISABLE == 0 && sp > self.pointer && sp - self.pointer <= self.size
+    }
+
+    fn read(memory: &[u8], task: u64) -> anyhow::Result<Self> {
+        Ok(Self {
+            pointer: read_u64(memory, task + signal::TASK_STRUCT_FIELD_99 as u64)?,
+            size: read_u64(memory, task + signal::TASK_STRUCT_FIELD_100 as u64)?,
+            flags: read_u32(memory, task + signal::TASK_STRUCT_FIELD_101 as u64)? as u32,
+        })
+    }
+
+    fn write(self, memory: &mut [u8], task: u64) -> anyhow::Result<()> {
+        write_u64(
+            memory,
+            task + signal::TASK_STRUCT_FIELD_99 as u64,
+            self.pointer,
+        )?;
+        write_u64(
+            memory,
+            task + signal::TASK_STRUCT_FIELD_100 as u64,
+            self.size,
+        )?;
+        write_u32(
+            memory,
+            task + signal::TASK_STRUCT_FIELD_101 as u64,
+            self.flags,
+        )?;
+        Ok(())
+    }
+}
+
+impl SyscallContext<'_, '_> {
+    fn action_offset(&self, number: u8) -> u64 {
+        self.sighand
+            + signal::SIGHAND_STRUCT_FIELD_3 as u64
+            + u64::from(number - 1) * signal::K_SIGACTION_SIZE as u64
+    }
+
+    fn blocked_offset(&self) -> u64 {
+        self.task.current_task + signal::TASK_STRUCT_FIELD_95 as u64
+    }
+
+    pub(super) fn suspend_for_signal(
+        &mut self,
+        memory: &mut [u8],
+        regs: u64,
+    ) -> anyhow::Result<u64> {
+        self.poll_wait.deadline = None;
+        if self.poll_wait.restore_signal_mask.is_none() {
+            if read_u64(memory, regs + 8)? != 8 {
+                return Ok(-22i64 as u64); // EINVAL
+            }
+            let address = read_u64(memory, regs)?;
+            let Some(mask) = self.cpu.user_read(&self.task.user, address, 8)? else {
+                return Ok(-14i64 as u64); // EFAULT
+            };
+            let offset = self.blocked_offset();
+            let mask = read_u64(&mask, 0)? & !UNBLOCKABLE;
+            self.poll_wait.restore_signal_mask = Some(read_u64(memory, offset)?);
+            write_u64(memory, offset, mask)?;
+            if self
+                .task
+                .rootfs
+                .jobs
+                .borrow()
+                .pending_signal(self.task.pid, !mask)
+                .is_some()
+            {
+                // Recheck delivery before waiting for host I/O.
+                self.poll_wait.deadline = Some(std::time::Instant::now());
+            }
+        }
+        self.waiting = true;
+        Ok(-4i64 as u64) // EINTR once a signal runs its handler
+    }
+
+    pub(in super::super) fn next_job_signal(
+        &self,
+        memory: &[u8],
+        stopped: bool,
+    ) -> anyhow::Result<Option<Delivery>> {
+        let jobs = &self.task.rootfs.jobs;
+        let blocked = read_u64(memory, self.blocked_offset())?;
+        while let Some(info) = jobs
+            .borrow_mut()
+            .take_signal(self.task.pid, blocked, stopped)
+        {
+            let number = info.number;
+            let offset = self.action_offset(number);
+            let handler = read_u64(memory, offset)?;
+            if matches!(number, SIGKILL | SIGSTOP) || number == SIGCONT && stopped {
+                return Ok(Some(Delivery::Default(number)));
+            }
+            if handler > 1 {
+                let action = SignalAction {
+                    handler,
+                    flags: read_u64(memory, offset + signal::SIGACTION_FIELD_1 as u64)?,
+                    restorer: read_u64(memory, offset + signal::SIGACTION_FIELD_2 as u64)?,
+                    mask: read_u64(memory, offset + signal::SIGACTION_FIELD_3 as u64)?,
+                };
+                return Ok(Some(Delivery::Handler(info, action)));
+            }
+            if self.task.pid != 1 && handler == 0 && !matches!(number, SIGCHLD | SIGCONT | 23 | 28)
+            {
+                return Ok(Some(Delivery::Default(number)));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(in super::super) fn inherit_signals(
+        &self,
+        parent: &Self,
+        memory: &mut [u8],
+    ) -> anyhow::Result<()> {
+        let first = parent.action_offset(1) as usize;
+        let last = first + 64 * signal::K_SIGACTION_SIZE;
+        memory.copy_within(first..last, self.action_offset(1) as usize);
+        let blocked = read_u64(memory, parent.blocked_offset())?;
+        write_u64(memory, self.blocked_offset(), blocked)?;
+        SignalStack::read(memory, parent.task.current_task)?.write(memory, self.task.current_task)
+    }
+
+    pub(in super::super) fn exec_signals(&self, memory: &[u8]) -> anyhow::Result<ExecSignals> {
+        let mut ignored = 0;
+        for number in 1..=64 {
+            if read_u64(memory, self.action_offset(number))? == 1 {
+                ignored |= signal_bit(number);
+            }
+        }
+        Ok(ExecSignals {
+            mask: read_u64(memory, self.blocked_offset())?,
+            ignored,
+        })
+    }
+
+    pub(in super::super) fn restore_exec_signals(
+        &self,
+        memory: &mut [u8],
+        signals: ExecSignals,
+    ) -> anyhow::Result<()> {
+        write_u64(memory, self.blocked_offset(), signals.mask)?;
+        for number in 1..=64 {
+            if signal_bit(number) & signals.ignored != 0 {
+                write_u64(memory, self.action_offset(number), 1)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(in super::super) fn enter_signal(
+        &mut self,
+        memory: &mut [u8],
+        stop: &mut ThreadStop,
+        info: SignalInfo,
+        action: SignalAction,
+    ) -> anyhow::Result<bool> {
+        let mut saved = self.cpu.save_registers()?;
+        let restore_signal_mask = match stop {
+            ThreadStop::Retry(_, wait) => wait.restore_signal_mask,
+            _ => None,
+        };
+        match std::mem::replace(stop, ThreadStop::Ready(0)) {
+            ThreadStop::Ready(_) => {}
+            ThreadStop::Complete(value) => saved.x[0] = value,
+            ThreadStop::Retry(event, _)
+                if action.flags & SA_RESTART != 0 && restartable(event.syscall()) =>
+            {
+                saved.pc = saved
+                    .pc
+                    .checked_sub(4)
+                    .context("Invalid guest syscall PC")?;
+            }
+            ThreadStop::Retry(_, _) | ThreadStop::Futex(_) => {
+                saved.x[0] = -4i64 as u64; // EINTR
+                self.fifo_waiters.remove(&self.threads.tid());
+            }
+        }
+        let task = self.task.current_task;
+        let stack = SignalStack::read(memory, task)?;
+        let alternate = action.flags & SA_ONSTACK != 0
+            && stack.size != 0
+            && stack.flags & SS_DISABLE == 0
+            && !stack.contains(saved.sp);
+        let top = if alternate {
+            stack
+                .pointer
+                .checked_add(stack.size)
+                .context("Invalid guest signal stack range")?
+        } else {
+            saved.sp
+        };
+        let Some(base) = top.checked_sub(FRAME_SIZE as u64).map(|base| base & !15) else {
+            return Ok(false);
+        };
+        if alternate && base < stack.pointer {
+            return Ok(false);
+        }
+        let blocked = read_u64(memory, self.blocked_offset())?;
+        let frame = signal_frame(&saved, &stack, restore_signal_mask.unwrap_or(blocked), info)?;
+        if self.store_user(base, &frame)? != 0 {
+            return Ok(false);
+        }
+        let restorer = if action.flags & SA_RESTORER != 0 {
+            action.restorer
+        } else {
+            self.signal_trampoline()?
+        };
+        if action.flags & SA_RESETHAND != 0 {
+            write_u64(memory, self.action_offset(info.number), 0)?;
+        }
+        let defer = if action.flags & SA_NODEFER == 0 {
+            signal_bit(info.number)
+        } else {
+            0
+        };
+        write_u64(
+            memory,
+            self.blocked_offset(),
+            (blocked | action.mask | defer) & !UNBLOCKABLE,
+        )?;
+        if stack.flags & SS_AUTODISARM != 0 {
+            SignalStack {
+                pointer: 0,
+                size: 0,
+                flags: SS_DISABLE,
+            }
+            .write(memory, task)?;
+        }
+        saved.x[0] = u64::from(info.number);
+        if action.flags & SA_SIGINFO != 0 {
+            saved.x[1] = base;
+            saved.x[2] = base + UCONTEXT;
+        }
+        saved.x[29] = base + UNWIND;
+        saved.x[30] = restorer;
+        saved.sp = base;
+        saved.pc = action.handler;
+        self.cpu.restore_registers(&saved, false)?;
+        Ok(true)
+    }
+
+    fn signal_trampoline(&mut self) -> anyhow::Result<u64> {
+        if let Some(address) = self.signal_trampoline {
+            if self
+                .task
+                .user
+                .permissions(address)
+                .is_some_and(|flags| flags & EXECUTE != 0)
+            {
+                return Ok(address);
+            }
+        }
+        let range = self.task.user.find_free(0, PAGE as u64)?;
+        let address = self.task.user.install_mapping(
+            range,
+            READ | EXECUTE | VM_MAY_ACCESS,
+            Some((FileSource::Image(FileData::Bytes(&SIGRETURN)), 0)),
+        )?;
+        self.signal_trampoline = Some(address);
+        Ok(address)
+    }
+
+    pub(in super::super) fn return_from_signal(
+        &mut self,
+        memory: &mut [u8],
+        frame: u64,
+    ) -> anyhow::Result<bool> {
+        if frame % 16 != 0 {
+            return Ok(false);
+        }
+        let Some(bytes) = self.cpu.user_read(&self.task.user, frame, FRAME_SIZE)? else {
+            return Ok(false);
+        };
+        if read_u32(&bytes, FPSIMD)? != u64::from(FPSIMD_MAGIC)
+            || read_u32(&bytes, FPSIMD + 4)? != u64::from(FPSIMD_SIZE)
+        {
+            return Ok(false);
+        }
+        let mut regs = self.cpu.save_registers()?;
+        regs.sp = read_u64(&bytes, SP)?;
+        regs.pc = read_u64(&bytes, PC)?;
+        if regs.pc >= USER_END || regs.pc % 4 != 0 || regs.sp >= USER_END {
+            return Ok(false);
+        }
+        regs.nzcv = read_u32(&bytes, PSTATE)? as u32 & 0xf000_0000;
+        regs.fpsr = read_u32(&bytes, FPSIMD + 8)? as u32;
+        regs.fpcr = read_u32(&bytes, FPSIMD + 12)? as u32;
+        for (index, reg) in regs.x.iter_mut().enumerate() {
+            *reg = read_u64(&bytes, GENERAL_REGS + index as u64 * 8)?;
+        }
+        for (index, vector) in regs.simd.iter_mut().flatten().enumerate() {
+            *vector = read_u64(&bytes, FPSIMD + 16 + index as u64 * 8)?;
+        }
+        let stack = SignalStack {
+            pointer: read_u64(&bytes, STACK)?,
+            flags: read_u32(&bytes, STACK + 8)? as u32 & !SS_ONSTACK,
+            size: read_u64(&bytes, STACK + 16)?,
+        };
+        stack.write(memory, self.task.current_task)?;
+        write_u64(
+            memory,
+            self.blocked_offset(),
+            read_u64(&bytes, MASK)? & !UNBLOCKABLE,
+        )?;
+        self.cpu.restore_registers(&regs, false)?;
+        Ok(true)
+    }
+}
+
+fn signal_frame(
+    regs: &Registers,
+    stack: &SignalStack,
+    blocked: u64,
+    info: SignalInfo,
+) -> anyhow::Result<[u8; FRAME_SIZE]> {
+    let mut bytes = [0; FRAME_SIZE];
+    write_u32(&mut bytes, 0, u32::from(info.number))?;
+    write_u32(&mut bytes, 8, info.code as u32)?;
+    write_u32(&mut bytes, 16, info.sender_pid)?;
+    write_u32(&mut bytes, 20, info.sender_uid)?;
+    write_u32(&mut bytes, 24, info.status)?;
+    write_u64(&mut bytes, STACK, stack.pointer)?;
+    let stack_flags = if stack.contains(regs.sp) {
+        stack.flags | SS_ONSTACK
+    } else {
+        stack.flags
+    };
+    write_u32(&mut bytes, STACK + 8, stack_flags)?;
+    write_u64(&mut bytes, STACK + 16, stack.size)?;
+    write_u64(&mut bytes, MASK, blocked)?;
+    for (index, &reg) in regs.x.iter().enumerate() {
+        write_u64(&mut bytes, GENERAL_REGS + index as u64 * 8, reg)?;
+    }
+    write_u64(&mut bytes, SP, regs.sp)?;
+    write_u64(&mut bytes, PC, regs.pc)?;
+    write_u64(&mut bytes, PSTATE, u64::from(regs.nzcv))?;
+    write_u32(&mut bytes, FPSIMD, FPSIMD_MAGIC)?;
+    write_u32(&mut bytes, FPSIMD + 4, FPSIMD_SIZE)?;
+    write_u32(&mut bytes, FPSIMD + 8, regs.fpsr)?;
+    write_u32(&mut bytes, FPSIMD + 12, regs.fpcr)?;
+    for (index, &value) in regs.simd.iter().flatten().enumerate() {
+        write_u64(&mut bytes, FPSIMD + 16 + index as u64 * 8, value)?;
+    }
+    write_u64(&mut bytes, UNWIND, regs.x[29])?;
+    write_u64(&mut bytes, UNWIND + 8, regs.x[30])?;
+    Ok(bytes)
+}
+
+fn restartable(call: u64) -> bool {
+    matches!(
+        call,
+        numbers::SYS_READ
+            | numbers::SYS_WRITE
+            | numbers::SYS_READV
+            | numbers::SYS_WRITEV
+            | numbers::SYS_WAIT4
+            | numbers::SYS_ACCEPT
+            | numbers::SYS_ACCEPT4
+            | numbers::SYS_SENDTO
+            | numbers::SYS_RECVFROM
+            | numbers::SYS_SENDMSG
+            | numbers::SYS_RECVMSG
+            | numbers::SYS_OPENAT
+    )
+}

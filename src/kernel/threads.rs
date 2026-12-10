@@ -17,13 +17,9 @@ const CLONE_SYSVSEM: u64 = 0x40000;
 const CLONE_SETTLS: u64 = 0x80000;
 pub(super) const CLONE_PARENT_SETTID: u64 = 0x100000;
 pub(super) const CLONE_CHILD_CLEARTID: u64 = 0x200000;
+const CLONE_DETACHED: u64 = 0x400000;
 pub(super) const CLONE_CHILD_SETTID: u64 = 0x1000000;
 const SS_DISABLE: u32 = 2;
-
-// Offsets in the kwemu ABI 6 register snapshot.
-const REG_X0: usize = 0;
-const REG_SP: usize = 248;
-const REG_TPIDR_EL0: usize = 280;
 
 #[derive(Default)]
 struct ThreadAttributes {
@@ -133,8 +129,15 @@ struct SuspendedThread {
     registers: Registers,
     attributes: ThreadAttributes,
     stop: ThreadStop,
-    no_new_privileges: bool,
+    controls: ThreadControls,
     cpu_time: Duration,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(in super::super) struct ThreadControls {
+    pub(in super::super) no_new_privileges: bool,
+    pub(in super::super) keep_capabilities: bool,
+    pub(in super::super) parent_death_signal: u8,
 }
 
 pub(in super::super) struct Threads {
@@ -143,7 +146,7 @@ pub(in super::super) struct Threads {
     starting: Option<ThreadStart>,
     suspended: VecDeque<SuspendedThread>,
     waiting: Option<FutexWait>,
-    pub(in super::super) no_new_privileges: bool,
+    pub(in super::super) controls: ThreadControls,
     pub(in super::super) cpu_time: Duration,
     pub(in super::super) process_cpu_time: Duration,
 }
@@ -156,7 +159,7 @@ impl Threads {
             starting: None,
             suspended: VecDeque::new(),
             waiting: None,
-            no_new_privileges: false,
+            controls: ThreadControls::default(),
             cpu_time: Duration::ZERO,
             process_cpu_time: Duration::ZERO,
         }
@@ -187,6 +190,16 @@ impl Threads {
 
     pub(super) fn ids(&self) -> impl Iterator<Item = u64> + '_ {
         std::iter::once(self.tid).chain(self.suspended.iter().map(|thread| thread.tid))
+    }
+
+    pub(in super::super) fn parent_death_signals(&self) -> impl Iterator<Item = u8> + '_ {
+        std::iter::once(self.controls.parent_death_signal)
+            .chain(
+                self.suspended
+                    .iter()
+                    .map(|thread| thread.controls.parent_death_signal),
+            )
+            .filter(|&number| number != 0)
     }
 
     pub(in super::super) fn has_runnable(&self) -> bool {
@@ -243,6 +256,7 @@ impl SyscallContext<'_, '_> {
             | CLONE_SETTLS
             | CLONE_PARENT_SETTID
             | CLONE_CHILD_CLEARTID
+            | CLONE_DETACHED
             | CLONE_CHILD_SETTID;
         ensure!(
             flags & !OPTIONAL == SHARED && signal == 0,
@@ -301,12 +315,12 @@ impl SyscallContext<'_, '_> {
             "Linux did not return the scheduled TID"
         );
         let mut registers = self.cpu.save_registers()?;
-        registers[REG_X0..REG_X0 + 8].fill(0);
+        registers.x[0] = 0;
         if thread.stack != 0 {
-            registers[REG_SP..REG_SP + 8].copy_from_slice(&thread.stack.to_le_bytes());
+            registers.sp = thread.stack;
         }
         if let Some(tls) = thread.tls {
-            registers[REG_TPIDR_EL0..REG_TPIDR_EL0 + 8].copy_from_slice(&tls.to_le_bytes());
+            registers.tpidr_el0 = tls;
         }
         if thread.set_child_tid != 0 {
             self.cpu.user_write(
@@ -320,7 +334,10 @@ impl SyscallContext<'_, '_> {
             registers,
             attributes: thread.attributes,
             stop: ThreadStop::Ready(0),
-            no_new_privileges: self.threads.no_new_privileges,
+            controls: ThreadControls {
+                parent_death_signal: 0,
+                ..self.threads.controls
+            },
             cpu_time: Duration::ZERO,
         });
         Ok(())
@@ -350,13 +367,13 @@ impl SyscallContext<'_, '_> {
                 registers: self.cpu.save_registers()?,
                 attributes,
                 stop: previous,
-                no_new_privileges: self.threads.no_new_privileges,
+                controls: self.threads.controls,
                 cpu_time: self.threads.cpu_time,
             });
         }
         thread.attributes.write(memory, task)?;
         self.threads.tid = thread.tid;
-        self.threads.no_new_privileges = thread.no_new_privileges;
+        self.threads.controls = thread.controls;
         self.threads.cpu_time = thread.cpu_time;
         self.cpu
             .restore_registers(&thread.registers, !matches!(*stop, ThreadStop::Ready(_)))?;

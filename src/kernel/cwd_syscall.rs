@@ -1,8 +1,10 @@
-use crate::guest::memory::{read_u32, read_u64, write_byte, write_u32, write_u64};
-use anyhow::{bail, ensure};
+use crate::guest::memory::{read_u32, read_u64, write_u32, write_u64};
+use anyhow::{Context as _, bail, ensure};
 
 use super::super::super::address_space::PAGE;
-use super::{ElfLoader, SyscallContext, cwd, limit, translated};
+use super::{
+    AT_FDCWD, ElfLoader, SyscallContext, UserString, WorkingDirectory, cwd, limit, translated,
+};
 
 pub(super) struct GuestCwd {
     root: u64,
@@ -45,6 +47,59 @@ impl GuestCwd {
 }
 
 impl SyscallContext<'_, '_> {
+    pub(super) fn change_directory(
+        &mut self,
+        memory: &[u8],
+        regs: u64,
+        fd: bool,
+    ) -> anyhow::Result<u64> {
+        let argument = read_u64(memory, regs)?;
+        let identity = self.task.credentials.file_identity(false);
+        let directory = if fd {
+            let Some(file) = self.descriptor_file(argument as u32) else {
+                return Ok(-9i64 as u64); // EBADF
+            };
+            let handle = self.task.file(file)?;
+            if handle.directory.is_none() {
+                return Ok(-20i64 as u64); // ENOTDIR
+            }
+            let metadata = self.file_metadata(file)?;
+            if !identity.permits(
+                metadata.mode,
+                metadata.owner,
+                crate::kernel::credentials::EXECUTE,
+            ) {
+                return Ok(-13i64 as u64);
+            }
+            if let Some(node) = &handle.temporary {
+                WorkingDirectory::Temporary(node.clone())
+            } else {
+                WorkingDirectory::Image(
+                    handle
+                        .directory_path
+                        .clone()
+                        .context("Missing directory path")?,
+                )
+            }
+        } else {
+            let name = match self.cpu.user_c_string(&self.task.user, argument)? {
+                UserString::Value(name) => name,
+                UserString::Fault => return Ok(-14i64 as u64),
+                UserString::TooLong => return Ok(-36i64 as u64),
+            };
+            let path = match self.path_at(AT_FDCWD, &name)? {
+                Ok(path) => path,
+                Err(error) => return Ok(-i64::from(error) as u64),
+            };
+            match self.task.rootfs.working_directory(&path, identity) {
+                Ok(directory) => directory,
+                Err(error) => return Ok(-i64::from(error) as u64),
+            }
+        };
+        self.working_directory = directory;
+        Ok(0)
+    }
+
     pub(super) fn cwd_call(
         &mut self,
         memory: &mut [u8],
@@ -75,9 +130,21 @@ impl SyscallContext<'_, '_> {
                     self.cwd.in_use && length != 0 && pointer > self.cwd.buffer,
                     "Invalid guest getcwd prepend buffer"
                 );
-                write_byte(memory, pointer - 1, b'/')?;
-                write_u64(memory, pointer_field, pointer - 1)?;
-                write_u32(memory, length_field, u32::try_from(length - 1)?)?;
+                let directory = self
+                    .working_directory
+                    .path(self.task.rootfs)
+                    .context("Missing guest working directory")?;
+                let size = directory.len() as u64;
+                if size > length {
+                    // Linux marks its prepend buffer as overflowed with a negative length.
+                    write_u32(memory, length_field, u32::MAX)?;
+                    return Ok(0);
+                }
+                let start = pointer - size;
+                crate::kernel::destination(memory, start, directory.len())?
+                    .copy_from_slice(&directory);
+                write_u64(memory, pointer_field, start)?;
+                write_u32(memory, length_field, u32::try_from(length - size)?)?;
                 Ok(0)
             }
             ("kfree", &[buffer]) => {

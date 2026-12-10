@@ -820,10 +820,10 @@ pub(crate) fn generate(
             output.write_all(source.as_bytes())?;
             return Ok(output.flush()?);
         }
-        ("exec", [constants]) => {
+        ("exec", [constants, script]) => {
             let (mut layout, _) = Layout::from_ir(open_ir(path)?, elf_translate::EXEC_STRUCTURES)?;
             layout.read_constants(&std::fs::read(constants)?)?;
-            elf_translate::translate_exec(path, &layout, &mut output)?;
+            elf_translate::translate_exec(path, Path::new(script), &layout, &mut output)?;
             return Ok(output.flush()?);
         }
         ("init-process", []) => {

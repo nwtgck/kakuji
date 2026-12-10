@@ -3,14 +3,20 @@ use std::io;
 use anyhow::{Context as _, ensure};
 use rustix::termios::{self, OptionalActions, SpecialCodeIndex};
 
-use super::{GuestInput, S_IFCHR, SyscallContext, entry, read_u32, read_u64, write_u16};
+use super::{
+    GuestInput, O_NONBLOCK, S_IFCHR, SyscallContext, entry, io as kernel_io, read_u32, read_u64,
+    write_u16, write_u32,
+};
 
 const TCGETS: u32 = 0x5401;
 const TCSETS: u32 = 0x5402;
 const TCSETSW: u32 = 0x5403;
 const TCSETSF: u32 = 0x5404;
+const TIOCGPGRP: u32 = 0x540f;
+const TIOCSPGRP: u32 = 0x5410;
 const TIOCGWINSZ: u32 = 0x5413;
 const FIONBIO: u32 = 0x5421;
+const TIOCGSID: u32 = 0x5429;
 
 impl SyscallContext<'_, '_> {
     pub(in super::super) fn attach_input(
@@ -37,20 +43,26 @@ impl SyscallContext<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn ioctl(&mut self, memory: &[u8], regs: u64) -> anyhow::Result<u64> {
+    pub(super) fn ioctl(&mut self, memory: &mut [u8], regs: u64) -> anyhow::Result<u64> {
         let fd = read_u64(memory, regs + entry::PT_REGS_FIELD_1 as u64)? as u32;
         let command = read_u64(memory, regs + 8)? as u32;
         let Some(file) = self.descriptor_file(fd) else {
             return Ok(-9i64 as u64);
         };
         let address = read_u64(memory, regs + 16)?;
-        if command == FIONBIO
-            && let Some(socket) = self.sockets.get(&file)
-        {
+        if command == FIONBIO {
             let Some(bytes) = self.cpu.user_read(&self.task.user, address, 4)? else {
                 return Ok(-14i64 as u64);
             };
-            socket.nonblocking().set(read_u32(&bytes, 0)? != 0);
+            let enabled = read_u32(&bytes, 0)? != 0;
+            if let Some(nonblocking) = self.nonblocking_state(file) {
+                nonblocking.set(enabled);
+            } else {
+                let offset = file + kernel_io::FILE_FIELD_6 as u64;
+                let flags = read_u32(memory, offset)? as u32;
+                let flags = (flags & !O_NONBLOCK) | (u32::from(enabled) * O_NONBLOCK);
+                write_u32(memory, offset, flags)?;
+            }
             return Ok(0);
         }
         if !self.stdin.as_ref().is_some_and(|stdin| stdin.tty)
@@ -59,6 +71,43 @@ impl SyscallContext<'_, '_> {
             return Ok(-25i64 as u64);
         }
         match command {
+            TIOCGPGRP | TIOCGSID => {
+                let pid = self.task.pid;
+                let value = {
+                    let jobs = self.task.rootfs.jobs.borrow();
+                    jobs.foreground(pid).and_then(|group| {
+                        if command == TIOCGSID {
+                            jobs.session(pid)
+                        } else {
+                            Ok(group)
+                        }
+                    })
+                };
+                match value {
+                    Ok(value) => self.write_ioctl_result(address, &(value as u32).to_le_bytes()),
+                    Err(error) => Ok((-i64::from(error)) as u64),
+                }
+            }
+            TIOCSPGRP => {
+                let pid = self.task.pid;
+                if let Err(error) = self.task.rootfs.jobs.borrow().foreground(pid) {
+                    return Ok((-i64::from(error)) as u64);
+                }
+                let Some(bytes) = self.cpu.user_read(&self.task.user, address, 4)? else {
+                    return Ok(-14i64 as u64);
+                };
+                let group = read_u32(&bytes, 0)?;
+                if (group as i32) < 0 {
+                    return Ok(-22i64 as u64);
+                }
+                let result = self
+                    .task
+                    .rootfs
+                    .jobs
+                    .borrow_mut()
+                    .set_foreground(pid, group);
+                Ok(result.map_or_else(|error| (-i64::from(error)) as u64, |()| 0))
+            }
             TCGETS => match guest_termios() {
                 Ok(bytes) => self.write_ioctl_result(address, &bytes),
                 Err(error) => Ok((-i64::from(error.raw_os_error())) as u64),

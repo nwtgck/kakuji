@@ -85,7 +85,7 @@ fn main() -> anyhow::Result<()> {
         &artifacts.join("kakuji-cpu"),
     )?;
     command::compile_worker_sandbox(&repo, &artifacts.join("worker-sandbox.o"))?;
-    fs::write(artifacts.join("format"), "linux-aarch64-v6\n")?;
+    fs::write(artifacts.join("format"), "linux-aarch64-v7\n")?;
     fs::rename(&artifacts, &output)
         .with_context(|| format!("Publishing artifacts to {}", output.display()))?;
     println!("{}", output.display());
@@ -120,7 +120,6 @@ fn generate_kernel(kernel: &Path, work: &Path, artifacts: &Path) -> anyhow::Resu
         ("memblock", "layout-ir", "mm/memblock.ll"),
         ("initramfs", "initramfs-layout-ir", "init/initramfs.ll"),
         ("elf", "elf-layout-ir", "fs/binfmt_elf.ll"),
-        ("exec", "exec-layout-ir", "fs/exec.ll"),
     ] {
         let input = kernel.join(source);
         let object = layout(unit, mode, &input, work)?;
@@ -131,6 +130,15 @@ fn generate_kernel(kernel: &Path, work: &Path, artifacts: &Path) -> anyhow::Resu
             &artifacts.join(format!("{unit}.rs")),
         )?;
     }
+    let exec = kernel.join("fs/exec.ll");
+    let script = kernel.join("fs/binfmt_script.ll");
+    let exec_layout = layout("exec", "exec-layout-ir", &exec, work)?;
+    generate(
+        "exec",
+        &exec,
+        &[&exec_layout, &script],
+        &artifacts.join("exec.rs"),
+    )?;
     generate(
         "init-process",
         &main,

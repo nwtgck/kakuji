@@ -129,12 +129,16 @@ impl SyscallContext<'_, '_> {
         let path = if let Some(path) = &handle.directory_path {
             Some(path.clone())
         } else if let Some(node) = &handle.temporary {
-            self.task
-                .rootfs
-                .temporary
-                .borrow()
-                .path_of(node)
-                .map(|path| [b"/".as_slice(), path].concat())
+            if let Some(name) = node.memfd_name() {
+                Some([b"/memfd:", name, b" (deleted)"].concat())
+            } else {
+                self.task
+                    .rootfs
+                    .temporary
+                    .borrow()
+                    .path_of(node)
+                    .map(|path| [b"/".as_slice(), path].concat())
+            }
         } else if self.sockets.contains_key(&file) {
             Some(format!("socket:[{}]", entry.inode).into_bytes())
         } else if self.pipes.contains_key(&file) || self.stream_files.contains_key(&file) {

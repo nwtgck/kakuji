@@ -9,8 +9,9 @@ use super::super::initramfs::FileMetadata;
 use super::super::tcp_loopback::{BUFFER_SIZE, WOULD_BLOCK};
 use super::super::unix_socket::UnixSocket;
 use super::generated::numbers::{
-    SYS_ACCEPT, SYS_ACCEPT4, SYS_BIND, SYS_CONNECT, SYS_GETPEERNAME, SYS_GETSOCKNAME, SYS_LISTEN,
-    SYS_RECVFROM, SYS_SENDTO, SYS_SOCKET, SYS_SOCKETPAIR,
+    SYS_ACCEPT, SYS_ACCEPT4, SYS_BIND, SYS_CONNECT, SYS_GETPEERNAME, SYS_GETSOCKNAME,
+    SYS_GETSOCKOPT, SYS_LISTEN, SYS_RECVFROM, SYS_RECVMSG, SYS_SENDMSG, SYS_SENDTO, SYS_SETSOCKOPT,
+    SYS_SOCKET, SYS_SOCKETPAIR,
 };
 use super::{
     Descriptor, FILE_TABLE_SIZE, FMODE_CAN_READ, FMODE_CAN_WRITE, FMODE_READ, FMODE_STREAM,
@@ -51,6 +52,13 @@ impl Socket<'_> {
             Self::Unix(socket) => socket.poll_events(),
         }
     }
+
+    pub(super) fn poll_state(&self, edge: bool) -> (u64, [u64; 2]) {
+        match self {
+            Self::Tcp(socket) => socket.poll_state(edge),
+            Self::Unix(socket) => (socket.poll_events(), socket.poll_revisions()),
+        }
+    }
 }
 
 impl<'image> SyscallContext<'_, 'image> {
@@ -67,6 +75,9 @@ impl<'image> SyscallContext<'_, 'image> {
         let second = read_u64(memory, regs + 8)?;
         let third = read_u64(memory, regs + 16)?;
         if call == SYS_SOCKET {
+            if first == u64::from(super::unix_socket_syscalls::AF_UNIX) {
+                return self.open_unix_socket(memory, second as u32, third);
+            }
             if first != u64::from(AF_INET) {
                 return Ok(errno(97)); // EAFNOSUPPORT
             }
@@ -92,7 +103,9 @@ impl<'image> SyscallContext<'_, 'image> {
         };
         let socket = match &*socket {
             Socket::Tcp(socket) => socket,
-            Socket::Unix(socket) => return self.unix_socket_call(memory, socket, call, regs),
+            Socket::Unix(endpoint) => {
+                return self.unix_socket_call(memory, endpoint, &socket, call, regs);
+            }
         };
         let result = match call {
             SYS_BIND | SYS_CONNECT => {
@@ -106,7 +119,45 @@ impl<'image> SyscallContext<'_, 'image> {
                     socket.connect(address)
                 }
             }
-            SYS_LISTEN => socket.listen(),
+            SYS_LISTEN => socket.listen(second as i32),
+            SYS_SETSOCKOPT | SYS_GETSOCKOPT => {
+                const TCP_NODELAY: u64 = 1;
+                const TCP_KEEPIDLE: u64 = 4;
+                const SOL_SOCKET: u64 = 1;
+                const SO_REUSEADDR: u64 = 2;
+                const SO_ERROR: u64 = 4;
+                const SO_KEEPALIVE: u64 = 9;
+                let value = read_u64(memory, regs + 24)?;
+                let len = read_u64(memory, regs + 32)?;
+                if call == SYS_GETSOCKOPT {
+                    let option = match (second, third) {
+                        (SOL_SOCKET, SO_ERROR) => socket.socket_error(),
+                        (SOL_SOCKET, SO_REUSEADDR) => u32::from(socket.reuse_address()),
+                        (SOL_SOCKET, SO_KEEPALIVE) => u32::from(socket.keepalive()),
+                        (IPPROTO_TCP, TCP_NODELAY) => u32::from(socket.no_delay()),
+                        (IPPROTO_TCP, TCP_KEEPIDLE) => socket.keepalive_idle(),
+                        _ => return Ok(errno(92)), // ENOPROTOOPT
+                    };
+                    return self.store_socket_value(value, len, &option.to_le_bytes(), false);
+                }
+                if len < 4 {
+                    return Ok(errno(22));
+                }
+                let Some(bytes) = self.cpu.user_read(&self.task.user, value, 4)? else {
+                    return Ok(errno(EFAULT));
+                };
+                let option = super::read_u32(&bytes, 0)? as u32;
+                match (second, third) {
+                    (SOL_SOCKET, SO_REUSEADDR) => socket.set_reuse_address(option != 0),
+                    (SOL_SOCKET, SO_KEEPALIVE) => socket.set_keepalive(option != 0),
+                    (IPPROTO_TCP, TCP_NODELAY) => socket.set_no_delay(option != 0),
+                    (IPPROTO_TCP, TCP_KEEPIDLE) => {
+                        return Ok(socket.set_keepalive_idle(option).map_or_else(errno, |()| 0));
+                    }
+                    _ => return Ok(errno(92)),
+                }
+                return Ok(0);
+            }
             SYS_GETSOCKNAME | SYS_GETPEERNAME => {
                 let address = if call == SYS_GETSOCKNAME {
                     socket.local_addr()
@@ -161,12 +212,15 @@ impl<'image> SyscallContext<'_, 'image> {
                 }
                 return Ok(result);
             }
+            SYS_SENDMSG | SYS_RECVMSG => {
+                return self.tcp_message(socket, second, third, call == SYS_SENDMSG);
+            }
             _ => return Ok(errno(38)), // ENOSYS
         };
         Ok(self.socket_result(socket.nonblocking.get(), result.map(|()| 0), 0))
     }
 
-    fn free_socket_fd(&self) -> Option<u32> {
+    pub(super) fn free_socket_fd(&self) -> Option<u32> {
         (0..FILE_TABLE_SIZE).find(|fd| !self.files.contains_key(fd))
     }
 
@@ -306,6 +360,69 @@ impl<'image> SyscallContext<'_, 'image> {
             return Ok(errno(EFAULT));
         };
         Ok(self.socket_result(socket.nonblocking.get(), socket.send(&bytes), flags))
+    }
+
+    fn tcp_message(
+        &mut self,
+        socket: &TcpSocket,
+        address: u64,
+        flags: u64,
+        send: bool,
+    ) -> anyhow::Result<u64> {
+        let supported = MSG_DONTWAIT | if send { MSG_NOSIGNAL } else { MSG_PEEK };
+        if flags & !supported != 0 {
+            return Ok(errno(95));
+        }
+        let message = match self.load_message(address)? {
+            Ok(message) => message,
+            Err(error) => return Ok(errno(error)),
+        };
+        let count = message.len.min(BUFFER_SIZE as u64) as usize;
+        let result = if send {
+            if message.control_len != 0 {
+                return Ok(errno(95));
+            }
+            let mut data = Vec::with_capacity(count);
+            for vector in &message.vectors {
+                if data.len() == count {
+                    break;
+                }
+                let length = vector.len.min((count - data.len()) as u64) as usize;
+                let Some(bytes) = self
+                    .cpu
+                    .user_read(&self.task.user, vector.address, length)?
+                else {
+                    return Ok(errno(EFAULT));
+                };
+                data.extend_from_slice(&bytes);
+            }
+            socket.send(&data)
+        } else {
+            let result = socket.receive(count, flags & MSG_PEEK != 0, |mut bytes| {
+                let mut received = 0;
+                for vector in &message.vectors {
+                    if bytes.is_empty() {
+                        break;
+                    }
+                    let length = vector.len.min(bytes.len() as u64) as usize;
+                    let remaining = self.store_user(vector.address, &bytes[..length])?;
+                    received += length - remaining;
+                    if remaining != 0 {
+                        break;
+                    }
+                    bytes = &bytes[length..];
+                }
+                Ok(received)
+            })?;
+            if result.is_ok()
+                && (message.name != 0 && self.store_user(address + 8, &0u32.to_le_bytes())? != 0
+                    || self.store_user(address + 40, &[0; 12])? != 0)
+            {
+                return Ok(errno(EFAULT));
+            }
+            result
+        };
+        Ok(self.socket_result(socket.nonblocking.get(), result, flags))
     }
 
     fn tcp_receive(

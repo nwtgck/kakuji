@@ -3,11 +3,11 @@ use std::ops::Range;
 use crate::guest::memory::{read_u32, read_u64, write_u64};
 use anyhow::{Context as _, bail, ensure};
 
-use super::super::super::address_space::{AddressSpace, MAP_FIXED, PAGE, VM_ACCESS};
+use super::super::super::FileSource;
+use super::super::super::address_space::{
+    AddressSpace, MAP_FIXED, PAGE, VM_ACCESS, VM_MAYSHARE, VM_SHARED, WRITE,
+};
 use super::{Symbols, SyscallContext, entry, mmap, mprotect};
-
-const VM_SHARED: u64 = 1 << 3;
-const VM_MAYSHARE: u64 = 1 << 7;
 
 impl SyscallContext<'_, '_> {
     pub(super) fn madvise(&mut self, memory: &[u8], regs: u64) -> anyhow::Result<u64> {
@@ -123,35 +123,57 @@ impl SyscallContext<'_, '_> {
             let offset = page_offset
                 .checked_mul(PAGE as u64)
                 .context("Guest mmap file offset overflow")?;
-            if let Some(node) = handle.temporary.clone() {
-                if flags & VM_MAYSHARE == 0 || node.is_directory() {
-                    return Ok(-19i64 as u64); // ENODEV
-                }
-                let Some(memory) = &self.task.rootfs.shared_memory else {
-                    return Ok(-95i64 as u64); // EOPNOTSUPP
-                };
-                if let Err(errno) = node.share(memory) {
-                    return Ok((-i64::from(errno)) as u64);
-                }
-                self.task
-                    .user
-                    .install_shared_mapping(range.clone(), flags, node, offset)
-            } else {
-                if matches!(handle.data, crate::image::FileData::Device(_)) {
-                    return Ok(-19i64 as u64); // ENODEV
-                }
-                if flags & VM_SHARED != 0 {
-                    return Ok(-95i64 as u64); // EOPNOTSUPP
-                }
-                let data = handle.data;
-                self.task
-                    .user
-                    .install_mapping(range.clone(), flags, Some((data, offset)))
+            if handle
+                .temporary
+                .as_ref()
+                .is_some_and(|node| !node.is_file())
+                || matches!(handle.data, crate::image::FileData::Device(_))
+            {
+                return Ok(-19i64 as u64); // ENODEV
             }
-        } else {
-            if flags & VM_SHARED != 0 {
+            match handle.source() {
+                FileSource::Temporary(node) if flags & VM_MAYSHARE != 0 => {
+                    let mut flags = flags;
+                    if node.write_sealed() {
+                        if flags & WRITE != 0 {
+                            return Ok(-1i64 as u64);
+                        }
+                        flags &= !(WRITE << 4);
+                    }
+                    let Some(memory) = &self.task.rootfs.shared_memory else {
+                        return Ok(-95i64 as u64); // EOPNOTSUPP
+                    };
+                    if let Err(errno) = node.share(memory) {
+                        return Ok((-i64::from(errno)) as u64);
+                    }
+                    self.task
+                        .user
+                        .install_shared_mapping(range.clone(), flags, node, offset)
+                }
+                FileSource::Image(_) if flags & VM_SHARED != 0 => return Ok(-95i64 as u64),
+                source => {
+                    self.task
+                        .user
+                        .install_mapping(range.clone(), flags, Some((source, offset)))
+                }
+            }
+        } else if flags & VM_SHARED != 0 {
+            let rootfs = self.task.rootfs;
+            let Some(memory) = &rootfs.shared_memory else {
                 return Ok(-95i64 as u64); // EOPNOTSUPP
-            }
+            };
+            let node = match rootfs.temporary.borrow_mut().shared_anonymous(
+                memory,
+                self.task.credentials.effective(),
+                range.end - range.start,
+            ) {
+                Ok(node) => node,
+                Err(errno) => return Ok((-i64::from(errno)) as u64),
+            };
+            self.task
+                .user
+                .install_shared_mapping(range.clone(), flags, node, 0)
+        } else {
             self.task.user.install_mapping(range.clone(), flags, None)
         };
         match mapping {

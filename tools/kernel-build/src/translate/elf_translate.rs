@@ -131,7 +131,25 @@ const EXEC_FUNCTIONS: &[FunctionSpec] = &[
         params: &["ptr"],
         takes_memblock: false,
     },
+    FunctionSpec {
+        name: "bprm_change_interp",
+        returns: "i32",
+        params: &["ptr", "ptr"],
+        takes_memblock: false,
+    },
+    FunctionSpec {
+        name: "remove_arg_zero",
+        returns: "i32",
+        params: &["ptr"],
+        takes_memblock: false,
+    },
 ];
+const SCRIPT_FUNCTIONS: &[FunctionSpec] = &[FunctionSpec {
+    name: "load_script",
+    returns: "i32",
+    params: &["ptr"],
+    takes_memblock: false,
+}];
 const INIT_FUNCTIONS: &[FunctionSpec] = &[FunctionSpec {
     name: "run_init_process",
     returns: "i32",
@@ -268,6 +286,9 @@ pub(super) fn emit_call(output: &mut impl Write, caller: &str, call: &Call) -> a
             | "free_bprm"
             | "putname"
             | "strnlen"
+            | "strnchr"
+            | "open_exec"
+            | "kstrdup"
             | "get_arg_page"
             | "flush_dcache_page"
             | "put_arg_page",
@@ -275,6 +296,7 @@ pub(super) fn emit_call(output: &mut impl Write, caller: &str, call: &Call) -> a
             _,
         ) if EXEC_FUNCTIONS
             .iter()
+            .chain(SCRIPT_FUNCTIONS)
             .any(|function| function.name == caller) =>
         {
             format!(
@@ -347,10 +369,14 @@ pub(super) fn emit_call(output: &mut impl Write, caller: &str, call: &Call) -> a
 
 pub(super) fn translate_exec(
     path: &Path,
+    script: &Path,
     layout: &Layout,
     output: &mut impl Write,
 ) -> anyhow::Result<()> {
-    writeln!(output, "// Generated from Linux fs/exec.ll.")?;
+    writeln!(
+        output,
+        "// Generated from Linux fs/exec.ll and fs/binfmt_script.ll."
+    )?;
     writeln!(output, "use super::{{ElfLoader, Symbols}};")?;
     writeln!(
         output,
@@ -361,6 +387,13 @@ pub(super) fn translate_exec(
         open_ir(path)?,
         output,
         EXEC_FUNCTIONS,
+        Some(layout),
+        Emission::Elf,
+    )?;
+    translate_module(
+        open_ir(script)?,
+        output,
+        SCRIPT_FUNCTIONS,
         Some(layout),
         Emission::Elf,
     )

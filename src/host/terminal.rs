@@ -1,6 +1,7 @@
 use std::fs::File;
 use std::io::{self, Write as _};
 use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::process::Command;
 
 use anyhow::Context as _;
@@ -63,8 +64,7 @@ impl Terminal {
         Ok(())
     }
 
-    // Returns false if the user interrupted the session.
-    pub(super) fn relay(self) -> anyhow::Result<bool> {
+    pub(super) fn relay(self, control: &mut UnixStream) -> anyhow::Result<()> {
         let Self { master, pty, slave } = self;
         drop(slave);
         let _raw_mode = RawInput::start()?;
@@ -104,7 +104,7 @@ impl Terminal {
                 .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR)
             {
                 match rustix::io::read(&master, &mut to_host) {
-                    Ok(0) | Err(Errno::IO) => return Ok(true),
+                    Ok(0) | Err(Errno::IO) => return Ok(()),
                     Ok(len) => {
                         output.write_all(&to_host[..len])?;
                         output.flush()?;
@@ -132,12 +132,26 @@ impl Terminal {
                     }
                     Ok(len) => {
                         let modes = termios::tcgetattr(&master)?;
-                        let intr = modes.special_codes[SpecialCodeIndex::VINTR];
-                        if intr != 0
-                            && modes.local_modes.contains(LocalModes::ISIG)
-                            && to_guest[..len].contains(&intr)
-                        {
-                            return Ok(false);
+                        if modes.local_modes.contains(LocalModes::ISIG) {
+                            let signal_keys = [
+                                (SpecialCodeIndex::VINTR, 2),
+                                (SpecialCodeIndex::VQUIT, 3),
+                                (SpecialCodeIndex::VSUSP, 20),
+                            ];
+                            for &byte in &to_guest[..len] {
+                                if let Some((_, signal)) = signal_keys
+                                    .iter()
+                                    .find(|(key, _)| byte != 0 && byte == modes.special_codes[*key])
+                                {
+                                    match control.write_all(&[*signal]) {
+                                        Ok(()) => {}
+                                        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+                                            return Ok(());
+                                        }
+                                        Err(error) => return Err(error.into()),
+                                    }
+                                }
+                            }
                         }
                         len
                     }
@@ -149,7 +163,7 @@ impl Terminal {
                 match rustix::io::write(&master, &to_guest[start..end]) {
                     Ok(written) => start += written,
                     Err(Errno::AGAIN | Errno::INTR) => {}
-                    Err(Errno::IO) => return Ok(true),
+                    Err(Errno::IO) => return Ok(()),
                     Err(error) => return Err(error.into()),
                 }
             }

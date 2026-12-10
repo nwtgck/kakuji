@@ -4,8 +4,11 @@ use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use crate::image::FileData;
+use crate::kernel::job_control::{JobControl, SIGKILL, SIGSTOP, signal_bit};
 
-use super::generated::numbers::{SYS_EPOLL_CREATE1, SYS_EPOLL_CTL, SYS_EPOLL_PWAIT2, SYS_EVENTFD2};
+use super::generated::numbers::{
+    SYS_EPOLL_CREATE1, SYS_EPOLL_CTL, SYS_EPOLL_PWAIT2, SYS_EVENTFD2, SYS_SIGNALFD4,
+};
 use super::{
     Descriptor, FILE_TABLE_SIZE, FMODE_CAN_READ, FMODE_CAN_WRITE, FMODE_READ, FMODE_STREAM,
     FMODE_WRITE, O_CLOEXEC, O_NONBLOCK, PipeEnd, Socket, SyscallContext, entry, io, read_u32,
@@ -18,12 +21,16 @@ const EPOLL_READ: u32 = 1;
 const EPOLL_WRITE: u32 = 4;
 const EPOLL_ALWAYS: u32 = 0x18; // EPOLLERR and EPOLLHUP
 const EPOLL_ONESHOT: u32 = 1 << 30;
+const EPOLL_EDGE: u32 = 1 << 31;
 const EPOLL_OPTIONS: u32 = 0xf000_0000;
 // The AArch64 epoll_event aligns its 64-bit data field to an 8-byte boundary.
 const EPOLL_EVENT_SIZE: usize = 16;
+const SIGNALFD_INFO_SIZE: usize = 128;
 
 pub(super) struct EventFd {
     count: Cell<u64>,
+    read_revision: Cell<u64>,
+    write_revision: Cell<u64>,
     nonblocking: Cell<bool>,
     semaphore: bool,
 }
@@ -39,6 +46,18 @@ impl EventFd {
 pub(super) enum EventFile<'image> {
     Counter(Rc<EventFd>),
     Poll(Rc<Epoll<'image>>),
+    Signals(Rc<SignalFd>),
+}
+
+pub(super) struct SignalFd {
+    mask: Cell<u64>,
+    nonblocking: Cell<bool>,
+}
+
+impl SignalFd {
+    fn poll(&self, jobs: &JobControl, pid: u64) -> u32 {
+        u32::from(jobs.pending_signal(pid, self.mask.get()).is_some()) * EPOLL_READ
+    }
 }
 
 impl EventFile<'_> {
@@ -46,13 +65,15 @@ impl EventFile<'_> {
         match self {
             Self::Counter(counter) => Some(&counter.nonblocking),
             Self::Poll(_) => None,
+            Self::Signals(signals) => Some(&signals.nonblocking),
         }
     }
 
-    pub(super) fn poll(&self) -> u32 {
+    pub(super) fn poll(&self, jobs: &JobControl, pid: u64) -> u32 {
         match self {
             Self::Counter(counter) => counter.poll(),
-            Self::Poll(epoll) => u32::from(epoll.has_ready()) * EPOLL_READ,
+            Self::Poll(epoll) => u32::from(epoll.has_ready(jobs)) * EPOLL_READ,
+            Self::Signals(signals) => signals.poll(jobs, pid),
         }
     }
 }
@@ -61,6 +82,7 @@ enum WatchTarget<'image> {
     Pipe(Weak<PipeEnd>),
     Socket(Weak<Socket<'image>>),
     Counter(Weak<EventFd>),
+    Signals(Weak<SignalFd>, u64),
 }
 
 impl WatchTarget<'_> {
@@ -69,6 +91,7 @@ impl WatchTarget<'_> {
             (Self::Pipe(a), Self::Pipe(b)) => a.ptr_eq(b),
             (Self::Socket(a), Self::Socket(b)) => a.ptr_eq(b),
             (Self::Counter(a), Self::Counter(b)) => a.ptr_eq(b),
+            (Self::Signals(a, _), Self::Signals(b, _)) => a.ptr_eq(b),
             _ => false,
         }
     }
@@ -78,18 +101,37 @@ impl WatchTarget<'_> {
             Self::Pipe(pipe) => pipe.strong_count() != 0,
             Self::Socket(socket) => socket.strong_count() != 0,
             Self::Counter(counter) => counter.strong_count() != 0,
+            Self::Signals(signals, _) => signals.strong_count() != 0,
         }
     }
 
-    fn poll(&self) -> u32 {
+    fn poll(&self, jobs: &JobControl, edge: bool) -> (u32, [u64; 2]) {
         match self {
-            Self::Pipe(pipe) => pipe.upgrade().map_or(0, |pipe| pipe.poll() as u32),
-            Self::Socket(socket) => socket
-                .upgrade()
-                .map_or(0, |socket| socket.poll_events() as u32),
-            Self::Counter(counter) => counter.upgrade().map_or(0, |counter| counter.poll()),
+            Self::Pipe(pipe) => pipe.upgrade().map_or((0, [0; 2]), |pipe| {
+                (pipe.poll() as u32, pipe.poll_revisions())
+            }),
+            Self::Socket(socket) => socket.upgrade().map_or((0, [0; 2]), |socket| {
+                let (events, revisions) = socket.poll_state(edge);
+                (events as u32, revisions)
+            }),
+            Self::Counter(counter) => counter.upgrade().map_or((0, [0; 2]), |counter| {
+                (
+                    counter.poll(),
+                    [counter.read_revision.get(), counter.write_revision.get()],
+                )
+            }),
+            Self::Signals(signals, pid) => signals.upgrade().map_or((0, [0; 2]), |signals| {
+                (signals.poll(jobs, *pid), [jobs.signal_revision(*pid), 0])
+            }),
         }
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct EdgeState {
+    events: u32,
+    pending: u32,
+    revisions: [u64; 2],
 }
 
 struct Watch<'image> {
@@ -98,15 +140,36 @@ struct Watch<'image> {
     events: u32,
     data: u64,
     enabled: bool,
+    edges: Cell<EdgeState>,
 }
 
 impl Watch<'_> {
-    fn ready(&self) -> u32 {
-        if self.enabled {
-            self.target.poll() & (self.events | EPOLL_ALWAYS) & !EPOLL_OPTIONS
-        } else {
-            0
+    fn ready(&self, jobs: &JobControl) -> u32 {
+        if !self.enabled {
+            return 0;
         }
+        let edge = self.events & EPOLL_EDGE != 0;
+        let (events, revisions) = self.target.poll(jobs, edge);
+        let ready = events & (self.events | EPOLL_ALWAYS) & !EPOLL_OPTIONS;
+        if !edge {
+            return ready;
+        }
+        let previous = self.edges.get();
+        let mut raised = ready & !previous.events;
+        // A new readiness notification can arrive while a buffer is still
+        // readable or writable, without a sampled transition to zero.
+        for (index, mask) in [0x2043, 0x0104].into_iter().enumerate() {
+            if revisions[index] != previous.revisions[index] {
+                raised |= ready & mask;
+            }
+        }
+        let pending = (previous.pending | raised) & ready;
+        self.edges.set(EdgeState {
+            events: ready,
+            pending,
+            revisions,
+        });
+        pending
     }
 }
 
@@ -116,12 +179,16 @@ pub(super) struct Epoll<'image> {
 }
 
 impl Epoll<'_> {
-    fn has_ready(&self) -> bool {
-        self.watches.borrow().iter().any(|watch| watch.ready() != 0)
+    fn has_ready(&self, jobs: &JobControl) -> bool {
+        self.watches
+            .borrow()
+            .iter()
+            .any(|watch| watch.ready(jobs) != 0)
     }
 
     fn scan(
         &self,
+        jobs: &JobControl,
         max_events: usize,
         mut write_event: impl FnMut(usize, &[u8]) -> anyhow::Result<bool>,
     ) -> anyhow::Result<u64> {
@@ -134,7 +201,7 @@ impl Epoll<'_> {
             if !watch.target.is_open() {
                 continue;
             }
-            let ready = watch.ready();
+            let ready = watch.ready(jobs);
             if ready != 0 {
                 let mut event = [0; EPOLL_EVENT_SIZE];
                 event[..4].copy_from_slice(&ready.to_le_bytes());
@@ -148,6 +215,10 @@ impl Epoll<'_> {
                     });
                 }
                 watch.enabled = watch.events & EPOLL_ONESHOT == 0;
+                watch.edges.set(EdgeState {
+                    pending: 0,
+                    ..watch.edges.get()
+                });
                 written += 1;
             }
             watches.push_back(watch);
@@ -168,6 +239,7 @@ impl<'image> SyscallContext<'_, 'image> {
     ) -> anyhow::Result<u64> {
         let first = read_u32(memory, regs + entry::PT_REGS_FIELD_1 as u64)? as u32;
         match call {
+            SYS_SIGNALFD4 => self.signal_fd(memory, regs, first),
             SYS_EVENTFD2 => {
                 let flags = read_u32(memory, regs + 8)? as u32;
                 if flags & !(EFD_SEMAPHORE | O_NONBLOCK | O_CLOEXEC as u32) != 0 {
@@ -175,6 +247,8 @@ impl<'image> SyscallContext<'_, 'image> {
                 }
                 let counter = EventFd {
                     count: Cell::new(u64::from(first)),
+                    read_revision: Cell::default(),
+                    write_revision: Cell::default(),
                     nonblocking: Cell::new(flags & O_NONBLOCK != 0),
                     semaphore: flags & EFD_SEMAPHORE != 0,
                 };
@@ -200,6 +274,34 @@ impl<'image> SyscallContext<'_, 'image> {
                 }
             }
         }
+    }
+
+    fn signal_fd(&mut self, memory: &mut [u8], regs: u64, fd: u32) -> anyhow::Result<u64> {
+        let address = read_u64(memory, regs + 8)?;
+        let size = read_u64(memory, regs + 16)?;
+        let flags = read_u32(memory, regs + 24)? as u32;
+        if size != 8 || flags & !(O_CLOEXEC as u32 | O_NONBLOCK) != 0 {
+            return Ok(errno(22));
+        }
+        let Some(bytes) = self.cpu.user_read(&self.task.user, address, 8)? else {
+            return Ok(errno(14));
+        };
+        let mask = read_u64(&bytes, 0)? & !(signal_bit(SIGKILL) | signal_bit(SIGSTOP));
+        if fd == u32::MAX {
+            let signals = SignalFd {
+                mask: Cell::new(mask),
+                nonblocking: Cell::new(flags & O_NONBLOCK != 0),
+            };
+            return self.install_event_file(memory, flags, EventFile::Signals(Rc::new(signals)));
+        }
+        let Some(file) = self.descriptor_file(fd) else {
+            return Ok(errno(9));
+        };
+        let Some(EventFile::Signals(signals)) = self.event_files.get(&file) else {
+            return Ok(errno(22));
+        };
+        signals.mask.set(mask);
+        Ok(u64::from(fd))
     }
 
     fn install_event_file(
@@ -241,6 +343,9 @@ impl<'image> SyscallContext<'_, 'image> {
         address: u64,
         count: u64,
     ) -> anyhow::Result<u64> {
+        if let EventFile::Signals(signals) = file {
+            return self.read_signal_fd(signals, address, count);
+        }
         let EventFile::Counter(counter) = file else {
             return Ok(errno(22));
         };
@@ -254,11 +359,57 @@ impl<'image> SyscallContext<'_, 'image> {
         }
         let taken = if counter.semaphore { 1 } else { value };
         counter.count.set(value - taken);
+        if value == EVENTFD_MAX {
+            counter
+                .write_revision
+                .set(counter.write_revision.get().wrapping_add(1));
+        }
         Ok(if self.store_user(address, &taken.to_le_bytes())? == 0 {
             8
         } else {
             errno(14)
         })
+    }
+
+    fn read_signal_fd(
+        &mut self,
+        signals: &SignalFd,
+        address: u64,
+        count: u64,
+    ) -> anyhow::Result<u64> {
+        if count < SIGNALFD_INFO_SIZE as u64 {
+            return Ok(errno(22));
+        }
+        let pid = self.task.pid;
+        let rootfs = self.task.rootfs;
+        let mut written = 0;
+        for _ in 0..count / SIGNALFD_INFO_SIZE as u64 {
+            let Some(info) = rootfs
+                .jobs
+                .borrow_mut()
+                .take_pending_signal(pid, signals.mask.get())
+            else {
+                break;
+            };
+            let mut record = [0; SIGNALFD_INFO_SIZE];
+            record[..4].copy_from_slice(&u32::from(info.number).to_le_bytes());
+            record[8..12].copy_from_slice(&info.code.to_le_bytes());
+            record[12..16].copy_from_slice(&info.sender_pid.to_le_bytes());
+            record[16..20].copy_from_slice(&info.sender_uid.to_le_bytes());
+            record[40..44].copy_from_slice(&info.status.to_le_bytes());
+            let Some(position) = address.checked_add(written) else {
+                return Ok(if written == 0 { errno(14) } else { written });
+            };
+            if self.store_user(position, &record)? != 0 {
+                return Ok(if written == 0 { errno(14) } else { written });
+            }
+            written += SIGNALFD_INFO_SIZE as u64;
+        }
+        if written == 0 {
+            self.waiting = !signals.nonblocking.get();
+            return Ok(errno(11));
+        }
+        Ok(written)
     }
 
     pub(super) fn write_event_file(
@@ -290,6 +441,11 @@ impl<'image> SyscallContext<'_, 'image> {
             return Ok(errno(11));
         };
         counter.count.set(next);
+        if value != 0 {
+            counter
+                .read_revision
+                .set(counter.read_revision.get().wrapping_add(1));
+        }
         Ok(8)
     }
 
@@ -317,6 +473,8 @@ impl<'image> SyscallContext<'_, 'image> {
             WatchTarget::Socket(Rc::downgrade(socket))
         } else if let Some(EventFile::Counter(counter)) = self.event_files.get(&file) {
             WatchTarget::Counter(Rc::downgrade(counter))
+        } else if let Some(EventFile::Signals(signals)) = self.event_files.get(&file) {
+            WatchTarget::Signals(Rc::downgrade(signals), self.task.pid)
         } else {
             return Ok(errno(1)); // EPERM
         };
@@ -341,7 +499,7 @@ impl<'image> SyscallContext<'_, 'image> {
             return Ok(errno(14));
         };
         let events = read_u32(&event, 0)? as u32;
-        if events & (EPOLL_OPTIONS ^ EPOLL_ONESHOT) != 0 {
+        if events & (EPOLL_OPTIONS & !(EPOLL_ONESHOT | EPOLL_EDGE)) != 0 {
             return Ok(errno(95)); // EOPNOTSUPP
         }
         let watch = Watch {
@@ -350,6 +508,7 @@ impl<'image> SyscallContext<'_, 'image> {
             events,
             data: read_u64(&event, 8)?,
             enabled: true,
+            edges: Cell::default(),
         };
         match (op, existing) {
             (1, Some(_)) => return Ok(errno(17)),
@@ -408,12 +567,17 @@ impl<'image> SyscallContext<'_, 'image> {
             self.poll_wait.deadline =
                 timeout.and_then(|timeout| Instant::now().checked_add(timeout));
         }
-        let result = epoll.scan(max_events as usize, |index, event| {
-            let Some(start) = address.checked_add((index * EPOLL_EVENT_SIZE) as u64) else {
-                return Ok(false);
-            };
-            Ok(self.store_user(start, event)? == 0)
-        })?;
+        let rootfs = self.task.rootfs;
+        let result = epoll.scan(
+            &rootfs.jobs.borrow(),
+            max_events as usize,
+            |index, event| {
+                let Some(start) = address.checked_add((index * EPOLL_EVENT_SIZE) as u64) else {
+                    return Ok(false);
+                };
+                Ok(self.store_user(start, event)? == 0)
+            },
+        )?;
         self.waiting = result == 0
             && self
                 .poll_wait

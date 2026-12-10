@@ -11,7 +11,8 @@ pub(super) const SYMLINK: u16 = 0o120000;
 pub(super) const TYPE_MASK: u16 = 0o170000;
 pub(super) const MAX_PATH: usize = 4096;
 pub(super) const MAX_ENTRIES: usize = 100_000;
-pub(super) const MAX_CONTENT_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_LAYER_BYTES: u64 = 1024 * 1024 * 1024;
+pub(super) const MAX_CONTENT_BYTES: u64 = 2 * MAX_LAYER_BYTES;
 const IO_BUFFER_SIZE: usize = 128 * 1024;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -66,7 +67,7 @@ impl Rootfs {
     }
 
     fn apply_tar(&mut self, source: impl Read) -> anyhow::Result<()> {
-        let mut archive = tar::Archive::new(source.take(MAX_CONTENT_BYTES + 1));
+        let mut archive = tar::Archive::new(source.take(MAX_LAYER_BYTES + 1));
         let mut updates = BTreeMap::new();
         for (index, entry) in archive.entries()?.enumerate() {
             ensure!(index < MAX_ENTRIES, "Layer has too many entries");

@@ -1,14 +1,15 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 use crate::image::FileData;
 use anyhow::Context as _;
 
 use super::super::initramfs::{DirectoryEntry, FileMetadata};
 use super::generated::numbers::{
-    SYS_CLOSE_RANGE, SYS_DUP, SYS_DUP3, SYS_FCNTL, SYS_GETDENTS64, SYS_LSEEK, SYS_MMAP, SYS_PIPE2,
-    SYS_PWRITE64, SYS_READ, SYS_WRITE,
+    SYS_CLOSE_RANGE, SYS_DUP, SYS_DUP3, SYS_FCNTL, SYS_GETDENTS64, SYS_IOCTL, SYS_LSEEK, SYS_MMAP,
+    SYS_PIPE2, SYS_PREADV2, SYS_PWRITE64, SYS_PWRITEV, SYS_PWRITEV2, SYS_READ, SYS_READV,
+    SYS_WRITE, SYS_WRITEV,
 };
 use super::{
     Descriptor, FILE_TABLE_SIZE, FMODE_CAN_READ, FMODE_CAN_WRITE, FMODE_READ, FMODE_STREAM,
@@ -23,14 +24,19 @@ const CLOSE_RANGE_CLOEXEC: u32 = 4;
 const CLOSE_RANGE_UNSHARE: u32 = 2;
 
 #[derive(Default)]
-struct Pipe {
+pub(in crate::kernel) struct Pipe {
     bytes: VecDeque<u8>,
-    reader: Weak<PipeEnd>,
-    writer: Weak<PipeEnd>,
+    readers: usize,
+    writers: usize,
+    reader_generation: u64,
+    writer_generation: u64,
+    read_revision: u64,
+    write_revision: u64,
 }
 
 pub(super) struct PipeEnd {
     pipe: Rc<RefCell<Pipe>>,
+    readable: bool,
     writable: bool,
     pub(super) nonblocking: Cell<bool>,
 }
@@ -38,22 +44,48 @@ pub(super) struct PipeEnd {
 impl PipeEnd {
     fn pair(nonblocking: bool) -> [Rc<Self>; 2] {
         let pipe = Rc::new(RefCell::new(Pipe::default()));
-        let reader = Rc::new(Self {
-            pipe: pipe.clone(),
-            writable: false,
-            nonblocking: Cell::new(nonblocking),
-        });
-        let writer = Rc::new(Self {
-            pipe: pipe.clone(),
-            writable: true,
-            nonblocking: Cell::new(nonblocking),
-        });
-        {
-            let mut state = pipe.borrow_mut();
-            state.reader = Rc::downgrade(&reader);
-            state.writer = Rc::downgrade(&writer);
+        [
+            Self::open(pipe.clone(), true, false, nonblocking),
+            Self::open(pipe, false, true, nonblocking),
+        ]
+    }
+
+    pub(super) fn open(
+        pipe: Rc<RefCell<Pipe>>,
+        readable: bool,
+        writable: bool,
+        nonblocking: bool,
+    ) -> Rc<Self> {
+        let mut state = pipe.borrow_mut();
+        if readable {
+            state.readers += 1;
+            state.reader_generation = state.reader_generation.wrapping_add(1);
         }
-        [reader, writer]
+        if writable {
+            state.writers += 1;
+            state.writer_generation = state.writer_generation.wrapping_add(1);
+        }
+        drop(state);
+        Rc::new(Self {
+            pipe,
+            readable,
+            writable,
+            nonblocking: Cell::new(nonblocking),
+        })
+    }
+
+    pub(super) fn peer(pipe: &RefCell<Pipe>, write: bool) -> (usize, u64) {
+        let state = pipe.borrow();
+        if write {
+            (state.readers, state.reader_generation)
+        } else {
+            (state.writers, state.writer_generation)
+        }
+    }
+
+    pub(super) fn peer_ready(&self, generation: u64) -> bool {
+        let (count, current) = Self::peer(&self.pipe, self.writable);
+        count != 0 || generation != current
     }
 
     pub(super) fn read(
@@ -66,15 +98,15 @@ impl PipeEnd {
             return Ok(0);
         }
         if pipe.bytes.is_empty() {
-            return Ok(if pipe.writer.upgrade().is_none() {
-                0
-            } else {
-                -11i64 as u64
-            });
+            return Ok(if pipe.writers == 0 { 0 } else { -11i64 as u64 });
         }
         let count = count.min(pipe.bytes.len() as u64) as usize;
+        let was_full = pipe.bytes.len() == PIPE_CAPACITY;
         let copied = copy(&pipe.bytes.make_contiguous()[..count])?;
         pipe.bytes.drain(..copied);
+        if was_full && copied != 0 {
+            pipe.write_revision = pipe.write_revision.wrapping_add(1);
+        }
         Ok(if copied == 0 {
             -14i64 as u64
         } else {
@@ -91,7 +123,7 @@ impl PipeEnd {
         if count == 0 {
             return Ok(0);
         }
-        if pipe.reader.upgrade().is_none() {
+        if pipe.readers == 0 {
             return Ok(-32i64 as u64);
         }
         let available = PIPE_CAPACITY - pipe.bytes.len();
@@ -103,6 +135,7 @@ impl PipeEnd {
             return Ok(-14i64 as u64);
         };
         pipe.bytes.extend(bytes);
+        pipe.read_revision = pipe.read_revision.wrapping_add(1);
         Ok(count as u64)
     }
 
@@ -114,35 +147,43 @@ impl PipeEnd {
         const POLLRDNORM: u64 = 0x0040;
         const POLLWRNORM: u64 = 0x0100;
         let pipe = self.pipe.borrow();
+        let mut events = 0;
         if self.writable {
             let ready = if pipe.bytes.len() < PIPE_CAPACITY {
                 POLLOUT | POLLWRNORM
             } else {
                 0
             };
-            let error = if pipe.reader.strong_count() == 0 {
-                POLLERR
-            } else {
-                0
-            };
-            ready | error
-        } else {
+            let error = if pipe.readers == 0 { POLLERR } else { 0 };
+            events |= ready | error;
+        }
+        if self.readable {
             let ready = if pipe.bytes.is_empty() {
                 0
             } else {
                 POLLIN | POLLRDNORM
             };
-            let closed = if pipe.writer.strong_count() == 0 {
-                POLLHUP
-            } else {
-                0
-            };
-            ready | closed
+            let closed = if pipe.writers == 0 { POLLHUP } else { 0 };
+            events |= ready | closed;
         }
+        events
+    }
+
+    pub(super) fn poll_revisions(&self) -> [u64; 2] {
+        let pipe = self.pipe.borrow();
+        [pipe.read_revision, pipe.write_revision]
     }
 }
 
-pub(super) struct FileState {
+impl Drop for PipeEnd {
+    fn drop(&mut self) {
+        let mut state = self.pipe.borrow_mut();
+        state.readers -= usize::from(self.readable);
+        state.writers -= usize::from(self.writable);
+    }
+}
+
+pub(in crate::kernel) struct FileState {
     pub(super) position: Cell<u64>,
     pub(super) flags: Cell<u32>,
 }
@@ -170,26 +211,30 @@ pub(in super::super) struct InheritedFiles<'image> {
 }
 
 impl<'image> SyscallContext<'_, 'image> {
+    pub(super) fn file_state(&mut self, memory: &[u8], file: u64) -> anyhow::Result<Rc<FileState>> {
+        let position = read_u64(memory, file + io::FILE_FIELD_12 as u64)?;
+        let flags = read_u32(memory, file + io::FILE_FIELD_6 as u64)? as u32;
+        Ok(self
+            .shared_file_states
+            .entry(file)
+            .or_insert_with(|| {
+                Rc::new(FileState {
+                    position: Cell::new(position),
+                    flags: Cell::new(flags),
+                })
+            })
+            .clone())
+    }
+
     fn describe_file(&mut self, memory: &[u8], file: u64) -> anyhow::Result<OpenFile<'image>> {
-        let handle = self.task.file(file)?;
         let mode = read_u32(memory, file + io::FILE_FIELD_1 as u64)? as u32;
         let flags = read_u32(memory, file + io::FILE_FIELD_6 as u64)? as u32;
         let state = if mode & FMODE_STREAM == 0 {
-            let position = read_u64(memory, file + io::FILE_FIELD_12 as u64)?;
-            Some(
-                self.shared_file_states
-                    .entry(file)
-                    .or_insert_with(|| {
-                        Rc::new(FileState {
-                            position: Cell::new(position),
-                            flags: Cell::new(flags),
-                        })
-                    })
-                    .clone(),
-            )
+            Some(self.file_state(memory, file)?)
         } else {
             None
         };
+        let handle = self.task.file(file)?;
         Ok(OpenFile {
             data: handle.data,
             metadata: handle.metadata,
@@ -393,7 +438,8 @@ impl<'image> SyscallContext<'_, 'image> {
         }
         let fd = match registers[8] {
             SYS_MMAP => registers[4],
-            SYS_READ | SYS_WRITE | SYS_PWRITE64 | SYS_GETDENTS64 | SYS_LSEEK | SYS_FCNTL => {
+            SYS_READ | SYS_READV | SYS_PREADV2 | SYS_WRITE | SYS_WRITEV | SYS_PWRITE64
+            | SYS_PWRITEV | SYS_PWRITEV2 | SYS_GETDENTS64 | SYS_LSEEK | SYS_FCNTL | SYS_IOCTL => {
                 registers[0]
             }
             _ => return None,

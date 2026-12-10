@@ -3,8 +3,8 @@ use anyhow::{Context as _, bail, ensure};
 
 use super::address_space::PAGE;
 use super::{
-    ElfLoader, Symbols, USER_END, USER_STACK_BOTTOM, USER_STACK_BYTES, destination,
-    load_elf_binary, translated, translated_exec as exec, translated_init as init,
+    ElfLoader, FileData, FileSource, Symbols, USER_END, USER_STACK_BOTTOM, USER_STACK_BYTES,
+    destination, load_elf_binary, translated, translated_exec as exec, translated_init as init,
 };
 
 // The pinned ARM64 IR lowers page_address(page) to (page << 6) - this bias.
@@ -67,12 +67,20 @@ impl ElfLoader<'_> {
         write_u64(memory, formats, formats)?;
         write_u64(memory, formats + exec::LIST_HEAD_FIELD_1 as u64, formats)?;
         let elf = self.arena.allocate(exec::LINUX_BINFMT_SIZE)?;
+        let script = self.arena.allocate(exec::LINUX_BINFMT_SIZE)?;
         let load_binary = self.arena.allocate(8)?;
+        let load_script = self.arena.allocate(8)?;
         write_u64(memory, elf + exec::LINUX_BINFMT_FIELD_2 as u64, load_binary)?;
+        write_u64(
+            memory,
+            script + exec::LINUX_BINFMT_FIELD_2 as u64,
+            load_script,
+        )?;
         symbols.0.extend([
             ("formats", formats),
             ("binfmt_lock", self.arena.allocate(8)?),
             ("exec_load_binary", load_binary),
+            ("exec_load_script", load_script),
             (
                 "bprm_execve.frame",
                 self.arena.allocate(exec::BPRM_EXECVE_FRAME_BYTES)?,
@@ -89,6 +97,7 @@ impl ElfLoader<'_> {
             ("exec_parent", parent),
         ]);
         exec::__register_binfmt(memory, symbols, self, elf, 0)?;
+        exec::__register_binfmt(memory, symbols, self, script, 0)?;
         let path = self.write_exec_string(memory, path)?;
         symbols.0.insert("exec_name", path);
         let args = self.write_exec_vector(memory, argv)?;
@@ -188,11 +197,45 @@ impl ElfLoader<'_> {
         target: u64,
         bprm: u64,
     ) -> anyhow::Result<u64> {
+        ensure!(bprm == self.bprm, "Invalid Linux binary format arguments");
+        if target == symbols.address("exec_load_binary")? {
+            return load_elf_binary(memory, symbols, self, bprm);
+        }
         ensure!(
-            bprm == self.bprm && target == symbols.address("exec_load_binary")?,
+            target == symbols.address("exec_load_script")?,
             "Invalid Linux binary format callback"
         );
-        load_elf_binary(memory, symbols, self, bprm)
+        exec::load_script(memory, symbols, self, bprm)
+    }
+
+    pub(super) fn open_exec_file(
+        &mut self,
+        memory: &mut [u8],
+        name: u64,
+        update_executable: bool,
+    ) -> anyhow::Result<u64> {
+        let path = read_c_string(memory, name)?;
+        let (path, source) = match self
+            .rootfs
+            .executable(path, self.credentials.file_identity(false))
+        {
+            Ok(executable) => executable,
+            Err(error) => return Ok(-i64::from(error) as u64),
+        };
+        if update_executable {
+            self.executable_path = path;
+        }
+        match source {
+            FileSource::Image(data) => self.open(memory, data),
+            FileSource::Temporary(node) => {
+                let file = self.open(memory, FileData::Bytes(b""))?;
+                self.files
+                    .get_mut(&file)
+                    .context("Missing open file")?
+                    .temporary = Some(node);
+                Ok(file)
+            }
+        }
     }
 
     pub(super) fn commit_exec_credentials(&mut self, memory: &mut [u8]) -> anyhow::Result<()> {
@@ -311,20 +354,13 @@ impl ElfLoader<'_> {
                     fd as i32 == -100 && name == symbols.address("exec_name")?,
                     "Invalid guest exec file lookup"
                 );
-                let path = read_c_string(memory, name)?;
-                let Ok((metadata, _)) = self.rootfs.lookup_metadata(path, true) else {
-                    return Ok(-2i64 as u64);
-                };
-                if metadata.mode & 0o170000 != 0o100000 || metadata.mode & 0o111 == 0 {
-                    return Ok(-13i64 as u64);
+                let file = self.open_exec_file(memory, name, true)?;
+                if (file as i64) < 0 {
+                    return Ok(file);
                 }
-                let Ok(data) = self.rootfs.file_data(path) else {
-                    return Ok(-13i64 as u64);
-                };
-                self.executable_path = self.rootfs.executable_path(path)?;
-                let file = self.open(memory, data)?;
                 write_u64(memory, self.bprm + exec::LINUX_BINPRM_FIELD_11 as u64, file)?;
                 write_u64(memory, self.bprm + exec::LINUX_BINPRM_FIELD_17 as u64, name)?;
+                write_u64(memory, self.bprm + exec::LINUX_BINPRM_FIELD_18 as u64, name)?;
                 write_u64(
                     memory,
                     self.bprm + exec::LINUX_BINPRM_FIELD_6 as u64,
@@ -353,7 +389,27 @@ impl ElfLoader<'_> {
                     .position(|&byte| byte == 0)
                     .unwrap_or(limit) as u64);
             }
-            ("get_arg_page", &[bprm, address, 1]) => {
+            ("open_exec", &[name]) => return self.open_exec_file(memory, name, true),
+            ("kstrdup", &[start, _]) => {
+                let len = read_c_string(memory, start)?.len() + 1;
+                let copy = self.arena.allocate(len)?;
+                move_bytes(memory, copy, start, len as u64)?;
+                self.allocations.insert(copy);
+                return Ok(copy);
+            }
+            ("strnchr", &[start, limit, needle]) => {
+                for offset in 0..limit {
+                    let byte = super::read_byte(memory, start + offset)?;
+                    if byte == u64::from(needle as u8) {
+                        return Ok(start + offset);
+                    }
+                    if byte == 0 {
+                        break;
+                    }
+                }
+                return Ok(0);
+            }
+            ("get_arg_page", &[bprm, address, write]) => {
                 ensure!(
                     bprm == self.bprm,
                     "Unexpected Linux exec argument page request"
@@ -365,6 +421,9 @@ impl ElfLoader<'_> {
                 let page = match self.exec_argument_pages.entry(base) {
                     std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
                     std::collections::btree_map::Entry::Vacant(entry) => {
+                        if write == 0 {
+                            return Ok(0);
+                        }
                         *entry.insert(self.arena.allocate_aligned(PAGE, PAGE)?)
                     }
                 };
@@ -382,12 +441,18 @@ impl ElfLoader<'_> {
             ("free_bprm", &[bprm]) => {
                 ensure!(bprm == self.bprm, "Unexpected Linux exec argument release");
                 self.exec_locks.remove(&symbols.address("exec_cred_guard")?);
+                let name = read_u64(memory, bprm + exec::LINUX_BINPRM_FIELD_17 as u64)?;
+                let interp = read_u64(memory, bprm + exec::LINUX_BINPRM_FIELD_18 as u64)?;
+                if interp != name {
+                    self.call(memory, "kfree", &[interp])?;
+                }
                 let file = read_u64(memory, bprm + exec::LINUX_BINPRM_FIELD_11 as u64)?;
                 self.files
                     .get_mut(&file)
                     .context("Unexpected Linux exec handle")?
                     .open = false;
             }
+            ("do_close_execat", &[0]) => {}
             ("do_close_execat", &[file]) => {
                 let handle = self
                     .files

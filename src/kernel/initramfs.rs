@@ -15,7 +15,34 @@ use crate::guest::shared_memory::SharedMemory;
 use crate::image::{Content, Device, FileData, ImageNode, ImageRootfs};
 use anyhow::{Context as _, bail, ensure};
 
-use super::tmpfs::{TempPath, TmpFs};
+use super::FileSource;
+use super::credentials::{EXECUTE, FileIdentity};
+use super::tmpfs::{TempNode, TempPath, TmpFs};
+
+#[derive(Clone)]
+pub(super) enum WorkingDirectory {
+    Image(Vec<u8>),
+    Temporary(Rc<TempNode>),
+}
+
+impl Default for WorkingDirectory {
+    fn default() -> Self {
+        Self::Image(b"/".to_vec())
+    }
+}
+
+impl WorkingDirectory {
+    pub(super) fn path(&self, rootfs: &Rootfs) -> Option<Cow<'_, [u8]>> {
+        match self {
+            Self::Image(path) => Some(Cow::Borrowed(path)),
+            Self::Temporary(node) => rootfs
+                .temporary
+                .borrow()
+                .path_of(node)
+                .map(|path| Cow::Owned([b"/", path].concat())),
+        }
+    }
+}
 
 #[cfg(test)]
 #[allow(dead_code)]
@@ -30,6 +57,13 @@ pub(super) use boot::linked_uts_name;
 const TYPE_MASK: u16 = 0o170000;
 const REGULAR: u16 = 0o100000;
 const DIRECTORY: u16 = 0o040000;
+
+pub(super) fn path_errno(error: anyhow::Error) -> i32 {
+    error
+        .downcast_ref::<std::io::Error>()
+        .and_then(std::io::Error::raw_os_error)
+        .unwrap_or(2)
+}
 #[cfg(test)]
 const SYMLINK: u16 = 0o120000;
 #[cfg(test)]
@@ -101,6 +135,8 @@ pub(crate) struct Rootfs {
     image: Option<RefCell<File>>,
     pub(super) temporary: RefCell<TmpFs>,
     pub(super) shared_memory: Option<Rc<SharedMemory>>,
+    pub(super) sysv_shm: RefCell<super::sysv_shm::Segments>,
+    pub(super) jobs: RefCell<super::job_control::JobControl>,
     #[cfg(test)]
     hardlinks: BTreeMap<(u64, u64, u64, u16), Vec<u8>>,
     #[cfg(test)]
@@ -222,7 +258,21 @@ impl Rootfs {
         Some([b"/".as_slice(), path.as_slice()].concat())
     }
 
-    fn resolve(&self, path: &[u8], follow_final: bool) -> anyhow::Result<(&Node, Vec<u8>)> {
+    fn resolve(
+        &self,
+        path: &[u8],
+        follow_final: bool,
+        identity: FileIdentity<'_>,
+    ) -> anyhow::Result<(&Node, Vec<u8>)> {
+        let check_search = |node: &Node| -> anyhow::Result<()> {
+            if !identity.permits(node.mode, node.owner, EXECUTE) {
+                return Err(std::io::Error::from_raw_os_error(13).into());
+            }
+            Ok(())
+        };
+        if identity.uid != 0 {
+            check_search(&self.nodes[self.id(b".")?])?;
+        }
         let mut pending: VecDeque<_> = path.split(|&byte| byte == b'/').collect();
         let mut current = Vec::<&[u8]>::new();
         let mut followed = 0;
@@ -258,6 +308,7 @@ impl Rootfs {
                     matches!(node.payload, Payload::Directory),
                     "Non-directory in guest rootfs path"
                 );
+                check_search(node)?;
             }
         }
         let name = if current.is_empty() {
@@ -269,7 +320,11 @@ impl Rootfs {
     }
 
     pub(crate) fn file_data(&self, name: &[u8]) -> anyhow::Result<FileData<'_>> {
-        match &self.resolve(name, true)?.0.payload {
+        self.node_data(self.resolve(name, true, FileIdentity::ROOT)?.0)
+    }
+
+    fn node_data<'a>(&'a self, node: &'a Node) -> anyhow::Result<FileData<'a>> {
+        match &node.payload {
             Payload::Bundled(bytes) => Ok(FileData::Bytes(bytes)),
             Payload::Device(device) => Ok(FileData::Device(*device)),
             Payload::ImageFile { offset, size } => Ok(FileData::File {
@@ -301,23 +356,73 @@ impl Rootfs {
         }
     }
 
-    pub(crate) fn executable_path(&self, name: &[u8]) -> anyhow::Result<Vec<u8>> {
-        let (node, path) = self.resolve(name, true)?;
-        ensure!(
-            node.mode & TYPE_MASK == REGULAR,
-            "Expected a guest executable"
-        );
-        let mut absolute = Vec::with_capacity(path.len() + 1);
-        absolute.push(b'/');
-        absolute.extend_from_slice(&path);
-        Ok(absolute)
+    pub(super) fn executable(
+        &self,
+        name: &[u8],
+        identity: FileIdentity<'_>,
+    ) -> Result<(Vec<u8>, FileSource<'_>), i32> {
+        const ENOENT: i32 = 2;
+        const EACCES: i32 = 13;
+        let (mut path, source) = if let Some(path) = self.temporary.borrow().resolve(name, identity)
+        {
+            let path = path?;
+            let node = path.node.ok_or(ENOENT)?;
+            if !node.is_file() || !node.allows(identity, EXECUTE) {
+                return Err(EACCES);
+            }
+            (path.path, FileSource::Temporary(node))
+        } else {
+            let (node, path) = self.resolve(name, true, identity).map_err(path_errno)?;
+            if node.mode & TYPE_MASK != REGULAR || !identity.permits(node.mode, node.owner, EXECUTE)
+            {
+                return Err(EACCES);
+            }
+            let data = self.node_data(node).map_err(|_| EACCES)?;
+            (path, FileSource::Image(data))
+        };
+        path.insert(0, b'/');
+        Ok((path, source))
+    }
+
+    pub(super) fn working_directory(
+        &self,
+        name: &[u8],
+        identity: FileIdentity<'_>,
+    ) -> Result<WorkingDirectory, i32> {
+        const ENOENT: i32 = 2;
+        const ENOTDIR: i32 = 20;
+        if name.is_empty() {
+            return Err(ENOENT);
+        }
+        if let Some(path) = self.temporary.borrow().resolve(name, identity) {
+            let node = path?.node.ok_or(ENOENT)?;
+            if !node.is_directory() {
+                return Err(ENOTDIR);
+            }
+            if !node.allows(identity, EXECUTE) {
+                return Err(13);
+            }
+            return Ok(WorkingDirectory::Temporary(node));
+        }
+        let (node, mut path) = self.resolve(name, true, identity).map_err(path_errno)?;
+        if node.mode & TYPE_MASK != DIRECTORY {
+            return Err(ENOTDIR);
+        }
+        if !identity.permits(node.mode, node.owner, EXECUTE) {
+            return Err(13);
+        }
+        if path == b"." {
+            return Ok(WorkingDirectory::default());
+        }
+        path.insert(0, b'/');
+        Ok(WorkingDirectory::Image(path))
     }
 
     pub(crate) fn directory(
         &self,
         name: &[u8],
     ) -> anyhow::Result<(Vec<u8>, Vec<DirectoryEntry<'_>>)> {
-        let (node, path) = self.resolve(name, true)?;
+        let (node, path) = self.resolve(name, true, FileIdentity::ROOT)?;
         ensure!(
             matches!(node.payload, Payload::Directory),
             "Expected a guest rootfs directory"
@@ -371,7 +476,7 @@ impl Rootfs {
         if let Some((name, path)) = mount {
             let temporary = self.temporary.borrow();
             let root = temporary
-                .resolve(path)
+                .resolve(path, FileIdentity::ROOT)
                 .and_then(Result::ok)
                 .and_then(|path| path.node)
                 .context("Missing temporary guest filesystem mount")?;
@@ -398,12 +503,22 @@ impl Rootfs {
         Ok(self.lookup_metadata(name, true)?.0)
     }
 
+    #[cfg(test)]
     pub(crate) fn lookup_metadata(
         &self,
         name: &[u8],
         follow_final: bool,
     ) -> anyhow::Result<(FileMetadata, Option<&[u8]>)> {
-        let (node, path) = self.resolve(name, follow_final)?;
+        self.lookup_metadata_as(name, follow_final, FileIdentity::ROOT)
+    }
+
+    pub(super) fn lookup_metadata_as(
+        &self,
+        name: &[u8],
+        follow_final: bool,
+        identity: FileIdentity<'_>,
+    ) -> anyhow::Result<(FileMetadata, Option<&[u8]>)> {
+        let (node, path) = self.resolve(name, follow_final, identity)?;
         let id = self.id(&path)?;
         let (size, link) = match &node.payload {
             Payload::Bundled(bytes) => (bytes.len() as u64, None),
@@ -822,6 +937,65 @@ pub(crate) fn python_rootfs() -> anyhow::Result<Rootfs> {
         }
     }
     Ok(rootfs)
+}
+
+#[test]
+fn translated_script_exec_preserves_interpreter_arguments_and_errors() -> anyhow::Result<()> {
+    use super::exec::ExecEntry;
+    use super::{ElfLoader, KERNEL_MEMORY, PT_REGS_SP, check_initial_stack};
+
+    let mut rootfs = Rootfs::default();
+    for (name, contents) in [
+        (
+            b"interpreter".as_slice(),
+            crate::artifacts::bytes!("guest-init").as_slice(),
+        ),
+        (b"middle".as_slice(), b"#!/interpreter  opt\targ \t\n"),
+        (b"outer".as_slice(), b"#!\t/middle    -x \n"),
+        (b"missing".as_slice(), b"#!/absent\n"),
+        (b"cycle".as_slice(), b"#!/cycle\n"),
+    ] {
+        rootfs.insert(name, REGULAR | 0o755, Payload::Bundled(contents));
+    }
+
+    for (path, expected) in [
+        (b"/outer".as_slice(), 0),
+        (b"/missing", -2),
+        (b"/cycle", -40),
+    ] {
+        let mut memory = vec![0; KERNEL_MEMORY];
+        let mut symbols = super::Symbols::default();
+        let mut loader = ElfLoader::new(&mut memory, &mut symbols, &rootfs, true)?;
+        let result = loader.exec_command(
+            &mut memory,
+            &mut symbols,
+            loader.current_task,
+            path,
+            &[b"discarded", b"kept"],
+            &[b"LANG=C"],
+            ExecEntry::Child,
+        )?;
+        assert_eq!(result as i32, expected);
+        if expected == 0 {
+            let sp = read_u64(&memory, loader.stack + PT_REGS_SP)?;
+            check_initial_stack(
+                &loader.user,
+                sp,
+                &[
+                    b"/interpreter",
+                    b"opt\targ",
+                    b"/middle",
+                    b"-x",
+                    b"/outer",
+                    b"kept",
+                ],
+                &[b"LANG=C"],
+                path,
+            )?;
+            assert_eq!(loader.executable_path, b"/interpreter");
+        }
+    }
+    Ok(())
 }
 
 #[test]

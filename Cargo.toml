@@ -15,7 +15,7 @@ rustix = { version = "1", features = ["event", "fs", "net", "rand", "termios"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-smoltcp = { version = "0.13.0", default-features = false, features = ["alloc", "medium-ip", "proto-ipv4", "socket-tcp"] }
+smoltcp = { version = "0.13.0", default-features = false, features = ["alloc", "async", "medium-ip", "proto-ipv4", "socket-tcp"] }
 tar = { version = "0.4", default-features = false }
 tempfile = "3"
 thiserror = "2"

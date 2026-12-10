@@ -670,7 +670,7 @@ fn parse_expression(raw: &str, layout: Option<&Layout>, boot: bool) -> anyhow::R
 fn parse_phi(target: Name, raw: &str, layout: Option<&Layout>) -> anyhow::Result<Phi> {
     let (kind, raw) = raw.split_once(' ').context("Missing phi inputs")?;
     ensure!(
-        matches!(kind, "ptr" | "i1" | "i16" | "i32" | "i64"),
+        matches!(kind, "ptr" | "i1" | "i8" | "i16" | "i32" | "i64"),
         "Unsupported phi type: {kind}"
     );
     let mut inputs = Vec::new();

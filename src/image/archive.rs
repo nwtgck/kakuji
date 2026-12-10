@@ -9,7 +9,7 @@ use sha2::{Digest as _, Sha256};
 use super::launch::ImageConfig;
 use super::rootfs::{ImageRootfs, Rootfs, guest_path};
 
-const MAX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
+pub(crate) const MAX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_ARCHIVE_MEMBERS: usize = 8192;
 pub(super) const MAX_JSON_BYTES: u64 = 1024 * 1024;
 const MAX_LAYERS: usize = 64;

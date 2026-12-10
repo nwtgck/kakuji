@@ -6,9 +6,21 @@ use std::process::{Command, Output, Stdio};
 use anyhow::Context as _;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
+fn test_rust_cpu() -> bool {
+    std::env::var("KAKUJI_TEST_RUST_CPU").as_deref() == Ok("1")
+}
+
+fn runner() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_kakuji"));
+    command.arg("run");
+    if test_rust_cpu() {
+        command.arg("--experimental-rust-cpu");
+    }
+    command
+}
+
 fn run(image: &Path, args: &[&str], stdin: &[u8]) -> anyhow::Result<Output> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_kakuji"))
-        .arg("run")
+    let mut child = runner()
         .arg(image)
         .args(args)
         .stdin(Stdio::piped())
@@ -36,7 +48,7 @@ fn isolated_image_default_command_uses_stdio_and_returns_its_status() -> anyhow:
     host_file.write_all(b"host-only\n")?;
     let host_path = serde_json::to_string(&host_file.path().to_string_lossy())?;
     let script = format!(
-        r#"import ctypes, errno, os, socket, stat, sys
+        r#"import ctypes, errno, fcntl, os, socket, stat, struct, sys, termios
 assert os.uname().sysname == 'Linux' and os.uname().machine == 'aarch64'
 assert 0 < os.sysconf('SC_AVPHYS_PAGES') < os.sysconf('SC_PHYS_PAGES')
 libc = ctypes.CDLL(None, use_errno=True)
@@ -45,6 +57,22 @@ timezone = (ctypes.c_int * 2)(1, 1)
 assert libc.gettimeofday(timeval, timezone) == 0
 assert timeval[0] > 0 and 0 <= timeval[1] < 1000000
 assert tuple(timezone) == (0, 0)
+stdout = os.dup(1)
+fcntl.ioctl(stdout, termios.FIONBIO, struct.pack('i', 1))
+assert not os.get_blocking(1)
+fcntl.ioctl(1, termios.FIONBIO, struct.pack('i', 0))
+assert os.get_blocking(stdout)
+os.close(stdout)
+reader, writer = os.pipe()
+fcntl.ioctl(reader, termios.FIONBIO, struct.pack('i', 1))
+try:
+    os.read(reader, 1)
+except BlockingIOError as error:
+    assert error.errno == errno.EAGAIN
+else:
+    raise AssertionError("reading an empty nonblocking pipe succeeded")
+os.close(reader)
+os.close(writer)
 version = (ctypes.c_uint * 2)(0, os.getpid())
 assert libc.syscall(90, version, None) == 0 and version[0] == 0x20080522
 caps = (ctypes.c_uint * 6)(1, 1, 1, 1, 1, 1)
@@ -134,7 +162,7 @@ fn image_commands_use_the_guest_path() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires a linux/arm64 Python image tar"]
-fn prepared_images_run_from_a_named_file_and_from_redirected_stdout() -> anyhow::Result<()> {
+fn prepared_images_run_from_named_and_piped_inputs() -> anyhow::Result<()> {
     let image = image()?;
     let directory = tempfile::tempdir()?;
     let binary = env!("CARGO_BIN_EXE_kakuji");
@@ -182,6 +210,31 @@ fn prepared_images_run_from_a_named_file_and_from_redirected_stdout() -> anyhow:
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(output.stdout, b"overridden command\n");
+
+    let piped = directory.path().join("piped.kakuji");
+    let mut child = Command::new(binary)
+        .arg("prepare")
+        .stdin(Stdio::piped())
+        .stdout(std::fs::File::create(&piped)?)
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut input = child.stdin.take().context("Missing prepare stdin")?;
+    std::io::copy(&mut std::fs::File::open(&image)?, &mut input)?;
+    drop(input);
+    let output = child.wait_with_output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    let output = run(&piped, &[], b"print('piped image')\n")?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"piped image\n");
     Ok(())
 }
 
@@ -202,6 +255,146 @@ printf 'hello\n' | (wc -c; exit 17)
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(output.stdout, b"131073\n6\n");
+    assert!(output.stderr.is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn guest_process_group_waits_report_stop_continue_and_signal_exit() -> anyhow::Result<()> {
+    let image = image()?;
+    let script = r#"
+import errno
+import os
+import signal
+
+ready_read, ready_write = os.pipe()
+command_read, command_write = os.pipe()
+session = os.getsid(0)
+group = os.getpgrp()
+child = os.fork()
+if child == 0:
+    os.close(ready_read)
+    os.close(command_write)
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    assert os.getsid(0) == session and os.getpgrp() == group
+    os.setpgid(0, 0)
+    try:
+        os.setsid()
+    except OSError as error:
+        assert error.errno == errno.EPERM
+    else:
+        raise AssertionError('a process group leader created a new session')
+    os.write(ready_write, b'1')
+    os.kill(os.getpid(), signal.SIGSTOP)
+    os.read(command_read, 1)
+    os._exit(23)
+
+os.close(ready_write)
+os.close(command_read)
+assert os.read(ready_read, 1) == b'1'
+assert os.getpgid(child) == child and os.getsid(child) == session
+pid, status = os.waitpid(-child, os.WUNTRACED)
+assert pid == child and os.WIFSTOPPED(status) and os.WSTOPSIG(status) == signal.SIGSTOP
+os.killpg(child, signal.SIGCONT)
+pid, status = os.waitpid(-child, os.WCONTINUED)
+assert pid == child and os.WIFCONTINUED(status)
+os.killpg(child, signal.SIGINT)
+pid, status = os.waitpid(-child, 0)
+assert pid == child and os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGINT
+try:
+    os.getpgid(child)
+except ProcessLookupError:
+    pass
+else:
+    raise AssertionError('reaped process remained in its group')
+os.close(command_write)
+os.close(ready_read)
+print('guest job control')
+"#;
+    let output = run(
+        Path::new(&image),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"guest job control\n");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn guest_executes_an_elf_written_to_a_temporary_file() -> anyhow::Result<()> {
+    let image = image()?;
+    let script = r#"import errno, os, shutil, subprocess
+
+path = '/tmp/guest-python'
+with open('/proc/self/exe', 'rb') as source, open(path, 'xb') as copy:
+    shutil.copyfileobj(source, copy)
+    os.fchmod(copy.fileno(), 0o644)
+
+command = [path, '-S', '-c', 'import os; print(os.readlink("/proc/self/exe"))']
+try:
+    subprocess.run(command, check=True)
+except PermissionError as failure:
+    assert failure.errno == errno.EACCES
+else:
+    raise AssertionError('exec should require an executable file')
+
+os.chmod(path, 0o755)
+assert subprocess.check_output(command) == b'/tmp/guest-python\n'
+print('temporary executable')
+"#;
+    let output = run(
+        Path::new(&image),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"temporary executable\n");
+    assert!(output.stderr.is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn guest_working_directory_survives_rename_fork_and_exec() -> anyhow::Result<()> {
+    let image = image()?;
+    let script = r#"import os, subprocess
+
+os.mkdir('/tmp/work')
+os.chdir('/tmp/work')
+with open('data', 'w') as output:
+    output.write('payload')
+directory = os.open('.', os.O_RDONLY | os.O_DIRECTORY)
+os.rename('/tmp/work', '/tmp/moved')
+assert os.getcwd() == '/tmp/moved'
+os.chdir('/')
+os.fchdir(directory)
+os.close(directory)
+assert open('data').read() == 'payload'
+assert subprocess.check_output(['/bin/sh', '-c', 'pwd']) == b'/tmp/moved\n'
+print('guest working directory')
+"#;
+    let output = run(
+        Path::new(&image),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"guest working directory\n");
     assert!(output.stderr.is_empty());
     Ok(())
 }
@@ -329,6 +522,8 @@ import subprocess
 import sys
 
 directory = '/tmp/kakuji-tests'
+assert os.access('/tmp', os.R_OK | os.W_OK | os.X_OK)
+assert not os.access('/etc', os.W_OK)
 mask = os.umask(0o077)
 os.mkdir(directory, 0o777)
 assert os.stat(directory).st_mode & 0o777 == 0o700
@@ -354,6 +549,13 @@ dir_fd = os.open(directory, os.O_DIRECTORY)
 os.mkdir('nested', dir_fd=dir_fd)
 lock_fd = os.open('lock', os.O_CREAT | os.O_RDWR, 0o600, dir_fd=dir_fd)
 assert os.stat('lock', dir_fd=dir_fd).st_size == 0
+assert os.write(lock_fd, b'abcdef') == 6
+assert os.pwritev(lock_fd, [b'X', b'YZ'], 1) == 3
+assert os.lseek(lock_fd, 0, os.SEEK_CUR) == 6
+first, second = bytearray(2), bytearray(3)
+assert os.preadv(lock_fd, [first, second], 0) == 5
+assert first + second == b'aXYZe'
+assert os.lseek(lock_fd, 0, os.SEEK_CUR) == 6
 fcntl.lockf(lock_fd, fcntl.LOCK_EX, 4, 2)
 subprocess.run([sys.executable, '-c', '''
 import errno
@@ -516,6 +718,88 @@ print("exec through proc")
     assert!(String::from_utf8_lossy(&output.stdout).contains(" usr"));
     assert!(output.stdout.ends_with(b"exec through proc\n"));
     assert!(output.stderr.is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn named_unix_socket_transfers_a_sealed_memfd_and_fifo_exchanges_bytes() -> anyhow::Result<()> {
+    let image = image()?;
+    let script = r#"import array, errno, fcntl, mmap, os, socket, stat
+
+fifo = '/tmp/wayland-log'
+os.mkfifo(fifo, 0o600)
+assert stat.S_ISFIFO(os.stat(fifo).st_mode)
+try:
+    os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+except OSError as error:
+    assert error.errno == errno.ENXIO
+else:
+    raise AssertionError('a FIFO writer opened without a reader')
+
+child = os.fork()
+if child == 0:
+    output = os.open(fifo, os.O_WRONLY)
+    assert os.write(output, b'!') == 1
+    assert os.writev(output, [b'guest', b' log']) == 9
+    os.close(output)
+    os._exit(0)
+inp = os.open(fifo, os.O_RDONLY)
+assert os.read(inp, 1) == b'!'
+assert os.read(inp, 9) == b'guest log'
+assert os.read(inp, 1) == b''
+os.close(inp)
+assert os.waitpid(child, 0) == (child, 0)
+
+with socket.socket(socket.AF_UNIX) as listener:
+    path = '/tmp/wayland-test'
+    listener.bind(path)
+    listener.listen(2)
+    assert stat.S_ISSOCK(os.stat(path).st_mode)
+    child = os.fork()
+    if child == 0:
+        with socket.socket(socket.AF_UNIX) as client:
+            client.connect(path)
+            assert client.getpeername() == path
+            data, ancillary, _, _ = client.recvmsg(1, socket.CMSG_SPACE(4))
+            assert data == b'K'
+            _, kind, passed = ancillary[0]
+            assert kind == socket.SCM_RIGHTS
+            fd = array.array('i', passed)[0]
+            with mmap.mmap(fd, 6, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ) as contents:
+                assert contents[:] == b'keymap'
+            assert fcntl.fcntl(fd, fcntl.F_GET_SEALS) & fcntl.F_SEAL_WRITE
+            os.close(fd)
+        os._exit(0)
+    connection, _ = listener.accept()
+    with connection:
+        fd = os.memfd_create('keymap', os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+        os.posix_fallocate(fd, 0, 6)
+        with mmap.mmap(fd, 6, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE) as contents:
+            contents[:] = b'keymap'
+            try:
+                fcntl.fcntl(fd, fcntl.F_ADD_SEALS, fcntl.F_SEAL_WRITE)
+            except OSError as error:
+                assert error.errno == errno.EBUSY
+            else:
+                raise AssertionError('sealed while a writable mapping was live')
+        fcntl.fcntl(fd, fcntl.F_ADD_SEALS, fcntl.F_SEAL_WRITE | fcntl.F_SEAL_SHRINK)
+        assert connection.sendmsg([b'K'], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', [fd]))]) == 1
+        os.close(fd)
+    assert os.waitpid(child, 0) == (child, 0)
+print('guest display transport primitives')
+"#;
+    let output = run(
+        Path::new(&image),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"guest display transport primitives\n");
     Ok(())
 }
 
@@ -798,6 +1082,30 @@ child = subprocess.run([sys.executable, "-c", program, str(fd)], pass_fds=(fd,))
 assert child.returncode == 0
 assert alias[page:page+5] == second[:5] == b"child"
 
+with mmap.mmap(-1, page, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS) as private:
+    private[:6] = b"parent"
+    pid = os.fork()
+    if pid == 0:
+        if private[:6] != b"parent" or alias[:6] != b"shared":
+            os._exit(1)
+        private[:6] = b"copied"
+        memory[:6] = b"forked"
+        os._exit(0)
+    assert os.waitpid(pid, 0) == (pid, 0)
+    assert private[:6] == b"parent"
+    assert alias[:6] == b"forked"
+
+with mmap.mmap(-1, page, flags=mmap.MAP_SHARED | mmap.MAP_ANONYMOUS) as anonymous:
+    anonymous[:6] = b"parent"
+    pid = os.fork()
+    if pid == 0:
+        if anonymous[:6] != b"parent":
+            os._exit(1)
+        anonymous[:5] = b"child"
+        os._exit(0)
+    assert os.waitpid(pid, 0) == (pid, 0)
+    assert anonymous[:5] == b"child"
+
 memory[page * 2] = 123
 assert alias[page * 2] == 123
 os.ftruncate(fd, page + 1)
@@ -827,6 +1135,251 @@ print("shared pages")
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(output.stdout, b"shared pages\n");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn guest_sysv_shared_memory_survives_fork_and_remove() -> anyhow::Result<()> {
+    let image = image()?;
+    let script = r#"import ctypes as c, errno, mmap, os, struct
+
+libc = c.CDLL(None, use_errno=True)
+libc.shmget.argtypes = [c.c_int, c.c_size_t, c.c_int]
+libc.shmat.argtypes = [c.c_int, c.c_void_p, c.c_int]
+libc.shmat.restype = c.c_void_p
+libc.shmdt.argtypes = [c.c_void_p]
+libc.shmctl.argtypes = [c.c_int, c.c_int, c.c_void_p]
+libc.mprotect.argtypes = [c.c_void_p, c.c_size_t, c.c_int]
+libc.munmap.argtypes = [c.c_void_p, c.c_size_t]
+libc.mmap.argtypes = [c.c_void_p, c.c_size_t, c.c_int, c.c_int, c.c_int, c.c_long]
+libc.mmap.restype = c.c_void_p
+
+def metadata(segment):
+    buffer = c.create_string_buffer(112)
+    assert libc.shmctl(segment, 2, buffer) == 0, c.get_errno()
+    key, uid, gid, _, _, mode = struct.unpack_from('<i5I', buffer)
+    size, = struct.unpack_from('<Q', buffer, 48)
+    attachments, = struct.unpack_from('<Q', buffer, 88)
+    return key, uid, gid, mode, size, attachments
+
+page = mmap.PAGESIZE
+key = 12345
+segment = libc.shmget(key, 3 * page, 0o3600)
+assert segment >= 0, c.get_errno()
+assert libc.shmget(key, 0, 0) == segment
+assert libc.shmget(key, page, 0o3600) == -1 and c.get_errno() == errno.EEXIST
+address = libc.shmat(segment, None, 0)
+assert address != c.c_void_p(-1).value, c.get_errno()
+assert metadata(segment) == (key, os.getuid(), os.getgid(), 0o600, 3 * page, 1)
+c.c_char.from_address(address).value = b'A'
+assert libc.mprotect(address + 2 * page, page, mmap.PROT_READ) == 0
+
+reader, writer = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.close(writer)
+    assert os.read(reader, 1) == b'!'
+    assert c.c_char.from_address(address).value == b'A'
+    c.c_char.from_address(address).value = b'B'
+    os._exit(0)
+
+os.close(reader)
+assert metadata(segment)[-1] == 2
+assert libc.shmctl(segment, 0, None) == 0
+assert libc.shmget(key, 0, 0) == -1 and c.get_errno() == errno.ENOENT
+assert metadata(segment)[0] == 0 and metadata(segment)[3] & 0o1000
+replacement = libc.shmget(key, page, 0o3600)
+assert replacement >= 0 and replacement != segment
+assert libc.shmctl(replacement, 0, None) == 0
+assert os.write(writer, b'!') == 1
+os.close(writer)
+assert os.waitpid(pid, 0) == (pid, 0)
+assert metadata(segment)[-1] == 1
+assert c.c_char.from_address(address).value == b'B'
+
+assert libc.munmap(address + page, page) == 0
+middle = libc.mmap(address + page, page, mmap.PROT_READ | mmap.PROT_WRITE,
+                   mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS | 0x10, -1, 0)
+assert middle == address + page
+c.c_char.from_address(middle).value = b'C'
+assert libc.shmdt(address) == 0
+assert libc.shmctl(segment, 2, c.create_string_buffer(112)) == -1 and c.get_errno() == errno.EINVAL
+assert libc.shmdt(address) == -1 and c.get_errno() == errno.EINVAL
+assert c.c_char.from_address(middle).value == b'C'
+print('System V shared memory ok')
+"#;
+    let output = run(
+        Path::new(&image),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"System V shared memory ok\n");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn guest_alarm_interrupts_sleep_and_restores_signal_context() -> anyhow::Result<()> {
+    let image = image()?;
+    let script = r#"import ctypes, errno, os, signal, time
+
+seen = []
+def handler(number, frame):
+    seen.append(number)
+
+signal.signal(signal.SIGALRM, handler)
+assert signal.setitimer(signal.ITIMER_REAL, 0.030, 0.030) == (0.0, 0.0)
+remaining, interval = signal.getitimer(signal.ITIMER_REAL)
+assert 0 < remaining <= interval and interval == 0.030
+time.sleep(0.120)
+signal.setitimer(signal.ITIMER_REAL, 0)
+assert len(seen) >= 2 and all(number == signal.SIGALRM for number in seen), seen
+
+before_fork = len(seen)
+pid = os.fork()
+if pid == 0:
+    assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
+    signal.setitimer(signal.ITIMER_REAL, 0.015)
+    time.sleep(0.060)
+    os._exit(0 if len(seen) == before_fork + 1 else 1)
+assert os.waitpid(pid, 0) == (pid, 0)
+assert len(seen) == before_fork
+
+signal.signal(signal.SIGUSR1, handler)
+old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
+os.kill(os.getpid(), signal.SIGUSR1)
+assert signal.SIGUSR1 not in seen
+libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall.restype = ctypes.c_long
+temporary_mask = ctypes.c_uint64(0)
+before_suspend = len(seen)
+assert libc.syscall(133, ctypes.byref(temporary_mask), ctypes.c_size_t(8)) == -1
+assert ctypes.get_errno() == errno.EINTR
+assert seen[before_suspend] == signal.SIGUSR1, seen
+assert signal.SIGUSR1 in signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+print('guest alarm and signal return ok')
+"#;
+    let output = run(
+        Path::new(&image),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"guest alarm and signal return ok\n");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn guest_parent_exit_delivers_requested_signal_after_reparenting() -> anyhow::Result<()> {
+    let image = image()?;
+    let script = r#"import ctypes, os, signal, time
+
+libc = ctypes.CDLL(None, use_errno=True)
+report_read, report_write = os.pipe()
+parent = os.fork()
+if parent == 0:
+    expected_parent = os.getpid()
+    ready_read, ready_write = os.pipe()
+    if os.fork() == 0:
+        assert os.getppid() == expected_parent
+        def parent_died(number, frame):
+            assert number == signal.SIGUSR1 and os.getppid() == 1
+            os.write(report_write, b'done')
+            os._exit(0)
+        signal.signal(signal.SIGUSR1, parent_died)
+        assert libc.prctl(1, signal.SIGUSR1, 0, 0, 0) == 0
+        configured = ctypes.c_int()
+        assert libc.prctl(2, ctypes.byref(configured), 0, 0, 0) == 0
+        assert configured.value == signal.SIGUSR1
+        os.write(ready_write, b'!')
+        time.sleep(3)
+        os._exit(1)
+    assert os.read(ready_read, 1) == b'!'
+    os._exit(0)
+os.close(report_write)
+assert os.waitpid(parent, 0) == (parent, 0)
+assert os.read(report_read, 4) == b'done'
+print('parent death signal ok')
+"#;
+    let output = run(
+        Path::new(&image),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"parent death signal ok\n");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn guest_signalfd_reads_queued_process_signals() -> anyhow::Result<()> {
+    let image = image()?;
+    let script = r#"import ctypes, os, select, signal, struct
+
+libc = ctypes.CDLL(None, use_errno=True)
+signals = {signal.SIGUSR1, signal.SIGUSR2}
+signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+mask = (ctypes.c_ulong * 16)()
+assert libc.sigemptyset(mask) == 0
+for number in signals:
+    assert libc.sigaddset(mask, number) == 0
+fd = libc.signalfd(-1, mask, os.O_NONBLOCK | os.O_CLOEXEC)
+assert fd >= 0, ctypes.get_errno()
+assert not os.get_inheritable(fd)
+poller = select.poll()
+poller.register(fd, select.POLLIN)
+epoll = select.epoll()
+epoll.register(fd, select.EPOLLIN)
+assert poller.poll(0) == [] and epoll.poll(0) == []
+parent = os.getpid()
+child = os.fork()
+if child == 0:
+    for number in signals:
+        os.kill(parent, number)
+    os._exit(0)
+assert epoll.poll(10) == [(fd, select.EPOLLIN)]
+assert os.waitpid(child, 0) == (child, 0)
+assert poller.poll(0) == [(fd, select.POLLIN)]
+data = os.read(fd, 256)
+assert len(data) == 256
+for number, offset in zip(sorted(signals), (0, 128)):
+    assert struct.unpack_from('<IiIII', data, offset) == (number, 0, 0, child, os.getuid())
+assert epoll.poll(0) == []
+try:
+    os.read(fd, 128)
+except BlockingIOError:
+    pass
+else:
+    raise AssertionError('signalfd remained readable after draining its signals')
+print('signalfd ok')
+"#;
+    let output = run(
+        Path::new(&image),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"signalfd ok\n");
     Ok(())
 }
 
@@ -862,6 +1415,14 @@ try:
             pass
         else:
             raise AssertionError('an empty event counter was readable')
+        poll.modify(reader, select.EPOLLIN | select.EPOLLET)
+        assert os.write(writer, b'A') == 1
+        assert poll.poll(0) == [(reader, select.EPOLLIN)]
+        assert poll.poll(0) == []
+        assert os.write(writer, b'B') == 1
+        assert poll.poll(0) == [(reader, select.EPOLLIN)]
+        assert os.read(reader, 2) == b'AB'
+        assert poll.poll(0) == []
 finally:
     for fd in (event, reader, writer):
         os.close(fd)
@@ -883,7 +1444,7 @@ print('guest epoll')
 fn guest_processes_exchange_bytes_over_loopback_tcp() -> anyhow::Result<()> {
     let image = image()?;
     let script = r#"
-import os, socket, subprocess, sys
+import errno, os, socket, subprocess, sys
 
 client = """
 import os, socket, sys
@@ -895,6 +1456,8 @@ with socket.socket() as sock:
 """
 
 with socket.socket() as server:
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    assert server.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR) == 1
     server.bind(('127.0.0.1', 0))
     server.listen(1)
     port = server.getsockname()[1]
@@ -906,6 +1469,16 @@ with socket.socket() as server:
         pid, request = conn.recv(64).split(b':')
         assert int(pid) == child.pid and int(pid) != os.getpid()
         assert request == b'request'
+        server.close()
+        with socket.socket() as replacement:
+            try:
+                replacement.bind(('127.0.0.1', port))
+            except OSError as error:
+                assert error.errno == errno.EADDRINUSE
+            else:
+                raise AssertionError('bound a port with an accepted connection')
+            replacement.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            replacement.bind(('127.0.0.1', port))
         conn.sendall(b'reply')
     assert child.wait() == 0
 print('loopback TCP')
@@ -949,8 +1522,8 @@ fn tty_session(
     status: i32,
 ) -> anyhow::Result<()> {
     let image = image()?;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_kakuji"))
-        .args(["run", "--tty"])
+    let mut child = runner()
+        .arg("--tty")
         .arg(image)
         .args(["--", program])
         .stdin(Stdio::piped())
@@ -961,7 +1534,7 @@ fn tty_session(
         let mut input = child.stdin.take().context("Missing Kakuji stdin")?;
         let output = child.stdout.as_mut().context("Missing Kakuji stdout")?;
         let timeout = Timespec {
-            tv_sec: 15,
+            tv_sec: if test_rust_cpu() { 45 } else { 15 },
             tv_nsec: 0,
         };
         let mut prompt = || -> anyhow::Result<String> {

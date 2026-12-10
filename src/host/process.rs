@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, IoSlice, IoSliceMut};
+use std::io::{self, IoSlice, IoSliceMut, IsTerminal as _, Read as _, Seek as _};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
@@ -15,14 +15,31 @@ use rustix::net::{
     SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
 };
 
+use super::gui::{GuiAddress, GuiListener, bridge::GuiChannel};
 use super::terminal::Terminal;
 
 pub(crate) const RUN_WORKER_COMMAND: &str = "__run-worker";
 pub(crate) const PREPARE_WORKER_COMMAND: &str = "__prepare-worker";
 const WORKER_ENV: &str = "KAKUJI_INTERNAL_WORKER";
 const PARENT_ENV: &str = "KAKUJI_PARENT_PID";
-pub(crate) const CPU_COUNT: usize = 8;
-const WORKER_FD_COUNT: usize = 4 + 2 * CPU_COUNT;
+const DEFAULT_PROCESS_LIMIT: u8 = 8;
+pub(crate) const MAX_PROCESS_LIMIT: u8 = 24;
+const WORKER_FD_COUNT: usize = 4 + 2 * MAX_PROCESS_LIMIT as usize;
+
+pub(crate) fn default_process_limit(gui: bool) -> u8 {
+    if gui {
+        MAX_PROCESS_LIMIT
+    } else {
+        DEFAULT_PROCESS_LIMIT
+    }
+}
+
+pub(crate) struct RunOptions {
+    pub(crate) tty: bool,
+    pub(crate) rust_cpu: bool,
+    pub(crate) gui: Option<GuiAddress>,
+    pub(crate) process_limit: u8,
+}
 
 pub(crate) struct CpuPipes {
     pub(crate) input: File,
@@ -32,10 +49,20 @@ pub(crate) struct CpuPipes {
 pub(crate) struct WorkerFiles {
     pub(crate) image: File,
     pub(crate) spool: File,
-    pub(crate) shared_memory: File,
     pub(crate) stdin: File,
     pub(crate) tty: bool,
-    pub(crate) cpus: [CpuPipes; CPU_COUNT],
+    pub(crate) cpu: WorkerCpu,
+    pub(crate) gui: Option<GuiChannel>,
+}
+
+pub(crate) enum WorkerCpu {
+    Kwemu {
+        shared_memory: File,
+        pipes: Vec<CpuPipes>,
+    },
+    Rust {
+        process_limit: usize,
+    },
 }
 
 pub(crate) struct RunProcess(Child);
@@ -102,28 +129,62 @@ pub(crate) fn start_cpu(
     Ok((child, pipes))
 }
 
+pub(crate) fn stdio_shares_terminal() -> bool {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let stderr = io::stderr();
+    if !(stdin.is_terminal() && stdout.is_terminal() && stderr.is_terminal()) {
+        return false;
+    }
+    let device = |fd: std::os::fd::BorrowedFd<'_>| {
+        rustix::fs::fstat(fd).map(|stat| (stat.st_dev, stat.st_rdev))
+    };
+    let Ok(input) = device(stdin.as_fd()) else {
+        return false;
+    };
+    device(stdout.as_fd()) == Ok(input) && device(stderr.as_fd()) == Ok(input)
+}
+
 pub(crate) fn run_worker(
     executable: &Path,
     image: &Path,
     argv: &[OsString],
-    tty: bool,
+    options: RunOptions,
 ) -> anyhow::Result<u8> {
+    let RunOptions {
+        tty,
+        rust_cpu,
+        gui,
+        process_limit,
+    } = options;
+    let gui = gui.map(GuiListener::bind).transpose()?;
     let image = open_image(image)?;
     let spool = tempfile::tempfile().context("Creating rootfs spool")?;
-    let shared_memory = new_shared_memory()?;
-    let sibling = executable.with_file_name("kakuji-cpu");
-    let cpu = if sibling.is_file() {
-        sibling.as_path()
+    let mut helpers = Vec::new();
+    let cpu = if rust_cpu {
+        WorkerCpu::Rust {
+            process_limit: usize::from(process_limit),
+        }
     } else {
-        Path::new(crate::artifacts::CPU_HELPER)
+        let shared_memory = new_shared_memory()?;
+        let sibling = executable.with_file_name("kakuji-cpu");
+        let executable = if sibling.is_file() {
+            sibling.as_path()
+        } else {
+            Path::new(crate::artifacts::CPU_HELPER)
+        };
+        let count = usize::from(process_limit);
+        let mut pipes = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (helper, protocol) = start_cpu(executable, &shared_memory)?;
+            helpers.push(helper);
+            pipes.push(protocol);
+        }
+        WorkerCpu::Kwemu {
+            shared_memory,
+            pipes,
+        }
     };
-    let mut helpers = Vec::with_capacity(CPU_COUNT);
-    let mut pipes = Vec::with_capacity(CPU_COUNT);
-    for _ in 0..CPU_COUNT {
-        let (helper, protocol) = start_cpu(cpu, &shared_memory)?;
-        helpers.push(helper);
-        pipes.push(protocol);
-    }
     let terminal = tty
         .then(Terminal::open)
         .transpose()
@@ -133,7 +194,15 @@ pub(crate) fn run_worker(
     worker
         .env(WORKER_ENV, if tty { "2" } else { "1" })
         .stdin(Stdio::from(OwnedFd::from(endpoint)))
-        .arg(RUN_WORKER_COMMAND);
+        .arg(RUN_WORKER_COMMAND)
+        .arg("--process-limit")
+        .arg(process_limit.to_string());
+    if rust_cpu {
+        worker.arg("--experimental-rust-cpu");
+    }
+    if gui.is_some() {
+        worker.arg("--gui");
+    }
     if !argv.is_empty() {
         worker.arg("--").args(argv);
     }
@@ -148,30 +217,45 @@ pub(crate) fn run_worker(
     fds.extend([
         image.as_fd(),
         spool.as_fd(),
-        shared_memory.as_fd(),
         terminal
             .as_ref()
             .map_or_else(|| stdin.as_fd(), |terminal| terminal.slave.as_fd()),
     ]);
-    for protocol in &pipes {
-        fds.extend([protocol.input.as_fd(), protocol.output.as_fd()]);
+    if let WorkerCpu::Kwemu {
+        shared_memory,
+        pipes,
+    } = &cpu
+    {
+        fds.push(shared_memory.as_fd());
+        for protocol in pipes {
+            fds.extend([protocol.input.as_fd(), protocol.output.as_fd()]);
+        }
     }
     send_files(&control, if tty { b'T' } else { b'F' }, &fds)?;
-    drop((control, image, spool, shared_memory, pipes));
-    if let Some(terminal) = terminal
-        && !terminal.relay().context("Relaying the guest PTY")?
-    {
-        return Ok(130);
+    let _gui_server = if let Some((listener, launcher, guest)) = gui {
+        send_files(&control, b'G', &[guest.as_fd()])?;
+        Some(listener.serve(launcher)?)
+    } else {
+        None
+    };
+    drop((image, spool, cpu));
+    if let Some(terminal) = terminal {
+        terminal
+            .relay(&mut control)
+            .context("Relaying the guest PTY")?;
     }
     worker_status(&mut child)
 }
 
 pub(crate) fn prepare_worker(
     executable: &Path,
-    image: &Path,
+    image: Option<&Path>,
     output: Option<&Path>,
 ) -> anyhow::Result<u8> {
-    let image = open_image(image)?;
+    let image = match image {
+        Some(path) => open_image(path)?,
+        None => image_from_stdin()?,
+    };
     let spool = tempfile::tempfile().context("Creating rootfs spool")?;
     let (mut control, endpoint) = UnixStream::pair().context("Creating worker control socket")?;
     let mut worker = command(executable);
@@ -209,6 +293,21 @@ pub(crate) fn prepare_worker(
             .with_context(|| format!("Publishing {}", path.display()))?;
     }
     Ok(code)
+}
+
+fn image_from_stdin() -> anyhow::Result<File> {
+    let stdin = io::stdin().lock();
+    ensure!(
+        !stdin.is_terminal(),
+        "Specify an image tar or pipe it to standard input"
+    );
+    let limit = crate::image::MAX_ARCHIVE_BYTES;
+    let mut file = tempfile::tempfile().context("Creating temporary image input")?;
+    let size = io::copy(&mut stdin.take(limit + 1), &mut file)
+        .context("Reading image tar from standard input")?;
+    ensure!(size <= limit, "Expected an image tar of at most 1 GiB");
+    file.rewind()?;
+    Ok(file)
 }
 
 fn open_image(path: &Path) -> anyhow::Result<File> {
@@ -271,6 +370,13 @@ fn ready(reader: &mut (impl io::Read + AsFd)) -> anyhow::Result<()> {
 }
 
 fn receive_files<const N: usize>(kind: u8) -> anyhow::Result<[File; N]> {
+    receive_file_list(kind, N)?
+        .try_into()
+        .ok()
+        .context("Incorrect worker descriptor count")
+}
+
+fn receive_file_list(kind: u8, count: usize) -> anyhow::Result<Vec<File>> {
     let mut byte = [0];
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(WORKER_FD_COUNT))];
     let mut ancillary = RecvAncillaryBuffer::new(&mut space);
@@ -289,16 +395,15 @@ fn receive_files<const N: usize>(kind: u8) -> anyhow::Result<[File; N]> {
                 .intersects(ReturnFlags::TRUNC | ReturnFlags::CTRUNC),
         "Invalid worker descriptor message"
     );
-    let mut fds = Vec::with_capacity(WORKER_FD_COUNT);
+    let mut fds = Vec::with_capacity(count);
     for message in ancillary.drain() {
         let RecvAncillaryMessage::ScmRights(received) = message else {
             anyhow::bail!("Unexpected ancillary worker message");
         };
         fds.extend(received.map(File::from));
     }
-    fds.try_into()
-        .ok()
-        .context("Incorrect worker descriptor count")
+    ensure!(fds.len() == count, "Incorrect worker descriptor count");
+    Ok(fds)
 }
 
 pub(crate) fn receive_prepare_files() -> anyhow::Result<[File; 2]> {
@@ -309,33 +414,62 @@ pub(crate) fn receive_prepare_files() -> anyhow::Result<[File; 2]> {
     receive_files(b'P')
 }
 
-pub(crate) fn receive_worker_files() -> anyhow::Result<WorkerFiles> {
+pub(crate) fn receive_worker_files(
+    rust_cpu: bool,
+    gui: bool,
+    process_limit: u8,
+) -> anyhow::Result<WorkerFiles> {
     let mode = std::env::var(WORKER_ENV);
     let tty = match mode.as_deref() {
         Ok("1") => false,
         Ok("2") => true,
         _ => anyhow::bail!("Start a guest with kakuji run"),
     };
-    let [image, spool, shared_memory, stdin, protocol @ ..]: [File; WORKER_FD_COUNT] =
-        receive_files(if tty { b'T' } else { b'F' })?;
-    let mut protocol = protocol.into_iter();
-    let cpus = (0..CPU_COUNT)
+    let marker = if tty { b'T' } else { b'F' };
+    if rust_cpu {
+        let [image, spool, stdin] = receive_files(marker)?;
+        return Ok(WorkerFiles {
+            image,
+            spool,
+            stdin,
+            tty,
+            cpu: WorkerCpu::Rust {
+                process_limit: usize::from(process_limit),
+            },
+            gui: receive_gui_channel(gui)?,
+        });
+    }
+    let count = usize::from(process_limit);
+    let mut files = receive_file_list(marker, 4 + count * 2)?.into_iter();
+    let image = files.next().context("Missing image descriptor")?;
+    let spool = files.next().context("Missing spool descriptor")?;
+    let stdin = files.next().context("Missing stdin descriptor")?;
+    let shared_memory = files.next().context("Missing shared memory descriptor")?;
+    let pipes = (0..count)
         .map(|_| {
             Ok(CpuPipes {
-                input: protocol.next().context("Missing CPU input descriptor")?,
-                output: protocol.next().context("Missing CPU output descriptor")?,
+                input: files.next().context("Missing CPU input descriptor")?,
+                output: files.next().context("Missing CPU output descriptor")?,
             })
         })
-        .collect::<anyhow::Result<Vec<_>>>()?
-        .try_into()
-        .ok()
-        .context("Incorrect CPU descriptor count")?;
+        .collect::<anyhow::Result<Vec<_>>>()?;
     Ok(WorkerFiles {
         image,
         spool,
-        shared_memory,
         stdin,
         tty,
-        cpus,
+        cpu: WorkerCpu::Kwemu {
+            shared_memory,
+            pipes,
+        },
+        gui: receive_gui_channel(gui)?,
     })
+}
+
+fn receive_gui_channel(enabled: bool) -> anyhow::Result<Option<GuiChannel>> {
+    if !enabled {
+        return Ok(None);
+    }
+    let [file] = receive_files(b'G').context("Receiving the GUI bridge")?;
+    Ok(Some(GuiChannel::from(file)))
 }

@@ -1,9 +1,14 @@
 <h1>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/fold-wordmark-dark.svg">
-    <img src="assets/fold-wordmark.svg" alt="Kakuji" width="320">
-  </picture>
+  <p align="center">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/fold-wordmark-dark.svg">
+      <img src="assets/fold-wordmark.svg" alt="Kakuji" width="320">
+    </picture>
+  </p>
 </h1>
+
+> [!NOTE]
+> Most of this codebase was written by AI, with less human review than usual but enough for the author to feel comfortable with its security and privacy.
 
 Kakuji aims to make Linux software easy to run and distribute across operating systems. Its approach is to run a Rust translation of the Linux kernel, with a separate kernel instance for each environment. Starting an environment should be as easy as launching a local command, without requiring elevated privileges.
 
@@ -11,7 +16,7 @@ Kakuji means "each individually" in Japanese. Its first part, *kaku*, also sound
 
 ## Usage
 
-Kakuji runs a single local `linux/arm64` image. It runs on Linux AArch64 with Landlock and seccomp. The image is read-only, and each guest has its own writable `/tmp`. TCP is available on `127.0.0.1` within each guest. kwemu executes the guest's CPU instructions.
+Kakuji runs a single local `linux/arm64` image. It runs on Linux AArch64 with Landlock and seccomp. The image is read-only, and each guest has its own writable `/tmp`. TCP is available on `127.0.0.1` within each guest. kwemu executes the guest's CPU instructions by default.
 
 The image export below uses [Docker API 1.48 or later](https://docs.docker.com/reference/cli/docker/image/save/#save-a-specific-platform---platform).
 
@@ -24,31 +29,58 @@ kakuji run ./app.tar python3
 kakuji run ./app.tar -- ls -la
 ```
 
+Select the experimental Rust AArch64 interpreter with `kakuji run --experimental-rust-cpu ./app.tar`. Application compatibility varies by interpreter.
+
 Prepare an image once to skip layer decompression on subsequent runs. Use the
 same version of Kakuji to prepare and run the image.
 
 ```sh
 kakuji prepare ./app.tar -o ./app.kakuji
 kakuji prepare ./app.tar > ./app.kakuji
+docker save --platform linux/arm64 python:3.14-slim | kakuji prepare > ./app.kakuji
 kakuji run ./app.kakuji
 ```
 
 The image's default command runs when only the image path is given. Extra arguments replace the image's `Cmd` and are appended to its `Entrypoint` when one is configured.
 
-Use the host shell to pipe input into a guest or redirect its output. Standard output and standard error can be redirected independently.
+When all three standard streams use the same terminal, Kakuji opens a guest pseudoterminal. Use the host shell to pipe input into a guest or redirect standard output and standard error independently.
 
 ```sh
 printf 'print("Hello from Kakuji")\n' | kakuji run ./app.tar python3 > output.txt
-kakuji run --tty ./app.tar sh
+kakuji run ./app.tar bash
 ```
 
-`--tty` gives the guest an interactive terminal and combines its standard output and standard error. Shell job control requires additional guest process support. Ctrl+C ends the session when terminal signal processing is enabled.
+`--tty` forces a pseudoterminal and combines the guest's standard output and standard error. `--no-tty` keeps the streams separate. In an interactive shell, Ctrl+C and Ctrl+Z are sent to the foreground guest job.
+
+### Browser GUI
+
+Export the wland desktop image and open the URL printed by Kakuji.
+
+```sh
+docker pull --platform linux/arm64 ghcr.io/pithings/wland:0.1.0-261124-100fbf2
+docker save --platform linux/arm64 -o wland.tar ghcr.io/pithings/wland:0.1.0-261124-100fbf2
+kakuji run --gui 8080 ./wland.tar -- l3afpad
+```
+
+A bare port binds to `127.0.0.1`. An explicit address such as
+`--gui 0.0.0.0:8080` or `--gui '[::1]:8080'` selects a host interface.
+Anyone who can reach the HTTP listener can view and control the guest.
+Kakuji serves its embedded viewer and connects it to the wland session relay
+on guest port 8080. The [asset notice](assets/gui/NOTICE) identifies the
+embedded npm package, its licenses, and its corresponding sources.
 
 ## Build
 
 The submodules pin the Linux and unkernel sources. The build was tested with Rust 1.100.1, Clang 18.1.3, Zig 0.16.0, and standard Kbuild host tools including Make, Flex, Bison, and M4.
 
 Kbuild produces the LLVM IR and object files. The artifact builder translates the Linux code Kakuji uses into Rust and builds the helper binaries. Cargo reuses those artifacts when compiling and running Kakuji.
+
+Install the locked GUI assets once before building. Kakuji embeds the browser
+modules and WebAssembly, so Node.js and npm are build dependencies only.
+
+```sh
+npm ci --prefix assets/gui --ignore-scripts
+```
 
 ```sh
 git submodule update --init --depth 1
@@ -68,7 +100,8 @@ linux_make -j4 \
   arch/arm64/kernel/syscall.ll arch/arm64/kernel/sys.ll mm/mmap.ll mm/util.ll mm/vma.ll mm/mprotect.ll \
   kernel/fork.ll kernel/futex/syscalls.ll kernel/sys_ni.ll kernel/sys.ll drivers/char/random.ll lib/iov_iter.ll \
   kernel/time/posix-timers.ll kernel/time/time.ll fs/d_path.ll fs/stat.ll fs/open.ll fs/read_write.ll \
-  fs/readdir.ll fs/select.ll kernel/signal.ll kernel/exit.ll fs/exec.ll fs/binfmt_elf.ll
+  fs/readdir.ll fs/select.ll kernel/signal.ll kernel/exit.ll fs/exec.ll fs/binfmt_elf.ll \
+  fs/binfmt_script.ll
 
 cargo run --locked --manifest-path tools/kernel-build/Cargo.toml -- "$kernel_out" "$unkernel_src"
 cargo run --release -- run ./app.tar
@@ -83,3 +116,5 @@ After building the artifacts, run `cargo test --release --locked`. To also run t
 ```sh
 KAKUJI_TEST_IMAGE="$PWD/app.tar" cargo test --release --locked -- --include-ignored
 ```
+
+Use `KAKUJI_TEST_RUST_CPU=1` to exercise the Rust interpreter in these CLI tests.

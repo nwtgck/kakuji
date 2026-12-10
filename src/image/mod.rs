@@ -11,6 +11,7 @@ use std::io::{Read as _, Seek as _, Write};
 use anyhow::{Context as _, ensure};
 
 use archive::Image;
+pub(crate) use archive::MAX_ARCHIVE_BYTES;
 pub(crate) use data::{Device, FileData};
 pub(crate) use launch::Launch;
 pub(crate) use rootfs::{Content, ImageNode, ImageRootfs};

@@ -1,16 +1,22 @@
-use super::super::unix_socket::{Received, SocketKind, UnixSocket};
+use std::rc::Rc;
+
+use super::super::unix_socket::{Credentials, Received, SocketKind, UnixSocket};
 use super::generated::numbers::{
-    SYS_BIND, SYS_CONNECT, SYS_GETPEERNAME, SYS_GETSOCKNAME, SYS_GETSOCKOPT, SYS_LISTEN,
-    SYS_RECVFROM, SYS_RECVMSG, SYS_SENDMSG, SYS_SENDTO, SYS_SETSOCKOPT, SYS_SHUTDOWN,
+    SYS_ACCEPT, SYS_ACCEPT4, SYS_BIND, SYS_CONNECT, SYS_GETPEERNAME, SYS_GETSOCKNAME,
+    SYS_GETSOCKOPT, SYS_LISTEN, SYS_RECVFROM, SYS_RECVMSG, SYS_SENDMSG, SYS_SENDTO, SYS_SETSOCKOPT,
+    SYS_SHUTDOWN,
 };
 use super::socket_syscalls::{
     EFAULT, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_PEEK, SOCK_FLAGS, SOCK_STREAM, errno,
 };
 use super::{
-    FILE_TABLE_SIZE, O_NONBLOCK, OpenFile, Socket, SyscallContext, entry, read_u32, read_u64,
+    AT_FDCWD, FILE_TABLE_SIZE, O_NONBLOCK, OpenFile, Socket, SyscallContext, entry, read_u32,
+    read_u64,
 };
+use crate::kernel::credentials::WRITE;
+use crate::kernel::tmpfs::NodeKind;
 
-const AF_UNIX: u16 = 1;
+pub(super) const AF_UNIX: u16 = 1;
 const SOCK_SEQPACKET: u32 = 5;
 const SOL_SOCKET: u64 = 1;
 const SO_TYPE: u64 = 3;
@@ -35,21 +41,48 @@ const CMSG_HEADER_SIZE: usize = 16;
 const MAX_CONTROL_BYTES: u64 = 64 * 1024;
 const SCM_MAX_FD: usize = 253;
 
-struct Iovec {
-    address: u64,
-    len: u64,
+pub(super) struct Iovec {
+    pub(super) address: u64,
+    pub(super) len: u64,
 }
 
-struct Message {
-    name: u64,
-    name_len: u64,
+pub(super) struct Message {
+    pub(super) name: u64,
+    pub(super) name_len: u64,
     control: u64,
-    control_len: u64,
-    vectors: Vec<Iovec>,
-    len: u64,
+    pub(super) control_len: u64,
+    pub(super) vectors: Vec<Iovec>,
+    pub(super) len: u64,
 }
 
 impl<'image> SyscallContext<'_, 'image> {
+    pub(super) fn open_unix_socket(
+        &mut self,
+        memory: &mut [u8],
+        flags: u32,
+        protocol: u64,
+    ) -> anyhow::Result<u64> {
+        if protocol != 0 {
+            return Ok(errno(93));
+        }
+        let kind = match flags & !SOCK_FLAGS {
+            SOCK_STREAM => SocketKind::Stream,
+            SOCK_SEQPACKET => SocketKind::SeqPacket,
+            _ => return Ok(errno(94)),
+        };
+        let Some(fd) = self.free_socket_fd() else {
+            return Ok(errno(24));
+        };
+        let (uid, gid) = self.task.credentials.effective();
+        let cred = Credentials {
+            pid: self.task.pid.try_into()?,
+            uid,
+            gid,
+        };
+        let socket = UnixSocket::new(kind, cred, flags & O_NONBLOCK != 0);
+        self.install_socket(memory, fd, Socket::Unix(socket), flags)
+    }
+
     pub(super) fn socketpair(&mut self, memory: &mut [u8], regs: u64) -> anyhow::Result<u64> {
         let domain = read_u64(memory, regs + entry::PT_REGS_FIELD_1 as u64)?;
         let flags = read_u32(memory, regs + 8)? as u32;
@@ -76,7 +109,13 @@ impl<'image> SyscallContext<'_, 'image> {
         if self.store_user(output, &pair)? != 0 {
             return Ok(errno(EFAULT));
         }
-        let [left, right] = UnixSocket::pair(kind, self.unix_credentials, flags & O_NONBLOCK != 0);
+        let (uid, gid) = self.task.credentials.effective();
+        let peer = Credentials {
+            pid: self.task.pid.try_into()?,
+            uid,
+            gid,
+        };
+        let [left, right] = UnixSocket::pair(kind, peer, flags & O_NONBLOCK != 0);
         self.install_socket(memory, first, Socket::Unix(left), flags)?;
         self.install_socket(memory, second, Socket::Unix(right), flags)?;
         Ok(0)
@@ -86,12 +125,92 @@ impl<'image> SyscallContext<'_, 'image> {
         &mut self,
         memory: &mut [u8],
         socket: &UnixSocket<'image>,
+        handle: &Rc<Socket<'image>>,
         call: u64,
         regs: u64,
     ) -> anyhow::Result<u64> {
         let second = read_u64(memory, regs + 8)?;
         let third = read_u64(memory, regs + 16)?;
         match call {
+            SYS_BIND | SYS_CONNECT => {
+                let name = match self.unix_path(second, third)? {
+                    Ok(name) => name,
+                    Err(error) => return Ok(errno(error)),
+                };
+                let path = match self.path_at(AT_FDCWD, &name)? {
+                    Ok(path) => path,
+                    Err(error) => return Ok(errno(error)),
+                };
+                let identity = self.task.credentials.file_identity(false);
+                let mut temporary = self.task.rootfs.temporary.borrow_mut();
+                let path = match temporary.resolve(&path, identity) {
+                    Some(Ok(path)) => path,
+                    Some(Err(error)) => return Ok(errno(error)),
+                    None => return Ok(errno(if call == SYS_BIND { 30 } else { 2 })),
+                };
+                if call == SYS_BIND {
+                    if !socket.can_bind() {
+                        return Ok(errno(22));
+                    }
+                    let node = match temporary.create(
+                        &path,
+                        0o777 & !self.umask,
+                        NodeKind::Socket,
+                        identity,
+                    ) {
+                        Ok(node) => node,
+                        Err(17) => return Ok(errno(98)),
+                        Err(error) => return Ok(errno(error)),
+                    };
+                    drop(temporary);
+                    let result = socket.bind(name);
+                    self.unix_sockets.bind(node.metadata().inode, handle);
+                    return Ok(result.map_or_else(errno, |()| 0));
+                }
+                let Some(node) = path.node else {
+                    return Ok(errno(2));
+                };
+                if !node.allows(identity, WRITE) {
+                    return Ok(errno(13));
+                }
+                drop(temporary);
+                let Some(peer) = self.unix_sockets.bound(node.metadata().inode) else {
+                    return Ok(errno(111));
+                };
+                let Socket::Unix(peer) = &*peer else {
+                    return Ok(errno(111));
+                };
+                let result = socket.connect(peer);
+                Ok(self.socket_result(socket.nonblocking.get(), result.map(|()| 0), 0))
+            }
+            SYS_LISTEN => Ok(socket.listen(second as u32).map_or_else(errno, |()| 0)),
+            SYS_ACCEPT | SYS_ACCEPT4 => {
+                let flags = if call == SYS_ACCEPT4 {
+                    read_u32(memory, regs + 24)? as u32
+                } else {
+                    0
+                };
+                if flags & !SOCK_FLAGS != 0 {
+                    return Ok(errno(22));
+                }
+                let Some(fd) = self.free_socket_fd() else {
+                    return Ok(errno(24));
+                };
+                let peer = match socket.accept(flags & O_NONBLOCK != 0) {
+                    Ok(peer) => peer,
+                    Err(error) => {
+                        return Ok(self.socket_result(socket.nonblocking.get(), Err(error), 0));
+                    }
+                };
+                if second != 0 {
+                    let result =
+                        self.store_unix_name(second, third, peer.peer_name().unwrap_or_default())?;
+                    if result != 0 {
+                        return Ok(result);
+                    }
+                }
+                self.install_socket(memory, fd, Socket::Unix(peer), flags)
+            }
             SYS_SENDMSG => self.unix_sendmsg(memory, socket, second, third),
             SYS_RECVMSG => self.unix_recvmsg(memory, socket, second, third),
             SYS_SHUTDOWN => {
@@ -120,9 +239,11 @@ impl<'image> SyscallContext<'_, 'image> {
                 }
                 Ok(received)
             }
-            SYS_GETSOCKNAME | SYS_GETPEERNAME => {
-                self.store_socket_value(second, third, &AF_UNIX.to_le_bytes(), true)
-            }
+            SYS_GETSOCKNAME => self.store_unix_name(second, third, socket.local_name()),
+            SYS_GETPEERNAME => match socket.peer_name() {
+                Ok(name) => self.store_unix_name(second, third, name),
+                Err(error) => Ok(errno(error)),
+            },
             SYS_GETSOCKOPT => {
                 if second != SOL_SOCKET {
                     return Ok(errno(92)); // ENOPROTOOPT
@@ -133,10 +254,11 @@ impl<'image> SyscallContext<'_, 'image> {
                     SO_TYPE => socket.kind(),
                     SO_PASSCRED => u32::from(socket.pass_credentials()),
                     SO_DOMAIN => u32::from(AF_UNIX),
-                    SO_ERROR | SO_ACCEPTCONN | SO_PROTOCOL => 0,
+                    SO_ACCEPTCONN => u32::from(socket.listening()),
+                    SO_ERROR | SO_PROTOCOL => 0,
                     SO_PEERCRED => {
                         // The peer credentials belong to the creator of the socketpair.
-                        let credentials = socket.peer_credentials.bytes();
+                        let credentials = socket.peer_credentials().bytes();
                         return self.store_socket_value(address, length, &credentials, false);
                     }
                     _ => return Ok(errno(92)),
@@ -157,13 +279,40 @@ impl<'image> SyscallContext<'_, 'image> {
                 socket.set_pass_credentials(read_u32(&value, 0)? != 0);
                 Ok(0)
             }
-            SYS_BIND | SYS_LISTEN => Ok(errno(22)),
-            SYS_CONNECT => Ok(errno(106)),
             _ => Ok(errno(95)), // EOPNOTSUPP
         }
     }
 
-    fn store_socket_value(
+    fn unix_path(&mut self, address: u64, length: u64) -> anyhow::Result<Result<Vec<u8>, i32>> {
+        if !(3..=110).contains(&length) {
+            return Ok(Err(22));
+        }
+        let Some(bytes) = self
+            .cpu
+            .user_read(&self.task.user, address, length as usize)?
+        else {
+            return Ok(Err(EFAULT));
+        };
+        if bytes[..2] != AF_UNIX.to_le_bytes() || bytes[2] == 0 {
+            return Ok(Err(97));
+        }
+        let path = bytes[2..]
+            .split(|&byte| byte == 0)
+            .next()
+            .unwrap_or_default();
+        Ok(Ok(path.to_vec()))
+    }
+
+    fn store_unix_name(&mut self, address: u64, length: u64, name: &[u8]) -> anyhow::Result<u64> {
+        let mut bytes = AF_UNIX.to_le_bytes().to_vec();
+        if !name.is_empty() {
+            bytes.extend_from_slice(name);
+            bytes.push(0);
+        }
+        self.store_socket_value(address, length, &bytes, true)
+    }
+
+    pub(super) fn store_socket_value(
         &mut self,
         address: u64,
         length: u64,
@@ -197,10 +346,18 @@ impl<'image> SyscallContext<'_, 'image> {
         if flags & !SEND_FLAGS != 0 {
             return Ok(errno(95));
         }
-        let sent = socket.send(count, self.unix_credentials, Vec::new(), |count| {
+        let sent = socket.send(count, self.message_credentials()?, Vec::new(), |count| {
             self.cpu.user_read(&self.task.user, address, count)
         })?;
         Ok(self.socket_result(socket.nonblocking.get(), sent, flags))
+    }
+
+    fn message_credentials(&self) -> anyhow::Result<Credentials> {
+        Ok(Credentials {
+            pid: self.task.pid.try_into()?,
+            uid: self.task.credentials.user.real,
+            gid: self.task.credentials.group.real,
+        })
     }
 
     pub(super) fn unix_receive(
@@ -229,7 +386,7 @@ impl<'image> SyscallContext<'_, 'image> {
         ))
     }
 
-    fn load_message(&mut self, address: u64) -> anyhow::Result<Result<Message, i32>> {
+    pub(super) fn load_message(&mut self, address: u64) -> anyhow::Result<Result<Message, i32>> {
         let Some(header) = self.cpu.user_read(&self.task.user, address, MSGHDR_SIZE)? else {
             return Ok(Err(EFAULT));
         };
@@ -296,7 +453,7 @@ impl<'image> SyscallContext<'_, 'image> {
         let passed_socket = files
             .iter()
             .any(|file| matches!(file.socket.as_deref(), Some(Socket::Unix(_))));
-        let sent = socket.send(message.len, self.unix_credentials, files, |count| {
+        let sent = socket.send(message.len, self.message_credentials()?, files, |count| {
             let mut bytes = Vec::with_capacity(count);
             for vector in &message.vectors {
                 if bytes.len() == count {

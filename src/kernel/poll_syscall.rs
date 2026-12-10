@@ -25,6 +25,7 @@ const SELECT_EVENTS: [u64; 3] = [
 pub(in super::super) struct PollWait {
     pub deadline: Option<Instant>,
     pub stdin: PollFlags,
+    pub restore_signal_mask: Option<u64>,
 }
 
 impl Default for PollWait {
@@ -32,6 +33,7 @@ impl Default for PollWait {
         Self {
             deadline: None,
             stdin: PollFlags::empty(),
+            restore_signal_mask: None,
         }
     }
 }
@@ -226,7 +228,7 @@ impl SyscallContext<'_, '_> {
         } else if let Some(socket) = self.sockets.get(&file) {
             socket.poll_events()
         } else if let Some(event) = self.event_files.get(&file) {
-            u64::from(event.poll())
+            u64::from(event.poll(&self.task.rootfs.jobs.borrow(), self.task.pid))
         } else if self.stream_files.get(&file) == Some(&0) {
             stdin
         } else if matches!(self.stream_files.get(&file), Some(1 | 2)) {
@@ -293,7 +295,9 @@ impl SyscallContext<'_, '_> {
             return Ok(socket.poll_events());
         }
         if let Some(event) = self.event_files.get(&file) {
-            return Ok(u64::from(event.poll()));
+            return Ok(u64::from(
+                event.poll(&self.task.rootfs.jobs.borrow(), self.task.pid),
+            ));
         }
         if self.stream_files.get(&file) == Some(&0) {
             let key = read_u64(memory, table + poll::POLL_TABLE_STRUCT_FIELD_1 as u64)?;

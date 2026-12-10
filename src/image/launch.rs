@@ -16,17 +16,24 @@ pub(crate) struct ImageConfig {
 pub(crate) struct Launch {
     pub(crate) argv: Vec<OsString>,
     pub(crate) env: Vec<String>,
+    pub(crate) working_dir: String,
+    pub(crate) user: String,
 }
 
 impl ImageConfig {
     pub(crate) fn launch(self, command: Option<Vec<OsString>>) -> anyhow::Result<Launch> {
+        let user = self.user.unwrap_or_default();
         ensure!(
-            matches!(self.user.as_deref(), None | Some("" | "0" | "0:0")),
-            "This Kakuji build supports the guest root user"
+            !user.as_bytes().contains(&0),
+            "Invalid user in the image configuration"
         );
+        let working_dir = self
+            .working_dir
+            .filter(|path| !path.is_empty())
+            .unwrap_or_else(|| "/".to_owned());
         ensure!(
-            matches!(self.working_dir.as_deref(), None | Some("" | "/")),
-            "This Kakuji build supports the guest root working directory"
+            working_dir.starts_with('/') && !working_dir.as_bytes().contains(&0),
+            "Invalid working directory in the image configuration"
         );
         let mut argv = self
             .entrypoint
@@ -59,6 +66,8 @@ impl ImageConfig {
         Ok(Launch {
             argv: init_argv,
             env,
+            working_dir,
+            user,
         })
     }
 }

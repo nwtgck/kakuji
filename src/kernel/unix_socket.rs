@@ -1,5 +1,5 @@
-use std::cell::{Cell, RefCell};
-use std::collections::{HashSet, VecDeque};
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::rc::{Rc, Weak};
 
 use super::syscall::{OpenFile, Socket};
@@ -12,7 +12,7 @@ const EFAULT: i32 = 14;
 const EPIPE: i32 = 32;
 const EMSGSIZE: i32 = 90;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SocketKind {
     Stream,
     SeqPacket,
@@ -249,6 +249,8 @@ fn take_files<'image>(files: &mut Vec<OpenFile<'image>>, peek: bool) -> Vec<Open
 
 struct Endpoint<'image> {
     incoming: Queue<'image>,
+    read_revision: u64,
+    write_revision: u64,
     queued_rights: usize,
     read_closed: bool,
     write_closed: bool,
@@ -257,10 +259,25 @@ struct Endpoint<'image> {
 
 pub(super) struct UnixSocket<'image> {
     kind: SocketKind,
+    creator: Credentials,
+    bound: OnceCell<Vec<u8>>,
+    listener: RefCell<Option<Listener<'image>>>,
+    connection: OnceCell<Connection<'image>>,
+    pass_credentials: Cell<bool>,
+    pub(super) nonblocking: Cell<bool>,
+}
+
+struct Connection<'image> {
     endpoints: Rc<RefCell<[Endpoint<'image>; 2]>>,
     index: usize,
-    pub(super) peer_credentials: Credentials,
-    pub(super) nonblocking: Cell<bool>,
+    peer_credentials: Credentials,
+    peer_name: Vec<u8>,
+}
+
+struct Listener<'image> {
+    backlog: usize,
+    pending: VecDeque<UnixSocket<'image>>,
+    revision: u64,
 }
 
 #[derive(Default)]
@@ -272,29 +289,139 @@ pub(super) struct Received<'image> {
 }
 
 impl<'image> UnixSocket<'image> {
+    pub(super) fn new(kind: SocketKind, creator: Credentials, nonblocking: bool) -> Self {
+        Self {
+            kind,
+            creator,
+            bound: OnceCell::new(),
+            listener: RefCell::new(None),
+            connection: OnceCell::new(),
+            pass_credentials: Cell::new(false),
+            nonblocking: Cell::new(nonblocking),
+        }
+    }
+
     pub(super) fn pair(kind: SocketKind, creator: Credentials, nonblocking: bool) -> [Self; 2] {
-        let endpoints = Rc::new(RefCell::new(std::array::from_fn(|_| Endpoint {
-            incoming: Queue::new(kind),
+        let left = Self::new(kind, creator, nonblocking);
+        let right = Self::new(kind, creator, nonblocking);
+        left.pair_with(&right);
+        [left, right]
+    }
+
+    fn pair_with(&self, peer: &Self) {
+        let endpoints = Rc::new(RefCell::new([self, peer].map(|socket| Endpoint {
+            incoming: Queue::new(self.kind),
+            read_revision: 0,
+            write_revision: 0,
             queued_rights: 0,
             read_closed: false,
             write_closed: false,
-            pass_credentials: false,
+            pass_credentials: socket.pass_credentials.get(),
         })));
-        std::array::from_fn(|index| Self {
-            kind,
-            endpoints: endpoints.clone(),
-            index,
-            peer_credentials: creator,
-            nonblocking: Cell::new(nonblocking),
-        })
+        for (index, (local, remote)) in [(self, peer), (peer, self)].into_iter().enumerate() {
+            assert!(
+                local
+                    .connection
+                    .set(Connection {
+                        endpoints: endpoints.clone(),
+                        index,
+                        peer_credentials: remote.creator,
+                        peer_name: remote.local_name().to_vec(),
+                    })
+                    .is_ok()
+            );
+        }
+    }
+
+    pub(super) fn can_bind(&self) -> bool {
+        self.bound.get().is_none()
+    }
+
+    pub(super) fn bind(&self, name: Vec<u8>) -> Result<(), i32> {
+        self.bound.set(name).map_err(|_| 22)
+    }
+
+    pub(super) fn local_name(&self) -> &[u8] {
+        self.bound.get().map_or(b"", Vec::as_slice)
+    }
+
+    pub(super) fn peer_name(&self) -> Result<&[u8], i32> {
+        self.connection
+            .get()
+            .map(|peer| peer.peer_name.as_slice())
+            .ok_or(107)
+    }
+
+    pub(super) fn peer_credentials(&self) -> Credentials {
+        self.connection
+            .get()
+            .map_or(Credentials::UNKNOWN, |peer| peer.peer_credentials)
+    }
+
+    pub(super) fn listen(&self, backlog: u32) -> Result<(), i32> {
+        if self.bound.get().is_none() || self.connection.get().is_some() {
+            return Err(22);
+        }
+        self.listener
+            .borrow_mut()
+            .get_or_insert(Listener {
+                backlog: 0,
+                pending: VecDeque::new(),
+                revision: 0,
+            })
+            .backlog = backlog.clamp(1, 128) as usize;
+        Ok(())
+    }
+
+    pub(super) fn listening(&self) -> bool {
+        self.listener.borrow().is_some()
+    }
+
+    pub(super) fn connect(&self, peer: &Self) -> Result<(), i32> {
+        if std::ptr::eq(self, peer) || self.listening() {
+            return Err(22);
+        }
+        if self.connection.get().is_some() {
+            return Err(106);
+        }
+        let mut listeners = peer.listener.borrow_mut();
+        let listener = listeners.as_mut().ok_or(111)?;
+        if self.kind != peer.kind {
+            return Err(91);
+        }
+        if listener.pending.len() >= listener.backlog {
+            return Err(EAGAIN);
+        }
+        let remote = Self::new(self.kind, peer.creator, false);
+        remote.bind(peer.local_name().to_vec())?;
+        remote.pass_credentials.set(peer.pass_credentials.get());
+        self.pair_with(&remote);
+        listener.pending.push_back(remote);
+        listener.revision = listener.revision.wrapping_add(1);
+        Ok(())
+    }
+
+    pub(super) fn accept(&self, nonblocking: bool) -> Result<Self, i32> {
+        let mut listeners = self.listener.borrow_mut();
+        let remote = listeners
+            .as_mut()
+            .ok_or(22)?
+            .pending
+            .pop_front()
+            .ok_or(EAGAIN)?;
+        remote.nonblocking.set(nonblocking);
+        Ok(remote)
     }
 
     pub(super) fn pass_credentials(&self) -> bool {
-        self.endpoints.borrow()[self.index].pass_credentials
+        self.pass_credentials.get()
     }
 
     pub(super) fn set_pass_credentials(&self, enabled: bool) {
-        self.endpoints.borrow_mut()[self.index].pass_credentials = enabled;
+        self.pass_credentials.set(enabled);
+        if let Some(connection) = self.connection.get() {
+            connection.endpoints.borrow_mut()[connection.index].pass_credentials = enabled;
+        }
     }
 
     pub(super) fn kind(&self) -> u32 {
@@ -311,12 +438,16 @@ impl<'image> UnixSocket<'image> {
         files: Vec<OpenFile<'image>>,
         load: impl FnOnce(usize) -> anyhow::Result<Option<Vec<u8>>>,
     ) -> anyhow::Result<Result<usize, i32>> {
-        let mut endpoints = self.endpoints.borrow_mut();
-        let peer = 1 - self.index;
-        if endpoints[self.index].write_closed || endpoints[peer].read_closed {
+        let Some(connection) = self.connection.get() else {
+            return Ok(Err(107));
+        };
+        let mut endpoints = connection.endpoints.borrow_mut();
+        let peer = 1 - connection.index;
+        if endpoints[connection.index].write_closed || endpoints[peer].read_closed {
             return Ok(Err(EPIPE));
         }
-        let attach = endpoints[self.index].pass_credentials || endpoints[peer].pass_credentials;
+        let attach =
+            endpoints[connection.index].pass_credentials || endpoints[peer].pass_credentials;
         let endpoint = &mut endpoints[peer];
         if endpoint.queued_rights + files.len() > MAX_QUEUED_RIGHTS {
             return Ok(Err(EAGAIN));
@@ -338,6 +469,7 @@ impl<'image> UnixSocket<'image> {
         };
         endpoint.queued_rights += files.len();
         queue.push(bytes, attach.then_some(sender), files);
+        endpoint.read_revision = endpoint.read_revision.wrapping_add(1);
         Ok(Ok(count as usize))
     }
 
@@ -350,10 +482,13 @@ impl<'image> UnixSocket<'image> {
         if matches!(self.kind, SocketKind::Stream) && count == 0 {
             return Ok(Ok(Received::default()));
         }
-        let mut endpoints = self.endpoints.borrow_mut();
+        let Some(connection) = self.connection.get() else {
+            return Ok(Err(107));
+        };
+        let mut endpoints = connection.endpoints.borrow_mut();
         let read_closed =
-            endpoints[self.index].read_closed || endpoints[1 - self.index].write_closed;
-        let endpoint = &mut endpoints[self.index];
+            endpoints[connection.index].read_closed || endpoints[1 - connection.index].write_closed;
+        let endpoint = &mut endpoints[connection.index];
         let queue = &mut endpoint.incoming;
         if queue.is_empty() {
             return Ok(if read_closed {
@@ -370,14 +505,17 @@ impl<'image> UnixSocket<'image> {
         let result = queue.receive(count, peek, endpoint.pass_credentials, store)?;
         if !peek && let Ok(received) = &result {
             endpoint.queued_rights -= received.files.len();
+            endpoint.write_revision = endpoint.write_revision.wrapping_add(1);
         }
         Ok(result)
     }
 
     pub(super) fn shutdown(&self, read: bool, write: bool) {
-        let mut endpoints = self.endpoints.borrow_mut();
-        endpoints[self.index].read_closed |= read;
-        endpoints[self.index].write_closed |= write;
+        if let Some(connection) = self.connection.get() {
+            let mut endpoints = connection.endpoints.borrow_mut();
+            endpoints[connection.index].read_closed |= read;
+            endpoints[connection.index].write_closed |= write;
+        }
     }
 
     pub(super) fn poll_events(&self) -> u64 {
@@ -385,9 +523,19 @@ impl<'image> UnixSocket<'image> {
         const WRITABLE: u64 = 0x0104; // POLLOUT | POLLWRNORM
         const POLLHUP: u64 = 0x0010;
         const POLLRDHUP: u64 = 0x2000;
-        let endpoints = self.endpoints.borrow();
-        let local = &endpoints[self.index];
-        let peer = &endpoints[1 - self.index];
+        if let Some(listener) = self.listener.borrow().as_ref() {
+            return if listener.pending.is_empty() {
+                0
+            } else {
+                READABLE
+            };
+        }
+        let Some(connection) = self.connection.get() else {
+            return POLLHUP | WRITABLE;
+        };
+        let endpoints = connection.endpoints.borrow();
+        let local = &endpoints[connection.index];
+        let peer = &endpoints[1 - connection.index];
         let read_closed = local.read_closed || peer.write_closed;
         let write_closed = local.write_closed || peer.read_closed;
         let mut events = 0;
@@ -406,24 +554,53 @@ impl<'image> UnixSocket<'image> {
         events
     }
 
+    pub(super) fn poll_revisions(&self) -> [u64; 2] {
+        if let Some(listener) = self.listener.borrow().as_ref() {
+            return [listener.revision, 0];
+        }
+        let Some(connection) = self.connection.get() else {
+            return [0; 2];
+        };
+        let endpoints = connection.endpoints.borrow();
+        [
+            endpoints[connection.index].read_revision,
+            endpoints[1 - connection.index].write_revision,
+        ]
+    }
+
     fn discard_incoming(&self) {
+        let pending = self.listener.borrow_mut().take();
+        drop(pending);
+        let Some(connection) = self.connection.get() else {
+            return;
+        };
         let incoming = {
-            let mut endpoints = self.endpoints.borrow_mut();
-            let endpoint = &mut endpoints[self.index];
+            let mut endpoints = connection.endpoints.borrow_mut();
+            let endpoint = &mut endpoints[connection.index];
             endpoint.queued_rights = 0;
             std::mem::replace(&mut endpoint.incoming, Queue::new(self.kind))
         };
         // An attached socket can belong to this pair.
         drop(incoming);
     }
+
+    fn visit_incoming(&self, visit: &mut impl FnMut(&OpenFile<'image>)) {
+        if let Some(connection) = self.connection.get() {
+            connection.endpoints.borrow()[connection.index]
+                .incoming
+                .visit_files(&mut *visit);
+        }
+        if let Some(listener) = self.listener.borrow().as_ref() {
+            for socket in &listener.pending {
+                socket.visit_incoming(visit);
+            }
+        }
+    }
 }
 
 impl Drop for UnixSocket<'_> {
     fn drop(&mut self) {
-        let mut endpoints = self.endpoints.borrow_mut();
-        endpoints[self.index].read_closed = true;
-        endpoints[self.index].write_closed = true;
-        drop(endpoints);
+        self.shutdown(true, true);
         self.discard_incoming();
     }
 }
@@ -433,11 +610,22 @@ impl Drop for UnixSocket<'_> {
 #[derive(Default)]
 pub(super) struct UnixSocketRegistry<'image> {
     sockets: RefCell<Vec<Weak<Socket<'image>>>>,
+    bound: RefCell<BTreeMap<u64, Weak<Socket<'image>>>>,
     has_passed_sockets: Cell<bool>,
     dirty: Cell<bool>,
 }
 
 impl<'image> UnixSocketRegistry<'image> {
+    pub(super) fn bind(&self, inode: u64, socket: &Rc<Socket<'image>>) {
+        let mut bound = self.bound.borrow_mut();
+        bound.retain(|_, socket| socket.strong_count() != 0);
+        bound.insert(inode, Rc::downgrade(socket));
+    }
+
+    pub(super) fn bound(&self, inode: u64) -> Option<Rc<Socket<'image>>> {
+        self.bound.borrow().get(&inode).and_then(Weak::upgrade)
+    }
+
     pub(super) fn track(&self, socket: &Rc<Socket<'image>>) {
         let mut sockets = self.sockets.borrow_mut();
         if sockets.len() == sockets.capacity() {
@@ -464,11 +652,7 @@ impl<'image> UnixSocketRegistry<'image> {
             if let Socket::Unix(endpoint) = &*socket
                 && live.insert(Rc::as_ptr(&socket))
             {
-                endpoint.endpoints.borrow()[endpoint.index]
-                    .incoming
-                    .visit_files(|file| {
-                        pending.extend(file.socket.iter().cloned());
-                    });
+                endpoint.visit_incoming(&mut |file| pending.extend(file.socket.iter().cloned()));
             }
         }
         let mut sockets = self.sockets.borrow_mut();

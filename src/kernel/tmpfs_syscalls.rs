@@ -1,16 +1,21 @@
 use std::borrow::Cow;
+use std::rc::Rc;
 
+use crate::kernel::credentials::{READ, WRITE};
+use crate::kernel::initramfs::{WorkingDirectory, path_errno};
 use anyhow::Context as _;
 
 use super::generated::numbers::{
-    SYS_FDATASYNC, SYS_FSYNC, SYS_FTRUNCATE, SYS_MKDIRAT, SYS_UNLINKAT, SYS_WRITE,
+    SYS_FALLOCATE, SYS_FCHMOD, SYS_FCHMODAT2, SYS_FCHOWN, SYS_FCHOWNAT, SYS_FDATASYNC, SYS_FSYNC,
+    SYS_FTRUNCATE, SYS_MKDIRAT, SYS_MKNODAT, SYS_UNLINKAT, SYS_WRITE,
 };
 use super::{
-    AT_FDCWD, FMODE_ATOMIC_POS, FMODE_CAN_READ, FMODE_CAN_WRITE, FMODE_LSEEK, FMODE_PREAD,
-    FMODE_PWRITE, FMODE_READ, FMODE_WRITE, FileData, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, PAGE,
-    SyscallContext, UserString, entry, io, read_u32, read_u64, write_u16, write_u32, write_u64,
+    AT_FDCWD, Descriptor, FMODE_ATOMIC_POS, FMODE_CAN_READ, FMODE_CAN_WRITE, FMODE_LSEEK,
+    FMODE_PREAD, FMODE_PWRITE, FMODE_READ, FMODE_STREAM, FMODE_WRITE, FileData, O_CLOEXEC, O_CREAT,
+    O_DIRECTORY, O_EXCL, O_NONBLOCK, PAGE, PipeEnd, S_IFIFO, S_IFMT, SyscallContext, UserString,
+    entry, io, read_u32, read_u64, write_u16, write_u32, write_u64,
 };
-use crate::kernel::tmpfs::{LockKind, RenameMode, TempNode, TempPath};
+use crate::kernel::tmpfs::{LockKind, NodeKind, RenameMode, TempNode, TempPath};
 
 const O_TRUNC: u64 = 0x200;
 const O_APPEND: u64 = 0x400;
@@ -23,7 +28,173 @@ fn errno(error: i32) -> u64 {
     (-i64::from(error)) as u64
 }
 
+pub(super) struct FifoOpen {
+    node: Rc<TempNode>,
+    pipe: Rc<PipeEnd>,
+    pending_generation: Option<u64>,
+}
+
 impl SyscallContext<'_, '_> {
+    pub(super) fn memfd_create(&mut self, memory: &mut [u8], regs: u64) -> anyhow::Result<u64> {
+        const MFD_CLOEXEC: u64 = 1;
+        const MFD_ALLOW_SEALING: u64 = 2;
+        let address = read_u64(memory, regs)?;
+        let flags = read_u32(memory, regs + 8)?;
+        if flags & !(MFD_CLOEXEC | MFD_ALLOW_SEALING) != 0 {
+            return Ok(errno(EINVAL));
+        }
+        let name = match self.cpu.user_c_string(&self.task.user, address)? {
+            UserString::Value(name) if name.len() <= 249 => name,
+            UserString::Fault => return Ok(errno(EFAULT)),
+            _ => return Ok(errno(EINVAL)),
+        };
+        let Some(fd) = self.free_socket_fd() else {
+            return Ok(errno(24));
+        };
+        let owner = self.task.credentials.effective();
+        let node = match self.task.rootfs.temporary.borrow_mut().memfd(
+            name,
+            owner,
+            flags & MFD_ALLOW_SEALING != 0,
+        ) {
+            Ok(node) => node,
+            Err(error) => return Ok(errno(error)),
+        };
+        let file = self.task.open(memory, FileData::Bytes(b""))?;
+        let handle = self
+            .task
+            .files
+            .get_mut(&file)
+            .context("Missing memfd handle")?;
+        write_u16(memory, handle.inode, node.metadata().mode)?;
+        handle.temporary = Some(node);
+        let mode = FMODE_READ
+            | FMODE_WRITE
+            | FMODE_LSEEK
+            | FMODE_PREAD
+            | FMODE_PWRITE
+            | FMODE_ATOMIC_POS
+            | FMODE_CAN_READ
+            | FMODE_CAN_WRITE;
+        write_u32(memory, file + io::FILE_FIELD_1 as u64, mode)?;
+        write_u32(memory, file + io::FILE_FIELD_6 as u64, 2)?;
+        self.files.insert(
+            fd,
+            Descriptor {
+                file: Some(file),
+                close_on_exec: flags & MFD_CLOEXEC != 0,
+            },
+        );
+        Ok(u64::from(fd))
+    }
+
+    pub(super) fn flock(&mut self, memory: &[u8], regs: u64) -> anyhow::Result<u64> {
+        const LOCK_NB: u64 = 4;
+        let fd = read_u32(memory, regs + entry::PT_REGS_FIELD_1 as u64)? as u32;
+        let operation = read_u32(memory, regs + 8)?;
+        let kind = match operation & !LOCK_NB {
+            1 => Some(LockKind::Read),
+            2 => Some(LockKind::Write),
+            8 => None,
+            _ => return Ok(errno(EINVAL)),
+        };
+        let Some(file) = self.descriptor_file(fd) else {
+            return Ok(errno(9));
+        };
+        let Some(node) = self
+            .task
+            .file(file)?
+            .temporary
+            .clone()
+            .filter(|node| node.is_file())
+        else {
+            return Ok(errno(95));
+        };
+        let owner = self.file_state(memory, file)?;
+        let result = node.flock(&owner, kind);
+        self.waiting = result == Err(EAGAIN) && operation & LOCK_NB == 0;
+        Ok(result.map_or_else(errno, |()| 0))
+    }
+
+    pub(super) fn change_file_attributes(
+        &mut self,
+        memory: &[u8],
+        call: u64,
+        regs: u64,
+    ) -> anyhow::Result<u64> {
+        const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+        const AT_EMPTY_PATH: u64 = 0x1000;
+        let fd = read_u32(memory, regs + entry::PT_REGS_FIELD_1 as u64)? as i32;
+        let direct = matches!(call, SYS_FCHMOD | SYS_FCHOWN);
+        let node = if direct {
+            self.node_for_attributes(fd)?
+        } else {
+            let flags = match call {
+                SYS_FCHMODAT2 => read_u32(memory, regs + 24)?,
+                SYS_FCHOWNAT => read_u32(memory, regs + 32)?,
+                _ => 0,
+            };
+            if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+                return Ok(errno(EINVAL));
+            }
+            let address = read_u64(memory, regs + 8)?;
+            let name = match self.cpu.user_c_string(&self.task.user, address)? {
+                UserString::Value(name) => name,
+                UserString::Fault => return Ok(errno(EFAULT)),
+                UserString::TooLong => return Ok(errno(36)),
+            };
+            if name.is_empty() {
+                if flags & AT_EMPTY_PATH == 0 {
+                    return Ok(errno(2));
+                }
+                self.node_for_attributes(fd)?
+            } else {
+                let name = match self.path_at(fd, &name)? {
+                    Ok(name) => name,
+                    Err(error) => return Ok(errno(error)),
+                };
+                let rootfs = self.task.rootfs;
+                let identity = self.task.credentials.file_identity(false);
+                match rootfs.temporary.borrow().resolve(&name, identity) {
+                    Some(path) => path.and_then(|path| path.node.ok_or(2)),
+                    None => {
+                        let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+                        rootfs
+                            .lookup_metadata_as(&name, follow, identity)
+                            .map_err(path_errno)
+                            .and(Err(30))
+                    }
+                }
+            }
+        };
+        let node = match node {
+            Ok(node) => node,
+            Err(error) => return Ok(errno(error)),
+        };
+        let identity = self.task.credentials.file_identity(false);
+        let args = regs + if direct { 8 } else { 16 };
+        let first = read_u32(memory, args)? as u32;
+        let result = if matches!(call, SYS_FCHOWN | SYS_FCHOWNAT) {
+            node.change_owner(identity, first, read_u32(memory, args + 8)? as u32)
+        } else {
+            node.change_mode(identity, first as u16)
+        };
+        Ok(result.map_or_else(errno, |()| 0))
+    }
+
+    fn node_for_attributes(&self, fd: i32) -> anyhow::Result<Result<Rc<TempNode>, i32>> {
+        if fd == AT_FDCWD {
+            return Ok(match &self.working_directory {
+                WorkingDirectory::Temporary(node) => Ok(node.clone()),
+                _ => Err(30),
+            });
+        }
+        let Some(file) = self.descriptor_file(fd as u32) else {
+            return Ok(Err(9));
+        };
+        Ok(self.task.file(file)?.temporary.clone().ok_or(30))
+    }
+
     pub(super) fn set_umask(&mut self, memory: &[u8], regs: u64) -> anyhow::Result<u64> {
         let mask = read_u64(memory, regs + entry::PT_REGS_FIELD_1 as u64)? as u16 & 0o777;
         Ok(u64::from(std::mem::replace(&mut self.umask, mask)))
@@ -34,24 +205,37 @@ impl SyscallContext<'_, '_> {
         fd: i32,
         name: &'path [u8],
     ) -> anyhow::Result<Result<Cow<'path, [u8]>, i32>> {
-        if fd == AT_FDCWD || name.starts_with(b"/") {
+        if name.starts_with(b"/") || name.is_empty() {
             return Ok(Ok(Cow::Borrowed(name)));
         }
-        let Some(file) = self.descriptor_file(fd as u32) else {
-            return Ok(Err(9)); // EBADF
+        let base = if fd == AT_FDCWD {
+            self.working_directory.path(self.task.rootfs)
+        } else {
+            let Some(file) = self.descriptor_file(fd as u32) else {
+                return Ok(Err(9)); // EBADF
+            };
+            let handle = self.task.file(file)?;
+            if handle.directory.is_none() {
+                return Ok(Err(20)); // ENOTDIR
+            }
+            match &handle.temporary {
+                Some(node) => self
+                    .task
+                    .rootfs
+                    .temporary
+                    .borrow()
+                    .path_of(node)
+                    .map(|path| Cow::Owned([b"/", path].concat())),
+                None => handle.directory_path.as_deref().map(Cow::Borrowed),
+            }
         };
-        let handle = self.task.file(file)?;
-        if handle.directory.is_none() {
-            return Ok(Err(20)); // ENOTDIR
-        }
-        let temporary = self.task.rootfs.temporary.borrow();
-        let path = match &handle.temporary {
-            Some(node) => temporary.path_of(node),
-            None => handle.directory_path.as_deref(),
-        };
-        let Some(path) = path else {
+        let Some(base) = base else {
             return Ok(Err(2)); // ENOENT
         };
+        if base == b"/".as_slice() {
+            return Ok(Ok(Cow::Borrowed(name)));
+        }
+        let path = base.as_ref();
         if path.len() + 1 + name.len() >= PAGE {
             return Ok(Err(36)); // ENAMETOOLONG
         }
@@ -71,9 +255,19 @@ impl SyscallContext<'_, '_> {
             return Ok(errno(EINVAL));
         }
         let rootfs = self.task.rootfs;
+        let identity = self.task.credentials.file_identity(false);
         let node = if let Some(node) = &path.node {
             if flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL) {
                 return Ok(errno(17)); // EEXIST
+            }
+            let access = if read { READ } else { 0 }
+                | if write || flags & O_TRUNC != 0 {
+                    WRITE
+                } else {
+                    0
+                };
+            if !node.allows(identity, access) {
+                return Ok(errno(13));
             }
             node.clone()
         } else {
@@ -83,11 +277,12 @@ impl SyscallContext<'_, '_> {
             if path.trailing_slash || flags & O_DIRECTORY != 0 {
                 return Ok(errno(EINVAL));
             }
-            match rootfs
-                .temporary
-                .borrow_mut()
-                .create(&path, mode & 0o777 & !self.umask, false)
-            {
+            match rootfs.temporary.borrow_mut().create(
+                &path,
+                mode & 0o777 & !self.umask,
+                NodeKind::File,
+                identity,
+            ) {
                 Ok(node) => node,
                 Err(error) => return Ok(errno(error)),
             }
@@ -103,6 +298,29 @@ impl SyscallContext<'_, '_> {
         } else {
             if flags & O_DIRECTORY != 0 {
                 return Ok(errno(20)); // ENOTDIR
+            }
+            if node.is_fifo() {
+                let pipe = node.pipe();
+                let nonblocking = flags & u64::from(O_NONBLOCK) != 0;
+                let (peers, generation) = PipeEnd::peer(&pipe, write);
+                if write && !read && nonblocking && peers == 0 {
+                    return Ok(errno(6)); // ENXIO
+                }
+                let pending_generation =
+                    (!nonblocking && read != write && peers == 0).then_some(generation);
+                let pipe = PipeEnd::open(pipe, read, write, nonblocking);
+                return self.finish_fifo_open(
+                    memory,
+                    FifoOpen {
+                        node,
+                        pipe,
+                        pending_generation,
+                    },
+                    flags,
+                );
+            }
+            if !node.is_file() {
+                return Ok(errno(6)); // ENXIO
             }
             if flags & O_TRUNC != 0
                 && let Err(error) = node.truncate(0)
@@ -136,6 +354,50 @@ impl SyscallContext<'_, '_> {
         Ok(file)
     }
 
+    pub(super) fn finish_fifo_open(
+        &mut self,
+        memory: &mut [u8],
+        pending: FifoOpen,
+        flags: u64,
+    ) -> anyhow::Result<u64> {
+        if pending
+            .pending_generation
+            .is_some_and(|generation| !pending.pipe.peer_ready(generation))
+        {
+            self.fifo_waiters.insert(self.threads.tid(), pending);
+            self.waiting = true;
+            return Ok(errno(EAGAIN));
+        }
+        let file = self.task.open(memory, FileData::Bytes(b""))?;
+        let handle = self
+            .task
+            .files
+            .get_mut(&file)
+            .context("Missing FIFO handle")?;
+        write_u16(memory, handle.inode, pending.node.metadata().mode)?;
+        handle.temporary = Some(pending.node);
+        self.pipes.insert(file, pending.pipe);
+        let mut mode = FMODE_STREAM;
+        if flags & 3 != 1 {
+            mode |= FMODE_READ | FMODE_CAN_READ;
+        }
+        if flags & 3 != 0 {
+            mode |= FMODE_WRITE | FMODE_CAN_WRITE;
+        }
+        write_u32(memory, file + io::FILE_FIELD_1 as u64, mode)?;
+        write_u64(
+            memory,
+            file + io::FILE_FIELD_2 as u64,
+            self.stream_operations,
+        )?;
+        write_u32(
+            memory,
+            file + io::FILE_FIELD_6 as u64,
+            (flags & !O_CLOEXEC) as u32,
+        )?;
+        Ok(file)
+    }
+
     pub(super) fn temporary_path_call(
         &mut self,
         memory: &[u8],
@@ -153,16 +415,27 @@ impl SyscallContext<'_, '_> {
             return Ok(errno(EINVAL));
         }
         let mut temporary = self.task.rootfs.temporary.borrow_mut();
-        let path = match temporary.resolve(&name) {
+        let identity = self.task.credentials.file_identity(false);
+        let path = match temporary.resolve(&name, identity) {
             Some(Ok(path)) => path,
             Some(Err(error)) => return Ok(errno(error)),
             None => return Ok(errno(30)), // EROFS
         };
         let result = match call {
-            SYS_MKDIRAT => temporary
-                .create(&path, option as u16 & 0o777 & !self.umask, true)
+            SYS_MKNODAT if option as u16 & S_IFMT != S_IFIFO => Err(1), // EPERM
+            SYS_MKDIRAT | SYS_MKNODAT => temporary
+                .create(
+                    &path,
+                    option as u16 & 0o777 & !self.umask,
+                    if call == SYS_MKDIRAT {
+                        NodeKind::Directory
+                    } else {
+                        NodeKind::Fifo
+                    },
+                    identity,
+                )
                 .map(|_| ()),
-            SYS_UNLINKAT => temporary.remove(&path, option & AT_REMOVEDIR != 0),
+            SYS_UNLINKAT => temporary.remove(&path, option & AT_REMOVEDIR != 0, identity),
             _ => unreachable!("Not a temporary path syscall"),
         };
         Ok(result.map_or_else(errno, |()| 0))
@@ -209,14 +482,18 @@ impl SyscallContext<'_, '_> {
             Err(error) => return Ok(errno(error)),
         };
         let mut temporary = self.task.rootfs.temporary.borrow_mut();
-        let (from, to) = match (temporary.resolve(&from), temporary.resolve(&to)) {
+        let identity = self.task.credentials.file_identity(false);
+        let (from, to) = match (
+            temporary.resolve(&from, identity),
+            temporary.resolve(&to, identity),
+        ) {
             (Some(Ok(from)), Some(Ok(to))) => (from, to),
             (Some(Err(error)), _) | (_, Some(Err(error))) => return Ok(errno(error)),
             (None, None) => return Ok(errno(30)), // EROFS
             _ => return Ok(errno(18)),            // EXDEV
         };
         Ok(temporary
-            .rename(&from, &to, mode)
+            .rename(&from, &to, mode, identity)
             .map_or_else(errno, |()| 0))
     }
 
@@ -226,7 +503,8 @@ impl SyscallContext<'_, '_> {
             self.task
                 .files
                 .get(&file)
-                .is_some_and(|handle| handle.temporary.is_some())
+                .and_then(|handle| handle.temporary.as_ref())
+                .is_some_and(|node| node.is_file())
         }))
     }
 
@@ -252,6 +530,25 @@ impl SyscallContext<'_, '_> {
             return Ok(errno(9));
         }
         let address = read_u64(memory, regs + 8)?;
+        if call == SYS_FALLOCATE {
+            if address != 0 {
+                return Ok(errno(95));
+            }
+            let offset = read_u64(memory, regs + 16)? as i64;
+            let length = read_u64(memory, regs + 24)? as i64;
+            if offset < 0 || length <= 0 {
+                return Ok(errno(EINVAL));
+            }
+            let Some(end) = offset.checked_add(length) else {
+                return Ok(errno(27));
+            };
+            if !node.is_file() {
+                return Ok(errno(19));
+            }
+            return Ok(node
+                .truncate(node.metadata().size.max(end as u64))
+                .map_or_else(errno, |()| 0));
+        }
         if call == SYS_FTRUNCATE {
             return Ok(if address as i64 >= 0 {
                 node.truncate(address).map_or_else(errno, |()| 0)
@@ -283,7 +580,7 @@ impl SyscallContext<'_, '_> {
         Ok(written)
     }
 
-    fn write_tmp_bytes(
+    pub(super) fn write_tmp_bytes(
         &mut self,
         node: &TempNode,
         address: u64,
@@ -293,7 +590,10 @@ impl SyscallContext<'_, '_> {
         if count == 0 {
             return Ok(0);
         }
-        let limit = count.min(node.write_room(offset));
+        let limit = match node.write_room(offset) {
+            Ok(room) => count.min(room),
+            Err(error) => return Ok(errno(error)),
+        };
         if limit == 0 {
             return Ok(errno(28)); // ENOSPC
         }

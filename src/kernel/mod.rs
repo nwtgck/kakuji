@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
-use crate::guest::memory::{read_byte, read_c_string, read_u32, read_u64, write_u32, write_u64};
+use crate::guest::memory::{read_byte, read_u32, read_u64, write_u32, write_u64};
 use crate::image::FileData;
 use anyhow::{Context as _, bail, ensure};
 #[cfg(test)]
@@ -14,11 +15,15 @@ use object::{
 
 #[path = "address_space.rs"]
 mod address_space;
+mod cpu;
+mod credentials;
 #[path = "run.rs"]
 mod run;
 pub(crate) use run::run_command;
 #[path = "initramfs.rs"]
 mod initramfs;
+mod job_control;
+mod sysv_shm;
 mod tmpfs;
 
 #[allow(dead_code)]
@@ -101,7 +106,31 @@ struct FileHandle<'a> {
     metadata: Option<initramfs::FileMetadata>,
     directory: Option<Vec<initramfs::DirectoryEntry<'a>>>,
     directory_path: Option<Vec<u8>>,
-    temporary: Option<std::rc::Rc<tmpfs::TempNode>>,
+    temporary: Option<Rc<tmpfs::TempNode>>,
+}
+
+#[derive(Clone)]
+enum FileSource<'a> {
+    Image(FileData<'a>),
+    Temporary(Rc<tmpfs::TempNode>),
+}
+
+impl FileSource<'_> {
+    fn len(&self) -> u64 {
+        match self {
+            Self::Image(data) => data.len(),
+            Self::Temporary(node) => node.metadata().size,
+        }
+    }
+}
+
+impl<'a> FileHandle<'a> {
+    fn source(&self) -> FileSource<'a> {
+        match &self.temporary {
+            Some(node) => FileSource::Temporary(node.clone()),
+            None => FileSource::Image(self.data),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -121,6 +150,7 @@ impl StackStrings {
 }
 
 struct ElfLoader<'a> {
+    credentials: credentials::TaskCredentials,
     rootfs: &'a Rootfs,
     executable_path: Vec<u8>,
     arena: Arena,
@@ -227,6 +257,7 @@ impl<'a> ElfLoader<'a> {
         }
         Ok(Self {
             rootfs,
+            credentials: credentials::TaskCredentials::default(),
             arena,
             current_task,
             stack,
@@ -287,9 +318,11 @@ impl<'a> ElfLoader<'a> {
         argv: &[&[u8]],
         env: &[&[u8]],
     ) -> anyhow::Result<()> {
-        {
-            self.executable_path = self.rootfs.executable_path(path)?;
-        }
+        self.executable_path = self
+            .rootfs
+            .executable(path, self.credentials.file_identity(false))
+            .map_err(std::io::Error::from_raw_os_error)?
+            .0;
         let bytes = self.rootfs.file(path)?;
         let file = self.open(memory, FileData::Bytes(bytes))?;
         write_u64(memory, self.bprm + LINUX_BINPRM_FIELD_11 as u64, file)?;
@@ -334,14 +367,25 @@ impl<'a> ElfLoader<'a> {
         count: u64,
         pos: u64,
     ) -> anyhow::Result<u64> {
-        let data = self.file(file)?.data;
+        let handle = self.file(file)?;
         let offset = read_u64(memory, pos)?;
         if (offset as i64) < 0 {
             return Ok(-22i64 as u64);
         }
-        let count = data.len().saturating_sub(offset).min(count);
+        let len = match &handle.temporary {
+            Some(node) => node.metadata().size,
+            None => handle.data.len(),
+        };
+        let count = len.saturating_sub(offset).min(count);
         let output = destination(memory, dest, usize::try_from(count)?)?;
-        let copied = data.read_at(offset, output)?;
+        let copied = if let Some(node) = &handle.temporary {
+            match node.read_at(offset, output) {
+                Ok(copied) => copied,
+                Err(error) => return Ok(-i64::from(error) as u64),
+            }
+        } else {
+            handle.data.read_at(offset, output)?
+        };
         write_u64(memory, pos, offset + copied as u64)?;
         Ok(copied as u64)
     }
@@ -361,14 +405,7 @@ impl<'a> ElfLoader<'a> {
             }
             ("bprm_open_interpreter", &[bprm, address]) => {
                 ensure!(bprm == self.bprm, "Unexpected ELF interpreter bprm");
-                let path = read_c_string(memory, address)?;
-                let data = self.rootfs.file_data(path).with_context(|| {
-                    format!(
-                        "Opening guest ELF interpreter {}",
-                        String::from_utf8_lossy(path)
-                    )
-                })?;
-                return self.open(memory, data);
+                return self.open_exec_file(memory, address, false);
             }
             ("kernel_read", &[file, dest, count, pos]) => {
                 return self.kernel_read(memory, file, dest, count, pos);
@@ -454,7 +491,7 @@ impl<'a> ElfLoader<'a> {
                 let backing = if file == 0 {
                     None
                 } else {
-                    Some((self.file(file)?.data, offset))
+                    Some((self.file(file)?.source(), offset))
                 };
                 return Ok(self
                     .user

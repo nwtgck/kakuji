@@ -2,18 +2,27 @@ use crate::guest::memory::write_u64;
 use crate::guest::memory::{read_c_string, read_u32, read_u64, write_u32};
 use anyhow::{Context as _, bail, ensure};
 
+use super::generated::numbers::{
+    SYS_SETGID, SYS_SETREGID, SYS_SETRESGID, SYS_SETRESUID, SYS_SETREUID, SYS_SETUID,
+};
 use super::threads::{CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_PARENT_SETTID, CLONE_THREAD};
 use super::{
-    AT_FDCWD, PAGE, SYS_SCHED_GETAFFINITY, SYS_SCHED_GETPARAM, SYS_SCHED_GETSCHEDULER,
-    SyscallContext, UserString, entry, exit, fork,
+    AT_FDCWD, PAGE, SYS_GETPGID, SYS_GETSID, SYS_SCHED_GETAFFINITY, SYS_SCHED_GETPARAM,
+    SYS_SCHED_GETSCHEDULER, SYS_SETPGID, SYS_SETSID, SyscallContext, UserString, entry, exit, fork,
 };
+use crate::kernel::credentials::Ids;
+use crate::kernel::job_control::{ExitStatus, SIGCHLD, SignalInfo};
 
 const CLONE_VM: u64 = 0x100;
 const CLONE_VFORK: u64 = 0x4000;
 const CLONE_CLEAR_SIGHAND: u64 = 1 << 32;
-const SIGCHLD: u64 = 17;
 const WEXITED: u64 = 4;
 const WNOHANG: u64 = 1;
+const WUNTRACED: u64 = 2;
+const WCONTINUED: u64 = 8;
+const PIDTYPE_PID: u64 = 0;
+const PIDTYPE_PGID: u64 = 2;
+const PIDTYPE_MAX: u64 = 4;
 const MAX_ARG_STRLEN: usize = 32 * PAGE;
 
 #[derive(Clone, Copy)]
@@ -30,12 +39,13 @@ enum ChildState {
     Created,
     Runnable,
     Running,
-    Zombie(u8),
+    Zombie(ExitStatus),
 }
 
 pub(in super::super) struct ChildProcess {
     start: ChildStart,
     state: ChildState,
+    job_event: Option<u32>,
 }
 
 pub(in super::super) struct ExecRequest {
@@ -45,6 +55,193 @@ pub(in super::super) struct ExecRequest {
 }
 
 impl SyscallContext<'_, '_> {
+    pub(super) fn set_ids(
+        &mut self,
+        memory: &mut [u8],
+        regs: u64,
+        call: u64,
+    ) -> anyhow::Result<u64> {
+        const UNCHANGED: u32 = u32::MAX;
+        const EPERM: u64 = -1i64 as u64;
+        let cred = &mut self.task.credentials;
+        let root = cred.root();
+        let ids = if matches!(call, SYS_SETGID | SYS_SETREGID | SYS_SETRESGID) {
+            &mut cred.group
+        } else {
+            &mut cred.user
+        };
+        let first = read_u32(memory, regs + entry::PT_REGS_FIELD_1 as u64)? as u32;
+        let second = read_u32(memory, regs + 8)? as u32;
+        let third = read_u32(memory, regs + 16)? as u32;
+        match call {
+            SYS_SETUID | SYS_SETGID => {
+                if first == UNCHANGED {
+                    return Ok(-22i64 as u64);
+                }
+                if root {
+                    *ids = Ids::all(first);
+                } else if first == ids.real || first == ids.saved {
+                    ids.effective = first;
+                } else {
+                    return Ok(EPERM);
+                }
+            }
+            SYS_SETRESUID | SYS_SETRESGID => {
+                if !root
+                    && [first, second, third]
+                        .into_iter()
+                        .any(|id| id != UNCHANGED && !ids.contains(id))
+                {
+                    return Ok(EPERM);
+                }
+                for (id, target) in [
+                    (first, &mut ids.real),
+                    (second, &mut ids.effective),
+                    (third, &mut ids.saved),
+                ] {
+                    if id != UNCHANGED {
+                        *target = id;
+                    }
+                }
+            }
+            SYS_SETREUID | SYS_SETREGID => {
+                if !root
+                    && (first != UNCHANGED && first != ids.real && first != ids.effective
+                        || second != UNCHANGED && !ids.contains(second))
+                {
+                    return Ok(EPERM);
+                }
+                let old_real = ids.real;
+                if first != UNCHANGED {
+                    ids.real = first;
+                }
+                if second != UNCHANGED {
+                    ids.effective = second;
+                }
+                if first != UNCHANGED || second != UNCHANGED && second != old_real {
+                    ids.saved = ids.effective;
+                }
+            }
+            _ => unreachable!("Not a guest credential setter"),
+        }
+        self.task.write_credentials(memory)?;
+        Ok(0)
+    }
+
+    pub(super) fn group_list(
+        &mut self,
+        memory: &[u8],
+        regs: u64,
+        set: bool,
+    ) -> anyhow::Result<u64> {
+        const MAX_GROUPS: usize = 65_536;
+        let count = read_u32(memory, regs + entry::PT_REGS_FIELD_1 as u64)? as i32;
+        let address = read_u64(memory, regs + 8)?;
+        if set && !self.task.credentials.root() {
+            return Ok(-1i64 as u64);
+        }
+        let Ok(count) = usize::try_from(count) else {
+            return Ok(-22i64 as u64);
+        };
+        if set {
+            if count > MAX_GROUPS {
+                return Ok(-22i64 as u64);
+            }
+            let Some(bytes) = self.cpu.user_read(&self.task.user, address, 4 * count)? else {
+                return Ok(-14i64 as u64);
+            };
+            let mut groups = bytes
+                .chunks_exact(4)
+                .map(|gid| read_u32(gid, 0).map(|gid| gid as u32))
+                .collect::<Result<Vec<_>, _>>()?;
+            if groups.contains(&u32::MAX) {
+                return Ok(-22i64 as u64);
+            }
+            groups.sort_unstable();
+            self.task.credentials.supplementary = groups;
+            return Ok(0);
+        }
+        let groups = &self.task.credentials.supplementary;
+        let length = groups.len();
+        if count != 0 {
+            if count < length {
+                return Ok(-22i64 as u64);
+            }
+            let bytes: Vec<_> = groups
+                .iter()
+                .flat_map(|group| group.to_le_bytes())
+                .collect();
+            if self.store_user(address, &bytes)? != 0 {
+                return Ok(-14i64 as u64);
+            }
+        }
+        Ok(length as u64)
+    }
+
+    pub(super) fn get_cpu(&mut self, memory: &[u8], regs: u64) -> anyhow::Result<u64> {
+        for offset in [entry::PT_REGS_FIELD_1 as u64, 8] {
+            let address = read_u64(memory, regs + offset)?;
+            if address != 0 && self.store_user(address, &[0; 4])? != 0 {
+                return Ok(-14i64 as u64);
+            }
+        }
+        Ok(0)
+    }
+
+    pub(super) fn kill(&self, memory: &[u8], regs: u64) -> anyhow::Result<u64> {
+        let pid = read_u32(memory, regs + entry::PT_REGS_FIELD_1 as u64)? as i32;
+        let signal = read_u32(memory, regs + 8)?;
+        if signal > 64 {
+            return Ok(-22i64 as u64);
+        }
+        let result = self.task.rootfs.jobs.borrow_mut().signal(
+            self.task.pid,
+            self.task.credentials.user.real,
+            pid,
+            signal as u8,
+        );
+        Ok(result.map_or_else(|errno| (-i64::from(errno)) as u64, |()| 0))
+    }
+
+    pub(super) fn process_group_call(
+        &mut self,
+        memory: &[u8],
+        regs: u64,
+        syscall: u64,
+    ) -> anyhow::Result<u64> {
+        let caller = self.task.pid;
+        let target = read_u32(memory, regs + entry::PT_REGS_FIELD_1 as u64)?;
+        let mut jobs = self.task.rootfs.jobs.borrow_mut();
+        let result = match syscall {
+            SYS_GETPGID | SYS_GETSID => {
+                let target = if target == 0 || self.threads.ids().any(|tid| tid == target) {
+                    caller
+                } else {
+                    target
+                };
+                if syscall == SYS_GETPGID {
+                    jobs.group(target)
+                } else {
+                    jobs.session(target)
+                }
+            }
+            SYS_SETPGID => {
+                let target = if target == 0 { caller } else { target };
+                let group = read_u32(memory, regs + 8)?;
+                if (group as i32) < 0
+                    || (target != caller && self.threads.ids().any(|tid| tid == target))
+                {
+                    return Ok(-22i64 as u64);
+                }
+                let group = if group == 0 { target } else { group };
+                jobs.set_group(caller, target, self.children.contains_key(&target), group)
+            }
+            SYS_SETSID => jobs.set_session(caller),
+            _ => unreachable!("Not a guest process group operation"),
+        };
+        Ok(result.unwrap_or_else(|errno| (-i64::from(errno)) as u64))
+    }
+
     pub(super) fn capability_call(
         &mut self,
         memory: &[u8],
@@ -145,6 +342,10 @@ impl SyscallContext<'_, '_> {
     }
 
     pub(super) fn process_control(&mut self, memory: &[u8], regs: u64) -> anyhow::Result<u64> {
+        const PR_SET_PDEATHSIG: u64 = 1;
+        const PR_GET_PDEATHSIG: u64 = 2;
+        const PR_GET_KEEPCAPS: u64 = 7;
+        const PR_SET_KEEPCAPS: u64 = 8;
         const PR_SET_NO_NEW_PRIVS: u64 = 38;
         const PR_GET_NO_NEW_PRIVS: u64 = 39;
         let option = read_u32(memory, regs + entry::PT_REGS_FIELD_1 as u64)?;
@@ -152,13 +353,36 @@ impl SyscallContext<'_, '_> {
         let reserved = read_u64(memory, regs + 16)?
             | read_u64(memory, regs + 24)?
             | read_u64(memory, regs + 32)?;
+        let controls = &mut self.threads.controls;
         match (option, arg, reserved) {
-            (PR_SET_NO_NEW_PRIVS, 1, 0) => {
-                self.threads.no_new_privileges = true;
+            (PR_SET_PDEATHSIG, 0..=64, _) => {
+                controls.parent_death_signal = arg as u8;
                 Ok(0)
             }
-            (PR_GET_NO_NEW_PRIVS, 0, 0) => Ok(u64::from(self.threads.no_new_privileges)),
-            (PR_SET_NO_NEW_PRIVS | PR_GET_NO_NEW_PRIVS, _, _) => Ok(-22i64 as u64),
+            (PR_SET_PDEATHSIG, _, _) => Ok(-22i64 as u64),
+            (PR_GET_PDEATHSIG, address, _) => {
+                let signal = u32::from(controls.parent_death_signal).to_le_bytes();
+                Ok(if self.store_user(address, &signal)? == 0 {
+                    0
+                } else {
+                    -14i64 as u64
+                })
+            }
+            // Guest capabilities are empty. The flag still follows Linux's
+            // per-thread inheritance and is cleared on exec.
+            (PR_GET_KEEPCAPS, _, _) => Ok(u64::from(controls.keep_capabilities)),
+            (PR_SET_KEEPCAPS, 0 | 1, _) => {
+                controls.keep_capabilities = arg == 1;
+                Ok(0)
+            }
+            (PR_SET_NO_NEW_PRIVS, 1, 0) => {
+                controls.no_new_privileges = true;
+                Ok(0)
+            }
+            (PR_GET_NO_NEW_PRIVS, 0, 0) => Ok(u64::from(controls.no_new_privileges)),
+            (PR_SET_NO_NEW_PRIVS | PR_GET_NO_NEW_PRIVS | PR_SET_KEEPCAPS, _, _) => {
+                Ok(-22i64 as u64)
+            }
             _ => Ok(-38i64 as u64),
         }
     }
@@ -199,7 +423,12 @@ impl SyscallContext<'_, '_> {
         Ok(())
     }
 
-    pub(in super::super) fn child_exited(&mut self, pid: u64, status: u8) -> anyhow::Result<()> {
+    pub(in super::super) fn child_exited(
+        &mut self,
+        pid: u64,
+        status: ExitStatus,
+        uid: u32,
+    ) -> anyhow::Result<()> {
         let child = self
             .children
             .get_mut(&pid)
@@ -210,7 +439,43 @@ impl SyscallContext<'_, '_> {
         );
         // The CPU slot and its task_struct storage can be reused before wait4.
         child.state = ChildState::Zombie(status);
+        let (code, status) = match status {
+            ExitStatus::Exited(status) => (1, status),   // CLD_EXITED
+            ExitStatus::Signaled(status) => (2, status), // CLD_KILLED
+        };
+        self.task.rootfs.jobs.borrow_mut().queue_process_signal(
+            self.task.pid,
+            SignalInfo {
+                number: SIGCHLD,
+                code,
+                sender_pid: pid as u32,
+                sender_uid: uid,
+                status: u32::from(status),
+            },
+        );
         Ok(())
+    }
+
+    pub(in super::super) fn child_job_event(
+        &mut self,
+        pid: u64,
+        signal: Option<u8>,
+    ) -> anyhow::Result<()> {
+        let child = self
+            .children
+            .get_mut(&pid)
+            .context("Missing child for job notification")?;
+        child.job_event = Some(signal.map_or(0xffff, |signal| (u32::from(signal) << 8) | 0x7f));
+        Ok(())
+    }
+
+    pub(in super::super) fn reap_zombie_children(&self) {
+        let mut jobs = self.task.rootfs.jobs.borrow_mut();
+        for child in self.children.values() {
+            if matches!(child.state, ChildState::Zombie(_)) {
+                jobs.reap(child.start.pid);
+            }
+        }
     }
 
     pub(in super::super) fn take_exec(&mut self) -> Option<ExecRequest> {
@@ -247,16 +512,18 @@ impl SyscallContext<'_, '_> {
             fd as i32 == AT_FDCWD && flags == 0 && name == self.scratch.filename && self.name_live,
             "Unexpected guest exec filename"
         );
-        let path = read_c_string(memory, self.scratch.bytes)?;
-        let path = self.task.executable_alias(path).unwrap_or(path);
-        if !path.starts_with(b"/") {
-            return Ok(-2i64 as u64);
-        }
-        let Ok((metadata, _)) = self.task.rootfs.lookup_metadata(path, true) else {
-            return Ok(-2i64 as u64);
+        let name = read_c_string(memory, self.scratch.bytes)?;
+        let path = match self.path_at(fd as i32, name)? {
+            Ok(path) => path,
+            Err(error) => return Ok(-i64::from(error) as u64),
         };
-        if metadata.mode & 0o170000 != 0o100000 || metadata.mode & 0o111 == 0 {
-            return Ok(-13i64 as u64);
+        let path = self.task.executable_alias(&path).unwrap_or(&path);
+        if let Err(error) = self
+            .task
+            .rootfs
+            .executable(path, self.task.credentials.file_identity(false))
+        {
+            return Ok(-i64::from(error) as u64);
         }
         let path = path.to_vec();
         let mut remaining = MAX_ARG_STRLEN;
@@ -325,6 +592,13 @@ impl SyscallContext<'_, '_> {
             }
             ("add_device_randomness", &[0, 0]) => Ok(0),
             ("get_task_pid", &[task, 0]) if self.threads.pending_token(task) => Ok(task),
+            ("get_task_pid", &[task, PIDTYPE_PGID]) if task == self.task.current_task => Ok(self
+                .task
+                .rootfs
+                .jobs
+                .borrow()
+                .group(self.task.pid)
+                .unwrap_or(0)),
             ("pid_vnr", &[pid]) if self.threads.pending_token(pid) => self.threads.starting_tid(),
             ("wake_up_new_task", &[task]) if self.threads.pending_token(task) => {
                 self.threads.start()?;
@@ -387,11 +661,15 @@ impl SyscallContext<'_, '_> {
                 // The CPU driver runs the queued child before resuming the guest parent.
                 Ok(0)
             }
-            ("find_get_pid", &[pid]) => Ok(if self.children.contains_key(&pid) {
-                pid
-            } else {
-                0
-            }),
+            ("find_get_pid", &[pid]) => Ok(
+                if self.children.contains_key(&pid)
+                    || self.task.rootfs.jobs.borrow().group_exists(pid)
+                {
+                    pid
+                } else {
+                    0
+                },
+            ),
             ("put_pid", &[_]) => Ok(0),
             ("do_wait", &[options]) => self.wait_for_child(memory, options),
             _ => bail!("Unsupported guest process operation {call}({args:?})"),
@@ -414,7 +692,7 @@ impl SyscallContext<'_, '_> {
         let kind = flags & !(CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID | CLONE_PARENT_SETTID);
         let supported = kind == 0 || kind & !CLONE_CLEAR_SIGHAND == (CLONE_VM | CLONE_VFORK);
         ensure!(
-            supported && signal == SIGCHLD,
+            supported && signal == u64::from(SIGCHLD),
             "Unsupported guest clone flags {flags:#x} or exit signal {signal}"
         );
         let Some(task) = self.child_task else {
@@ -449,6 +727,7 @@ impl SyscallContext<'_, '_> {
                     },
                 },
                 state: ChildState::Created,
+                job_event: None,
             },
         );
         self.pending_child = Some(pid);
@@ -460,31 +739,51 @@ impl SyscallContext<'_, '_> {
         let flags = read_u32(memory, options + exit::WAIT_OPTS_FIELD_1 as u64)?;
         let pid = read_u64(memory, options + exit::WAIT_OPTS_FIELD_2 as u64)?;
         ensure!(
-            flags & WEXITED != 0 && matches!(kind, 0 | 4),
+            flags & WEXITED != 0 && matches!(kind, PIDTYPE_PID | PIDTYPE_PGID | PIDTYPE_MAX),
             "Unsupported guest child wait options"
         );
+        let jobs = self.task.rootfs.jobs.borrow();
         let mut matching = self
             .children
             .values()
-            .filter(|child| kind == 4 || pid == child.start.pid)
+            .filter(|child| match kind {
+                PIDTYPE_MAX => true,
+                PIDTYPE_PGID => jobs.group(child.start.pid) == Ok(pid),
+                _ => pid == child.start.pid,
+            })
             .peekable();
         if matching.peek().is_none() {
             return Ok(-10i64 as u64);
         }
-        let Some((pid, status)) = matching.find_map(|child| match child.state {
-            ChildState::Zombie(status) => Some((child.start.pid, status)),
-            _ => None,
+        let Some((pid, status, exited)) = matching.find_map(|child| match child.state {
+            ChildState::Zombie(status) => {
+                Some((child.start.pid, status.wait_status(), Some(status)))
+            }
+            _ => {
+                let status = child.job_event?;
+                let flag = if status == 0xffff {
+                    WCONTINUED
+                } else {
+                    WUNTRACED
+                };
+                (flags & flag != 0).then_some((child.start.pid, status, None))
+            }
         }) else {
             self.waiting = flags & WNOHANG == 0;
             return Ok(0);
         };
-        write_u32(
-            memory,
-            options + exit::WAIT_OPTS_FIELD_4 as u64,
-            u32::from(status) << 8,
-        )?;
-        self.reaped_status = Some(status);
-        self.children.remove(&pid);
+        write_u32(memory, options + exit::WAIT_OPTS_FIELD_4 as u64, status)?;
+        drop(jobs);
+        if let Some(exited) = exited {
+            self.reaped_status = Some(exited.shell_status());
+            self.children.remove(&pid);
+            self.task.rootfs.jobs.borrow_mut().reap(pid);
+        } else {
+            self.children
+                .get_mut(&pid)
+                .context("Missing notified child")?
+                .job_event = None;
+        }
         Ok(pid)
     }
 }

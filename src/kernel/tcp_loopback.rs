@@ -1,7 +1,12 @@
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::rc::Rc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+use std::task::{Wake, Waker};
 use std::time::Instant as HostInstant;
 
 use smoltcp::iface::{Config, Interface, PollResult, SocketHandle, SocketSet};
@@ -21,9 +26,23 @@ pub(super) struct Network {
     device: Loopback,
     sockets: SocketSet<'static>,
     closing: Vec<SocketHandle>,
-    ports: BTreeMap<u16, usize>,
+    ports: BTreeMap<u16, Port>,
+    listeners: BTreeMap<u16, Listener>,
     next_port: u16,
     start: HostInstant,
+}
+
+struct Port {
+    bound: bool,
+    reuse: bool,
+    accepted: usize,
+}
+
+struct Listener {
+    bound: SocketAddrV4,
+    backlog: usize,
+    sockets: Vec<SocketHandle>,
+    revision: u64,
 }
 
 impl Network {
@@ -42,6 +61,7 @@ impl Network {
             sockets: SocketSet::new(Vec::new()),
             closing: Vec::new(),
             ports: BTreeMap::new(),
+            listeners: BTreeMap::new(),
             next_port: FIRST_EPHEMERAL_PORT,
             start: HostInstant::now(),
         }
@@ -76,7 +96,7 @@ impl Network {
         )))
     }
 
-    fn reserve(&mut self, mut address: SocketAddrV4) -> Result<SocketAddrV4, i32> {
+    fn reserve(&mut self, mut address: SocketAddrV4, reuse: bool) -> Result<SocketAddrV4, i32> {
         if address.port() == 0 {
             let port = (FIRST_EPHEMERAL_PORT..=u16::MAX)
                 .find_map(|_| {
@@ -87,24 +107,37 @@ impl Network {
                 .ok_or(98)?; // EADDRINUSE
             address.set_port(port);
         }
-        let std::collections::btree_map::Entry::Vacant(entry) = self.ports.entry(address.port())
-        else {
-            return Err(98); // EADDRINUSE
-        };
-        entry.insert(1);
+        use std::collections::btree_map::Entry;
+        match self.ports.entry(address.port()) {
+            Entry::Vacant(entry) => {
+                entry.insert(Port {
+                    bound: true,
+                    reuse,
+                    accepted: 0,
+                });
+            }
+            Entry::Occupied(mut entry) if reuse && !entry.get().bound && entry.get().reuse => {
+                entry.get_mut().bound = true;
+            }
+            _ => return Err(98), // EADDRINUSE
+        }
         Ok(address)
     }
 
-    fn release(&mut self, port: u16) {
-        if let Some(count) = self.ports.get_mut(&port) {
-            *count -= 1;
-            if *count == 0 {
-                self.ports.remove(&port);
+    fn release(&mut self, number: u16, bound: bool) {
+        if let Some(port) = self.ports.get_mut(&number) {
+            if bound {
+                port.bound = false;
+            } else {
+                port.accepted -= 1;
+            }
+            if !port.bound && port.accepted == 0 {
+                self.ports.remove(&number);
             }
         }
     }
 
-    fn listen(&mut self, address: SocketAddrV4) -> Result<SocketHandle, i32> {
+    fn listen_socket(&mut self, address: SocketAddrV4) -> Result<SocketHandle, i32> {
         let handle = self.add_socket()?;
         let endpoint = IpListenEndpoint {
             addr: (!address.ip().is_unspecified()).then_some(IpAddress::Ipv4(*address.ip())),
@@ -121,18 +154,41 @@ impl Network {
         }
         Ok(handle)
     }
+
+    fn prepare_incoming(&mut self, port: u16) -> Result<(), i32> {
+        self.poll();
+        let Some(listener) = self.listeners.get(&port) else {
+            return Ok(());
+        };
+        if listener.sockets.len() >= listener.backlog
+            || listener
+                .sockets
+                .iter()
+                .any(|&handle| self.sockets.get::<tcp::Socket>(handle).state() == State::Listen)
+        {
+            return Ok(());
+        }
+        // Add a passive socket only when the next connection needs one.
+        let bound = listener.bound;
+        let handle = self.listen_socket(bound)?;
+        let listener = self.listeners.get_mut(&port).ok_or(22)?;
+        listener.sockets.push(handle);
+        listener.revision = listener.revision.wrapping_add(1);
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
 enum Endpoint {
     Unbound,
     Bound(SocketAddrV4),
-    Listener(SocketAddrV4, SocketHandle),
+    Listener(SocketAddrV4),
     Stream {
         handle: SocketHandle,
         local: SocketAddrV4,
         peer: SocketAddrV4,
         connecting: bool,
+        owns_port: bool,
     },
 }
 
@@ -140,6 +196,20 @@ pub(super) struct TcpSocket {
     network: SharedNetwork,
     endpoint: Cell<Endpoint>,
     pub(super) nonblocking: Cell<bool>,
+    no_delay: Cell<bool>,
+    reuse_address: Cell<bool>,
+    keepalive: Cell<bool>,
+    keepalive_idle: Cell<u32>,
+    revisions: OnceCell<[Arc<PollRevision>; 2]>,
+}
+
+#[derive(Default)]
+struct PollRevision(AtomicU64);
+
+impl Wake for PollRevision {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 impl TcpSocket {
@@ -148,6 +218,117 @@ impl TcpSocket {
             network,
             endpoint: Cell::new(Endpoint::Unbound),
             nonblocking: Cell::new(nonblocking),
+            no_delay: Cell::new(false),
+            reuse_address: Cell::new(false),
+            keepalive: Cell::new(false),
+            keepalive_idle: Cell::new(7200),
+            revisions: OnceCell::new(),
+        }
+    }
+
+    pub(super) fn socket_error(&self) -> u32 {
+        let Endpoint::Stream {
+            handle,
+            local,
+            peer,
+            connecting: true,
+            owns_port,
+        } = self.endpoint.get()
+        else {
+            return 0;
+        };
+        let mut network = self.network.borrow_mut();
+        network.poll();
+        match network.sockets.get::<tcp::Socket>(handle).state() {
+            State::Established | State::CloseWait => {
+                self.endpoint.set(Endpoint::Stream {
+                    handle,
+                    local,
+                    peer,
+                    connecting: false,
+                    owns_port,
+                });
+                0
+            }
+            State::Closed => {
+                network.sockets.remove(handle);
+                self.endpoint.set(Endpoint::Bound(local));
+                111 // ECONNREFUSED
+            }
+            _ => 0,
+        }
+    }
+
+    pub(super) fn no_delay(&self) -> bool {
+        self.no_delay.get()
+    }
+
+    pub(super) fn set_no_delay(&self, value: bool) {
+        self.no_delay.set(value);
+        if let Endpoint::Stream { handle, .. } = self.endpoint.get() {
+            self.network
+                .borrow_mut()
+                .sockets
+                .get_mut::<tcp::Socket>(handle)
+                .set_nagle_enabled(!value);
+        }
+    }
+
+    pub(super) fn keepalive(&self) -> bool {
+        self.keepalive.get()
+    }
+
+    pub(super) fn set_keepalive(&self, value: bool) {
+        self.keepalive.set(value);
+        self.refresh_keepalive();
+    }
+
+    pub(super) fn keepalive_idle(&self) -> u32 {
+        self.keepalive_idle.get()
+    }
+
+    pub(super) fn set_keepalive_idle(&self, value: u32) -> Result<(), i32> {
+        if !(1..=32767).contains(&value) {
+            return Err(22);
+        }
+        self.keepalive_idle.set(value);
+        self.refresh_keepalive();
+        Ok(())
+    }
+
+    fn refresh_keepalive(&self) {
+        if let Endpoint::Stream { handle, .. } = self.endpoint.get() {
+            let mut network = self.network.borrow_mut();
+            network
+                .sockets
+                .get_mut::<tcp::Socket>(handle)
+                .set_keep_alive(self.keepalive_interval());
+        }
+    }
+
+    fn keepalive_interval(&self) -> Option<smoltcp::time::Duration> {
+        self.keepalive()
+            .then(|| smoltcp::time::Duration::from_secs(u64::from(self.keepalive_idle())))
+    }
+
+    pub(super) fn reuse_address(&self) -> bool {
+        self.reuse_address.get()
+    }
+
+    pub(super) fn set_reuse_address(&self, value: bool) {
+        self.reuse_address.set(value);
+        let port = match self.endpoint.get() {
+            Endpoint::Bound(local)
+            | Endpoint::Listener(local)
+            | Endpoint::Stream {
+                local,
+                owns_port: true,
+                ..
+            } => local.port(),
+            _ => return,
+        };
+        if let Some(port) = self.network.borrow_mut().ports.get_mut(&port) {
+            port.reuse = value;
         }
     }
 
@@ -158,24 +339,43 @@ impl TcpSocket {
         if *address.ip() != Ipv4Addr::LOCALHOST && !address.ip().is_unspecified() {
             return Err(99); // EADDRNOTAVAIL
         }
-        let address = self.network.borrow_mut().reserve(address)?;
+        let address = self
+            .network
+            .borrow_mut()
+            .reserve(address, self.reuse_address())?;
         self.endpoint.set(Endpoint::Bound(address));
         Ok(())
     }
 
-    pub(super) fn listen(&self) -> Result<(), i32> {
+    pub(super) fn listen(&self, backlog: i32) -> Result<(), i32> {
         if matches!(self.endpoint.get(), Endpoint::Unbound) {
             self.bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))?;
         }
-        let Endpoint::Bound(address) = self.endpoint.get() else {
-            return if matches!(self.endpoint.get(), Endpoint::Listener(..)) {
-                Ok(())
-            } else {
-                Err(22)
-            };
+        let backlog = (backlog as u32 as usize).clamp(1, MAX_TCP_SOCKETS);
+        let mut network = self.network.borrow_mut();
+        let address = match self.endpoint.get() {
+            Endpoint::Bound(address) => address,
+            Endpoint::Listener(address) => {
+                network
+                    .listeners
+                    .get_mut(&address.port())
+                    .ok_or(22)?
+                    .backlog = backlog;
+                return Ok(());
+            }
+            _ => return Err(22),
         };
-        let handle = self.network.borrow_mut().listen(address)?;
-        self.endpoint.set(Endpoint::Listener(address, handle));
+        let handle = network.listen_socket(address)?;
+        network.listeners.insert(
+            address.port(),
+            Listener {
+                bound: address,
+                backlog,
+                sockets: vec![handle],
+                revision: 0,
+            },
+        );
+        self.endpoint.set(Endpoint::Listener(address));
         Ok(())
     }
 
@@ -193,6 +393,7 @@ impl TcpSocket {
         let (handle, local, started) = match self.endpoint.get() {
             Endpoint::Bound(mut local) => {
                 local.set_ip(Ipv4Addr::LOCALHOST);
+                network.prepare_incoming(peer.port())?;
                 let handle = network.add_socket()?;
                 let Network {
                     interface, sockets, ..
@@ -210,7 +411,11 @@ impl TcpSocket {
                     local,
                     peer,
                     connecting: true,
+                    owns_port: true,
                 });
+                let socket = network.sockets.get_mut::<tcp::Socket>(handle);
+                socket.set_nagle_enabled(!self.no_delay());
+                socket.set_keep_alive(self.keepalive_interval());
                 (handle, local, true)
             }
             Endpoint::Stream {
@@ -218,6 +423,7 @@ impl TcpSocket {
                 local,
                 peer: pending,
                 connecting: true,
+                ..
             } if pending == peer => (handle, local, false),
             Endpoint::Stream { .. } => return Err(106), // EISCONN
             _ => return Err(22),
@@ -230,6 +436,7 @@ impl TcpSocket {
                     local,
                     peer,
                     connecting: false,
+                    owns_port: true,
                 });
                 Ok(())
             }
@@ -244,33 +451,52 @@ impl TcpSocket {
     }
 
     pub(super) fn accept(&self, nonblocking: bool) -> Result<Self, i32> {
-        let Endpoint::Listener(bound, handle) = self.endpoint.get() else {
+        let Endpoint::Listener(bound) = self.endpoint.get() else {
             return Err(22); // EINVAL
         };
         let mut network = self.network.borrow_mut();
         network.poll();
-        let connection = network.sockets.get::<tcp::Socket>(handle);
-        if matches!(connection.state(), State::Listen | State::SynReceived) {
-            return Err(WOULD_BLOCK);
-        }
+        let listener = network.listeners.get(&bound.port()).ok_or(22)?;
+        let (index, handle) = listener
+            .sockets
+            .iter()
+            .copied()
+            .enumerate()
+            .find(|&(_, handle)| {
+                !matches!(
+                    network.sockets.get::<tcp::Socket>(handle).state(),
+                    State::Listen | State::SynReceived
+                )
+            })
+            .ok_or(WOULD_BLOCK)?;
+        network
+            .listeners
+            .get_mut(&bound.port())
+            .ok_or(22)?
+            .sockets
+            .remove(index);
+        let connection = network.sockets.get_mut::<tcp::Socket>(handle);
         let (Some(local), Some(peer)) = (connection.local_endpoint(), connection.remote_endpoint())
         else {
-            let replacement = network.listen(bound)?;
-            self.endpoint.set(Endpoint::Listener(bound, replacement));
             network.sockets.remove(handle);
             return Err(103); // ECONNABORTED
         };
         let IpAddress::Ipv4(local_ip) = local.addr;
         let IpAddress::Ipv4(peer_ip) = peer.addr;
-        let replacement = network.listen(bound)?;
-        self.endpoint.set(Endpoint::Listener(bound, replacement));
-        *network.ports.entry(bound.port()).or_default() += 1;
+        connection.set_nagle_enabled(!self.no_delay());
+        connection.set_keep_alive(self.keepalive_interval());
+        network.ports.get_mut(&bound.port()).ok_or(22)?.accepted += 1;
         let connection = Self::new(self.network.clone(), nonblocking);
+        connection.no_delay.set(self.no_delay());
+        connection.reuse_address.set(self.reuse_address());
+        connection.keepalive.set(self.keepalive());
+        connection.keepalive_idle.set(self.keepalive_idle());
         connection.endpoint.set(Endpoint::Stream {
             handle,
             local: SocketAddrV4::new(local_ip, local.port),
             peer: SocketAddrV4::new(peer_ip, peer.port),
             connecting: false,
+            owns_port: false,
         });
         Ok(connection)
     }
@@ -279,7 +505,7 @@ impl TcpSocket {
         match self.endpoint.get() {
             Endpoint::Unbound => SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
             Endpoint::Bound(address)
-            | Endpoint::Listener(address, _)
+            | Endpoint::Listener(address)
             | Endpoint::Stream { local: address, .. } => address,
         }
     }
@@ -292,6 +518,14 @@ impl TcpSocket {
                 ..
             } => Ok(peer),
             _ => Err(107), // ENOTCONN
+        }
+    }
+
+    pub(super) fn shutdown_write(&self) {
+        if let Endpoint::Stream { handle, .. } = self.endpoint.get() {
+            let mut network = self.network.borrow_mut();
+            network.sockets.get_mut::<tcp::Socket>(handle).close();
+            network.poll();
         }
     }
 
@@ -359,31 +593,80 @@ impl TcpSocket {
     }
 
     pub(super) fn poll_events(&self) -> u64 {
+        self.poll_state(false).0
+    }
+
+    pub(super) fn poll_state(&self, edge: bool) -> (u64, [u64; 2]) {
         const READABLE: u64 = 0x0041; // POLLIN | POLLRDNORM
         const WRITABLE: u64 = 0x0104; // POLLOUT | POLLWRNORM
+        const POLLERR: u64 = 0x0008;
+        const POLLHUP: u64 = 0x0010;
+        const POLLRDHUP: u64 = 0x2000;
         let mut network = self.network.borrow_mut();
         network.poll();
-        match self.endpoint.get() {
-            Endpoint::Unbound | Endpoint::Bound(_) => 0,
-            Endpoint::Listener(_, handle) => {
-                let socket = network.sockets.get::<tcp::Socket>(handle);
-                if !matches!(socket.state(), State::Listen | State::SynReceived) {
-                    READABLE
-                } else {
-                    0
+        let endpoint = self.endpoint.get();
+        let revisions = edge.then(|| self.revisions.get_or_init(Default::default));
+        let handle = match endpoint {
+            Endpoint::Unbound | Endpoint::Bound(_) => return (0, [0; 2]),
+            Endpoint::Listener(bound) => {
+                let Network {
+                    listeners, sockets, ..
+                } = &mut *network;
+                let Some(listener) = listeners.get(&bound.port()) else {
+                    return (0, [0; 2]);
+                };
+                let mut ready = false;
+                for &handle in &listener.sockets {
+                    let socket = sockets.get_mut::<tcp::Socket>(handle);
+                    ready |= !matches!(socket.state(), State::Listen | State::SynReceived);
+                    if let Some(revisions) = revisions {
+                        socket.register_recv_waker(&Waker::from(revisions[0].clone()));
+                    }
                 }
+                let revision = revisions.map_or(0, |revisions| {
+                    listener
+                        .revision
+                        .wrapping_add(revisions[0].0.load(Ordering::Relaxed))
+                });
+                return (u64::from(ready) * READABLE, [revision, 0]);
             }
-            Endpoint::Stream { handle, .. } => {
-                let socket = network.sockets.get::<tcp::Socket>(handle);
+            Endpoint::Stream { handle, .. } => handle,
+        };
+        let socket = network.sockets.get_mut::<tcp::Socket>(handle);
+        let revisions = if let Some(revisions) = revisions {
+            socket.register_recv_waker(&Waker::from(revisions[0].clone()));
+            socket.register_send_waker(&Waker::from(revisions[1].clone()));
+            std::array::from_fn(|index| revisions[index].0.load(Ordering::Relaxed))
+        } else {
+            [0; 2]
+        };
+        let flags = match endpoint {
+            Endpoint::Stream {
+                connecting: true, ..
+            } if socket.state() == State::Closed => {
+                READABLE | WRITABLE | POLLERR | POLLHUP | POLLRDHUP
+            }
+            Endpoint::Stream {
+                connecting: true, ..
+            } if socket.state() == State::SynSent => 0,
+            Endpoint::Stream { .. } => {
                 let read = if socket.can_recv() || !socket.may_recv() {
                     READABLE
                 } else {
                     0
                 };
                 let write = if socket.can_send() { WRITABLE } else { 0 };
-                read | write
+                let closed = if !socket.may_recv() { POLLRDHUP } else { 0 };
+                let hangup = if socket.state() == State::Closed {
+                    POLLHUP
+                } else {
+                    0
+                };
+                read | write | closed | hangup
             }
-        }
+            _ => unreachable!("Unbound socket has no poll state"),
+        };
+        (flags, revisions)
     }
 }
 
@@ -392,18 +675,29 @@ impl Drop for TcpSocket {
         let mut network = self.network.borrow_mut();
         match self.endpoint.get() {
             Endpoint::Unbound => {}
-            Endpoint::Bound(address) => network.release(address.port()),
-            Endpoint::Listener(address, handle) => {
-                network.sockets.get_mut::<tcp::Socket>(handle).abort();
-                network.poll();
-                network.sockets.remove(handle);
-                network.release(address.port());
+            Endpoint::Bound(address) => network.release(address.port(), true),
+            Endpoint::Listener(address) => {
+                if let Some(listener) = network.listeners.remove(&address.port()) {
+                    for &handle in &listener.sockets {
+                        network.sockets.get_mut::<tcp::Socket>(handle).abort();
+                    }
+                    network.poll();
+                    for handle in listener.sockets {
+                        network.sockets.remove(handle);
+                    }
+                }
+                network.release(address.port(), true);
             }
-            Endpoint::Stream { handle, local, .. } => {
+            Endpoint::Stream {
+                handle,
+                local,
+                owns_port,
+                ..
+            } => {
                 network.sockets.get_mut::<tcp::Socket>(handle).close();
                 network.closing.push(handle);
                 network.poll();
-                network.release(local.port());
+                network.release(local.port(), owns_port);
             }
         }
     }

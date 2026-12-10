@@ -21,7 +21,8 @@ _Static_assert(offsetof(struct kw_regs, tpidr_el0) == 280, "Unexpected kwemu TLS
 enum {
     PAGE_SIZE = 4096,
     TABLE_ENTRIES = 512,
-    PHYSICAL_SIZE = 64 * 1024 * 1024,
+    /* The arena includes file-backed pages and page tables as well as guest writes. */
+    PHYSICAL_SIZE = 256 * 1024 * 1024,
     SHARED_SIZE = 64 * 1024 * 1024,
     MAX_BUDGET = 250000,
     PTE_VALID = 1 << 0,
@@ -89,7 +90,7 @@ static uint64_t allocate_frame(struct Machine *machine)
         memcpy(&machine->free_frame, frame(machine, address), sizeof(address));
     } else {
         if (machine->next_frame == PHYSICAL_SIZE)
-            fail("Test physical memory exhausted");
+            fail("Guest CPU physical memory exhausted");
         address = physical_base + machine->next_frame;
         machine->next_frame += PAGE_SIZE;
     }
@@ -222,6 +223,9 @@ static void run(struct Machine *machine)
 
 static void reset_machine(struct Machine *machine)
 {
+    if (machine->next_frame != 0 &&
+        madvise(machine->physical, (size_t)machine->next_frame, MADV_DONTNEED) != 0)
+        fail("Could not release previous guest CPU pages");
     machine->next_frame = 0;
     machine->free_frame = 0;
     machine->regs = (struct kw_regs){0};
@@ -230,8 +234,8 @@ static void reset_machine(struct Machine *machine)
     kw_cpu_init(machine->cpu);
     machine->cpu->phys_base = (uintptr_t)machine->physical - physical_base;
     kw_set_pgd(machine->cpu, allocate_frame(machine));
-    /* The guest Linux AT_HWCAP exposes AArch64 FP and Advanced SIMD. */
-    kw_set_isa(machine->cpu, 0);
+    /* Some binaries use CRC32 instructions unconditionally. */
+    kw_set_isa(machine->cpu, KW_ISA_CRC32);
 }
 
 static unsigned char *open_physical_memory(void)

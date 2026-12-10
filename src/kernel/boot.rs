@@ -748,6 +748,16 @@ pub(crate) fn boot_with_workspace(work_bytes: usize) -> anyhow::Result<BootMemor
         .checked_next_multiple_of(PAGE_SIZE)
         .context("Boot workspace size overflow")?;
     let mut guest = BootProbe::new(0, b"console=ttyAMA0", b"console=ttyAMA0\0")?;
+    let required = KERNEL_PREFIX_SIZE
+        .checked_add(size)
+        .and_then(|size| size.checked_add(PAGE_SIZE * 32))
+        .context("Boot memory size overflow")?;
+    if required > guest.platform.physical_size {
+        guest.platform.physical_size = required;
+        guest
+            .memory
+            .resize(usize::try_from(guest.platform.physical_base + required)?, 0);
+    }
     guest.run()?;
     let ram_end = guest.platform.physical_base + guest.platform.physical_size;
     let start = guest.platform.memblock.allocate(

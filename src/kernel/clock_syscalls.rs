@@ -1,10 +1,15 @@
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::guest::memory::{fill_guest_bytes, write_u64};
+use crate::guest::memory::{fill_guest_bytes, read_u32, read_u64, write_u64};
 use anyhow::{Context as _, ensure};
 
 use super::generated::POSIX_CLOCKS;
-use super::{ElfLoader, Symbols, SyscallContext, clock, time};
+use super::{ElfLoader, Symbols, SyscallContext, clock, entry, time};
+
+const CLOCK_REALTIME: u64 = 0;
+const CLOCK_MONOTONIC: u64 = 1;
+const CLOCK_BOOTTIME: u64 = 7;
+const TIMER_ABSTIME: u64 = 1;
 
 #[derive(Clone, Copy)]
 pub(in super::super) struct GuestClocks(Instant);
@@ -62,6 +67,50 @@ fn write_timespec(memory: &mut [u8], timespec: u64, time: Duration) -> anyhow::R
 }
 
 impl SyscallContext<'_, '_> {
+    pub(super) fn sleep_call(
+        &mut self,
+        memory: &[u8],
+        regs: u64,
+        with_clock: bool,
+    ) -> anyhow::Result<u64> {
+        let now = Instant::now();
+        if self.poll_wait.deadline.is_none() {
+            let first = regs + entry::PT_REGS_FIELD_1 as u64;
+            let (clock, flags, request) = if with_clock {
+                (
+                    read_u32(memory, first)?,
+                    read_u32(memory, regs + 8)?,
+                    read_u64(memory, regs + 16)?,
+                )
+            } else {
+                (CLOCK_MONOTONIC, 0, read_u64(memory, first)?)
+            };
+            let absolute = match (clock, flags) {
+                (CLOCK_REALTIME, TIMER_ABSTIME) => SystemTime::now().duration_since(UNIX_EPOCH)?,
+                (CLOCK_MONOTONIC | CLOCK_BOOTTIME, TIMER_ABSTIME) => self.clocks.elapsed(),
+                (CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_BOOTTIME, 0) => Duration::ZERO,
+                _ => return Ok(-22i64 as u64),
+            };
+            let Some(bytes) = self.cpu.user_read(&self.task.user, request, 16)? else {
+                return Ok(-14i64 as u64);
+            };
+            let seconds = read_u64(&bytes, 0)? as i64;
+            let nanos = read_u64(&bytes, 8)?;
+            if seconds < 0 || nanos >= 1_000_000_000 {
+                return Ok(-22i64 as u64);
+            }
+            let remaining = Duration::new(seconds as u64, nanos as u32)
+                .saturating_sub(absolute)
+                .min(Duration::from_nanos(i64::MAX as u64));
+            self.poll_wait.deadline = now.checked_add(remaining);
+        }
+        self.waiting = self
+            .poll_wait
+            .deadline
+            .is_some_and(|deadline| now < deadline);
+        Ok(0)
+    }
+
     pub(super) fn read_realtime(&self, memory: &mut [u8], timespec: u64) -> anyhow::Result<()> {
         write_timespec(
             memory,

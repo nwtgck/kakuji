@@ -2,14 +2,19 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ops::Range;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use crate::guest::shared_memory::{PAGE_SIZE, SharedMemory, SharedPage};
 
+use super::credentials::{EXECUTE, FileIdentity, WRITE};
 use super::initramfs::{DirectoryEntry, FileMetadata};
+use super::run::{FileState, Pipe};
 
 const DIRECTORY: u16 = 0o040000;
 const REGULAR: u16 = 0o100000;
+const FIFO: u16 = 0o010000;
+const SOCKET: u16 = 0o140000;
+const TYPE_MASK: u16 = 0o170000;
 const FIRST_INODE: u64 = 1 << 61;
 const MAX_NODES: usize = 8192;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -18,6 +23,8 @@ const SHARED_MOUNT: &[u8] = b"dev/shm";
 
 const ENOENT: i32 = 2;
 const EIO: i32 = 5;
+const EACCES: i32 = 13;
+const EPERM: i32 = 1;
 const EINVAL: i32 = 22;
 const EEXIST: i32 = 17;
 const ENOTDIR: i32 = 20;
@@ -48,11 +55,48 @@ pub(super) struct FileLock {
 
 pub(super) struct TempNode {
     inode: u64,
-    mode: u16,
+    mode: Cell<u16>,
+    owner: Cell<(u32, u32)>,
     links: Cell<u32>,
     bytes: Option<RefCell<FileContents>>,
+    pipe: RefCell<Weak<RefCell<Pipe>>>,
     allocation: Rc<Allocation>,
     locks: RefCell<Vec<FileLock>>,
+    flocks: RefCell<Vec<(Weak<FileState>, LockKind)>>,
+    memfd: Option<Memfd>,
+}
+
+const SEAL_SEAL: u32 = 1;
+const SEAL_SHRINK: u32 = 2;
+const SEAL_GROW: u32 = 4;
+const SEAL_WRITE: u32 = 8;
+const SEAL_FUTURE_WRITE: u32 = 16;
+
+struct Memfd {
+    name: Vec<u8>,
+    seals: Cell<u32>,
+    writable_mappings: Cell<usize>,
+}
+
+pub(super) struct WritableMapping(Rc<TempNode>);
+
+impl Drop for WritableMapping {
+    fn drop(&mut self) {
+        if let Some(memfd) = &self.0.memfd {
+            memfd
+                .writable_mappings
+                .set(memfd.writable_mappings.get() - 1);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+pub(super) enum NodeKind {
+    File = REGULAR,
+    Directory = DIRECTORY,
+    Fifo = FIFO,
+    Socket = SOCKET,
 }
 
 enum FileContents {
@@ -167,27 +211,114 @@ impl SharedFile {
 }
 
 impl TempNode {
-    fn new(inode: u64, mode: u16, directory: bool, allocation: Rc<Allocation>) -> Self {
+    fn new(
+        inode: u64,
+        mode: u16,
+        owner: (u32, u32),
+        kind: NodeKind,
+        allocation: Rc<Allocation>,
+    ) -> Self {
         allocation.nodes.set(allocation.nodes.get() + 1);
         Self {
             inode,
-            mode: if directory { DIRECTORY } else { REGULAR } | mode,
-            links: Cell::new(if directory { 2 } else { 1 }),
-            bytes: (!directory).then(|| RefCell::new(FileContents::Inline(Vec::new()))),
+            mode: Cell::new(kind as u16 | mode),
+            owner: Cell::new(owner),
+            links: Cell::new(if kind == NodeKind::Directory { 2 } else { 1 }),
+            bytes: (kind == NodeKind::File).then(|| RefCell::new(FileContents::Inline(Vec::new()))),
+            pipe: RefCell::default(),
             allocation,
             locks: RefCell::default(),
+            flocks: RefCell::default(),
+            memfd: None,
         }
     }
 
     pub(super) fn is_directory(&self) -> bool {
-        self.bytes.is_none()
+        self.mode.get() & TYPE_MASK == DIRECTORY
+    }
+
+    pub(super) fn is_file(&self) -> bool {
+        self.bytes.is_some()
+    }
+
+    pub(super) fn is_fifo(&self) -> bool {
+        self.mode.get() & TYPE_MASK == FIFO
+    }
+
+    pub(super) fn memfd_name(&self) -> Option<&[u8]> {
+        self.memfd.as_ref().map(|memfd| memfd.name.as_slice())
+    }
+
+    pub(super) fn seals(&self) -> Option<u32> {
+        self.memfd.as_ref().map(|memfd| memfd.seals.get())
+    }
+
+    pub(super) fn add_seals(&self, seals: u32) -> Result<(), i32> {
+        const SUPPORTED: u32 = SEAL_SEAL | SEAL_SHRINK | SEAL_GROW | SEAL_WRITE | SEAL_FUTURE_WRITE;
+        let memfd = self.memfd.as_ref().ok_or(EINVAL)?;
+        let old = memfd.seals.get();
+        if seals & !SUPPORTED != 0 {
+            return Err(EINVAL);
+        }
+        if old & SEAL_SEAL != 0 {
+            return Err(EPERM);
+        }
+        if seals & SEAL_WRITE != 0 && memfd.writable_mappings.get() != 0 {
+            return Err(16);
+        }
+        memfd.seals.set(old | seals);
+        Ok(())
+    }
+
+    pub(super) fn write_sealed(&self) -> bool {
+        self.seals().unwrap_or_default() & (SEAL_WRITE | SEAL_FUTURE_WRITE) != 0
+    }
+
+    pub(super) fn writable_mapping(self: &Rc<Self>) -> Option<Rc<WritableMapping>> {
+        let memfd = self.memfd.as_ref()?;
+        memfd
+            .writable_mappings
+            .set(memfd.writable_mappings.get() + 1);
+        Some(Rc::new(WritableMapping(self.clone())))
+    }
+
+    pub(super) fn pipe(&self) -> Rc<RefCell<Pipe>> {
+        let mut slot = self.pipe.borrow_mut();
+        if let Some(pipe) = slot.upgrade() {
+            return pipe;
+        }
+        let pipe = Rc::default();
+        *slot = Rc::downgrade(&pipe);
+        pipe
+    }
+
+    pub(super) fn flock(&self, owner: &Rc<FileState>, kind: Option<LockKind>) -> Result<(), i32> {
+        let mut locks = self.flocks.borrow_mut();
+        let owner = Rc::downgrade(owner);
+        if locks
+            .iter()
+            .any(|(entry, held)| entry.ptr_eq(&owner) && Some(*held) == kind)
+        {
+            return Ok(());
+        }
+        locks.retain(|(entry, _)| entry.strong_count() != 0 && !entry.ptr_eq(&owner));
+        if let Some(kind) = kind {
+            if locks
+                .iter()
+                .any(|(_, held)| *held == LockKind::Write || kind == LockKind::Write)
+            {
+                return Err(11);
+            }
+            locks.push((owner, kind));
+        }
+        Ok(())
     }
 
     pub(super) fn metadata(&self) -> FileMetadata {
         FileMetadata {
             inode: self.inode,
-            mode: self.mode,
-            owner: (0, 0),
+            mode: self.mode.get(),
+            owner: self.owner.get(),
             links: self.links.get(),
             device: 0,
             size: self
@@ -195,6 +326,44 @@ impl TempNode {
                 .as_ref()
                 .map_or(0, |data| data.borrow().len() as u64),
         }
+    }
+
+    pub(super) fn allows(&self, identity: FileIdentity<'_>, access: u16) -> bool {
+        identity.permits(self.mode.get(), self.owner.get(), access)
+    }
+
+    pub(super) fn change_mode(&self, identity: FileIdentity<'_>, mode: u16) -> Result<(), i32> {
+        if identity.uid != 0 && identity.uid != self.owner.get().0 {
+            return Err(EPERM);
+        }
+        let mode = if identity.uid != 0 && !identity.in_group(self.owner.get().1) {
+            mode & !0o2000
+        } else {
+            mode
+        };
+        self.mode.set((self.mode.get() & !0o7777) | (mode & 0o7777));
+        Ok(())
+    }
+
+    pub(super) fn change_owner(
+        &self,
+        identity: FileIdentity<'_>,
+        uid: u32,
+        gid: u32,
+    ) -> Result<(), i32> {
+        let old = self.owner.get();
+        let uid = if uid == u32::MAX { old.0 } else { uid };
+        let gid = if gid == u32::MAX { old.1 } else { gid };
+        if identity.uid != 0
+            && (identity.uid != old.0 || uid != old.0 || gid != old.1 && !identity.in_group(gid))
+        {
+            return Err(EPERM);
+        }
+        if (uid, gid) != old && !self.is_directory() {
+            self.mode.set(self.mode.get() & !0o6000);
+        }
+        self.owner.set((uid, gid));
+        Ok(())
     }
 
     pub(super) fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<usize, i32> {
@@ -210,9 +379,18 @@ impl TempNode {
         Ok(count)
     }
 
-    pub(super) fn write_room(&self, offset: u64) -> u64 {
+    pub(super) fn write_room(&self, offset: u64) -> Result<u64, i32> {
         let size = self.metadata().size;
-        (size + (MAX_BYTES - self.allocation.bytes.get()) as u64).saturating_sub(offset)
+        if self.write_sealed() {
+            return Err(EPERM);
+        }
+        if self.seals().unwrap_or_default() & SEAL_GROW != 0 {
+            return size
+                .checked_sub(offset)
+                .filter(|&room| room != 0)
+                .ok_or(EPERM);
+        }
+        Ok((size + (MAX_BYTES - self.allocation.bytes.get()) as u64).saturating_sub(offset))
     }
 
     pub(super) fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<(), i32> {
@@ -221,6 +399,9 @@ impl TempNode {
         let mut data = self.bytes.as_ref().ok_or(EISDIR)?.borrow_mut();
         let old = data.len();
         let size = end.max(old);
+        if self.write_sealed() || end > old && self.seals().unwrap_or_default() & SEAL_GROW != 0 {
+            return Err(EPERM);
+        }
         self.check_growth(old, size)?;
         match &mut *data {
             FileContents::Inline(data) => {
@@ -234,9 +415,13 @@ impl TempNode {
     }
 
     pub(super) fn truncate(&self, size: u64) -> Result<(), i32> {
+        let size = usize::try_from(size).map_err(|_| ENOSPC)?;
         let mut data = self.bytes.as_ref().ok_or(EISDIR)?.borrow_mut();
         let old = data.len();
-        let size = usize::try_from(size).map_err(|_| ENOSPC)?;
+        let seals = self.seals().unwrap_or_default();
+        if size < old && seals & SEAL_SHRINK != 0 || size > old && seals & SEAL_GROW != 0 {
+            return Err(EPERM);
+        }
         self.check_growth(old, size)?;
         match &mut *data {
             FileContents::Inline(data) => Self::resize_inline(data, size)?,
@@ -380,7 +565,7 @@ impl Drop for TempNode {
 }
 
 pub(super) struct TempPath {
-    path: Vec<u8>,
+    pub(super) path: Vec<u8>,
     mount: &'static [u8],
     pub(super) trailing_slash: bool,
     pub(super) node: Option<Rc<TempNode>>,
@@ -419,7 +604,8 @@ impl Default for TmpFs {
                 let root = Rc::new(TempNode::new(
                     FIRST_INODE + index as u64,
                     0o1777,
-                    true,
+                    (0, 0),
+                    NodeKind::Directory,
                     allocation.clone(),
                 ));
                 (mount.to_vec(), root)
@@ -434,6 +620,49 @@ impl Default for TmpFs {
 }
 
 impl TmpFs {
+    pub(super) fn memfd(
+        &mut self,
+        name: Vec<u8>,
+        owner: (u32, u32),
+        sealing: bool,
+    ) -> Result<Rc<TempNode>, i32> {
+        let mut node = self.anonymous_file(owner)?;
+        node.memfd = Some(Memfd {
+            name,
+            seals: Cell::new(if sealing { 0 } else { SEAL_SEAL }),
+            writable_mappings: Cell::default(),
+        });
+        Ok(Rc::new(node))
+    }
+
+    pub(super) fn shared_anonymous(
+        &mut self,
+        memory: &Rc<SharedMemory>,
+        owner: (u32, u32),
+        size: u64,
+    ) -> Result<Rc<TempNode>, i32> {
+        let node = self.anonymous_file(owner)?;
+        node.share(memory)?;
+        node.truncate(size)?;
+        Ok(Rc::new(node))
+    }
+
+    fn anonymous_file(&mut self, owner: (u32, u32)) -> Result<TempNode, i32> {
+        if self.allocation.nodes.get() >= MAX_NODES {
+            return Err(ENOSPC);
+        }
+        let node = TempNode::new(
+            self.next_inode,
+            0o777,
+            owner,
+            NodeKind::File,
+            self.allocation.clone(),
+        );
+        self.next_inode += 1;
+        node.links.set(0);
+        Ok(node)
+    }
+
     pub(super) fn path_of(&self, node: &TempNode) -> Option<&[u8]> {
         self.entries
             .iter()
@@ -441,7 +670,11 @@ impl TmpFs {
             .map(|(path, _)| path.as_slice())
     }
 
-    pub(super) fn resolve(&self, name: &[u8]) -> Option<Result<TempPath, i32>> {
+    pub(super) fn resolve(
+        &self,
+        name: &[u8],
+        identity: FileIdentity<'_>,
+    ) -> Option<Result<TempPath, i32>> {
         let mut components = name
             .split(|&byte| byte == b'/')
             .filter(|part| !part.is_empty());
@@ -459,6 +692,9 @@ impl TmpFs {
             };
             if !directory.is_directory() {
                 return Some(Err(ENOTDIR));
+            }
+            if !directory.allows(identity, EXECUTE) {
+                return Some(Err(EACCES));
             }
             match part {
                 b"." => continue,
@@ -489,8 +725,9 @@ impl TmpFs {
     pub(super) fn create(
         &mut self,
         path: &TempPath,
-        mode: u16,
-        directory: bool,
+        mut mode: u16,
+        kind: NodeKind,
+        identity: FileIdentity<'_>,
     ) -> Result<Rc<TempNode>, i32> {
         if self.entries.contains_key(&path.path) {
             return Err(EEXIST);
@@ -498,26 +735,42 @@ impl TmpFs {
         if self.allocation.nodes.get() >= MAX_NODES {
             return Err(ENOSPC);
         }
+        let directory_parent = self.writable_parent(path, identity, false)?;
+        let gid = if directory_parent.mode.get() & 0o2000 != 0 {
+            if kind == NodeKind::Directory {
+                mode |= 0o2000;
+            }
+            directory_parent.owner.get().1
+        } else {
+            identity.gid
+        };
         let node = Rc::new(TempNode::new(
             self.next_inode,
             mode,
-            directory,
+            (identity.uid, gid),
+            kind,
             self.allocation.clone(),
         ));
         self.next_inode += 1;
         self.entries.insert(path.path.clone(), node.clone());
-        if directory {
+        if kind == NodeKind::Directory {
             let parent = &self.entries[parent(&path.path)];
             parent.links.set(parent.links.get() + 1);
         }
         Ok(node)
     }
 
-    pub(super) fn remove(&mut self, path: &TempPath, directory: bool) -> Result<(), i32> {
+    pub(super) fn remove(
+        &mut self,
+        path: &TempPath,
+        directory: bool,
+        identity: FileIdentity<'_>,
+    ) -> Result<(), i32> {
         let node = path.node.as_ref().ok_or(ENOENT)?;
         if path.path == path.mount {
             return Err(16); // EBUSY
         }
+        self.writable_parent(path, identity, true)?;
         match (directory, node.is_directory()) {
             (true, false) => return Err(ENOTDIR),
             (false, true) => return Err(EISDIR),
@@ -540,6 +793,7 @@ impl TmpFs {
         from: &TempPath,
         to: &TempPath,
         mode: RenameMode,
+        identity: FileIdentity<'_>,
     ) -> Result<(), i32> {
         let source = from.node.as_ref().ok_or(ENOENT)?;
         if from.mount != to.mount {
@@ -548,6 +802,8 @@ impl TmpFs {
         if from.path == from.mount || to.path == to.mount {
             return Err(16); // EBUSY
         }
+        self.writable_parent(from, identity, true)?;
+        self.writable_parent(to, identity, true)?;
         if mode == RenameMode::NoReplace && to.node.is_some() {
             return Err(EEXIST);
         }
@@ -592,6 +848,30 @@ impl TmpFs {
             .links
             .set(new_parent.links.get() - u32::from(target_dir) + u32::from(source_dir));
         Ok(())
+    }
+
+    fn writable_parent(
+        &self,
+        path: &TempPath,
+        identity: FileIdentity<'_>,
+        replace: bool,
+    ) -> Result<&TempNode, i32> {
+        let parent = &self.entries[parent(&path.path)];
+        if !parent.allows(identity, WRITE | EXECUTE) {
+            return Err(EACCES);
+        }
+        if replace
+            && parent.mode.get() & 0o1000 != 0
+            && identity.uid != 0
+            && identity.uid != parent.owner.get().0
+            && path
+                .node
+                .as_ref()
+                .is_some_and(|node| node.owner.get().0 != identity.uid)
+        {
+            return Err(EPERM);
+        }
+        Ok(parent)
     }
 
     fn detach_subtree(&mut self, path: &[u8]) -> Vec<(Vec<u8>, Rc<TempNode>)> {
@@ -665,7 +945,7 @@ impl TmpFs {
                 .map(|(name, child)| DirectoryEntry {
                     name: Cow::Owned(name.to_vec()),
                     inode: child.inode,
-                    kind: u64::from(child.mode >> 12),
+                    kind: u64::from(child.mode.get() >> 12),
                 }),
         );
         Ok(entries)
