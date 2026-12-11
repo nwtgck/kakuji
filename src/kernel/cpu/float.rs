@@ -114,7 +114,8 @@ enum Operation {
     Vector {
         dst: usize,
         first: usize,
-        second: usize,
+        second: Option<u8>,
+        second_element: Option<u32>,
         elements: u32,
         operation: VectorOperation,
     },
@@ -143,10 +144,10 @@ enum Operation {
         operation: Binary,
     },
     FusedMultiplyAdd {
-        dst: usize,
-        left: usize,
-        right: usize,
-        addend: usize,
+        dst: u8,
+        left: u8,
+        right: u8,
+        addend: u8,
         negate_addend: bool,
         negate_product: bool,
     },
@@ -160,6 +161,15 @@ enum Operation {
         rounding: Rounding,
     },
     ConvertPrecision {
+        dst: usize,
+        source: usize,
+    },
+    ConvertVectorPrecision {
+        dst: usize,
+        source: usize,
+        upper: bool,
+    },
+    SquareRoot {
         dst: usize,
         source: usize,
     },
@@ -183,10 +193,21 @@ enum Operation {
 
 #[derive(Clone, Copy)]
 enum VectorOperation {
-    ConvertInt { unsigned: bool },
-    ConvertFloat { unsigned: bool },
+    ConvertInt {
+        unsigned: bool,
+        fraction: u8,
+    },
+    ConvertFloat {
+        unsigned: bool,
+        fraction: u8,
+        rounding: Rounding,
+    },
     Binary(Binary),
-    FusedMultiply { subtract: bool },
+    PairwiseAdd,
+    SquareRoot,
+    FusedMultiply {
+        subtract: bool,
+    },
     Round(Rounding),
     Compare(VectorComparison),
 }
@@ -196,6 +217,8 @@ enum VectorComparison {
     Equal,
     AtLeast,
     Greater,
+    AtMost,
+    Less,
 }
 
 #[derive(Clone, Copy)]
@@ -223,6 +246,7 @@ impl Rounding {
 #[derive(Clone, Copy)]
 enum Binary {
     Multiply,
+    NegatedMultiply,
     Divide,
     Add,
     Subtract,
@@ -238,13 +262,17 @@ pub(super) struct Instruction {
 }
 
 pub(super) fn decode(word: u32) -> Option<Instruction> {
-    if let Some(vector) = decode_vector(word) {
+    if let Some(vector) = decode_vector(word)
+        .or_else(|| decode_indexed(word))
+        .or_else(|| decode_compare_zero(word))
+        .or_else(|| decode_simd_fixed(word))
+    {
         return Some(vector);
     }
-    let scalar_convert = word & 0xdfbf_fc00 == 0x5ea1_b800;
+    let scalar_convert = simd_conversion_rounding((word & 0xdfbf_fc00) ^ 0x5000_0000);
     let scalar_difference = word & 0xffa0_fc00 == 0x7ea0_d400;
     let size = match (word >> 22)
-        & if scalar_convert || scalar_difference {
+        & if scalar_convert.is_some() || scalar_difference {
             1
         } else {
             3
@@ -256,6 +284,21 @@ pub(super) fn decode(word: u32) -> Option<Instruction> {
     let dst = (word & 31) as usize;
     let first = ((word >> 5) & 31) as usize;
     let second = ((word >> 16) & 31) as usize;
+    if matches!(word & 0xbfff_fc00, 0x0e61_6800 | 0x0e61_7800) {
+        return Some(Instruction {
+            word,
+            size: if word & (1 << 12) == 0 {
+                Size::Double
+            } else {
+                Size::Single
+            },
+            operation: Operation::ConvertVectorPrecision {
+                dst,
+                source: first,
+                upper: word & (1 << 30) != 0,
+            },
+        });
+    }
     let unsigned = match word >> 24 {
         0x5e | 0x7e => word & (1 << 29) != 0,
         _ => word & (1 << 16) != 0,
@@ -290,6 +333,8 @@ pub(super) fn decode(word: u32) -> Option<Instruction> {
         }
     } else if matches!(word & 0xffff_fc00, 0x1e22_c000 | 0x1e62_4000) {
         Operation::ConvertPrecision { dst, source: first }
+    } else if word & 0xffbf_fc00 == 0x1e21_c000 {
+        Operation::SquareRoot { dst, source: first }
     } else if word & 0xffa0_fc07 == 0x1e20_2000 {
         let zero = word & 8 != 0;
         if zero && second != 0 {
@@ -316,10 +361,10 @@ pub(super) fn decode(word: u32) -> Option<Instruction> {
     } else if word & 0xff80_0000 == 0x1f00_0000 {
         let negate_addend = word & (1 << 21) != 0;
         Operation::FusedMultiplyAdd {
-            dst,
-            left: first,
-            right: second,
-            addend: ((word >> 10) & 31) as usize,
+            dst: dst as u8,
+            left: first as u8,
+            right: second as u8,
+            addend: ((word >> 10) & 31) as u8,
             negate_addend,
             negate_product: negate_addend ^ (word & (1 << 15) != 0),
         }
@@ -336,6 +381,7 @@ pub(super) fn decode(word: u32) -> Option<Instruction> {
                     minimum: kind & 1 != 0,
                     prefer_number: kind >= 6,
                 },
+                8 => Binary::NegatedMultiply,
                 _ => return None,
             }
         };
@@ -345,8 +391,11 @@ pub(super) fn decode(word: u32) -> Option<Instruction> {
             right: second,
             operation,
         }
-    } else if scalar_convert || fixed == 0x1e18_0000 || word & 0x7fa2_fc00 == 0x1e20_0000 {
-        let rounding = if scalar_convert || fixed == 0x1e18_0000 {
+    } else if scalar_convert.is_some() || fixed == 0x1e18_0000 || word & 0x7fa2_fc00 == 0x1e20_0000
+    {
+        let rounding = if let Some(rounding) = scalar_convert {
+            rounding
+        } else if fixed == 0x1e18_0000 {
             Rounding::Zero
         } else {
             match ((word >> 19) & 3, word & (1 << 18) != 0) {
@@ -361,8 +410,8 @@ pub(super) fn decode(word: u32) -> Option<Instruction> {
         Operation::ConvertFloat {
             dst,
             source: first,
-            general: !scalar_convert,
-            wide: if scalar_convert {
+            general: scalar_convert.is_none(),
+            wide: if scalar_convert.is_some() {
                 matches!(size, Size::Double)
             } else {
                 word >> 31 != 0
@@ -409,15 +458,54 @@ pub(super) fn decode(word: u32) -> Option<Instruction> {
     })
 }
 
+fn simd_conversion_rounding(encoding: u32) -> Option<Rounding> {
+    Some(match encoding {
+        0x0e21_a800 => Rounding::Even,
+        0x0ea1_a800 => Rounding::Up,
+        0x0e21_b800 => Rounding::Down,
+        0x0ea1_b800 => Rounding::Zero,
+        0x0e21_c800 => Rounding::Away,
+        _ => return None,
+    })
+}
+
 fn decode_vector(word: u32) -> Option<Instruction> {
     let unsigned = word & (1 << 29) != 0;
+    let scalar_pair = word & 0xffbf_fc00 == 0x7e30_d800;
+    let scalar_compare = matches!(word & 0xffa0_fc00, 0x5e20_e400 | 0x7e20_e400 | 0x7ea0_e400);
+    let arithmetic = (word & 0xbfa0_fc00) & !(u32::from(scalar_compare) << 28);
     let operation = match word & 0x9fbf_fc00 {
-        0x0e21_d800 => VectorOperation::ConvertInt { unsigned },
-        0x0ea1_b800 => VectorOperation::ConvertFloat { unsigned },
+        0x0ea1_f800 if unsigned => VectorOperation::SquareRoot,
+        0x0e21_d800 => VectorOperation::ConvertInt {
+            unsigned,
+            fraction: 0,
+        },
+        kind @ (0x0e21_a800 | 0x0ea1_a800 | 0x0e21_b800 | 0x0ea1_b800 | 0x0e21_c800) => {
+            VectorOperation::ConvertFloat {
+                unsigned,
+                fraction: 0,
+                rounding: simd_conversion_rounding(kind)?,
+            }
+        }
+        0x0e21_8800 => VectorOperation::Round(if unsigned {
+            Rounding::Away
+        } else {
+            Rounding::Even
+        }),
         0x0ea1_8800 if !unsigned => VectorOperation::Round(Rounding::Up),
-        0x0e21_9800 if !unsigned => VectorOperation::Round(Rounding::Down),
-        _ => match word & 0xbfa0_fc00 {
+        0x0e21_9800 => VectorOperation::Round(if unsigned {
+            Rounding::EvenExact
+        } else {
+            Rounding::Down
+        }),
+        0x0ea1_9800 => VectorOperation::Round(if unsigned {
+            Rounding::Even
+        } else {
+            Rounding::Zero
+        }),
+        _ => match arithmetic {
             0x0e20_d400 => VectorOperation::Binary(Binary::Add),
+            0x2e20_d400 => VectorOperation::PairwiseAdd,
             0x0ea0_d400 => VectorOperation::Binary(Binary::Subtract),
             0x2e20_dc00 => VectorOperation::Binary(Binary::Multiply),
             0x2e20_fc00 => VectorOperation::Binary(Binary::Divide),
@@ -434,6 +522,7 @@ fn decode_vector(word: u32) -> Option<Instruction> {
             0x0e20_e400 => VectorOperation::Compare(VectorComparison::Equal),
             0x2e20_e400 => VectorOperation::Compare(VectorComparison::AtLeast),
             0x2ea0_e400 => VectorOperation::Compare(VectorComparison::Greater),
+            _ if scalar_pair => VectorOperation::PairwiseAdd,
             _ => return None,
         },
     };
@@ -452,13 +541,130 @@ fn decode_vector(word: u32) -> Option<Instruction> {
         operation: Operation::Vector {
             dst: (word & 31) as usize,
             first: ((word >> 5) & 31) as usize,
-            second: ((word >> 16) & 31) as usize,
+            second: Some(((word >> 16) & 31) as u8),
+            second_element: None,
+            elements: if scalar_pair || scalar_compare {
+                1
+            } else {
+                elements
+            },
+            operation,
+        },
+    })
+}
+
+fn decode_indexed(word: u32) -> Option<Instruction> {
+    let operation = match word & 0xaf80_f400 {
+        0x0f80_9000 => VectorOperation::Binary(Binary::Multiply),
+        0x0f80_1000 => VectorOperation::FusedMultiply { subtract: false },
+        0x0f80_5000 => VectorOperation::FusedMultiply { subtract: true },
+        _ => return None,
+    };
+    let full = word & (1 << 30) != 0;
+    let scalar = word & (1 << 28) != 0;
+    let double = word & (1 << 22) != 0;
+    let low_index = (word >> 21) & 1;
+    let high_index = (word >> 11) & 1;
+    if (scalar || double) && !full || double && low_index != 0 {
+        return None;
+    }
+    let (size, element, vector_elements) = if double {
+        (Size::Double, high_index, 2)
+    } else {
+        (
+            Size::Single,
+            (high_index << 1) | low_index,
+            if full { 4 } else { 2 },
+        )
+    };
+    Some(Instruction {
+        word,
+        size,
+        operation: Operation::Vector {
+            dst: (word & 31) as usize,
+            first: ((word >> 5) & 31) as usize,
+            second: Some(((word >> 16) & 31) as u8),
+            second_element: Some(element),
+            elements: if scalar { 1 } else { vector_elements },
+            operation,
+        },
+    })
+}
+
+fn decode_compare_zero(word: u32) -> Option<Instruction> {
+    let scalar = word & 0x5000_0000 == 0x5000_0000;
+    let kind = (word & 0xbfbf_fc00) & !(u32::from(scalar) << 28);
+    let comparison = match kind {
+        0x0ea0_d800 => VectorComparison::Equal,
+        0x2ea0_c800 => VectorComparison::AtLeast,
+        0x0ea0_c800 => VectorComparison::Greater,
+        0x2ea0_d800 => VectorComparison::AtMost,
+        0x0ea0_e800 => VectorComparison::Less,
+        _ => return None,
+    };
+    let full = word & (1 << 30) != 0;
+    let double = word & (1 << 22) != 0;
+    if double && !full {
+        return None;
+    }
+    Some(Instruction {
+        word,
+        size: if double { Size::Double } else { Size::Single },
+        operation: Operation::Vector {
+            dst: (word & 31) as usize,
+            first: ((word >> 5) & 31) as usize,
+            second: None,
+            second_element: None,
+            elements: if scalar {
+                1
+            } else {
+                (if full { 4 } else { 2 }) >> u32::from(double)
+            },
+            operation: VectorOperation::Compare(comparison),
+        },
+    })
+}
+
+fn decode_simd_fixed(word: u32) -> Option<Instruction> {
+    let kind = word & 0x8f80_fc00;
+    if !matches!(kind, 0x0f00_e400 | 0x0f00_fc00) {
+        return None;
+    }
+    let scalar = word & (1 << 28) != 0;
+    let full = word & (1 << 30) != 0;
+    let immediate = ((word >> 16) & 127) as u8;
+    let (size, width, elements) = match immediate {
+        32..64 if !scalar => (Size::Single, 32, if full { 4 } else { 2 }),
+        64..=127 if full => (Size::Double, 64, if scalar { 1 } else { 2 }),
+        _ => return None,
+    };
+    let fraction = width - (immediate - width);
+    let unsigned = word & (1 << 29) != 0;
+    let operation = if kind == 0x0f00_e400 {
+        VectorOperation::ConvertInt { unsigned, fraction }
+    } else {
+        VectorOperation::ConvertFloat {
+            unsigned,
+            fraction,
+            rounding: Rounding::Zero,
+        }
+    };
+    Some(Instruction {
+        word,
+        size,
+        operation: Operation::Vector {
+            dst: (word & 31) as usize,
+            first: ((word >> 5) & 31) as usize,
+            second: None,
+            second_element: None,
             elements,
             operation,
         },
     })
 }
 
+// Keep floating-point dispatch out of the scalar interpreter loop.
+#[inline(never)]
 pub(super) fn step(regs: &mut Registers, instruction: Instruction) -> Result<(), Stop> {
     if regs.fpcr != 0 {
         return Err(Stop::Illegal(instruction.word));
@@ -469,13 +675,21 @@ pub(super) fn step(regs: &mut Registers, instruction: Instruction) -> Result<(),
             dst,
             first,
             second,
+            second_element,
             elements,
             operation,
         } => {
             let first = regs.simd[first];
-            let second = regs.simd[second];
-            let (result, flags) =
-                vector_operation(size, first, second, regs.simd[dst], elements, operation);
+            let second = second.map_or([0; 2], |reg| regs.simd[usize::from(reg)]);
+            let (result, flags) = vector_operation(
+                size,
+                first,
+                second,
+                regs.simd[dst],
+                elements,
+                second_element,
+                operation,
+            );
             regs.simd[dst] = result;
             regs.fpsr |= flags;
         }
@@ -544,10 +758,11 @@ pub(super) fn step(regs: &mut Registers, instruction: Instruction) -> Result<(),
             negate_product,
         } => {
             let sign = size.sign_bit();
-            let left = regs.simd[left][0] ^ if negate_product { sign } else { 0 };
-            let addend = regs.simd[addend][0] ^ if negate_addend { sign } else { 0 };
-            let (result, flags) = fused_multiply_add(size, left, regs.simd[right][0], addend);
-            regs.simd[dst] = [result, 0];
+            let left = regs.simd[usize::from(left)][0] ^ if negate_product { sign } else { 0 };
+            let addend = regs.simd[usize::from(addend)][0] ^ if negate_addend { sign } else { 0 };
+            let (result, flags) =
+                fused_multiply_add(size, left, regs.simd[usize::from(right)][0], addend);
+            regs.simd[usize::from(dst)] = [result, 0];
             regs.fpsr |= flags;
         }
         Operation::ConvertFloat {
@@ -580,6 +795,34 @@ pub(super) fn step(regs: &mut Registers, instruction: Instruction) -> Result<(),
             let (result, flags) = convert_precision(size, regs.simd[source][0]);
             regs.simd[dst] = [result, 0];
             regs.fpsr |= flags;
+        }
+        Operation::SquareRoot { dst, source } => {
+            let (result, flags) = square_root(size, regs.simd[source][0]);
+            regs.simd[dst] = [result, 0];
+            regs.fpsr |= flags;
+        }
+        Operation::ConvertVectorPrecision { dst, source, upper } => {
+            use super::vector::{lane, put_lane};
+
+            let input = regs.simd[source];
+            let mut result = [0; 2];
+            let offset = if upper { 2 } else { 0 };
+            let (source_bits, target_bits, start_in, start_out) = match size {
+                Size::Single => (32, 64, offset, 0),
+                Size::Double => {
+                    if upper {
+                        result[0] = regs.simd[dst][0];
+                    }
+                    (64, 32, 0, offset)
+                }
+            };
+            for element in 0..2 {
+                let (bits, flags) =
+                    convert_precision(size, lane(input, start_in + element, source_bits));
+                put_lane(&mut result, start_out + element, target_bits, bits);
+                regs.fpsr |= flags;
+            }
+            regs.simd[dst] = result;
         }
         Operation::Select {
             dst,
@@ -634,6 +877,7 @@ fn vector_operation(
     second: [u64; 2],
     previous: [u64; 2],
     elements: u32,
+    second_element: Option<u32>,
     operation: VectorOperation,
 ) -> ([u64; 2], u32) {
     use super::vector::{lane, put_lane};
@@ -644,28 +888,45 @@ fn vector_operation(
     let mut flags = 0;
     for index in 0..elements {
         let left = lane(first, index, bits);
-        let right = lane(second, index, bits);
+        let right = lane(second, second_element.unwrap_or(index), bits);
         let (value, exceptions) = match operation {
-            VectorOperation::ConvertInt { unsigned } => {
-                convert_integer(size, left, wide, unsigned, 0)
+            VectorOperation::ConvertInt { unsigned, fraction } => {
+                convert_integer(size, left, wide, unsigned, fraction)
             }
-            VectorOperation::ConvertFloat { unsigned } => {
-                convert_to_integer(size, left, wide, unsigned, 0, Rounding::Zero)
-            }
+            VectorOperation::ConvertFloat {
+                unsigned,
+                fraction,
+                rounding,
+            } => convert_to_integer(size, left, wide, unsigned, fraction, rounding),
             VectorOperation::Binary(operation) => binary_operation(size, left, right, operation),
+            VectorOperation::PairwiseAdd => {
+                let pairs = elements.div_ceil(2);
+                let source = if index < pairs { first } else { second };
+                let pair = (index % pairs) * 2;
+                add(
+                    size,
+                    lane(source, pair, bits),
+                    lane(source, pair + 1, bits),
+                    false,
+                )
+            }
+            VectorOperation::SquareRoot => square_root(size, left),
             VectorOperation::FusedMultiply { subtract } => {
                 let left = left ^ if subtract { size.sign_bit() } else { 0 };
                 fused_multiply_add(size, left, right, lane(previous, index, bits))
             }
             VectorOperation::Round(rounding) => round_float(size, left, rounding),
             VectorOperation::Compare(comparison) => match size.compare(left, right) {
-                Some(Ordering::Greater) if !matches!(comparison, VectorComparison::Equal) => {
-                    (u64::MAX, 0)
+                Some(order) => {
+                    let matched = match comparison {
+                        VectorComparison::Equal => order.is_eq(),
+                        VectorComparison::AtLeast => order.is_ge(),
+                        VectorComparison::Greater => order.is_gt(),
+                        VectorComparison::AtMost => order.is_le(),
+                        VectorComparison::Less => order.is_lt(),
+                    };
+                    (if matched { u64::MAX } else { 0 }, 0)
                 }
-                Some(Ordering::Equal) if !matches!(comparison, VectorComparison::Greater) => {
-                    (u64::MAX, 0)
-                }
-                Some(_) => (0, 0),
                 None if !matches!(comparison, VectorComparison::Equal)
                     || size.signaling_nan(left)
                     || size.signaling_nan(right) =>
@@ -684,6 +945,10 @@ fn vector_operation(
 fn binary_operation(size: Size, left: u64, right: u64, operation: Binary) -> (u64, u32) {
     match operation {
         Binary::Multiply => multiply(size, left, right),
+        Binary::NegatedMultiply => {
+            let (product, flags) = multiply(size, left, right);
+            (product ^ size.sign_bit(), flags)
+        }
         Binary::Divide => divide(size, left, right),
         Binary::Add => add(size, left, right, false),
         Binary::Subtract => add(size, left, right, true),
@@ -765,6 +1030,28 @@ fn round_float(size: Size, bits: u64, rounding: Rounding) -> (u64, u32) {
         };
         (size.from_f64(result), flags)
     }
+}
+
+fn square_root(size: Size, bits: u64) -> (u64, u32) {
+    let bits = size.scalar(bits);
+    if let Some(nan) = propagate_nan(size, bits, 0) {
+        return nan;
+    }
+    if size.absolute(bits) == 0 || bits == size.infinity() {
+        return (bits, 0);
+    }
+    if bits & size.sign_bit() != 0 {
+        return (size.infinity() | size.quiet_bit(), INVALID);
+    }
+    let result = match size {
+        Size::Single => u64::from(f32::from_bits(bits as u32).sqrt().to_bits()),
+        Size::Double => f64::from_bits(bits).sqrt().to_bits(),
+    };
+    let (root, root_exponent) = size.significand(result);
+    let (input, input_exponent) = size.significand(bits);
+    let exact = u128::from(root) * u128::from(root) == u128::from(input)
+        && 2 * root_exponent == input_exponent;
+    (result, if exact { 0 } else { INEXACT })
 }
 
 fn convert_precision(source: Size, bits: u64) -> (u64, u32) {

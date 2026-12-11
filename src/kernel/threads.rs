@@ -7,6 +7,7 @@ use super::super::{CpuEvent, Registers};
 use super::{
     PollWait, SyscallContext, fork, futex, read_u32, read_u64, signal, write_u32, write_u64,
 };
+use crate::kernel::futex_wait::{SharedFutexKey, SharedFutexWait};
 
 const CLONE_VM: u64 = 0x100;
 const CLONE_FS: u64 = 0x200;
@@ -93,6 +94,7 @@ pub(in super::super) struct FutexWait {
     address: u64,
     bitset: u32,
     deadline: Option<Instant>,
+    shared: Option<SharedFutexWait>,
 }
 
 pub(in super::super) enum ThreadStop {
@@ -116,10 +118,12 @@ impl ThreadStop {
     }
 
     pub(in super::super) fn expire(&mut self, now: Instant) {
-        if let Self::Futex(wait) = self
-            && wait.deadline.is_some_and(|deadline| now >= deadline)
-        {
-            *self = Self::Complete(-110i64 as u64);
+        if let Self::Futex(wait) = self {
+            if wait.shared.as_ref().is_some_and(SharedFutexWait::woken) {
+                *self = Self::Complete(0);
+            } else if wait.deadline.is_some_and(|deadline| now >= deadline) {
+                *self = Self::Complete(-110i64 as u64);
+            }
         }
     }
 }
@@ -232,6 +236,7 @@ impl Threads {
                 break;
             }
             if let ThreadStop::Futex(wait) = &thread.stop
+                && wait.shared.is_none()
                 && wait.address == address
                 && wait.bitset & bitset != 0
             {
@@ -388,7 +393,7 @@ impl SyscallContext<'_, '_> {
         if address != 0 {
             self.cpu
                 .user_write(&mut self.task.user, address, &0u32.to_le_bytes())?;
-            self.threads.wake(address, u32::MAX, 1);
+            self.wake_futex_waiters(address, u32::MAX, 1, true);
         }
         Ok(())
     }
@@ -400,6 +405,7 @@ impl SyscallContext<'_, '_> {
         bitset: u32,
         timeout: Option<u64>,
         realtime: bool,
+        shared: bool,
     ) -> anyhow::Result<u64> {
         if address % 4 != 0 || bitset == 0 {
             return Ok(-22i64 as u64);
@@ -425,11 +431,40 @@ impl SyscallContext<'_, '_> {
         } else {
             None
         };
+        let shared = self.shared_futex_key(address, shared).map(|key| {
+            self.task
+                .rootfs
+                .shared_futexes
+                .register(key, bitset, deadline)
+        });
         self.threads.waiting = Some(FutexWait {
             address,
             bitset,
             deadline,
+            shared,
         });
         Ok(0)
+    }
+
+    pub(super) fn wake_futex_waiters(
+        &mut self,
+        address: u64,
+        bitset: u32,
+        count: usize,
+        shared: bool,
+    ) -> u64 {
+        if let Some(key) = self.shared_futex_key(address, shared) {
+            self.task.rootfs.shared_futexes.wake(key, bitset, count)
+        } else {
+            self.threads.wake(address, bitset, count)
+        }
+    }
+
+    fn shared_futex_key(&self, address: u64, shared: bool) -> Option<SharedFutexKey> {
+        if !shared {
+            return None;
+        }
+        let (node, offset) = self.task.user.shared_mapping(address)?;
+        Some((node.metadata().inode, offset))
     }
 }

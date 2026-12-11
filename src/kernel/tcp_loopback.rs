@@ -7,7 +7,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 use std::task::{Wake, Waker};
-use std::time::Instant as HostInstant;
+use std::time::{Duration, Instant as HostInstant};
 
 use smoltcp::iface::{Config, Interface, PollResult, SocketHandle, SocketSet};
 use smoltcp::phy::{Loopback, Medium};
@@ -67,7 +67,14 @@ impl Network {
         }
     }
 
-    fn poll(&mut self) {
+    pub(super) fn next_deadline(&mut self) -> Option<HostInstant> {
+        let now = Instant::from_millis(self.start.elapsed().as_millis() as i64);
+        let deadline = self.interface.poll_at(now, &self.sockets)?;
+        self.start
+            .checked_add(Duration::from_millis(deadline.total_millis().max(0) as u64))
+    }
+
+    pub(super) fn poll(&mut self) {
         let now = Instant::from_millis(self.start.elapsed().as_millis() as i64);
         while self
             .interface

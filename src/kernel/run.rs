@@ -26,7 +26,10 @@ use super::address_space::{PAGE, PRIVATE_MEMORY_LIMIT};
 use super::cpu::Access;
 use super::cpu::{CpuEvent, CpuProbe, Registers, Stop, UserString};
 use super::job_control::{ExitStatus, SIGCONT, SIGINT, SIGQUIT, SIGSTOP, SIGTSTP, SignalInfo};
-use super::{ElfLoader, KERNEL_MEMORY, PT_REGS_PC, PT_REGS_SP, Symbols, initramfs};
+use super::{
+    ELF_HWCAP_BASE, ELF_HWCAP_SHA2, ElfLoader, KERNEL_MEMORY, PT_REGS_PC, PT_REGS_SP, Symbols,
+    initramfs,
+};
 #[cfg(test)]
 use super::{USER_STACK_BYTES, load_elf_binary};
 
@@ -45,12 +48,15 @@ use syscall::SYS_BRK;
 use syscall::{ChildStart, ExecRequest};
 use syscall::{Delivery, GuestExit, SyscallContext};
 pub(super) use syscall::{FileState, Pipe};
-use syscall::{PollWait, SYS_EXIT, SYS_RT_SIGRETURN, SYS_SYSINFO, ThreadStop};
+use syscall::{PollWait, SYS_EXIT, SYS_RT_SIGRETURN, SYS_SCHED_YIELD, SYS_SYSINFO, ThreadStop};
 use tcp_loopback::Network;
 use unix_socket::UnixSocketRegistry;
 
 #[cfg(test)]
 const MAP_ANONYMOUS: u64 = 0x20;
+// Keep a runnable thread for a few syscall returns to avoid saving and restoring
+// its registers on each one. Blocking calls and instruction limits still preempt.
+const THREAD_SYSCALL_QUANTUM: u8 = 16;
 
 pub(crate) fn run_command(
     image: ImageRootfs,
@@ -72,17 +78,20 @@ pub(crate) fn run_command(
         exec_workspace,
         init_task,
     } = initramfs::boot_rootfs(image, count * KERNEL_MEMORY)?;
-    let (shared_memory, mut cpus) = match cpu {
+    let (shared_memory, mut cpus, hwcap) = match cpu {
         WorkerCpu::Kwemu {
             shared_memory,
             pipes,
+            sha2,
         } => (
             SharedMemory::new(shared_memory),
             pipes.into_iter().map(CpuProbe::new).collect::<Vec<_>>(),
+            ELF_HWCAP_BASE | if sha2 { ELF_HWCAP_SHA2 } else { 0 },
         ),
         WorkerCpu::Rust { .. } => (
             SharedMemory::in_memory(),
             (0..count).map(|_| CpuProbe::rust()).collect(),
+            ELF_HWCAP_BASE,
         ),
     };
     rootfs.shared_memory = Some(shared_memory);
@@ -104,6 +113,7 @@ pub(crate) fn run_command(
             symbols,
             &rootfs,
             true,
+            hwcap,
             workspace.clone(),
         )?);
     }
@@ -183,6 +193,7 @@ struct Process<'a, 'image> {
     stop: ThreadStop,
     stopped: bool,
     vfork_result: Option<u64>,
+    thread_syscalls: u8,
 }
 
 impl<'a, 'image> Process<'a, 'image> {
@@ -194,6 +205,7 @@ impl<'a, 'image> Process<'a, 'image> {
             stop: ThreadStop::Ready(0),
             stopped: false,
             vfork_result: None,
+            thread_syscalls: 0,
         }
     }
 
@@ -244,12 +256,19 @@ impl<'a, 'image> Process<'a, 'image> {
                 match self.step_thread(memory, peers, gui)? {
                     Step::Wait => {}
                     Step::Resume => {
-                        self.kernel.switch_thread(memory, &mut self.stop, false)?;
+                        self.thread_syscalls += 1;
+                        if self.thread_syscalls >= THREAD_SYSCALL_QUANTUM
+                            || !matches!(self.stop, ThreadStop::Ready(0))
+                        {
+                            self.thread_syscalls = 0;
+                            self.kernel.switch_thread(memory, &mut self.stop, false)?;
+                        }
                         return Ok(Step::Resume);
                     }
                     step => return Ok(step),
                 }
             }
+            self.thread_syscalls = 0;
             if !self.kernel.switch_thread(memory, &mut self.stop, false)? {
                 break;
             }
@@ -305,6 +324,9 @@ impl<'a, 'image> Process<'a, 'image> {
                 Step::Exit(ExitStatus::Signaled(11)) // SIGSEGV
             });
         }
+        if event.syscall() == SYS_SCHED_YIELD {
+            self.thread_syscalls = THREAD_SYSCALL_QUANTUM;
+        }
         if event.syscall() == SYS_SYSINFO {
             let pages = self.kernel.cpu.resident_pages();
             let tasks = self.kernel.threads.count();
@@ -335,6 +357,7 @@ impl<'a, 'image> Process<'a, 'image> {
                     if event.syscall() == SYS_EXIT && self.kernel.threads.count() > 1 {
                         self.kernel.clear_thread_tid(memory)?;
                         self.kernel.switch_thread(memory, &mut self.stop, true)?;
+                        self.thread_syscalls = 0;
                         return Ok(Step::Resume);
                     }
                     return Ok(Step::Exit(ExitStatus::Exited(status)));
@@ -392,7 +415,14 @@ impl<'a, 'image> Process<'a, 'image> {
         kernel.cpu.fork_cpu(cpu, child.stack)?;
         let mut symbols = Symbols::default();
         memory[workspace.clone()].fill(0);
-        *task = ElfLoader::in_workspace(memory, &mut symbols, kernel.task.rootfs, true, workspace)?;
+        *task = ElfLoader::in_workspace(
+            memory,
+            &mut symbols,
+            kernel.task.rootfs,
+            true,
+            kernel.task.hwcap,
+            workspace,
+        )?;
         ensure!(
             task.current_task == child.task,
             "Linux clone allocated a different child task"
@@ -454,6 +484,7 @@ impl<'a, 'image> Process<'a, 'image> {
             &mut symbols,
             self.kernel.task.rootfs,
             true,
+            self.kernel.task.hwcap,
             workspace.clone(),
         )?;
         next_task.pid = self.kernel.task.pid;
@@ -536,8 +567,11 @@ impl<'a, 'image> Process<'a, 'image> {
             self.kernel
                 .cpu
                 .snapshot_memory(&mut self.kernel.task.user)?;
+            parent
+                .kernel
+                .cpu
+                .resume_vfork(&parent.kernel.task.user, &self.kernel.task.user)?;
             std::mem::swap(&mut parent.kernel.task.user, &mut self.kernel.task.user);
-            parent.kernel.cpu.reset_residency()?;
             parent.kernel.cpu.syscall_result(pid)?;
             parent.vfork_result = None;
         }
@@ -715,7 +749,14 @@ fn wait_for_guest(
     active: &[Option<Process<'_, '_>>],
     gui: Option<&GuiBridge>,
 ) -> anyhow::Result<()> {
-    let mut wait = PollWait::default();
+    let network = active[0]
+        .as_ref()
+        .and_then(|init| init.kernel.network.as_ref());
+    let network_deadline = network.and_then(|network| network.borrow_mut().next_deadline());
+    let mut wait = PollWait {
+        deadline: network_deadline,
+        ..PollWait::default()
+    };
     let mut stdin = None;
     for process in active.iter().flatten() {
         wait.include(PollWait {
@@ -753,6 +794,12 @@ fn wait_for_guest(
             Ok(_) | Err(rustix::io::Errno::INTR) => {}
             Err(error) => return Err(error).context("Waiting for a guest syscall deadline"),
         }
+    }
+    // A TCP timer can make a socket ready even when every guest task is blocked.
+    if let Some(network) = network
+        && network_deadline.is_some_and(|deadline| deadline <= Instant::now())
+    {
+        network.borrow_mut().poll();
     }
     Ok(())
 }

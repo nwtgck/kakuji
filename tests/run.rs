@@ -1498,15 +1498,101 @@ print('loopback TCP')
 
 #[test]
 #[ignore = "requires a linux/arm64 Python image tar"]
+fn guest_loopback_tcp_timers_advance_while_tasks_wait() -> anyhow::Result<()> {
+    let image = image()?;
+    let script = r#"
+import socket, threading
+
+with socket.socket() as listener:
+    listener.bind(('127.0.0.1', 0))
+    listener.listen()
+
+    def serve():
+        peer, _ = listener.accept()
+        with peer:
+            assert peer.recv(1) == b'a'
+            assert peer.recv(1) == b'b'
+            peer.sendall(b'OK')
+
+    thread = threading.Thread(target=serve)
+    thread.start()
+    with socket.create_connection(listener.getsockname()) as client:
+        assert client.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) == 0
+        assert client.send(b'a') == 1
+        assert client.send(b'b') == 1
+        assert client.recv(2) == b'OK'
+    thread.join()
+print('loopback TCP timer')
+"#;
+    let output = run(Path::new(&image), &["--", "python3", "-c", script], b"")?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"loopback TCP timer\n");
+    assert!(output.stderr.is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn guest_process_shared_semaphores_wake_across_mapping_aliases() -> anyhow::Result<()> {
+    let image = image()?;
+    let script = r#"
+import ctypes, mmap, os, signal, time
+
+def address(page):
+    return ctypes.c_void_p(ctypes.addressof(ctypes.c_char.from_buffer(page)))
+
+libc = ctypes.CDLL(None, use_errno=True)
+fd = os.memfd_create('semaphore')
+os.ftruncate(fd, mmap.PAGESIZE)
+with mmap.mmap(fd, mmap.PAGESIZE) as owner:
+    assert libc.sem_init(address(owner), 1, 0) == 0
+    reader, writer = os.pipe()
+    child = os.fork()
+    if child == 0:
+        os.close(reader)
+        with mmap.mmap(fd, mmap.PAGESIZE) as alias:
+            assert address(owner).value != address(alias).value
+            os.write(writer, b'!')
+            assert libc.sem_wait(address(alias)) == 0
+        os._exit(0)
+    os.close(writer)
+    signal.alarm(4)
+    assert os.read(reader, 1) == b'!'
+    os.close(reader)
+    time.sleep(0.05)
+    assert libc.sem_post(address(owner)) == 0
+    assert os.waitpid(child, 0)[1] == 0
+    signal.alarm(0)
+    assert libc.sem_destroy(address(owner)) == 0
+os.close(fd)
+print('process-shared semaphore')
+"#;
+    let output = run(Path::new(&image), &["--", "python3", "-c", script], b"")?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"process-shared semaphore\n");
+    assert!(output.stderr.is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
 fn tty_shell_returns_to_the_prompt_after_an_external_command() -> anyhow::Result<()> {
-    tty_session("sh", b"# ", b"ls -la\n", " usr\r\n", b"exit 7\n", 7)
+    tty_session(&["sh"], b"# ", b"ls -la\n", " usr\r\n", b"exit 7\n", 7)
 }
 
 #[test]
 #[ignore = "requires a linux/arm64 Python image tar"]
 fn tty_python_reads_a_command_at_its_prompt() -> anyhow::Result<()> {
     tty_session(
-        "python3",
+        &["python3"],
         b">>> ",
         b"import os; print(os.isatty(0), os.get_terminal_size().columns)\n",
         "\r\nTrue 80\r\n",
@@ -1515,8 +1601,38 @@ fn tty_python_reads_a_command_at_its_prompt() -> anyhow::Result<()> {
     )
 }
 
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn guest_epoll_wakes_for_terminal_input() -> anyhow::Result<()> {
+    let script = r#"import os, select
+
+epoll = select.epoll()
+epoll.register(0, select.EPOLLIN)
+assert epoll.poll(0) == []
+print('INPUT> ', end='', flush=True)
+assert epoll.poll(10) == [(0, select.EPOLLIN)]
+assert os.read(0, 4096) == b'first\n'
+print('epoll saw input')
+
+poll = select.poll()
+poll.register(epoll.fileno(), select.POLLIN)
+print('INPUT> ', end='', flush=True)
+assert poll.poll(10_000) == [(epoll.fileno(), select.POLLIN)]
+assert epoll.poll(0) == [(0, select.EPOLLIN)]
+assert os.read(0, 4096) == b'exit\n'
+"#;
+    tty_session(
+        &["python3", "-S", "-u", "-c", script],
+        b"INPUT> ",
+        b"first\n",
+        "epoll saw input\r\n",
+        b"exit\n",
+        0,
+    )
+}
+
 fn tty_session(
-    program: &str,
+    command_line: &[&str],
     prompt_suffix: &[u8],
     command: &[u8],
     expected_output: &str,
@@ -1527,7 +1643,8 @@ fn tty_session(
     let mut child = runner()
         .arg("--tty")
         .arg(image)
-        .args(["--", program])
+        .arg("--")
+        .args(command_line)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

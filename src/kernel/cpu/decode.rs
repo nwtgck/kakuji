@@ -75,6 +75,7 @@ impl Shift {
 #[derive(Clone, Copy)]
 pub(super) enum Operand {
     Immediate(u64),
+    Register(Reg),
     Shifted(Reg, Shift, u32),
     Extended(Reg, u32, bool, u32),
 }
@@ -117,13 +118,13 @@ impl Address {
 #[derive(Clone, Copy)]
 pub(super) enum DataReg {
     General(Reg),
-    Vector(usize),
+    Vector(u8),
 }
 
 impl DataReg {
     fn new(word: u32, shift: u32, vector: bool) -> Self {
         if vector {
-            Self::Vector(field(word, shift, 31) as usize)
+            Self::Vector(field(word, shift, 31) as u8)
         } else {
             Self::General(Reg::new(word, shift, false))
         }
@@ -161,10 +162,10 @@ pub(super) struct Atomic {
 pub(super) struct VectorTransfer {
     pub(super) base: Reg,
     pub(super) post: Option<Operand>,
-    pub(super) first: usize,
-    pub(super) count: usize,
-    pub(super) register_bytes: usize,
-    pub(super) element_bytes: usize,
+    pub(super) first: u8,
+    pub(super) count: u8,
+    pub(super) register_bytes: u8,
+    pub(super) element_bytes: u8,
     pub(super) interleaved: bool,
     pub(super) load: bool,
 }
@@ -173,10 +174,10 @@ pub(super) struct VectorTransfer {
 pub(super) struct LaneTransfer {
     pub(super) base: Reg,
     pub(super) post: Option<Operand>,
-    pub(super) first: usize,
-    pub(super) count: usize,
-    pub(super) element: Option<usize>,
-    pub(super) bytes: usize,
+    pub(super) first: u8,
+    pub(super) count: u8,
+    pub(super) element: Option<u8>,
+    pub(super) bytes: u8,
     pub(super) full: bool,
     pub(super) load: bool,
 }
@@ -230,6 +231,11 @@ pub(super) enum Op {
         offset: i64,
         page: bool,
     },
+    Copy {
+        dst: Reg,
+        source: Reg,
+        width: Width,
+    },
     Move {
         dst: Reg,
         value: u64,
@@ -277,6 +283,7 @@ pub(super) enum Op {
     VectorTransfer(VectorTransfer),
     LaneTransfer(LaneTransfer),
     ZeroCacheLine(Reg),
+    CleanDataCache(Reg),
     ClearExclusive,
     Atomic(Atomic),
     Compare {
@@ -371,8 +378,14 @@ fn relative(word: u32, start: u32, bits: u32) -> i64 {
 fn shifted(word: u32, width: Width, rotate_allowed: bool) -> Option<Operand> {
     let amount = field(word, 10, 63);
     let shift = field(word, 22, 3);
-    (amount < width.bits() && (shift != 3 || rotate_allowed))
-        .then(|| Operand::Shifted(Reg::new(word, 16, false), Shift::new(shift), amount))
+    (amount < width.bits() && (shift != 3 || rotate_allowed)).then(|| {
+        let reg = Reg::new(word, 16, false);
+        if amount == 0 {
+            Operand::Register(reg)
+        } else {
+            Operand::Shifted(reg, Shift::new(shift), amount)
+        }
+    })
 }
 
 fn extended(word: u32, amount: u32) -> Operand {
@@ -529,13 +542,13 @@ fn transfer(word: u32) -> Option<Op> {
     }))
 }
 
-fn vector_post_offset(word: u32, bytes: usize) -> Option<Option<Operand>> {
+fn vector_post_offset(word: u32, bytes: u8) -> Option<Option<Operand>> {
     if bit(word, 23) {
         let rm = Reg::new(word, 16, false);
         Some(Some(if rm == Reg::Zero {
-            Operand::Immediate(bytes as u64)
+            Operand::Immediate(u64::from(bytes))
         } else {
-            Operand::Shifted(rm, Shift::Left, 0)
+            Operand::Register(rm)
         }))
     } else if field(word, 16, 31) == 0 {
         Some(None)
@@ -548,11 +561,11 @@ fn lane_transfer(word: u32) -> Option<Op> {
     if word & 0xbf00_0000 != 0x0d00_0000 {
         return None;
     }
-    let op = field(word, 13, 7) as usize;
-    let size = field(word, 10, 3) as usize;
-    let q = field(word, 30, 1) as usize;
-    let s = field(word, 12, 1) as usize;
-    let count = (op & 1) * 2 + field(word, 21, 1) as usize + 1;
+    let op = field(word, 13, 7) as u8;
+    let size = field(word, 10, 3) as u8;
+    let q = field(word, 30, 1) as u8;
+    let s = field(word, 12, 1) as u8;
+    let count = (op & 1) * 2 + field(word, 21, 1) as u8 + 1;
     let load = bit(word, 22);
     let (bytes, element) = match op >> 1 {
         0 => (1, Some(q * 8 + s * 4 + size)),
@@ -565,7 +578,7 @@ fn lane_transfer(word: u32) -> Option<Op> {
     Some(Op::LaneTransfer(LaneTransfer {
         base: Reg::new(word, 5, true),
         post: vector_post_offset(word, count * bytes)?,
-        first: field(word, 0, 31) as usize,
+        first: field(word, 0, 31) as u8,
         count,
         element,
         bytes,
@@ -596,7 +609,7 @@ fn vector_transfer(word: u32) -> Option<Op> {
     Some(Op::VectorTransfer(VectorTransfer {
         base: Reg::new(word, 5, true),
         post: vector_post_offset(word, count * register_bytes)?,
-        first: field(word, 0, 31) as usize,
+        first: field(word, 0, 31) as u8,
         count,
         register_bytes,
         element_bytes,
@@ -704,9 +717,18 @@ fn decode_supported(word: u32) -> Option<Op> {
         }
         _ if word & 0x1f80_0000 == 0x1100_0000 => {
             let rhs = u64::from(field(word, 10, 4095)) << if bit(word, 22) { 12 } else { 0 };
+            let dst = Reg::new(word, 0, !flags);
+            let lhs = Reg::new(word, 5, true);
+            if rhs == 0 && !flags {
+                return Some(Op::Copy {
+                    dst,
+                    source: lhs,
+                    width,
+                });
+            }
             Some(Op::Add {
-                dst: Reg::new(word, 0, !flags),
-                lhs: Reg::new(word, 5, true),
+                dst,
+                lhs,
                 rhs: Operand::Immediate(rhs),
                 width,
                 sub,
@@ -735,7 +757,7 @@ fn decode_supported(word: u32) -> Option<Op> {
         _ if word & 0x1fe0_fc00 == 0x1a00_0000 => Some(Op::Add {
             dst,
             lhs: first,
-            rhs: Operand::Shifted(second, Shift::Left, 0),
+            rhs: Operand::Register(second),
             width,
             sub,
             flags,
@@ -770,13 +792,21 @@ fn decode_supported(word: u32) -> Option<Op> {
             } else {
                 shifted(word, width, true)?
             };
+            let invert = !immediate && bit(word, 21);
+            if matches!(kind, Logic::Or)
+                && !invert
+                && first == Reg::Zero
+                && let Operand::Register(source) = rhs
+            {
+                return Some(Op::Copy { dst, source, width });
+            }
             Some(Op::Logic {
                 dst: Reg::new(word, 0, immediate && !matches!(kind, Logic::Test)),
                 lhs: first,
                 rhs,
                 width,
                 kind,
-                invert: !immediate && bit(word, 21),
+                invert,
             })
         }
         _ if word & 0x1f80_0000 == 0x1300_0000 => {
@@ -828,7 +858,7 @@ fn decode_supported(word: u32) -> Option<Op> {
             let rhs = if bit(word, 11) {
                 Operand::Immediate(u64::from(field(word, 16, 31)))
             } else {
-                Operand::Shifted(second, Shift::Left, 0)
+                Operand::Register(second)
             };
             Some(Op::Compare {
                 lhs: first,
@@ -897,6 +927,12 @@ fn decode_supported(word: u32) -> Option<Op> {
             })
         }
         _ if word & 0xffff_ffe0 == 0xd50b_7420 => Some(Op::ZeroCacheLine(dst)),
+        _ if matches!(word & 0xffff_ffe0, 0xd50b_7a20 | 0xd50b_7b20 | 0xd50b_7e20) => {
+            Some(Op::CleanDataCache(dst))
+        }
+        // Guest writes invalidate decoded executable code. The data and
+        // instruction paths already read the same bytes.
+        _ if word & 0xffff_ffe0 == 0xd50b_7520 => Some(Op::Hint),
         _ if word & 0xffd0_0000 == 0xd510_0000 => {
             let read = bit(word, 21);
             let system = match word & 0xffdf_ffe0 {

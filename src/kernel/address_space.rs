@@ -263,6 +263,32 @@ impl<'a> AddressSpace<'a> {
         child
     }
 
+    pub(super) fn same_vfork_page(&self, child: &Self, base: u64) -> bool {
+        let (Some((_, before)), Some((_, after))) = (self.mapping_at(base), child.mapping_at(base))
+        else {
+            return false;
+        };
+        // The child started from a clone of this address space. Splitting a
+        // mapping preserves its ID and offsets; replacing it assigns a new ID.
+        if before.id != after.id
+            || before.flags != after.flags
+            || !matches!(
+                before.file,
+                None | Some((Backing::Private(FileSource::Image(_)), _))
+            )
+        {
+            return false;
+        }
+        match (
+            self.private_pages.get(&base),
+            child.private_pages.get(&base),
+        ) {
+            (None, None) => true,
+            (Some(before), Some(after)) => Arc::ptr_eq(before, after),
+            _ => false,
+        }
+    }
+
     fn install(
         &mut self,
         range: Range<u64>,
@@ -616,6 +642,27 @@ impl<'a> AddressSpace<'a> {
         }
         Ok(data)
     }
+}
+
+#[test]
+fn vfork_reuse_requires_an_unchanged_mapping_and_snapshot() -> anyhow::Result<()> {
+    let mut parent = AddressSpace::default();
+    let base = parent.map(0, 4 * PAGE_SIZE, READ | WRITE, MAP_PRIVATE, None)?;
+    let second = base + PAGE_SIZE;
+    let third = second + PAGE_SIZE;
+    let fourth = third + PAGE_SIZE;
+    assert_eq!(parent.write(base, &[1]), 0);
+    assert_eq!(parent.write(second, &[2]), 0);
+
+    let mut child = parent.clone();
+    assert_eq!(child.write(second, &[3]), 0);
+    child.protect(third..fourth, READ | VM_MAY_ACCESS)?;
+    child.map(fourth, PAGE_SIZE, READ | WRITE, FIXED_PRIVATE, None)?;
+    assert!(parent.same_vfork_page(&child, base));
+    assert!(!parent.same_vfork_page(&child, second));
+    assert!(!parent.same_vfork_page(&child, third));
+    assert!(!parent.same_vfork_page(&child, fourth));
+    Ok(())
 }
 
 #[test]

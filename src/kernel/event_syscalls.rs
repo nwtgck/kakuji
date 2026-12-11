@@ -3,6 +3,8 @@ use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
+use rustix::event::PollFlags;
+
 use crate::image::FileData;
 use crate::kernel::job_control::{JobControl, SIGKILL, SIGSTOP, signal_bit};
 
@@ -19,6 +21,7 @@ const EVENTFD_MAX: u64 = u64::MAX - 1;
 const EFD_SEMAPHORE: u32 = 1;
 const EPOLL_READ: u32 = 1;
 const EPOLL_WRITE: u32 = 4;
+const EPOLL_WRNORM: u32 = 0x100;
 const EPOLL_ALWAYS: u32 = 0x18; // EPOLLERR and EPOLLHUP
 const EPOLL_ONESHOT: u32 = 1 << 30;
 const EPOLL_EDGE: u32 = 1 << 31;
@@ -69,10 +72,17 @@ impl EventFile<'_> {
         }
     }
 
-    pub(super) fn poll(&self, jobs: &JobControl, pid: u64) -> u32 {
+    pub(super) fn input_interest(&self) -> PollFlags {
+        match self {
+            Self::Poll(epoll) => epoll.input_interest(),
+            _ => PollFlags::empty(),
+        }
+    }
+
+    pub(super) fn poll(&self, jobs: &JobControl, pid: u64, input_ready: u32) -> u32 {
         match self {
             Self::Counter(counter) => counter.poll(),
-            Self::Poll(epoll) => u32::from(epoll.has_ready(jobs)) * EPOLL_READ,
+            Self::Poll(epoll) => u32::from(epoll.has_ready(jobs, input_ready)) * EPOLL_READ,
             Self::Signals(signals) => signals.poll(jobs, pid),
         }
     }
@@ -83,6 +93,7 @@ enum WatchTarget<'image> {
     Socket(Weak<Socket<'image>>),
     Counter(Weak<EventFd>),
     Signals(Weak<SignalFd>, u64),
+    Stdio(Weak<usize>),
 }
 
 impl WatchTarget<'_> {
@@ -92,6 +103,7 @@ impl WatchTarget<'_> {
             (Self::Socket(a), Self::Socket(b)) => a.ptr_eq(b),
             (Self::Counter(a), Self::Counter(b)) => a.ptr_eq(b),
             (Self::Signals(a, _), Self::Signals(b, _)) => a.ptr_eq(b),
+            (Self::Stdio(a), Self::Stdio(b)) => a.ptr_eq(b),
             _ => false,
         }
     }
@@ -102,10 +114,11 @@ impl WatchTarget<'_> {
             Self::Socket(socket) => socket.strong_count() != 0,
             Self::Counter(counter) => counter.strong_count() != 0,
             Self::Signals(signals, _) => signals.strong_count() != 0,
+            Self::Stdio(stream) => stream.strong_count() != 0,
         }
     }
 
-    fn poll(&self, jobs: &JobControl, edge: bool) -> (u32, [u64; 2]) {
+    fn poll(&self, jobs: &JobControl, edge: bool, input_ready: u32) -> (u32, [u64; 2]) {
         match self {
             Self::Pipe(pipe) => pipe.upgrade().map_or((0, [0; 2]), |pipe| {
                 (pipe.poll() as u32, pipe.poll_revisions())
@@ -123,6 +136,14 @@ impl WatchTarget<'_> {
             Self::Signals(signals, pid) => signals.upgrade().map_or((0, [0; 2]), |signals| {
                 (signals.poll(jobs, *pid), [jobs.signal_revision(*pid), 0])
             }),
+            Self::Stdio(stream) => {
+                let ready = match stream.upgrade().as_deref() {
+                    Some(0) => input_ready,
+                    Some(_) => EPOLL_WRITE | EPOLL_WRNORM,
+                    None => 0,
+                };
+                (ready, [0; 2])
+            }
         }
     }
 }
@@ -144,12 +165,12 @@ struct Watch<'image> {
 }
 
 impl Watch<'_> {
-    fn ready(&self, jobs: &JobControl) -> u32 {
+    fn ready(&self, jobs: &JobControl, input_ready: u32) -> u32 {
         if !self.enabled {
             return 0;
         }
         let edge = self.events & EPOLL_EDGE != 0;
-        let (events, revisions) = self.target.poll(jobs, edge);
+        let (events, revisions) = self.target.poll(jobs, edge, input_ready);
         let ready = events & (self.events | EPOLL_ALWAYS) & !EPOLL_OPTIONS;
         if !edge {
             return ready;
@@ -179,16 +200,31 @@ pub(super) struct Epoll<'image> {
 }
 
 impl Epoll<'_> {
-    fn has_ready(&self, jobs: &JobControl) -> bool {
+    fn input_interest(&self) -> PollFlags {
+        let mut interest = PollFlags::empty();
+        for watch in self.watches.borrow().iter().filter(|watch| watch.enabled) {
+            if let WatchTarget::Stdio(stream) = &watch.target
+                && stream.upgrade().as_deref() == Some(&0)
+            {
+                interest |= PollFlags::HUP
+                    | (PollFlags::from_bits_truncate(watch.events as u16)
+                        & (PollFlags::IN | PollFlags::PRI | PollFlags::RDNORM | PollFlags::RDBAND));
+            }
+        }
+        interest
+    }
+
+    fn has_ready(&self, jobs: &JobControl, input_ready: u32) -> bool {
         self.watches
             .borrow()
             .iter()
-            .any(|watch| watch.ready(jobs) != 0)
+            .any(|watch| watch.ready(jobs, input_ready) != 0)
     }
 
     fn scan(
         &self,
         jobs: &JobControl,
+        input_ready: u32,
         max_events: usize,
         mut write_event: impl FnMut(usize, &[u8]) -> anyhow::Result<bool>,
     ) -> anyhow::Result<u64> {
@@ -201,7 +237,7 @@ impl Epoll<'_> {
             if !watch.target.is_open() {
                 continue;
             }
-            let ready = watch.ready(jobs);
+            let ready = watch.ready(jobs, input_ready);
             if ready != 0 {
                 let mut event = [0; EPOLL_EVENT_SIZE];
                 event[..4].copy_from_slice(&ready.to_le_bytes());
@@ -475,6 +511,16 @@ impl<'image> SyscallContext<'_, 'image> {
             WatchTarget::Counter(Rc::downgrade(counter))
         } else if let Some(EventFile::Signals(signals)) = self.event_files.get(&file) {
             WatchTarget::Signals(Rc::downgrade(signals), self.task.pid)
+        } else if let Some(stream) = self.stream_files.get(&file)
+            && self.stdin.as_ref().is_some_and(|input| {
+                if **stream == 0 {
+                    input.supports_epoll()
+                } else {
+                    input.tty
+                }
+            })
+        {
+            WatchTarget::Stdio(Rc::downgrade(stream))
         } else {
             return Ok(errno(1)); // EPERM
         };
@@ -567,9 +613,13 @@ impl<'image> SyscallContext<'_, 'image> {
             self.poll_wait.deadline =
                 timeout.and_then(|timeout| Instant::now().checked_add(timeout));
         }
+        let interest = epoll.input_interest();
+        self.poll_wait.stdin |= interest;
+        let input_ready = self.stdin_ready(interest)? as u32;
         let rootfs = self.task.rootfs;
         let result = epoll.scan(
             &rootfs.jobs.borrow(),
+            input_ready,
             max_events as usize,
             |index, event| {
                 let Some(start) = address.checked_add((index * EPOLL_EVENT_SIZE) as u64) else {

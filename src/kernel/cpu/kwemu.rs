@@ -33,19 +33,23 @@ impl Kwemu {
     #[cfg(test)]
     pub(super) fn start(helper: &Path) -> anyhow::Result<Self> {
         let shared_memory = crate::host::process::new_shared_memory()?;
-        let (child, pipes) = crate::host::process::start_cpu(helper, &shared_memory)?;
+        let (child, pipes, _) = crate::host::process::start_cpu(helper, &shared_memory)?;
         Ok(Self {
             child: Some(child),
             ..Self::new(pipes)
         })
     }
 
-    fn request(&mut self, command: u8, words: &[u64], bytes: &[u8]) -> anyhow::Result<()> {
+    fn queue(&mut self, command: u8, words: &[u64], bytes: &[u8]) -> anyhow::Result<()> {
         self.input.write_all(&[command])?;
         for value in words {
             self.input.write_all(&value.to_le_bytes())?;
         }
-        self.input.write_all(bytes)?;
+        Ok(self.input.write_all(bytes)?)
+    }
+
+    fn request(&mut self, command: u8, words: &[u64], bytes: &[u8]) -> anyhow::Result<()> {
+        self.queue(command, words, bytes)?;
         Ok(self.input.flush()?)
     }
 
@@ -59,6 +63,12 @@ impl Kwemu {
             *word = u64::from_le_bytes(bytes);
         }
         Ok(response)
+    }
+
+    fn receive_page(&mut self, base: u64, bytes: &mut [u8; PAGE]) -> anyhow::Result<()> {
+        let [present] = self.receive_words()?;
+        ensure!(present == 1, "Missing kwemu page {base:#x}");
+        Ok(self.output.read_exact(bytes)?)
     }
 }
 
@@ -128,11 +138,23 @@ impl Engine for Kwemu {
 
     fn read_page(&mut self, base: u64) -> anyhow::Result<[u8; PAGE]> {
         self.request(b'P', &[base], &[])?;
-        let [present] = self.receive_words()?;
-        ensure!(present == 1, "Missing kwemu page {base:#x}");
         let mut bytes = [0; PAGE];
-        self.output.read_exact(&mut bytes)?;
+        self.receive_page(base, &mut bytes)?;
         Ok(bytes)
+    }
+
+    fn read_pages(&mut self, addresses: &[u64], pages: &mut [[u8; PAGE]]) -> anyhow::Result<()> {
+        // The worker writes replies in request order. Send all addresses before
+        // reading replies so multiple pages share the pipe round trip.
+        for address in addresses {
+            self.input.write_all(b"P")?;
+            self.input.write_all(&address.to_le_bytes())?;
+        }
+        self.input.flush()?;
+        for (&address, page) in addresses.iter().zip(pages) {
+            self.receive_page(address, page)?;
+        }
+        Ok(())
     }
 
     fn write_page(&mut self, base: u64, offset: usize, bytes: &[u8]) -> anyhow::Result<()> {
@@ -148,7 +170,9 @@ impl Engine for Kwemu {
     }
 
     fn syscall_result(&mut self, value: u64) -> anyhow::Result<()> {
-        self.request(b'S', &[value], &[])
+        // Results only update this CPU's registers. The next request flushes
+        // the result ahead of any command that can observe it.
+        self.queue(b'S', &[value], &[])
     }
 
     fn finish(&mut self) -> anyhow::Result<()> {

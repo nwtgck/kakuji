@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::fs::File;
 use std::io::{BufRead as _, BufReader};
 use std::os::fd::BorrowedFd;
+use std::os::unix::fs::FileTypeExt as _;
 use std::rc::Rc;
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -39,6 +40,19 @@ impl GuestInput {
         let copied = copy_to_guest(bytes)?;
         input.consume(copied);
         Ok((copied != 0).then_some(copied))
+    }
+
+    pub(crate) fn supports_epoll(&self) -> bool {
+        self.tty
+            || self
+                .file
+                .borrow()
+                .get_ref()
+                .metadata()
+                .is_ok_and(|metadata| {
+                    let kind = metadata.file_type();
+                    kind.is_fifo() || kind.is_socket()
+                })
     }
 
     pub(crate) fn poll_for(

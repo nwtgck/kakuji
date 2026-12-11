@@ -5,7 +5,7 @@ use std::rc::Rc;
 use super::{EXECUTE, PAGE};
 use crate::guest::shared_memory::MemoryPage;
 
-const HOT_PAGES: usize = 128;
+const HOT_PAGES: usize = 512;
 
 pub(super) struct Page {
     pub(super) permissions: u64,
@@ -37,34 +37,48 @@ impl Page {
     }
 }
 
-struct Slot {
+#[derive(Clone, Copy)]
+struct CachedPage {
     base: u64,
-    page: Page,
+    index: usize,
+}
+
+impl CachedPage {
+    const EMPTY: Self = Self {
+        base: u64::MAX,
+        index: usize::MAX,
+    };
 }
 
 pub(super) struct Pages {
-    hot: Box<[Option<Slot>]>,
-    cold: BTreeMap<u64, Page>,
+    hot: Box<[CachedPage; HOT_PAGES]>,
+    mapped: BTreeMap<u64, usize>,
+    pages: Vec<Option<Page>>,
+    free: Vec<usize>,
     private: usize,
 }
 
 impl Pages {
     pub(super) fn new() -> Self {
         Self {
-            hot: std::iter::repeat_with(|| None).take(HOT_PAGES).collect(),
-            cold: BTreeMap::new(),
+            hot: Box::new([CachedPage::EMPTY; HOT_PAGES]),
+            mapped: BTreeMap::new(),
+            pages: Vec::new(),
+            free: Vec::new(),
             private: 0,
         }
     }
 
     pub(super) fn clear(&mut self) {
-        self.hot.iter_mut().for_each(|slot| *slot = None);
-        self.cold.clear();
+        self.hot.fill(CachedPage::EMPTY);
+        self.mapped.clear();
+        self.pages = Vec::new();
+        self.free = Vec::new();
         self.private = 0;
     }
 
     pub(super) fn len(&self) -> usize {
-        self.hot.iter().flatten().count() + self.cold.len()
+        self.mapped.len()
     }
 
     pub(super) fn private_len(&self) -> usize {
@@ -73,56 +87,62 @@ impl Pages {
 
     pub(super) fn insert(&mut self, base: u64, page: Page) {
         self.private += usize::from(page.is_private());
-        self.cold.insert(base, page);
+        let index = if let Some(index) = self.free.pop() {
+            self.pages[index] = Some(page);
+            index
+        } else {
+            let index = self.pages.len();
+            self.pages.push(Some(page));
+            index
+        };
+        self.mapped.insert(base, index);
     }
 
     pub(super) fn get(&mut self, base: u64) -> Option<&mut Page> {
-        let number = base / PAGE as u64;
-        let index = (number ^ (number >> 8) ^ (number >> 16)) as usize & (HOT_PAGES - 1);
-        let slot = &mut self.hot[index];
-        if !slot.as_ref().is_some_and(|entry| entry.base == base) {
-            // Move the box between the two lookups without copying the page data.
-            let page = self.cold.remove(&base)?;
-            if let Some(old) = slot.replace(Slot { base, page }) {
-                self.cold.insert(old.base, old.page);
-            }
+        let entry = &mut self.hot[cache_slot(base)];
+        if entry.base != base {
+            // Only the index changes when a hot lookup is replaced.
+            *entry = CachedPage {
+                base,
+                index: *self.mapped.get(&base)?,
+            };
         }
-        slot.as_mut().map(|entry| &mut entry.page)
+        self.pages.get_mut(entry.index)?.as_mut()
     }
 
     pub(super) fn remove_range(&mut self, range: Range<u64>) -> bool {
-        let mut removed = self.cold.split_off(&range.start);
-        self.cold.extend(removed.split_off(&range.end));
+        let removed: Vec<_> = self
+            .mapped
+            .range(range)
+            .map(|(&base, &index)| (base, index))
+            .collect();
         let mut executable = false;
-        let mut account_for = |page: &Page| {
+        for (base, index) in removed {
+            self.mapped.remove(&base);
+            let entry = &mut self.hot[cache_slot(base)];
+            if entry.base == base {
+                *entry = CachedPage::EMPTY;
+            }
+            let page = self.pages[index].take().expect("mapped page");
             executable |= page.permissions & EXECUTE != 0;
             self.private -= usize::from(page.is_private());
-        };
-        removed.values().for_each(&mut account_for);
-        for slot in &mut self.hot {
-            if let Some(entry) = slot.as_ref()
-                && range.contains(&entry.base)
-            {
-                account_for(&entry.page);
-                *slot = None;
-            }
+            self.free.push(index);
         }
         executable
     }
 
     pub(super) fn protect(&mut self, range: Range<u64>, permissions: u64) -> bool {
-        let hot = self
-            .hot
-            .iter_mut()
-            .flatten()
-            .filter(|entry| range.contains(&entry.base))
-            .map(|entry| &mut entry.page);
-        let cold = self.cold.range_mut(range.clone()).map(|(_, page)| page);
         let mut executable_changed = false;
-        for page in hot.chain(cold) {
+        for &index in self.mapped.range(range).map(|(_, index)| index) {
+            let page = self.pages[index].as_mut().expect("mapped page");
             executable_changed |= (page.permissions ^ permissions) & EXECUTE != 0;
             page.permissions = permissions;
         }
         executable_changed
     }
+}
+
+fn cache_slot(base: u64) -> usize {
+    let number = base / PAGE as u64;
+    (number ^ (number >> 9) ^ (number >> 18)) as usize & (HOT_PAGES - 1)
 }

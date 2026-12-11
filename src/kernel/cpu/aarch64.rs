@@ -8,13 +8,16 @@ use pages::{Contents, Page, Pages};
 
 use crate::guest::shared_memory::{MemoryPage, SharedPage};
 
+use super::super::address_space::USER_END;
 use super::decode::{
     Address, Atomic, AtomicMode, Binary, Branch, DataReg, LaneTransfer, Logic, Move, Op, Operand,
     Reg, SystemReg, Transfer, Unary, VectorTransfer, Width, decode, rotate, sign_extend,
 };
-use super::{Access, CpuEvent, EXECUTE, Engine, PAGE, READ, Registers, Stop, USER_END, WRITE};
+use super::{Access, CpuEvent, EXECUTE, Engine, PAGE, READ, Registers, Stop, WRITE};
 
-const BLOCK_CACHE_SIZE: usize = 4096;
+const INITIAL_BLOCK_CACHE_SIZE: usize = 4096;
+const MAX_BLOCK_CACHE_SIZE: usize = 16_384;
+const BLOCK_CACHE_GROW_AFTER: usize = 262_144;
 const MAX_BLOCK_INSTRUCTIONS: usize = 64;
 const MAX_RESIDENT_PAGES: usize = 64 * 1024 * 1024 / PAGE;
 const PAGE_MASK: u64 = PAGE as u64 - 1;
@@ -44,7 +47,15 @@ pub(super) fn condition_holds(flags: u32, condition: u8) -> bool {
 
 struct Block {
     pc: u64,
-    ops: Box<[Op]>,
+    ops: Rc<[Op]>,
+}
+
+fn block_slot(pc: u64, slots: usize) -> usize {
+    ((pc >> 2) ^ (pc >> 12)) as usize & (slots - 1)
+}
+
+fn empty_blocks(slots: usize) -> Box<[Option<Block>]> {
+    std::iter::repeat_with(|| None).take(slots).collect()
 }
 
 struct Reservation {
@@ -70,7 +81,9 @@ pub(super) struct Interpreter {
     awaiting_result: bool,
     reservation: Option<Reservation>,
     pages: Pages,
-    blocks: Box<[Option<Rc<Block>>]>,
+    blocks: Box<[Option<Block>]>,
+    block_evictions: usize,
+    decode_buffer: Vec<Op>,
     code_generation: u64,
 }
 
@@ -82,7 +95,9 @@ impl Interpreter {
             awaiting_result: false,
             reservation: None,
             pages: Pages::new(),
-            blocks: vec![None; BLOCK_CACHE_SIZE].into_boxed_slice(),
+            blocks: Box::new([]),
+            block_evictions: 0,
+            decode_buffer: Vec::new(),
             code_generation: 0,
         }
     }
@@ -113,18 +128,28 @@ impl Interpreter {
         Ok(())
     }
 
-    fn event(&self, stop: Stop) -> CpuEvent {
+    fn event(&mut self, stop: Stop, pc: u64, retired: u64) -> CpuEvent {
+        self.regs.pc = pc;
+        self.retired = retired;
         CpuEvent {
             stop,
-            instructions: self.retired,
-            pc: self.regs.pc,
+            instructions: retired,
+            pc,
             sp: self.regs.sp,
             registers: self.regs.x,
         }
     }
 
-    fn invalidate_code(&mut self) {
-        self.blocks.fill(None);
+    fn invalidate_code(&mut self, range: Range<u64>) {
+        // Decoding stops at the page boundary, so unaffected blocks remain valid.
+        for entry in &mut self.blocks {
+            if entry
+                .as_ref()
+                .is_some_and(|block| range.contains(&block.pc))
+            {
+                *entry = None;
+            }
+        }
         self.code_generation = self.code_generation.wrapping_add(1);
     }
 
@@ -136,43 +161,58 @@ impl Interpreter {
             .ok_or(Stop::Fault { address, access })
     }
 
-    fn block(&mut self) -> Result<Rc<Block>, Stop> {
-        let pc = self.regs.pc;
+    fn block(&mut self, pc: u64) -> Result<Rc<[Op]>, Stop> {
         if pc & 3 != 0 {
             return Err(Stop::Misaligned(pc));
         }
-        let slot = ((pc >> 2) ^ (pc >> 12)) as usize & (BLOCK_CACHE_SIZE - 1);
+        let mut slot = block_slot(pc, self.blocks.len());
         if let Some(block) = &self.blocks[slot]
             && block.pc == pc
         {
-            return Ok(block.clone());
+            return Ok(block.ops.clone());
         }
-        let page = self.page(pc, Access::Execute)?;
-        // Another mapping can modify shared code without going through this interpreter.
-        let shared = matches!(page.contents, Contents::Shared(_));
-        let count = if shared { 1 } else { MAX_BLOCK_INSTRUCTIONS };
-        let ops = page.with_bytes(|data| {
-            let mut ops = Vec::new();
-            for bytes in data[(pc & PAGE_MASK) as usize..]
-                .chunks_exact(4)
-                .take(count)
-            {
-                let op = decode(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
-                ops.push(op);
-                if op.ends_block() {
-                    break;
+        let mut decoded = std::mem::take(&mut self.decode_buffer);
+        let block = self.page(pc, Access::Execute).map(|page| {
+            // Another mapping can modify shared code without going through this interpreter.
+            let shared = matches!(page.contents, Contents::Shared(_));
+            let count = if shared { 1 } else { MAX_BLOCK_INSTRUCTIONS };
+            decoded.clear();
+            page.with_bytes(|data| {
+                for bytes in data[(pc & PAGE_MASK) as usize..]
+                    .chunks_exact(4)
+                    .take(count)
+                {
+                    let op = decode(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+                    decoded.push(op);
+                    if op.ends_block() {
+                        break;
+                    }
+                }
+            });
+            (Rc::<[Op]>::from(decoded.as_slice()), shared)
+        });
+        self.decode_buffer = decoded;
+        let (ops, shared) = block?;
+        if !shared {
+            if self.blocks.len() == INITIAL_BLOCK_CACHE_SIZE && self.blocks[slot].is_some() {
+                self.block_evictions += 1;
+                if self.block_evictions == BLOCK_CACHE_GROW_AFTER {
+                    // Grow only after sustained replacement, and only for this address space.
+                    let mut blocks = empty_blocks(MAX_BLOCK_CACHE_SIZE);
+                    for block in self.blocks.iter_mut().filter_map(Option::take) {
+                        let new_slot = block_slot(block.pc, MAX_BLOCK_CACHE_SIZE);
+                        blocks[new_slot] = Some(block);
+                    }
+                    self.blocks = blocks;
+                    slot = block_slot(pc, MAX_BLOCK_CACHE_SIZE);
                 }
             }
-            ops
-        });
-        let block = Rc::new(Block {
-            pc,
-            ops: ops.into_boxed_slice(),
-        });
-        if !shared {
-            self.blocks[slot] = Some(block.clone());
+            self.blocks[slot] = Some(Block {
+                pc,
+                ops: ops.clone(),
+            });
         }
-        Ok(block)
+        Ok(ops)
     }
 
     fn value(&self, reg: Reg, width: Width) -> u64 {
@@ -196,6 +236,7 @@ impl Interpreter {
     fn operand(&self, operand: Operand, width: Width) -> u64 {
         match operand {
             Operand::Immediate(value) => value & width.mask(),
+            Operand::Register(reg) => self.value(reg, width),
             Operand::Shifted(reg, shift, amount) => {
                 shift.apply(self.value(reg, width), width, amount)
             }
@@ -237,9 +278,8 @@ impl Interpreter {
         result
     }
 
-    fn branch(&mut self, branch: Branch, next: u64) -> u64 {
+    fn branch(&mut self, branch: Branch, pc: u64, next: u64) -> u64 {
         let mut link = false;
-        let pc = self.regs.pc;
         let dest = match branch {
             Branch::Direct(offset, call) => {
                 link = call;
@@ -270,9 +310,9 @@ impl Interpreter {
         dest
     }
 
-    fn transfer_address(&self, address: Address) -> (u64, Option<(Reg, u64)>) {
+    fn transfer_address(&self, address: Address, pc: u64) -> (u64, Option<(Reg, u64)>) {
         match address {
-            Address::Literal(offset) => (self.regs.pc.wrapping_add_signed(offset), None),
+            Address::Literal(offset) => (pc.wrapping_add_signed(offset), None),
             Address::Offset(base, operand) => (
                 self.value(base, Width::Double)
                     .wrapping_add(self.operand(operand, Width::Double)),
@@ -305,15 +345,8 @@ impl Interpreter {
     fn load_scalar(&mut self, address: u64, bytes: usize) -> Result<u64, Stop> {
         let offset = (address & PAGE_MASK) as usize;
         let page = self.page(address, Access::Read)?;
-        let result = page.with_bytes(|page| {
-            page.get(offset..offset + bytes).map(|data| match data {
-                [a] => u64::from(*a),
-                [a, b] => u64::from(u16::from_le_bytes([*a, *b])),
-                [a, b, c, d] => u64::from(u32::from_le_bytes([*a, *b, *c, *d])),
-                [a, b, c, d, e, f, g, h] => u64::from_le_bytes([*a, *b, *c, *d, *e, *f, *g, *h]),
-                _ => unreachable!("the decoder supplies a scalar transfer width"),
-            })
-        });
+        let result =
+            page.with_bytes(|page| page.get(offset..offset + bytes).map(scalar_from_bytes));
         if let Some(result) = result {
             return Ok(result);
         }
@@ -346,25 +379,27 @@ impl Interpreter {
             self.reservation = None;
         }
         page.write(offset, &data[..first]);
-        let mut modified_code = page.permissions & EXECUTE != 0;
+        let mut modified_code = (page.permissions & EXECUTE != 0).then_some(base);
+        let mut end = base + PAGE as u64;
         if first != data.len() {
             let page = self
                 .pages
                 .get(base + PAGE as u64)
                 .expect("validated second page");
             page.write(0, &data[first..]);
-            modified_code |= page.permissions & EXECUTE != 0;
+            if page.permissions & EXECUTE != 0 {
+                modified_code = modified_code.or(Some(end));
+                end += PAGE as u64;
+            }
         }
-        if modified_code {
-            self.invalidate_code();
+        if let Some(start) = modified_code {
+            self.invalidate_code(start..end);
         }
         Ok(())
     }
 
     fn load_register(&mut self, target: DataReg, bytes: &[u8], sign: Option<Width>) {
-        let low = u64::from_le_bytes(std::array::from_fn(|index| {
-            bytes.get(index).copied().unwrap_or(0)
-        }));
+        let low = scalar_from_bytes(bytes);
         match target {
             DataReg::General(reg) => {
                 if let Some(width) = sign {
@@ -375,11 +410,11 @@ impl Interpreter {
             }
             DataReg::Vector(reg) => {
                 let high = if bytes.len() == 16 {
-                    u64::from_le_bytes(std::array::from_fn(|index| bytes[index + 8]))
+                    scalar_from_bytes(&bytes[8..])
                 } else {
                     0
                 };
-                self.regs.simd[reg] = [low, high];
+                self.regs.simd[usize::from(reg)] = [low, high];
             }
         }
     }
@@ -390,7 +425,7 @@ impl Interpreter {
                 bytes.copy_from_slice(&self.value(reg, Width::Double).to_le_bytes()[..bytes.len()])
             }
             DataReg::Vector(reg) => {
-                let [low, high] = self.regs.simd[reg];
+                let [low, high] = self.regs.simd[usize::from(reg)];
                 if bytes.len() == 16 {
                     bytes[..8].copy_from_slice(&low.to_le_bytes());
                     bytes[8..].copy_from_slice(&high.to_le_bytes());
@@ -401,8 +436,8 @@ impl Interpreter {
         }
     }
 
-    fn transfer(&mut self, transfer: Transfer) -> Result<(), Stop> {
-        let (address, writeback) = self.transfer_address(transfer.address);
+    fn transfer(&mut self, transfer: Transfer, pc: u64) -> Result<(), Stop> {
+        let (address, writeback) = self.transfer_address(transfer.address, pc);
         let bytes = usize::from(transfer.bytes);
         if transfer.second.is_none()
             && let DataReg::General(reg) = transfer.first
@@ -450,7 +485,7 @@ impl Interpreter {
         Ok(())
     }
 
-    fn atomic(&mut self, atomic: Atomic) -> Result<(), Stop> {
+    fn atomic(&mut self, atomic: Atomic, pc: u64) -> Result<(), Stop> {
         let address = self.value(atomic.base, Width::Double);
         let bytes = u64::from(atomic.bytes) * if atomic.second.is_some() { 2 } else { 1 };
         if address & (bytes - 1) != 0 {
@@ -466,14 +501,17 @@ impl Interpreter {
             self.set(status, Width::Word, 1);
             return Ok(());
         }
-        self.transfer(Transfer {
-            address: Address::Offset(atomic.base, Operand::Immediate(0)),
-            first: DataReg::General(atomic.first),
-            second: atomic.second.map(DataReg::General),
-            bytes: atomic.bytes,
-            load,
-            sign: None,
-        })?;
+        self.transfer(
+            Transfer {
+                address: Address::Offset(atomic.base, Operand::Immediate(0)),
+                first: DataReg::General(atomic.first),
+                second: atomic.second.map(DataReg::General),
+                bytes: atomic.bytes,
+                load,
+                sign: None,
+            },
+            pc,
+        )?;
         match atomic.mode {
             AtomicMode::StoreExclusive(status) => self.set(status, Width::Word, 0),
             AtomicMode::LoadExclusive => {
@@ -496,28 +534,32 @@ impl Interpreter {
     fn vector_transfer(&mut self, transfer: VectorTransfer) -> Result<(), Stop> {
         let address = self.value(transfer.base, Width::Double);
         let increment = transfer.post.map(|post| self.operand(post, Width::Double));
+        let count = usize::from(transfer.count);
+        let register_bytes = usize::from(transfer.register_bytes);
+        let element_bytes = usize::from(transfer.element_bytes);
         let mut buffer = [0; 64];
-        let buffer = &mut buffer[..transfer.count * transfer.register_bytes];
+        let buffer = &mut buffer[..count * register_bytes];
         if transfer.load {
             self.load(address, buffer)?;
         }
-        let elements = transfer.register_bytes / transfer.element_bytes;
+        let elements = register_bytes / element_bytes;
         for register in 0..transfer.count {
             let reg = DataReg::Vector((transfer.first + register) % 32);
+            let register = usize::from(register);
             let mut lane = [0; 16];
             if !transfer.load {
-                self.store_register(reg, &mut lane[..transfer.register_bytes]);
+                self.store_register(reg, &mut lane[..register_bytes]);
             }
             for element in 0..elements {
                 let index = if transfer.interleaved {
-                    element * transfer.count + register
+                    element * count + register
                 } else {
                     register * elements + element
                 };
-                let left = index * transfer.element_bytes;
-                let right = element * transfer.element_bytes;
-                let source = &mut buffer[left..left + transfer.element_bytes];
-                let target = &mut lane[right..right + transfer.element_bytes];
+                let left = index * element_bytes;
+                let right = element * element_bytes;
+                let source = &mut buffer[left..left + element_bytes];
+                let target = &mut lane[right..right + element_bytes];
                 if transfer.load {
                     target.copy_from_slice(source);
                 } else {
@@ -525,7 +567,7 @@ impl Interpreter {
                 }
             }
             if transfer.load {
-                self.load_register(reg, &lane[..transfer.register_bytes], None);
+                self.load_register(reg, &lane[..register_bytes], None);
             }
         }
         if !transfer.load {
@@ -544,16 +586,17 @@ impl Interpreter {
     fn lane_transfer(&mut self, transfer: LaneTransfer) -> Result<(), Stop> {
         let address = self.value(transfer.base, Width::Double);
         let increment = transfer.post.map(|post| self.operand(post, Width::Double));
+        let transfer_bytes = usize::from(transfer.bytes);
         let mut buffer = [0; 32];
-        let buffer = &mut buffer[..transfer.count * transfer.bytes];
+        let buffer = &mut buffer[..usize::from(transfer.count) * transfer_bytes];
         if transfer.load {
             self.load(address, buffer)?;
         }
-        let bits = transfer.bytes * 8;
-        for (index, bytes) in buffer.chunks_exact_mut(transfer.bytes).enumerate() {
-            let reg = &mut self.regs.simd[(transfer.first + index) % 32];
+        let bits = transfer_bytes * 8;
+        for (index, bytes) in buffer.chunks_exact_mut(transfer_bytes).enumerate() {
+            let reg = &mut self.regs.simd[(usize::from(transfer.first) + index) % 32];
             if let Some(element) = transfer.element {
-                let offset = element * bits;
+                let offset = usize::from(element) * bits;
                 let shift = offset % 64;
                 let half = &mut reg[offset / 64];
                 if transfer.load {
@@ -562,7 +605,7 @@ impl Interpreter {
                     let mask = u64::MAX >> (64 - bits);
                     *half = (*half & !(mask << shift)) | (u64::from_le_bytes(temporary) << shift);
                 } else {
-                    bytes.copy_from_slice(&(*half >> shift).to_le_bytes()[..transfer.bytes]);
+                    bytes.copy_from_slice(&(*half >> shift).to_le_bytes()[..transfer_bytes]);
                 }
             } else {
                 let mut temporary = [0; 8];
@@ -584,7 +627,7 @@ impl Interpreter {
         Ok(())
     }
 
-    fn system(&mut self, gpr: Reg, system: SystemReg, read: bool) {
+    fn system(&mut self, gpr: Reg, system: SystemReg, read: bool, retired: u64) {
         if read {
             let value = match system {
                 SystemReg::Tls => self.regs.tpidr_el0,
@@ -595,7 +638,7 @@ impl Interpreter {
                 SystemReg::BlockZeroId => 4,
                 SystemReg::CacheType => 0x8444_c004,
                 SystemReg::CounterFrequency => 1_000_000_000,
-                SystemReg::VirtualCounter => self.retired,
+                SystemReg::VirtualCounter => retired,
             };
             self.set(gpr, Width::Double, value);
         } else {
@@ -610,24 +653,20 @@ impl Interpreter {
         }
     }
 
-    fn step(&mut self, op: &Op) -> Result<(), Stop> {
-        let mut next = self.regs.pc.wrapping_add(4);
+    fn step(&mut self, op: &Op, pc: u64, retired: u64) -> Result<u64, Stop> {
+        let mut next = pc.wrapping_add(4);
         match *op {
             Op::Hint => {}
             Op::Illegal(word) => return Err(Stop::Illegal(word)),
             Op::Breakpoint(word) => return Err(Stop::Breakpoint(word)),
-            Op::Supervisor => {
-                self.regs.pc = next;
-                return Err(Stop::Syscall);
-            }
-            Op::Branch(branch) => next = self.branch(branch, next),
+            Op::Supervisor => return Err(Stop::Syscall),
+            Op::Branch(branch) => next = self.branch(branch, pc, next),
             Op::Address { dst, offset, page } => {
-                let pc = if page {
-                    self.regs.pc & !PAGE_MASK
-                } else {
-                    self.regs.pc
-                };
+                let pc = if page { pc & !PAGE_MASK } else { pc };
                 self.set(dst, Width::Double, pc.wrapping_add_signed(offset));
+            }
+            Op::Copy { dst, source, width } => {
+                self.set(dst, width, self.value(source, Width::Double));
             }
             Op::Move {
                 dst,
@@ -715,14 +754,18 @@ impl Interpreter {
                 }
                 self.set(dst, width, result);
             }
-            Op::Transfer(transfer) => self.transfer(transfer)?,
+            Op::Transfer(transfer) => self.transfer(transfer, pc)?,
             Op::Float(instruction) => super::float::step(&mut self.regs, instruction)?,
             Op::Vector(op) => super::vector::step(&mut self.regs, op),
             Op::VectorTransfer(transfer) => self.vector_transfer(transfer)?,
             Op::LaneTransfer(transfer) => self.lane_transfer(transfer)?,
             Op::ZeroCacheLine(reg) => self.store(self.value(reg, Width::Double) & !63, &[0; 64])?,
+            Op::CleanDataCache(reg) => {
+                // Guest data is already coherent. Keep the address translation fault.
+                self.page(self.value(reg, Width::Double), Access::Read)?;
+            }
             Op::ClearExclusive => self.reservation = None,
-            Op::Atomic(atomic) => self.atomic(atomic)?,
+            Op::Atomic(atomic) => self.atomic(atomic, pc)?,
             Op::Compare {
                 lhs,
                 rhs,
@@ -827,10 +870,9 @@ impl Interpreter {
                 };
                 self.set(dst, width, result);
             }
-            Op::System { gpr, system, read } => self.system(gpr, system, read),
+            Op::System { gpr, system, read } => self.system(gpr, system, read, retired),
         }
-        self.regs.pc = next;
-        Ok(())
+        Ok(next)
     }
 }
 
@@ -886,6 +928,16 @@ fn unary(value: u64, width: Width, kind: Unary) -> u64 {
     }
 }
 
+fn scalar_from_bytes(bytes: &[u8]) -> u64 {
+    match bytes {
+        [a] => u64::from(*a),
+        [a, b] => u64::from(u16::from_le_bytes([*a, *b])),
+        [a, b, c, d] => u64::from(u32::from_le_bytes([*a, *b, *c, *d])),
+        [a, b, c, d, e, f, g, h, ..] => u64::from_le_bytes([*a, *b, *c, *d, *e, *f, *g, *h]),
+        _ => unreachable!("the decoder supplies a valid transfer width"),
+    }
+}
+
 fn cpu_permissions(permissions: u64) -> u64 {
     if permissions & WRITE != 0 {
         permissions | READ
@@ -901,7 +953,9 @@ impl Engine for Interpreter {
         self.awaiting_result = false;
         self.reservation = None;
         self.pages.clear();
-        self.invalidate_code();
+        self.blocks = Box::new([]);
+        self.decode_buffer = Vec::new();
+        self.block_evictions = 0;
         Ok(())
     }
 
@@ -910,39 +964,46 @@ impl Engine for Interpreter {
             budget > 0 && !self.awaiting_result,
             "Invalid Rust CPU resume"
         );
+        if self.blocks.is_empty() {
+            self.blocks = empty_blocks(INITIAL_BLOCK_CACHE_SIZE);
+        }
+        let mut pc = self.regs.pc;
+        let mut retired = self.retired;
         let mut remaining = budget;
         while remaining > 0 {
-            let block = match self.block() {
+            let block_start = pc;
+            let block = match self.block(pc) {
                 Ok(block) => block,
-                Err(stop) => return Ok(self.event(stop)),
+                Err(stop) => return Ok(self.event(stop, pc, retired)),
             };
             let generation = self.code_generation;
             loop {
-                for op in block.ops.iter().take(remaining as usize) {
-                    match self.step(op) {
-                        Ok(()) => {
+                for op in block.iter().take(remaining as usize) {
+                    match self.step(op, pc, retired) {
+                        Ok(next) => {
+                            pc = next;
                             remaining -= 1;
-                            self.retired += 1;
+                            retired += 1;
                         }
                         Err(stop) => {
                             if stop == Stop::Syscall {
-                                self.retired += 1;
+                                pc = pc.wrapping_add(4);
+                                retired += 1;
                                 self.awaiting_result = true;
                             }
-                            return Ok(self.event(stop));
+                            return Ok(self.event(stop, pc, retired));
                         }
                     }
                     if self.code_generation != generation {
                         break;
                     }
                 }
-                if self.code_generation != generation || self.regs.pc != block.pc || remaining == 0
-                {
+                if self.code_generation != generation || pc != block_start || remaining == 0 {
                     break;
                 }
             }
         }
-        Ok(self.event(Stop::Budget))
+        Ok(self.event(Stop::Budget, pc, retired))
     }
 
     fn save_registers(&mut self) -> anyhow::Result<Registers> {
@@ -990,16 +1051,19 @@ impl Engine for Interpreter {
 
     fn unmap(&mut self, range: Range<u64>) -> anyhow::Result<()> {
         self.reservation = None;
-        if self.pages.remove_range(range) {
-            self.invalidate_code();
+        if self.pages.remove_range(range.clone()) {
+            self.invalidate_code(range);
         }
         Ok(())
     }
 
     fn protect(&mut self, range: Range<u64>, permissions: u64) -> anyhow::Result<()> {
         self.reservation = None;
-        if self.pages.protect(range, cpu_permissions(permissions)) {
-            self.invalidate_code();
+        if self
+            .pages
+            .protect(range.clone(), cpu_permissions(permissions))
+        {
+            self.invalidate_code(range);
         }
         Ok(())
     }

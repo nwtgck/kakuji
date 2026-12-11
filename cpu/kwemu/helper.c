@@ -235,7 +235,7 @@ static void reset_machine(struct Machine *machine)
     machine->cpu->phys_base = (uintptr_t)machine->physical - physical_base;
     kw_set_pgd(machine->cpu, allocate_frame(machine));
     /* Some binaries use CRC32 instructions unconditionally. */
-    kw_set_isa(machine->cpu, KW_ISA_CRC32);
+    kw_set_isa(machine->cpu, KW_ISA_CRC32 | KW_ISA_SHA2);
 }
 
 static unsigned char *open_physical_memory(void)
@@ -278,8 +278,10 @@ static unsigned char *open_physical_memory(void)
     return physical;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    /* Unversioned callers still expect the original readiness byte. */
+    bool announce = argc == 2 && strcmp(argv[1], "--announce-capabilities") == 0;
     struct Machine machine = {0};
     machine.physical = open_physical_memory();
     machine.cpu = malloc(KW_CPU_SIZE);
@@ -296,7 +298,7 @@ int main(void)
         perror("Applying Kakuji CPU isolation");
         return EXIT_FAILURE;
     }
-    if (putchar('K') == EOF || fflush(stdout) != 0)
+    if (putchar(announce ? 'S' : 'K') == EOF || fflush(stdout) != 0)
         fail("Could not announce CPU readiness");
 
     int command;

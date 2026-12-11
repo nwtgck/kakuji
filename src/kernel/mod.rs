@@ -17,6 +17,7 @@ use object::{
 mod address_space;
 mod cpu;
 mod credentials;
+mod futex_wait;
 #[path = "run.rs"]
 mod run;
 pub(crate) use run::run_command;
@@ -51,6 +52,9 @@ use initramfs::Rootfs;
 use translated::*;
 
 const KERNEL_MEMORY: usize = 128 * 1024;
+// Both CPU engines implement AArch64 FP, Advanced SIMD, and CRC32 instructions.
+const ELF_HWCAP_BASE: u64 = (1 << 0) | (1 << 1) | (1 << 7);
+const ELF_HWCAP_SHA2: u64 = 1 << 6;
 const KERNEL_STACK: usize = 16 * 1024;
 const USER_STACK_BYTES: u64 = 8 * 1024 * 1024;
 const USER_STACK_BOTTOM: u64 = USER_END - USER_STACK_BYTES;
@@ -165,6 +169,7 @@ struct ElfLoader<'a> {
     stack: u64,
     tcr_el1: u64,
     lse: bool,
+    hwcap: u64,
     capabilities_ready: bool,
     exec_started: bool,
     exec_finalized: bool,
@@ -203,7 +208,14 @@ impl<'a> ElfLoader<'a> {
         rootfs: &'a Rootfs,
         lse: bool,
     ) -> anyhow::Result<Self> {
-        Self::in_workspace(memory, symbols, rootfs, lse, 16..KERNEL_MEMORY)
+        Self::in_workspace(
+            memory,
+            symbols,
+            rootfs,
+            lse,
+            ELF_HWCAP_BASE,
+            16..KERNEL_MEMORY,
+        )
     }
 
     fn in_workspace(
@@ -211,6 +223,7 @@ impl<'a> ElfLoader<'a> {
         symbols: &mut Symbols,
         rootfs: &'a Rootfs,
         lse: bool,
+        hwcap: u64,
         workspace: std::ops::Range<usize>,
     ) -> anyhow::Result<Self> {
         ensure!(
@@ -265,6 +278,7 @@ impl<'a> ElfLoader<'a> {
             bprm,
             file_ops,
             lse,
+            hwcap,
             capabilities_ready: true,
             pid: 1,
             executable_path: Vec::new(),
@@ -533,7 +547,7 @@ impl<'a> ElfLoader<'a> {
             ("strnlen_user", &[address, limit]) => {
                 return Ok(self.user.strnlen_user(address, limit));
             }
-            ("cpu_get_elf_hwcap", []) => return Ok(3), // AArch64 FP and Advanced SIMD.
+            ("cpu_get_elf_hwcap", []) => return Ok(self.hwcap),
             ("cpu_get_elf_hwcap2" | "cpu_get_elf_hwcap3", []) => {}
             ("down_write_killable", &[lock]) => {
                 ensure!(
@@ -688,10 +702,14 @@ fn loads_python_interpreter_and_init() -> anyhow::Result<()> {
     let argv: &[&[u8]] = &[b"python3", b"-c", b"print('kakuji')"];
     let env: &[&[u8]] = &[b"PATH=/usr/local/bin:/usr/bin:/bin", b"LANG=C.UTF-8"];
 
-    for lse in [true, false] {
+    for (lse, hwcap) in [
+        (true, ELF_HWCAP_BASE),
+        (false, ELF_HWCAP_BASE | ELF_HWCAP_SHA2),
+    ] {
         let mut memory = vec![0; KERNEL_MEMORY];
         let mut symbols = Symbols::default();
         let mut loader = ElfLoader::new(&mut memory, &mut symbols, &rootfs, lse)?;
+        loader.hwcap = hwcap;
         loader.prepare(&mut memory, python_path, argv, env)?;
         let bprm = loader.bprm;
         let status = load_elf_binary(&mut memory, &symbols, &mut loader, bprm)? as i32;
@@ -713,6 +731,7 @@ fn loads_python_interpreter_and_init() -> anyhow::Result<()> {
         assert_eq!(auxv[&4], u64::from(raw.e_phentsize(endian))); // AT_PHENT
         assert_eq!(auxv[&5], u64::from(raw.e_phnum(endian))); // AT_PHNUM
         assert_eq!(auxv[&9], python_base + python_elf.entry()); // AT_ENTRY
+        assert_eq!(auxv[&16], hwcap); // AT_HWCAP
         let interpreter_base = auxv[&7]; // AT_BASE
         assert!(interpreter_base < python_base && interpreter_base % PAGE as u64 == 0);
         assert_eq!(

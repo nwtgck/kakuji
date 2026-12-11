@@ -24,6 +24,7 @@ pub(crate) const PREPARE_WORKER_COMMAND: &str = "__prepare-worker";
 const DEFAULT_PROCESS_LIMIT: u8 = 8;
 pub(crate) const MAX_PROCESS_LIMIT: u8 = 24;
 const WORKER_FD_COUNT: usize = 4 + 2 * MAX_PROCESS_LIMIT as usize;
+const WORKER_SHA2: u8 = 0x80;
 
 pub(crate) fn default_process_limit(gui: bool) -> u8 {
     if gui {
@@ -59,6 +60,7 @@ pub(crate) enum WorkerCpu {
     Kwemu {
         shared_memory: File,
         pipes: Vec<CpuPipes>,
+        sha2: bool,
     },
     Rust {
         process_limit: usize,
@@ -108,10 +110,11 @@ pub(crate) fn new_shared_memory() -> anyhow::Result<File> {
 pub(crate) fn start_cpu(
     executable: &Path,
     shared_memory: &File,
-) -> anyhow::Result<(RunProcess, CpuPipes)> {
+) -> anyhow::Result<(RunProcess, CpuPipes, bool)> {
     let (input, cpu_input) = UnixStream::pair().context("Creating CPU control socket")?;
     let mut child = RunProcess(
         command(executable)
+            .arg("--announce-capabilities")
             .stdin(Stdio::from(OwnedFd::from(cpu_input)))
             .stdout(Stdio::piped())
             .spawn()
@@ -123,12 +126,16 @@ pub(crate) fn start_cpu(
         .take()
         .context("Missing CPU protocol output")?;
     send_files(&input, b'M', &[shared_memory.as_fd()])?;
-    ready(&mut output).context("Waiting for the isolated CPU helper")?;
+    let response = readiness_byte(&mut output).context("Waiting for the isolated CPU helper")?;
+    ensure!(
+        matches!(response, b'K' | b'S'),
+        "Invalid CPU readiness response"
+    );
     let pipes = CpuPipes {
         input: File::from(OwnedFd::from(input)),
         output: File::from(OwnedFd::from(output)),
     };
-    Ok((child, pipes))
+    Ok((child, pipes, response == b'S'))
 }
 
 pub(crate) fn stdio_shares_terminal() -> bool {
@@ -178,14 +185,17 @@ pub(crate) fn run_worker(
         };
         let count = usize::from(process_limit);
         let mut pipes = Vec::with_capacity(count);
+        let mut sha2 = true;
         for _ in 0..count {
-            let (helper, protocol) = start_cpu(executable, &shared_memory)?;
+            let (helper, protocol, supports_sha2) = start_cpu(executable, &shared_memory)?;
+            sha2 &= supports_sha2;
             helpers.push(helper);
             pipes.push(protocol);
         }
         WorkerCpu::Kwemu {
             shared_memory,
             pipes,
+            sha2,
         }
     };
     let terminal = tty
@@ -227,17 +237,22 @@ pub(crate) fn run_worker(
         .unwrap_or_else(|| stdin.as_fd());
     let mut fds = Vec::with_capacity(WORKER_FD_COUNT);
     fds.extend([image.as_fd(), spool.as_fd(), input]);
+    let mut marker = if tty { b'T' } else { b'F' };
     if let WorkerCpu::Kwemu {
         shared_memory,
         pipes,
+        sha2,
     } = &cpu
     {
+        if *sha2 {
+            marker |= WORKER_SHA2;
+        }
         fds.push(shared_memory.as_fd());
         for protocol in pipes {
             fds.extend([protocol.input.as_fd(), protocol.output.as_fd()]);
         }
     }
-    send_files(&control, if tty { b'T' } else { b'F' }, &fds)?;
+    send_files(&control, marker, &fds)?;
     let _gui_server = if let Some((listener, launcher, guest)) = gui {
         send_files(&control, b'G', &[guest.as_fd()])?;
         Some(listener.serve(launcher)?)
@@ -357,6 +372,14 @@ fn send_files(
 }
 
 fn ready(reader: &mut (impl io::Read + AsFd)) -> anyhow::Result<()> {
+    ensure!(
+        readiness_byte(reader)? == b'K',
+        "Invalid sandbox readiness response"
+    );
+    Ok(())
+}
+
+fn readiness_byte(reader: &mut (impl io::Read + AsFd)) -> anyhow::Result<u8> {
     let mut poll = [rustix::event::PollFd::new(
         &*reader,
         rustix::event::PollFlags::IN,
@@ -371,18 +394,19 @@ fn ready(reader: &mut (impl io::Read + AsFd)) -> anyhow::Result<()> {
     );
     let mut byte = [0];
     reader.read_exact(&mut byte)?;
-    ensure!(byte == *b"K", "Invalid sandbox readiness response");
-    Ok(())
+    Ok(byte[0])
 }
 
 fn receive_files<const N: usize>(kind: u8) -> anyhow::Result<[File; N]> {
-    receive_file_list(kind, N)?
+    let (marker, files) = receive_file_list(N)?;
+    ensure!(marker == kind, "Invalid worker descriptor message");
+    files
         .try_into()
         .ok()
         .context("Incorrect worker descriptor count")
 }
 
-fn receive_file_list(kind: u8, count: usize) -> anyhow::Result<Vec<File>> {
+fn receive_file_list(count: usize) -> anyhow::Result<(u8, Vec<File>)> {
     let mut byte = [0];
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(WORKER_FD_COUNT))];
     let mut ancillary = RecvAncillaryBuffer::new(&mut space);
@@ -395,7 +419,6 @@ fn receive_file_list(kind: u8, count: usize) -> anyhow::Result<Vec<File>> {
     .context("Receiving the worker descriptors")?;
     ensure!(
         message.bytes == 1
-            && byte == [kind]
             && !message
                 .flags
                 .intersects(ReturnFlags::TRUNC | ReturnFlags::CTRUNC),
@@ -409,7 +432,7 @@ fn receive_file_list(kind: u8, count: usize) -> anyhow::Result<Vec<File>> {
         fds.extend(received.map(File::from));
     }
     ensure!(fds.len() == count, "Incorrect worker descriptor count");
-    Ok(fds)
+    Ok((byte[0], fds))
 }
 
 pub(crate) fn receive_prepare_files() -> anyhow::Result<[File; 2]> {
@@ -441,7 +464,13 @@ pub(crate) fn receive_worker_files(
         });
     }
     let count = usize::from(process_limit);
-    let mut files = receive_file_list(marker, 4 + count * 2)?.into_iter();
+    let (received, files) = receive_file_list(4 + count * 2)?;
+    ensure!(
+        received & !WORKER_SHA2 == marker,
+        "Invalid worker descriptor message"
+    );
+    let sha2 = received & WORKER_SHA2 != 0;
+    let mut files = files.into_iter();
     let image = files.next().context("Missing image descriptor")?;
     let spool = files.next().context("Missing spool descriptor")?;
     let stdin = files.next().context("Missing stdin descriptor")?;
@@ -462,6 +491,7 @@ pub(crate) fn receive_worker_files(
         cpu: WorkerCpu::Kwemu {
             shared_memory,
             pipes,
+            sha2,
         },
         gui: receive_gui_channel(gui)?,
     })

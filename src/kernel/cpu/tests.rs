@@ -14,6 +14,20 @@ const ARITHMETIC: &[u32] = &[
     0x54ff_ffa1, // b.ne to the first instruction
     0xd400_0001, // svc #0
 ];
+const REGISTER_COPIES: &[u32] = &[
+    0x9280_0002, // mov x2, #-1
+    0xeb1f_005f, // cmp x2, xzr
+    0x2a02_03e5, // mov w5, w2
+    0xaa02_03e6, // mov x6, x2
+    0x9100_005f, // mov sp, x2
+    0x9100_03e7, // mov x7, sp
+    0x5100_03e8, // sub w8, wsp, #0
+    0xaa42_07e9, // orr x9, xzr, x2, lsr #1
+    0xaa22_03ea, // mvn x10, x2
+    0x8b9f_00eb, // add x11, x7, xzr, asr #0
+    0xf100_03ec, // subs x12, sp, #0
+    0xd400_0001, // svc #0
+];
 const CRC: &[u32] = &[
     0xf2e2_4683, // movk x3, #0x1234, lsl #48
     0x1ac3_4029, // crc32b w9, w1, w3
@@ -24,6 +38,10 @@ const CRC: &[u32] = &[
     0x1ac3_542e, // crc32ch w14, w1, w3
     0x1ac3_582f, // crc32cw w15, w1, w3
     0x9ac3_5c30, // crc32cx w16, w1, x3
+    0xd50b_7a24, // dc cvac, x4
+    0xd50b_7b24, // dc cvau, x4
+    0xd50b_7e24, // dc civac, x4
+    0xd50b_7524, // ic ivau, x4
     0xd400_0001, // svc #0
 ];
 const MEMORY: &[u32] = &[
@@ -49,6 +67,47 @@ const VECTOR: &[u32] = &[
     0x0c00_7082, // st1 {v2.8b}, [x4]
     0x4d40_849f, // ld1 {v31.d}[1], [x4]
     0x4e18_3fe0, // mov x0, v31.d[1]
+    0xd400_0001, // svc #0
+];
+const SCALAR_INTEGER_COMPARISONS: &[u32] = &[
+    0x6f07_e7e0, // movi v0.2d, #0xffffffffffffffff
+    0x6f00_e401, // movi v1.2d, #0
+    0x6f07_e7e2, // movi v2.2d, #0xffffffffffffffff
+    0x5ee1_3402, // cmgt d2, d0, d1
+    0x5ee0_3423, // cmgt d3, d1, d0
+    0x5ee1_3c24, // cmge d4, d1, d1
+    0x7ee1_3405, // cmhi d5, d0, d1
+    0x7ee1_3c26, // cmhs d6, d1, d1
+    0x7ee1_8c07, // cmeq d7, d0, d1
+    0x7ee0_8c08, // cmeq d8, d0, d0
+    0xd400_0001, // svc #0
+];
+const ROUNDED_SHIFTS: &[u32] = &[
+    0x4f07_a7f1, // movi v17.8h, #0xff, lsl #8
+    0x4f04_e420, // movi v0.16b, #0x81
+    0x6f07_e7e1, // movi v1.2d, #0xffffffffffffffff
+    0x6f18_2625, // urshr v5.8h, v17.8h, #8
+    0x0f0f_2406, // srshr v6.8b, v0.8b, #1
+    0x6f10_3625, // ursra v5.8h, v17.8h, #16
+    0x0f08_3406, // srsra v6.8b, v0.8b, #8
+    0x7f40_2423, // urshr d3, d1, #64
+    0x5f40_2424, // srshr d4, d1, #64
+    0x7f40_3423, // ursra d3, d1, #64
+    0x5f7f_3424, // srsra d4, d1, #1
+    0xd400_0001, // svc #0
+];
+const WIDEN_ARITHMETIC: &[u32] = &[
+    0x4f07_e7c0, // movi v0.16b, #0xfe
+    0x4f05_a4e1, // movi v1.8h, #0xa7, lsl #8
+    0x4e1f_1c61, // mov v1.b[15], w3
+    0x0e21_0002, // saddl v2.8h, v0.8b, v1.8b
+    0x6e21_0003, // uaddl2 v3.8h, v0.16b, v1.16b
+    0x4e61_2004, // ssubl2 v4.4s, v0.8h, v1.8h
+    0x2ea0_2025, // usubl v5.2d, v1.2s, v0.2s
+    0x0e21_1046, // saddw v6.8h, v2.8h, v1.8b
+    0x6e64_1063, // uaddw2 v3.4s, v3.4s, v4.8h
+    0x4e21_30c7, // ssubw2 v7.8h, v6.8h, v1.16b
+    0x2ea1_30a8, // usubw v8.2d, v5.2d, v1.2s
     0xd400_0001, // svc #0
 ];
 const EXTRACT: &[u32] = &[
@@ -91,6 +150,9 @@ const PERMUTE: &[u32] = &[
     0x0f21_14e8, // ssra v8.2s, v7.2s, #31
     0x5f7f_5529, // shl d9, d9, #63
     0x6f41_5449, // sli v9.2d, v2.2d, #1
+    0x6f77_4449, // sri v9.2d, v2.2d, #9
+    0x7f40_4446, // sri d6, d2, #64
+    0x6f2c_4441, // sri v1.4s, v2.4s, #20
     0x2e20_987b, // cmle v27.8b, v3.8b, #0
     0x4e20_a87c, // cmlt v28.16b, v3.16b, #0
     0x0e20_889d, // cmgt v29.8b, v4.8b, #0
@@ -109,6 +171,57 @@ const PERMUTE: &[u32] = &[
     0x0e67_6cb3, // smin v19.4h, v5.4h, v7.4h
     0x6ea5_64f4, // umax v20.4s, v7.4s, v5.4s
     0x6ea5_6cf5, // umin v21.4s, v7.4s, v5.4s
+    0x0ea9_9c00, // mul v0.2s, v0.2s, v9.2s
+    0x2ea0_bbfd, // neg v29.2s, v31.2s
+    0x5ee0_992e, // cmeq d14, d9, #0
+    0x7ee0_892f, // cmge d15, d9, #0
+    0x5ee0_8930, // cmgt d16, d9, #0
+    0x7ee0_9931, // cmle d17, d9, #0
+    0x5ee0_a932, // cmlt d18, d9, #0
+    0x7ee0_b933, // neg d19, d9
+    0x2ea1_3846, // shll v6.2d, v2.2s, #32
+    0x6e21_3867, // shll2 v7.8h, v3.16b, #8
+    0x4eb0_a800, // smaxv s0, v0.4s
+    0x4e71_a901, // sminv h1, v8.8h
+    0x6e30_a862, // umaxv b2, v3.16b
+    0x2e31_a883, // uminv b3, v4.8b
+    0x0eb7_83f9, // smlal v25.2d, v31.2s, v23.2s
+    0x4e70_80a1, // smlal2 v1.4s, v5.8h, v16.8h
+    0x2e27_80c2, // umlal v2.8h, v6.8b, v7.8b
+    0x0ea9_a103, // smlsl v3.2d, v8.2s, v9.2s
+    0x6eab_a144, // umlsl2 v4.2d, v10.4s, v11.4s
+    0x0e6d_c185, // smull v5.4s, v12.4h, v13.4h
+    0x6e6f_c1c6, // umull2 v6.4s, v14.8h, v15.8h
+    0x2ea3_9440, // mls v0.2s, v2.2s, v3.2s
+    0x4e23_9420, // mla v0.16b, v1.16b, v3.16b
+    0x4f81_8044, // mul v4.4s, v2.4s, v1.s[0]
+    0x0fb1_8865, // mul v5.2s, v3.2s, v17.s[3]
+    0x4f79_8886, // mul v6.8h, v4.8h, v9.h[7]
+    0x2f6b_00a7, // mla v7.4h, v5.4h, v11.h[2]
+    0x2fba_40c8, // mls v8.2s, v6.2s, v26.s[1]
+    0x0f30_8c61, // rshrn v1.2s, v3.2d, #16
+    0x4f08_8c94, // rshrn2 v20.16b, v4.8h, #8
+    0x0ea0_b803, // abs v3.2s, v0.2s
+    0x5ee0_b92e, // abs d14, d9
+    0x4e60_b82f, // abs v15.8h, v1.8h
+    0x2e21_4810, // uqxtn v16.8b, v0.8h
+    0x2e21_2810, // sqxtun v16.8b, v0.8h
+    0x6e61_2871, // sqxtun2 v17.8h, v3.4s
+    0x0ea1_4892, // sqxtn v18.2s, v4.2d
+    0x7ea1_28d5, // sqxtun s21, d6
+    0x5e61_48f6, // sqxtn h22, s7
+    0x7e21_4917, // uqxtn b23, h8
+    0x6e20_0420, // uhadd v0.16b, v1.16b, v0.16b
+    0x6e20_1420, // urhadd v0.16b, v1.16b, v0.16b
+    0x4e64_1462, // srhadd v2.8h, v3.8h, v4.8h
+    0x0ea7_04c5, // shadd v5.2s, v6.2s, v7.2s
+    0x6eaa_0528, // uhadd v8.4s, v9.4s, v10.4s
+    0x0e6d_258b, // shsub v11.4h, v12.4h, v13.4h
+    0x2e30_25ee, // uhsub v14.8b, v15.8b, v16.8b
+    0x6e21_7403, // uabd v3.16b, v0.16b, v1.16b
+    0x4e63_7444, // sabd v4.8h, v2.8h, v3.8h
+    0x2ea4_7c65, // uaba v5.2s, v3.2s, v4.2s
+    0x0e25_7c86, // saba v6.8b, v4.8b, v5.8b
     0xd400_0001, // svc #0
 ];
 const EXCLUSIVE: &[u32] = &[
@@ -196,6 +309,62 @@ const FIXED_POINT: &[u32] = &[
     0xd400_0001, // svc #0
 ];
 
+const INDEXED_FLOAT: &[u32] = &[
+    0x4f07_f600, // fmov v0.4s, #-1.0
+    0x4f00_f403, // fmov v3.4s, #2.0
+    0x4f00_f584, // fmov v4.4s, #3.5
+    0x6e1c_4404, // mov v4.s[3], v0.s[2]
+    0x5fa0_9001, // fmul s1, s0, v0.s[1]
+    0x5fa4_1862, // fmla s2, s3, v4.s[3]
+    0x6f04_f405, // fmov v5.2d, #-2.0
+    0x6f00_f508, // fmov v8.2d, #3.0
+    0x5fc5_5903, // fmls d3, d8, v5.d[1]
+    0x4fa3_1085, // fmla v5.4s, v4.4s, v3.s[1]
+    0x0fa4_5806, // fmls v6.2s, v0.2s, v4.s[3]
+    0x4fc8_9907, // fmul v7.2d, v8.2d, v8.d[1]
+    0xd400_0001, // svc #0
+];
+const VECTOR_ROUND: &[u32] = &[
+    0x4f07_f600, // fmov v0.4s, #-1.0
+    0x4f00_f584, // fmov v4.4s, #3.5
+    0x6e1c_4480, // mov v0.s[3], v4.s[2]
+    0x4e21_8801, // frintn v1.4s, v0.4s
+    0x6e21_8802, // frinta v2.4s, v0.4s
+    0x4ea1_8803, // frintp v3.4s, v0.4s
+    0x4e21_9804, // frintm v4.4s, v0.4s
+    0x4ea1_9805, // frintz v5.4s, v0.4s
+    0x6e21_9806, // frintx v6.4s, v0.4s
+    0x6ea1_9807, // frinti v7.4s, v0.4s
+    0x4e21_a80a, // fcvtns v10.4s, v0.4s
+    0x6e21_a80b, // fcvtnu v11.4s, v0.4s
+    0x4ea1_a80c, // fcvtps v12.4s, v0.4s
+    0x6ea1_a80d, // fcvtpu v13.4s, v0.4s
+    0x4e21_b80e, // fcvtms v14.4s, v0.4s
+    0x6e21_b80f, // fcvtmu v15.4s, v0.4s
+    0x4ea1_b810, // fcvtzs v16.4s, v0.4s
+    0x6ea1_b811, // fcvtzu v17.4s, v0.4s
+    0x4e21_c812, // fcvtas v18.4s, v0.4s
+    0x6e21_c813, // fcvtau v19.4s, v0.4s
+    0x6f00_f4a1, // fmov v1.2d, #3.25
+    0x5e61_c834, // fcvtas d20, d1
+    0x7e21_c815, // fcvtau s21, s0
+    0x4ea0_d81c, // fcmeq v28.4s, v0.4s, #0.0
+    0x6ea0_c81d, // fcmge v29.4s, v0.4s, #0.0
+    0x4ea0_c81e, // fcmgt v30.4s, v0.4s, #0.0
+    0x6ea0_d81f, // fcmle v31.4s, v0.4s, #0.0
+    0x4ea0_e81b, // fcmlt v27.4s, v0.4s, #0.0
+    0x5ee0_d834, // fcmeq d20, d1, #0.0
+    0x7ee0_c835, // fcmge d21, d1, #0.0
+    0x5ee0_c836, // fcmgt d22, d1, #0.0
+    0x7ee0_d837, // fcmle d23, d1, #0.0
+    0x5ee0_e838, // fcmlt d24, d1, #0.0
+    0x1e61_8824, // fnmul d4, d1, d1
+    0x0e61_68a8, // fcvtn v8.2s, v5.2d
+    0x4e61_6908, // fcvtn2 v8.4s, v8.2d
+    0x0e61_7909, // fcvtl v9.2d, v8.2s
+    0x4e61_790a, // fcvtl2 v10.2d, v8.4s
+    0xd400_0001, // svc #0
+];
 const VECTOR_FLOAT: &[u32] = &[
     0x0f00_0461, // movi v1.2s, #3
     0x2e21_d822, // ucvtf v2.2s, v1.2s
@@ -234,6 +403,26 @@ const VECTOR_FLOAT: &[u32] = &[
     0x0ea5_f459, // fmin v25.2s, v2.2s, v5.2s
     0x0e25_c45a, // fmaxnm v26.2s, v2.2s, v5.2s
     0x0ea5_c45b, // fminnm v27.2s, v2.2s, v5.2s
+    0x0f3a_e400, // scvtf v0.2s, v0.2s, #6
+    0x6f20_e441, // ucvtf v1.4s, v2.4s, #32
+    0x4f40_e4b6, // scvtf v22.2d, v5.2d, #64
+    0x0f3d_fcb7, // fcvtzs v23.2s, v5.2s, #3
+    0x6f21_fcf8, // fcvtzu v24.4s, v7.4s, #31
+    0x4f6f_fcb9, // fcvtzs v25.2d, v5.2d, #17
+    0x5f40_e4ba, // scvtf d26, d5, #64
+    0x7f7f_fcbb, // fcvtzu d27, d5, #1
+    0x7e30_d822, // faddp s2, v1.2s
+    0x7e70_d843, // faddp d3, v2.2d
+    0x6e22_d424, // faddp v4.4s, v1.4s, v2.4s
+    0x6e64_d465, // faddp v5.2d, v3.2d, v4.2d
+    0x1e61_c000, // fsqrt d0, d0
+    0x1e21_c0a9, // fsqrt s9, s5
+    0x6ea1_f8aa, // fsqrt v10.4s, v5.4s
+    0x6ee1_f8cb, // fsqrt v11.2d, v6.2d
+    0x1e61_c210, // fsqrt d16, d16 (negative input)
+    0x7ebe_e7ff, // fcmgt s31, s31, s30
+    0x5e69_e52c, // fcmeq d12, d9, d9
+    0x7e25_e52d, // fcmge s13, s9, s5
     0xd400_0001, // svc #0
 ];
 
@@ -300,14 +489,20 @@ fn rust_engine_matches_kwemu_on_arithmetic_memory_and_syscalls() -> anyhow::Resu
     let mut candidate = aarch64::Interpreter::new();
     for (words, syscalls) in [
         (ARITHMETIC, false),
+        (REGISTER_COPIES, false),
         (CRC, false),
         (MEMORY, false),
         (SYSCALLS, true),
         (VECTOR, false),
+        (SCALAR_INTEGER_COMPARISONS, false),
+        (ROUNDED_SHIFTS, false),
+        (WIDEN_ARITHMETIC, false),
         (EXTRACT, false),
         (PERMUTE, false),
         (FIXED_POINT, false),
         (VECTOR_FLOAT, false),
+        (INDEXED_FLOAT, false),
+        (VECTOR_ROUND, false),
         (EXCLUSIVE, false),
     ] {
         let (_, expected, expected_memory, expected_count) =
@@ -347,6 +542,56 @@ fn rust_engine_invalidates_decoded_writable_code_and_enforces_execute_permission
 }
 
 #[test]
+fn rust_engine_refetches_the_next_instruction_after_a_guest_code_write() -> anyhow::Result<()> {
+    let mut registers = Registers::new(CODE, 0);
+    registers.x[1] = 0xd280_0060; // mov x0, #3
+    registers.x[2] = CODE + 4;
+    let mut engine = aarch64::Interpreter::new();
+    engine.reset(&registers)?;
+    engine.map_page(
+        CODE,
+        READ | WRITE | EXECUTE,
+        text_page(&[
+            0xb900_0041, // str w1, [x2]
+            0xd280_0020, // mov x0, #1
+            0xd400_0001, // svc #0
+        ]),
+    )?;
+    let event = engine.run(3)?;
+    assert_eq!(event.stop, Stop::Syscall);
+    assert_eq!(event.instructions, 3);
+    assert_eq!(event.registers[0], 3);
+    Ok(())
+}
+
+#[test]
+fn rust_engine_faults_on_an_unmapped_data_cache_address() -> anyhow::Result<()> {
+    let mut registers = Registers::new(CODE, 0);
+    registers.x[0] = DATA;
+    let mut engine = aarch64::Interpreter::new();
+    engine.reset(&registers)?;
+    engine.map_page(
+        CODE,
+        READ | EXECUTE,
+        text_page(&[0xd50b_7e20, 0xd400_0001]), // dc civac, x0; svc #0
+    )?;
+    let event = engine.run(2)?;
+    assert_eq!(
+        event.stop,
+        Stop::Fault {
+            address: DATA,
+            access: Access::Read,
+        }
+    );
+    assert_eq!(event.pc, CODE);
+    assert_eq!(event.instructions, 0);
+    engine.map_page(DATA, READ, [1; PAGE])?;
+    assert_eq!(engine.run(2)?.stop, Stop::Syscall);
+    assert_eq!(engine.read_page(DATA)?, [1; PAGE]);
+    Ok(())
+}
+
+#[test]
 fn rust_engine_handles_scalar_float() -> anyhow::Result<()> {
     let mut engine = aarch64::Interpreter::new();
     let (_, regs, _, _) = run_case(&mut engine, FLOAT, 257, false)?;
@@ -375,6 +620,13 @@ fn rust_engine_updates_protection_and_unmaps_hot_and_cold_pages() -> anyhow::Res
     engine.unmap(range)?;
     assert!(engine.read_page(DATA).is_err());
     assert!(engine.read_page(adjacent).is_err());
+    engine.map_page(adjacent, READ | WRITE, [4; PAGE])?;
+    assert_eq!(engine.read_page(adjacent)?[0], 4);
+    assert!(engine.read_page(DATA).is_err());
+    engine.map_page(DATA, READ, [5; PAGE])?;
+    assert_eq!(engine.read_page(DATA)?[0], 5);
+    assert_eq!(engine.read_page(adjacent)?[0], 4);
+    assert!(engine.write_page(DATA, 0, &[6]).is_err());
     Ok(())
 }
 

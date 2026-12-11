@@ -17,10 +17,11 @@ use anyhow::{Context as _, bail, ensure};
 use crate::guest::shared_memory::SharedPage;
 use crate::host::process::CpuPipes;
 
-use super::address_space::{AddressSpace, EXECUTE, PAGE, READ, USER_END, WRITE};
+use super::address_space::{AddressSpace, EXECUTE, PAGE, READ, WRITE};
 use super::tmpfs::TempNode;
 
 const SLICE: u64 = 250_000;
+const MAX_PAGE_READ_BATCH: usize = 8;
 // Python imports can execute more than 64 million instructions between syscalls.
 const MAX_INSTRUCTIONS_PER_SYSCALL: u64 = 256_000_000;
 
@@ -91,6 +92,12 @@ trait Engine {
     fn map_page(&mut self, base: u64, permissions: u64, bytes: [u8; PAGE]) -> anyhow::Result<()>;
     fn map_shared(&mut self, base: u64, permissions: u64, page: &SharedPage) -> anyhow::Result<()>;
     fn read_page(&mut self, base: u64) -> anyhow::Result<[u8; PAGE]>;
+    fn read_pages(&mut self, addresses: &[u64], pages: &mut [[u8; PAGE]]) -> anyhow::Result<()> {
+        for (&address, page) in addresses.iter().zip(pages) {
+            *page = self.read_page(address)?;
+        }
+        Ok(())
+    }
     fn write_page(&mut self, base: u64, offset: usize, bytes: &[u8]) -> anyhow::Result<()>;
     fn unmap(&mut self, range: Range<u64>) -> anyhow::Result<()>;
     fn protect(&mut self, range: Range<u64>, permissions: u64) -> anyhow::Result<()>;
@@ -204,16 +211,44 @@ impl CpuProbe {
     }
 
     pub(super) fn snapshot_memory(&mut self, vm: &mut AddressSpace<'_>) -> anyhow::Result<()> {
-        for (&base, page) in &self.resident {
-            if *page == ResidentPage::PrivateSnapshot {
-                vm.snapshot_resident_page(base, self.engine.read_page(base)?)?;
+        let mut private_pages = self
+            .resident
+            .iter()
+            .filter_map(|(&base, &kind)| (kind == ResidentPage::PrivateSnapshot).then_some(base));
+        let mut addresses = [0; MAX_PAGE_READ_BATCH];
+        let mut pages = [[0; PAGE]; MAX_PAGE_READ_BATCH];
+        loop {
+            let mut count = 0;
+            for (slot, address) in addresses.iter_mut().zip(private_pages.by_ref()) {
+                *slot = address;
+                count += 1;
+            }
+            if count == 0 {
+                return Ok(());
+            }
+            self.engine
+                .read_pages(&addresses[..count], &mut pages[..count])?;
+            for (&base, page) in addresses[..count].iter().zip(&pages) {
+                vm.snapshot_resident_page(base, *page)?;
             }
         }
-        Ok(())
     }
 
-    pub(super) fn reset_residency(&mut self) -> anyhow::Result<()> {
-        self.invalidate_pages(0..USER_END)
+    pub(super) fn resume_vfork(
+        &mut self,
+        parent: &AddressSpace<'_>,
+        child: &AddressSpace<'_>,
+    ) -> anyhow::Result<()> {
+        let changed: Vec<_> = self
+            .resident
+            .keys()
+            .copied()
+            .filter(|&base| !parent.same_vfork_page(child, base))
+            .collect();
+        for run in changed.chunk_by(|&left, &right| right == left + PAGE as u64) {
+            self.invalidate_pages(run[0]..run[run.len() - 1] + PAGE as u64)?;
+        }
+        Ok(())
     }
 
     pub(super) fn run(&mut self) -> anyhow::Result<CpuEvent> {
@@ -315,6 +350,7 @@ impl CpuProbe {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn resident_page(&mut self, base: u64) -> anyhow::Result<[u8; PAGE]> {
         ensure!(
             self.resident.contains_key(&base),
@@ -331,10 +367,17 @@ impl CpuProbe {
         if !vm.permissions(base).is_some_and(|prot| prot & READ != 0) {
             return Ok(None);
         }
-        if self.resident.contains_key(&base) {
-            return Ok(Some(self.resident_page(base)?));
+        if self.needs_engine_read(base) {
+            return Ok(Some(self.engine.read_page(base)?));
         }
         Ok(Some(vm.materialize(base)?))
+    }
+
+    fn needs_engine_read(&self, base: u64) -> bool {
+        matches!(
+            self.resident.get(&base),
+            Some(ResidentPage::PrivateSnapshot | ResidentPage::Shared)
+        )
     }
 
     pub(super) fn user_read(
@@ -346,15 +389,60 @@ impl CpuProbe {
         let mut result = Vec::with_capacity(count);
         while result.len() < count {
             let base = address & !(PAGE as u64 - 1);
+            let offset = (address - base) as usize;
+            let remaining = count - result.len();
+            if remaining > PAGE - offset {
+                let copied = self.read_resident_run(vm, base, offset, remaining, &mut result)?;
+                if copied != 0 {
+                    address += copied as u64;
+                    continue;
+                }
+            }
             let Some(page) = self.page_for_read(vm, base)? else {
                 return Ok(None);
             };
-            let tail = &page[(address - base) as usize..];
-            let count = (count - result.len()).min(tail.len());
+            let tail = &page[offset..];
+            let count = remaining.min(tail.len());
             result.extend_from_slice(&tail[..count]);
             address += count as u64;
         }
         Ok(Some(result))
+    }
+
+    fn read_resident_run(
+        &mut self,
+        vm: &AddressSpace<'_>,
+        base: u64,
+        offset: usize,
+        remaining: usize,
+        result: &mut Vec<u8>,
+    ) -> anyhow::Result<usize> {
+        if !self.needs_engine_read(base) {
+            return Ok(0);
+        }
+        let pages = remaining
+            .saturating_add(offset)
+            .div_ceil(PAGE)
+            .min(MAX_PAGE_READ_BATCH);
+        let addresses =
+            std::array::from_fn::<_, MAX_PAGE_READ_BATCH, _>(|index| base + (index * PAGE) as u64);
+        let readable = addresses[..pages]
+            .iter()
+            .take_while(|&&page| {
+                self.needs_engine_read(page)
+                    && vm.permissions(page).is_some_and(|prot| prot & READ != 0)
+            })
+            .count();
+        if readable < 2 {
+            return Ok(0);
+        }
+        let mut buffer = [[0; PAGE]; MAX_PAGE_READ_BATCH];
+        self.engine
+            .read_pages(&addresses[..readable], &mut buffer[..readable])?;
+        let data = &buffer[..readable].as_flattened()[offset..];
+        let copied = remaining.min(data.len());
+        result.extend_from_slice(&data[..copied]);
+        Ok(copied)
     }
 
     pub(super) fn user_c_string(

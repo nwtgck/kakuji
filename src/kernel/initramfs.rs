@@ -135,6 +135,7 @@ pub(crate) struct Rootfs {
     image: Option<RefCell<File>>,
     pub(super) temporary: RefCell<TmpFs>,
     pub(super) shared_memory: Option<Rc<SharedMemory>>,
+    pub(super) shared_futexes: Rc<super::futex_wait::SharedFutexes>,
     pub(super) sysv_shm: RefCell<super::sysv_shm::Segments>,
     pub(super) jobs: RefCell<super::job_control::JobControl>,
     #[cfg(test)]

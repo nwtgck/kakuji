@@ -4,7 +4,7 @@ use crate::guest::memory::{read_u32, read_u64};
 use anyhow::{bail, ensure};
 use rustix::event::{PollFlags, Timespec, poll as host_poll};
 
-use super::{FILE_TABLE_SIZE, POLL_GUEST_STREAM, SyscallContext, entry, poll};
+use super::{EventFile, FILE_TABLE_SIZE, POLL_GUEST_STREAM, SyscallContext, entry, poll};
 
 const POLLIN: u64 = 0x0001;
 const POLLPRI: u64 = 0x0002;
@@ -159,9 +159,8 @@ impl SyscallContext<'_, '_> {
         let mut pending = Vec::new();
         let mut interest = PollFlags::empty();
         let mut ready = 0;
-        let immediate_input = self.stdin.as_ref().map_or(Ok(POLLHUP), |input| {
-            input.poll_for(PollFlags::IN | PollFlags::PRI, Some(&Timespec::default()))
-        })?;
+        let immediate_input = self
+            .stdin_ready(PollFlags::IN | PollFlags::PRI | PollFlags::RDNORM | PollFlags::RDBAND)?;
         for fd in 0..nfds {
             let byte = fd as usize / 8;
             let bit = 1u8 << (fd % 8);
@@ -173,19 +172,25 @@ impl SyscallContext<'_, '_> {
                 let Some(file) = self.descriptor_file(fd) else {
                     return Ok(-9i64 as u64);
                 };
-                let is_input = self.stream_files.get(&file) == Some(&0);
                 let events = self.descriptor_events(file, immediate_input);
                 if events & SELECT_EVENTS[index] != 0 {
                     ready += 1;
                 } else {
                     set[byte] &= !bit;
-                    if is_input && index != 1 {
-                        interest |= if index == 0 {
+                    let waits_for_input = if self.stdio_index(file) == Some(0) && index != 1 {
+                        if index == 0 {
                             PollFlags::IN
                         } else {
                             PollFlags::PRI
-                        };
-                        pending.push((index, byte, bit));
+                        }
+                    } else {
+                        self.event_files
+                            .get(&file)
+                            .map_or(PollFlags::empty(), EventFile::input_interest)
+                    };
+                    if !waits_for_input.is_empty() {
+                        interest |= waits_for_input;
+                        pending.push((index, byte, bit, file));
                     }
                 }
             }
@@ -193,8 +198,8 @@ impl SyscallContext<'_, '_> {
         if ready == 0 {
             if let Some(input) = self.stdin.as_ref().filter(|_| !interest.is_empty()) {
                 let events = input.poll_for(interest, timeout.as_ref())?;
-                for (index, byte, bit) in pending {
-                    if events & SELECT_EVENTS[index] != 0
+                for (index, byte, bit, file) in pending {
+                    if self.descriptor_events(file, events) & SELECT_EVENTS[index] != 0
                         && let Some(set) = &mut sets[index]
                     {
                         set[byte] |= bit;
@@ -222,16 +227,25 @@ impl SyscallContext<'_, '_> {
         Ok(ready)
     }
 
+    pub(super) fn stdin_ready(&self, interest: PollFlags) -> anyhow::Result<u64> {
+        if interest.is_empty() {
+            return Ok(0);
+        }
+        self.stdin.as_ref().map_or(Ok(POLLHUP), |input| {
+            input.poll_for(interest, Some(&Timespec::default()))
+        })
+    }
+
     fn descriptor_events(&self, file: u64, stdin: u64) -> u64 {
         if let Some(pipe) = self.pipes.get(&file) {
             pipe.poll()
         } else if let Some(socket) = self.sockets.get(&file) {
             socket.poll_events()
         } else if let Some(event) = self.event_files.get(&file) {
-            u64::from(event.poll(&self.task.rootfs.jobs.borrow(), self.task.pid))
-        } else if self.stream_files.get(&file) == Some(&0) {
+            u64::from(event.poll(&self.task.rootfs.jobs.borrow(), self.task.pid, stdin as u32))
+        } else if self.stdio_index(file) == Some(0) {
             stdin
-        } else if matches!(self.stream_files.get(&file), Some(1 | 2)) {
+        } else if matches!(self.stdio_index(file), Some(1 | 2)) {
             POLLOUT | POLLWRNORM
         } else {
             POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM
@@ -295,22 +309,24 @@ impl SyscallContext<'_, '_> {
             return Ok(socket.poll_events());
         }
         if let Some(event) = self.event_files.get(&file) {
-            return Ok(u64::from(
-                event.poll(&self.task.rootfs.jobs.borrow(), self.task.pid),
-            ));
+            let interest = event.input_interest();
+            self.poll_wait.stdin |= interest;
+            let input_ready = self.stdin_ready(interest)?;
+            return Ok(u64::from(event.poll(
+                &self.task.rootfs.jobs.borrow(),
+                self.task.pid,
+                input_ready as u32,
+            )));
         }
-        if self.stream_files.get(&file) == Some(&0) {
+        if self.stdio_index(file) == Some(0) {
             let key = read_u64(memory, table + poll::POLL_TABLE_STRUCT_FIELD_1 as u64)?;
             let interest = PollFlags::from_bits_truncate(key as u16)
                 & (PollFlags::IN | PollFlags::PRI | PollFlags::RDNORM | PollFlags::RDBAND);
             self.poll_wait.stdin |= interest;
-            return match &self.stdin {
-                Some(stdin) => stdin.poll_for(interest, Some(&Timespec::default())),
-                None => Ok(POLLHUP),
-            };
+            return self.stdin_ready(interest);
         }
         ensure!(
-            matches!(self.stream_files.get(&file), Some(1 | 2)),
+            matches!(self.stdio_index(file), Some(1 | 2)),
             "Guest poll referenced an unknown stream"
         );
         Ok(POLLOUT | POLLWRNORM)

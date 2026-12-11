@@ -4,7 +4,9 @@ use std::io::{self as host_io, Write as _};
 use std::rc::Rc;
 
 use crate::guest::io::GuestInput;
-use crate::guest::memory::{read_c_string, read_u32, read_u64, write_u16, write_u32, write_u64};
+use crate::guest::memory::{
+    MemoryFault, read_c_string, read_u32, read_u64, write_u16, write_u32, write_u64,
+};
 use crate::image::{Device, FileData};
 use anyhow::{Context as _, bail, ensure};
 
@@ -75,7 +77,7 @@ mod generated {
 #[cfg(test)]
 pub(super) use generated::numbers::SYS_BRK;
 use generated::numbers::*;
-pub(super) use generated::numbers::{SYS_EXIT, SYS_RT_SIGRETURN, SYS_SYSINFO};
+pub(super) use generated::numbers::{SYS_EXIT, SYS_RT_SIGRETURN, SYS_SCHED_YIELD, SYS_SYSINFO};
 #[cfg(test)]
 pub(super) use generated::readdir::{
     LINUX_DIRENT64_FIELD_1, LINUX_DIRENT64_FIELD_2, LINUX_DIRENT64_FIELD_4,
@@ -143,6 +145,7 @@ fn dispatch(
         }
         SYS_SETGROUPS | SYS_GETGROUPS => loader.group_list(memory, regs, index == SYS_SETGROUPS),
         SYS_CAPGET | SYS_CAPSET => loader.capability_call(memory, regs, index == SYS_CAPSET),
+        SYS_SCHED_YIELD => Ok(0),
         SYS_SCHED_GETSCHEDULER | SYS_SCHED_GETPARAM | SYS_SCHED_GETAFFINITY => {
             loader.scheduler_query(memory, regs, index)
         }
@@ -313,7 +316,7 @@ pub(super) struct SyscallContext<'a, 'image> {
     event_files: BTreeMap<u64, EventFile<'image>>,
     pub(super) network: Option<SharedNetwork>,
     shared_file_states: BTreeMap<u64, Rc<FileState>>,
-    stream_files: BTreeMap<u64, usize>,
+    stream_files: BTreeMap<u64, Rc<usize>>,
     stream_operations: u64,
     control_file: Option<u64>,
     control: Vec<u8>,
@@ -770,9 +773,13 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
                     close_on_exec: false,
                 },
             );
-            self.stream_files.insert(file, fd);
+            self.stream_files.insert(file, Rc::new(fd));
         }
         Ok(())
+    }
+
+    fn stdio_index(&self, file: u64) -> Option<usize> {
+        self.stream_files.get(&file).map(|index| **index)
     }
 
     pub(super) fn dispatch_svc(
@@ -784,9 +791,13 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         sp: u64,
     ) -> anyhow::Result<u64> {
         let regs = self.task.stack + PT_REGS_SP - REGISTER_BYTES;
-        for (index, value) in registers.iter().enumerate() {
-            write_u64(memory, regs + (index * 8) as u64, *value)?;
-        }
+        let register_bytes = registers.map(u64::to_le_bytes);
+        let offset = usize::try_from(regs).map_err(|_| MemoryFault(regs))?;
+        memory
+            .get_mut(offset..)
+            .and_then(|tail| tail.first_chunk_mut::<{ REGISTER_BYTES as usize }>())
+            .ok_or(MemoryFault(regs))?
+            .copy_from_slice(register_bytes.as_flattened());
         write_u64(memory, self.task.stack + PT_REGS_SP, sp)?;
         write_u64(memory, self.task.stack + PT_REGS_PC, pc)?;
         let shared_state = self.shared_file_state(registers);
@@ -1572,6 +1583,7 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         const SIZE_MASK: u64 = 3;
         const WORD_SIZE: u64 = 2;
         const ROBUST_UNLOCK: u64 = 0x0400;
+        const SHARED: u64 = 0x0010;
         const CLOCK_REALTIME: u64 = 0x0020;
         match (call, args) {
             ("futex_wake", &[address, flags, _, count, bitset]) => {
@@ -1590,9 +1602,12 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
                 {
                     return Ok(-14i64 as u64);
                 }
-                Ok(self
-                    .threads
-                    .wake(address, bitset as u32, (count as i32).max(0) as usize))
+                Ok(self.wake_futex_waiters(
+                    address,
+                    bitset as u32,
+                    (count as i32).max(0) as usize,
+                    flags & SHARED != 0,
+                ))
             }
             ("futex_wait", &[address, flags, expected, timeout, bitset]) => {
                 ensure!(
@@ -1610,6 +1625,7 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
                     bitset as u32,
                     timeout,
                     flags & CLOCK_REALTIME != 0,
+                    flags & SHARED != 0,
                 )
             }
             ("ktime_get", []) => Ok(u64::try_from(self.clocks.elapsed().as_nanos())?),
@@ -1698,7 +1714,7 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         if let Some(event) = self.event_files.get(&file).cloned() {
             return self.read_event_file(&event, address, count);
         }
-        if self.stream_files.get(&file) == Some(&0) {
+        if self.stdio_index(file) == Some(0) {
             let Some(stdin) = &self.stdin else {
                 return Ok(0);
             };
@@ -1811,16 +1827,17 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
             return self.write_event_file(&event, address, count);
         }
         let control = self.control_file == Some(file);
-        let stdout = self.stream_files.get(&file) == Some(&1);
+        let stream = self.stdio_index(file);
+        let stdout = stream == Some(1);
         if !control
             && !stdout
-            && self.stream_files.get(&file) != Some(&2)
+            && stream != Some(2)
             && matches!(self.task.file(file)?.data, FileData::Device(_))
         {
             return Ok(count);
         }
         ensure!(
-            control || stdout || self.stream_files.get(&file) == Some(&2),
+            control || stdout || stream == Some(2),
             "Missing guest output stream"
         );
         let limit = if control {
