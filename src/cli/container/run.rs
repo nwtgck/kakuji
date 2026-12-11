@@ -6,6 +6,7 @@ use clap::{Args, ValueEnum};
 
 use crate::host::process::{self, RunOptions};
 use crate::image::registry::{ImageReference, ImageStore};
+use crate::network::{Forward, NetworkPolicy, parse_publish};
 
 use super::Platform;
 
@@ -30,6 +31,9 @@ pub(super) struct RunArgs {
     /// Select the platform when the registry offers multiple variants.
     #[arg(long, value_enum, default_value = "linux/arm64")]
     platform: Platform,
+    /// Publish a guest port using Docker's [IP:]HOST_PORT:CONTAINER_PORT format.
+    #[arg(short = 'p', long, value_name = "[IP:]HOST_PORT:CONTAINER_PORT[/PROTOCOL]", value_parser = parse_publish)]
+    publish: Vec<Forward>,
     /// Image name with an optional tag or digest.
     #[arg(value_name = "IMAGE")]
     image: ImageReference,
@@ -72,7 +76,10 @@ pub(super) fn run(args: RunArgs) -> anyhow::Result<u8> {
             rust_cpu: false,
             memory: None,
             gui: None,
-            network: Default::default(),
+            network: NetworkPolicy {
+                forwards: args.publish,
+                ..NetworkPolicy::default()
+            },
             process_limit: process::default_process_limit(false),
         },
     )

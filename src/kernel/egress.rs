@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::os::fd::{AsFd, BorrowedFd};
@@ -6,14 +6,21 @@ use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
-use crate::host::egress::{Channel, MAX_PAYLOAD, MAX_STREAMS, PACKET_CAPACITY, Packet};
-use crate::network::{Destination, NetworkPolicy, NetworkTarget};
+use crate::host::egress::{
+    Channel, INCOMING_ID, MAX_PAYLOAD, MAX_STREAMS, PACKET_CAPACITY, Packet,
+};
+use crate::network::{
+    Destination, Direction, NetworkPolicy, NetworkTarget, TcpKeepalive, Transport,
+};
 
 use super::tcp_loopback::WOULD_BLOCK;
 
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
 const IO_BATCH: usize = 64;
 const MAX_NAMES: usize = 4096;
+const MAX_DATAGRAM_QUEUE: usize = 16;
+
+type Datagram = (u32, u16, Vec<u8>);
 
 pub(super) struct Egress {
     channel: Channel,
@@ -23,6 +30,10 @@ pub(super) struct Egress {
     aliases: BTreeMap<Ipv4Addr, String>,
     next: u32,
     closed: bool,
+    accepted: Vec<(u32, u16)>,
+    receive_buffer: Option<Box<[u8; PACKET_CAPACITY]>>,
+    incoming_datagrams: Vec<Datagram>,
+    outgoing_datagrams: VecDeque<Datagram>,
 }
 
 impl Egress {
@@ -35,35 +46,85 @@ impl Egress {
             aliases: BTreeMap::new(),
             next: 1,
             closed: false,
+            accepted: Vec::new(),
+            receive_buffer: Some(Box::new([0; PACKET_CAPACITY])),
+            incoming_datagrams: Vec::new(),
+            outgoing_datagrams: VecDeque::new(),
         }
     }
 
-    pub(super) fn open(&mut self, peer: SocketAddrV4) -> Result<u32, i32> {
-        let destination = self
-            .aliases
-            .get(peer.ip())
-            .map_or(Destination::Ip(peer), |name| {
-                Destination::Name(name, peer.port())
-            });
-        if !self.policy.allows(destination) {
-            return Err(13); // EACCES
-        }
+    pub(super) fn open(&mut self, peer: SocketAddrV4, keepalive: TcpKeepalive) -> Result<u32, i32> {
+        let target = if self.redirects(peer, Transport::Tcp) {
+            NetworkTarget::Forward(peer.port())
+        } else {
+            let destination = self
+                .aliases
+                .get(peer.ip())
+                .map_or(Destination::Ip(peer), |name| {
+                    Destination::Name(name, peer.port())
+                });
+            if !self.policy.allows(destination) {
+                return Err(13); // EACCES
+            }
+            destination.into()
+        };
         if self.closed {
             return Err(101); // ENETUNREACH
         }
-        if self.streams.len() >= MAX_STREAMS {
+        if self.next >= INCOMING_ID || self.streams.range(..INCOMING_ID).count() >= MAX_STREAMS {
             return Err(105); // ENOBUFS
         }
         let id = self.next;
-        self.next = self.next.checked_add(1).ok_or(105)?;
+        self.next += 1;
         self.streams.insert(
             id,
             Stream {
-                open: Some(destination.into()),
+                open: Some(target),
+                keepalive: (keepalive != TcpKeepalive::default()).then_some(keepalive),
                 ..Stream::default()
             },
         );
         Ok(id)
+    }
+
+    pub(super) fn redirects(&self, peer: SocketAddrV4, transport: Transport) -> bool {
+        *peer.ip() == Ipv4Addr::LOCALHOST
+            && self
+                .policy
+                .forward_to_host(peer.port(), transport)
+                .is_some()
+    }
+
+    pub(super) fn allows_dns(&self) -> bool {
+        self.policy.egress_enabled()
+    }
+
+    pub(super) fn accepted(&mut self) -> Vec<(u32, u16)> {
+        std::mem::take(&mut self.accepted)
+    }
+
+    pub(super) fn send_datagram(&mut self, id: u32, port: u16, data: &[u8]) -> Result<(), i32> {
+        if self.closed {
+            return Err(101); // ENETUNREACH
+        }
+        if self.outgoing_datagrams.len() < MAX_DATAGRAM_QUEUE {
+            self.outgoing_datagrams.push_back((id, port, data.to_vec()));
+        }
+        Ok(())
+    }
+
+    pub(super) fn datagrams(&mut self) -> Vec<Datagram> {
+        std::mem::take(&mut self.incoming_datagrams)
+    }
+
+    pub(super) fn take_incoming(&mut self, id: u32) -> Stream {
+        self.streams
+            .remove(&id)
+            .expect("registered incoming TCP stream")
+    }
+
+    pub(super) fn put_incoming(&mut self, id: u32, stream: Stream) {
+        self.streams.insert(id, stream);
     }
 
     pub(super) fn allows_lookup(&self, name: &str) -> bool {
@@ -102,7 +163,9 @@ impl Egress {
         if self.closed {
             return Ok(false);
         }
-        let result = self.pump_packets();
+        let mut buffer = self.receive_buffer.take().expect("network receive buffer");
+        let result = self.pump_packets(&mut buffer);
+        self.receive_buffer = Some(buffer);
         if let Err(error) = &result
             && matches!(
                 error.kind(),
@@ -112,6 +175,7 @@ impl Egress {
             )
         {
             self.closed = true;
+            self.outgoing_datagrams.clear();
             self.streams.retain(|_, stream| {
                 stream.fail(104); // ECONNRESET
                 stream.closing.is_none()
@@ -121,14 +185,37 @@ impl Egress {
         result
     }
 
-    fn pump_packets(&mut self) -> io::Result<bool> {
-        let mut buffer = [0; PACKET_CAPACITY];
+    fn pump_packets(&mut self, buffer: &mut [u8; PACKET_CAPACITY]) -> io::Result<bool> {
         let mut progress = self.channel.has_pending() && self.channel.flush_pending()?;
         for _ in 0..IO_BATCH {
-            let Some(packet) = self.channel.try_receive(&mut buffer)? else {
+            let Some(packet) = self.channel.try_receive(buffer)? else {
                 break;
             };
-            if let Some(stream) = self.streams.get_mut(&packet.id()) {
+            if let Packet::Incoming(id, port) = packet {
+                if id < INCOMING_ID
+                    || !self.policy.forwards.iter().any(|rule| {
+                        rule.direction == Direction::ToGuest
+                            && rule.transport == Transport::Tcp
+                            && rule.guest == port
+                    })
+                    || self.streams.contains_key(&id)
+                    || self.streams.range(INCOMING_ID..).count() >= MAX_STREAMS
+                {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                self.streams.insert(
+                    id,
+                    Stream {
+                        connection: Some(Ok(())),
+                        ..Stream::default()
+                    },
+                );
+                self.accepted.push((id, port));
+            } else if let Packet::Datagram(id, port, data) = packet {
+                if self.incoming_datagrams.len() < MAX_DATAGRAM_QUEUE {
+                    self.incoming_datagrams.push((id, port, data.to_vec()));
+                }
+            } else if let Some(stream) = self.streams.get_mut(&packet.id()) {
                 stream.received(packet)?;
             }
             progress = true;
@@ -148,6 +235,13 @@ impl Egress {
         for id in expired {
             self.streams.remove(&id);
         }
+        while let Some((id, port, data)) = self.outgoing_datagrams.front() {
+            if !self.channel.try_send(Packet::Datagram(*id, *port, data))? {
+                break;
+            }
+            self.outgoing_datagrams.pop_front();
+            progress = true;
+        }
         Ok(progress)
     }
 
@@ -156,7 +250,10 @@ impl Egress {
             return None;
         }
         let mut flags = PollFlags::IN;
-        if self.channel.has_pending() || self.streams.values().any(Stream::has_output) {
+        if self.channel.has_pending()
+            || self.streams.values().any(Stream::has_output)
+            || !self.outgoing_datagrams.is_empty()
+        {
             flags |= PollFlags::OUT;
         }
         Some((self.channel.as_fd(), flags))
@@ -176,7 +273,13 @@ impl Egress {
         let deadline = Instant::now() + CLOSE_GRACE;
         loop {
             self.pump()?;
-            if !self.channel.has_pending() && !self.streams.values().any(Stream::write_busy) {
+            if !self.channel.has_pending()
+                && self.outgoing_datagrams.is_empty()
+                && !self
+                    .streams
+                    .values()
+                    .any(|stream| stream.write_busy() || stream.finish_write)
+            {
                 return Ok(());
             }
             let time = deadline.saturating_duration_since(Instant::now());
@@ -201,6 +304,7 @@ impl Egress {
 #[derive(Default)]
 pub(super) struct Stream {
     open: Option<NetworkTarget>,
+    pub(super) keepalive: Option<TcpKeepalive>,
     connection: Option<Result<(), i32>>,
     error: Option<i32>,
     incoming: Option<(Vec<u8>, usize)>,
@@ -255,11 +359,7 @@ impl Stream {
                 return Ok(Err(14)); // EFAULT
             }
             if !peek {
-                *offset += count;
-                if *offset == data.len() {
-                    self.incoming = None;
-                    self.ack = true;
-                }
+                self.consume(count);
             }
             return Ok(Ok(count));
         }
@@ -270,6 +370,29 @@ impl Stream {
                 Err(WOULD_BLOCK)
             }
         }))
+    }
+
+    pub(super) fn incoming(&self) -> Option<&[u8]> {
+        self.incoming
+            .as_ref()
+            .map(|(data, offset)| &data[*offset..])
+    }
+
+    pub(super) fn consume(&mut self, count: usize) {
+        let (data, offset) = self.incoming.as_mut().expect("available stream input");
+        *offset += count;
+        if *offset == data.len() {
+            self.incoming = None;
+            self.ack = true;
+        }
+    }
+
+    pub(super) fn read_ended(&self) -> bool {
+        self.read_eof && self.incoming.is_none()
+    }
+
+    pub(super) fn can_write(&self) -> bool {
+        self.connected().is_ok() && !self.write_busy() && !self.write_closed
     }
 
     pub(super) fn shutdown_write(&mut self) {
@@ -317,12 +440,14 @@ impl Stream {
     }
 
     fn close_ready(&self) -> bool {
-        self.closing
-            .is_some_and(|deadline| !self.write_busy() || deadline <= Instant::now())
+        self.closing.is_some_and(|deadline| {
+            !self.write_busy() && !self.finish_write || deadline <= Instant::now()
+        })
     }
 
     fn has_output(&self) -> bool {
         self.open.is_some()
+            || self.keepalive.is_some()
             || self.ack
             || self.outgoing.is_some()
             || self.finish_write && !self.write_busy() && self.connected().is_ok()
@@ -333,6 +458,7 @@ impl Stream {
         self.connection = Some(Err(error));
         self.error = Some(error);
         self.open = None;
+        self.keepalive = None;
         self.ack = false;
         self.outgoing = None;
         self.write_in_flight = false;
@@ -372,10 +498,21 @@ impl Stream {
 
     fn flush(&mut self, channel: &mut Channel, id: u32) -> io::Result<bool> {
         let mut progress = false;
-        if let Some(peer) = &self.open
-            && channel.try_send(Packet::Open(id, peer.destination()))?
+        if let Some(peer) = &self.open {
+            let packet = match peer {
+                NetworkTarget::Forward(port) => Packet::Forward(id, *port),
+                _ => Packet::Open(id, peer.destination().expect("IP address or DNS name")),
+            };
+            if channel.try_send(packet)? {
+                self.open = None;
+                progress = true;
+            }
+        }
+        if self.open.is_none()
+            && let Some(keepalive) = self.keepalive
+            && channel.try_send(Packet::Keepalive(id, keepalive))?
         {
-            self.open = None;
+            self.keepalive = None;
             progress = true;
         }
         if self.ack && channel.try_send(Packet::Credit(id))? {

@@ -31,6 +31,7 @@ impl ProcFile {
             links: 1,
             size: 0,
             device: 0,
+            modified: Default::default(),
         }
     }
 
@@ -109,6 +110,7 @@ impl ProcDirectory {
             },
             size: 0,
             device: 0,
+            modified: Default::default(),
         }
     }
 }
@@ -230,6 +232,7 @@ impl SyscallContext<'_, '_> {
                 links: 1,
                 size: path.as_ref().map_or(0, |path| path.len() as u64),
                 device: 0,
+                modified: Default::default(),
             },
             path,
         ))
@@ -247,6 +250,7 @@ impl SyscallContext<'_, '_> {
             links: 1,
             size: target.len() as u64,
             device: 0,
+            modified: Default::default(),
         };
         Some((metadata, target))
     }

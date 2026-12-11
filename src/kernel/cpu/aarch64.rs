@@ -22,6 +22,7 @@ const BLOCK_CACHE_GROW_AFTER: usize = 262_144;
 const MAX_BLOCK_INSTRUCTIONS: usize = 64;
 const MAX_RESIDENT_PAGES: usize = 64 * 1024 * 1024 / PAGE;
 const PAGE_MASK: u64 = PAGE as u64 - 1;
+const MUTABLE_CODE: u64 = 1;
 
 const N: u32 = 1 << 31;
 const Z: u32 = 1 << 30;
@@ -47,8 +48,15 @@ pub(super) fn condition_holds(flags: u32, condition: u8) -> bool {
 }
 
 struct Block {
-    pc: u64,
+    // A decoded block starts at a four-byte-aligned instruction address.
+    pc_and_flags: u64,
     ops: Rc<[Op]>,
+}
+
+impl Block {
+    fn pc(&self) -> u64 {
+        self.pc_and_flags & !MUTABLE_CODE
+    }
 }
 
 fn block_slot(pc: u64, slots: usize) -> usize {
@@ -156,7 +164,7 @@ impl Interpreter {
         for entry in &mut self.blocks {
             if entry
                 .as_ref()
-                .is_some_and(|block| range.contains(&block.pc))
+                .is_some_and(|block| range.contains(&block.pc()))
             {
                 *entry = None;
             }
@@ -172,20 +180,21 @@ impl Interpreter {
             .ok_or(Stop::Fault { address, access })
     }
 
-    fn block(&mut self, pc: u64) -> Result<Rc<[Op]>, Stop> {
+    fn block(&mut self, pc: u64) -> Result<(Rc<[Op]>, bool), Stop> {
         if pc & 3 != 0 {
             return Err(Stop::Misaligned(pc));
         }
         let mut slot = block_slot(pc, self.blocks.len());
         if let Some(block) = &self.blocks[slot]
-            && block.pc == pc
+            && block.pc() == pc
         {
-            return Ok(block.ops.clone());
+            return Ok((block.ops.clone(), block.pc_and_flags & MUTABLE_CODE != 0));
         }
         let mut decoded = std::mem::take(&mut self.decode_buffer);
         let block = self.page(pc, Access::Execute).map(|page| {
             // Another mapping can modify shared code without going through this interpreter.
             let shared = matches!(page.contents, Contents::Shared(_));
+            let may_change = shared || page.permissions & WRITE != 0;
             let count = if shared { 1 } else { MAX_BLOCK_INSTRUCTIONS };
             decoded.clear();
             page.with_bytes(|data| {
@@ -200,10 +209,10 @@ impl Interpreter {
                     }
                 }
             });
-            (Rc::<[Op]>::from(decoded.as_slice()), shared)
+            (Rc::<[Op]>::from(decoded.as_slice()), shared, may_change)
         });
         self.decode_buffer = decoded;
-        let (ops, shared) = block?;
+        let (ops, shared, may_change) = block?;
         if !shared {
             if self.blocks.len() == INITIAL_BLOCK_CACHE_SIZE && self.blocks[slot].is_some() {
                 self.block_evictions += 1;
@@ -211,7 +220,7 @@ impl Interpreter {
                     // Grow only after sustained replacement, and only for this address space.
                     let mut blocks = empty_blocks(MAX_BLOCK_CACHE_SIZE);
                     for block in self.blocks.iter_mut().filter_map(Option::take) {
-                        let new_slot = block_slot(block.pc, MAX_BLOCK_CACHE_SIZE);
+                        let new_slot = block_slot(block.pc(), MAX_BLOCK_CACHE_SIZE);
                         blocks[new_slot] = Some(block);
                     }
                     self.blocks = blocks;
@@ -219,11 +228,47 @@ impl Interpreter {
                 }
             }
             self.blocks[slot] = Some(Block {
-                pc,
+                pc_and_flags: pc | u64::from(may_change),
                 ops: ops.clone(),
             });
         }
-        Ok(ops)
+        Ok((ops, may_change))
+    }
+
+    #[inline(never)]
+    fn run_mutable_block(
+        &mut self,
+        block: &[Op],
+        pc: &mut u64,
+        retired: &mut u64,
+        remaining: &mut u64,
+    ) -> Result<(), Stop> {
+        self.run_block::<true>(block, pc, retired, remaining)
+    }
+
+    #[inline(always)]
+    fn run_block<const TRACK_WRITES: bool>(
+        &mut self,
+        block: &[Op],
+        pc: &mut u64,
+        retired: &mut u64,
+        remaining: &mut u64,
+    ) -> Result<(), Stop> {
+        let start = *pc;
+        let generation = self.code_generation;
+        loop {
+            for op in block.iter().take(*remaining as usize) {
+                *pc = self.step(op, *pc, *retired)?;
+                *remaining -= 1;
+                *retired += 1;
+                if TRACK_WRITES && self.code_generation != generation {
+                    return Ok(());
+                }
+            }
+            if *pc != start || *remaining == 0 {
+                return Ok(());
+            }
+        }
     }
 
     fn value(&self, reg: Reg, width: Width) -> u64 {
@@ -988,36 +1033,23 @@ impl Engine for Interpreter {
         let mut retired = self.retired;
         let mut remaining = budget;
         while remaining > 0 {
-            let block_start = pc;
-            let block = match self.block(pc) {
+            let (block, may_change) = match self.block(pc) {
                 Ok(block) => block,
                 Err(stop) => return Ok(self.event(stop, pc, retired)),
             };
-            let generation = self.code_generation;
-            loop {
-                for op in block.iter().take(remaining as usize) {
-                    match self.step(op, pc, retired) {
-                        Ok(next) => {
-                            pc = next;
-                            remaining -= 1;
-                            retired += 1;
-                        }
-                        Err(stop) => {
-                            if stop == Stop::Syscall {
-                                pc = pc.wrapping_add(4);
-                                retired += 1;
-                                self.awaiting_result = true;
-                            }
-                            return Ok(self.event(stop, pc, retired));
-                        }
-                    }
-                    if self.code_generation != generation {
-                        break;
-                    }
+            // Private read-only code stays unchanged until a syscall changes its mapping.
+            let result = if may_change {
+                self.run_mutable_block(&block, &mut pc, &mut retired, &mut remaining)
+            } else {
+                self.run_block::<false>(&block, &mut pc, &mut retired, &mut remaining)
+            };
+            if let Err(stop) = result {
+                if stop == Stop::Syscall {
+                    pc = pc.wrapping_add(4);
+                    retired += 1;
+                    self.awaiting_result = true;
                 }
-                if self.code_generation != generation || pc != block_start || remaining == 0 {
-                    break;
-                }
+                return Ok(self.event(stop, pc, retired));
             }
         }
         Ok(self.event(Stop::Budget, pc, retired))

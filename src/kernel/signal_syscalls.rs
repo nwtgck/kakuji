@@ -222,8 +222,8 @@ impl SyscallContext<'_, '_> {
             ThreadStop::Retry(_, wait) => wait.restore_signal_mask,
             _ => None,
         };
-        match std::mem::replace(stop, ThreadStop::Ready(0)) {
-            ThreadStop::Ready(_) => {}
+        match std::mem::replace(stop, ThreadStop::Ready { preempted: false }) {
+            ThreadStop::Ready { .. } => {}
             ThreadStop::Complete(value) => saved.x[0] = value,
             ThreadStop::Retry(event, _)
                 if action.flags & SA_RESTART != 0 && restartable(event.syscall()) =>

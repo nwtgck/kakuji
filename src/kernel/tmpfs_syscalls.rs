@@ -419,7 +419,8 @@ impl SyscallContext<'_, '_> {
         let identity = self.task.credentials.file_identity(false);
         let path = match rootfs.resolve_entry(&name, identity) {
             Ok(GuestPath::Temporary(path)) => path,
-            Ok(GuestPath::Image(_)) => return Ok(errno(30)), // EROFS
+            Ok(GuestPath::Image(_)) if call == SYS_MKDIRAT => return Ok(errno(17)), // EEXIST
+            Ok(GuestPath::Image(_)) => return Ok(errno(30)),                        // EROFS
             Err(error) => return Ok(errno(error)),
         };
         let mut temporary = rootfs.temporary.borrow_mut();

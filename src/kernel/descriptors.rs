@@ -18,7 +18,7 @@ use super::{
 };
 use crate::kernel::tmpfs::TempNode;
 
-const PIPE_CAPACITY: usize = 64 * 1024;
+pub(super) const PIPE_CAPACITY: usize = 64 * 1024;
 const PIPE_BUF: usize = 4096;
 const CLOSE_RANGE_CLOEXEC: u32 = 4;
 const CLOSE_RANGE_UNSHARE: u32 = 2;
@@ -277,6 +277,7 @@ impl<'image> SyscallContext<'_, 'image> {
         memory: &mut [u8],
         description: OpenFile<'image>,
     ) -> anyhow::Result<u64> {
+        let operations = self.stream_operations_for(&description.data);
         let file = self.task.open(memory, description.data)?;
         let handle = self
             .task
@@ -305,11 +306,7 @@ impl<'image> SyscallContext<'_, 'image> {
             self.shared_file_states.insert(file, state);
         }
         if description.mode & FMODE_STREAM != 0 {
-            write_u64(
-                memory,
-                file + io::FILE_FIELD_2 as u64,
-                self.stream_operations,
-            )?;
+            write_u64(memory, file + io::FILE_FIELD_2 as u64, operations)?;
         }
         if let Some(stdio) = description.stdio {
             self.stream_files.insert(file, stdio);
@@ -565,6 +562,7 @@ impl<'image> SyscallContext<'_, 'image> {
                 links: 1,
                 size: 0,
                 device: 0,
+                modified: Default::default(),
             });
             let fmode = [FMODE_READ | FMODE_CAN_READ, FMODE_WRITE | FMODE_CAN_WRITE][access];
             write_u32(memory, file + io::FILE_FIELD_1 as u64, FMODE_STREAM | fmode)?;

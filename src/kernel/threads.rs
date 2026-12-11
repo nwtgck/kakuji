@@ -98,8 +98,8 @@ pub(in super::super) struct FutexWait {
 }
 
 pub(in super::super) enum ThreadStop {
-    // Instructions retired since the last syscall.
-    Ready(u64),
+    // A preempted thread rotates immediately instead of continuing its syscall run.
+    Ready { preempted: bool },
     Retry(Box<CpuEvent>, PollWait),
     Futex(FutexWait),
     Complete(u64),
@@ -338,7 +338,7 @@ impl SyscallContext<'_, '_> {
             tid: thread.tid,
             registers,
             attributes: thread.attributes,
-            stop: ThreadStop::Ready(0),
+            stop: ThreadStop::Ready { preempted: false },
             controls: ThreadControls {
                 parent_death_signal: 0,
                 ..self.threads.controls
@@ -380,8 +380,10 @@ impl SyscallContext<'_, '_> {
         self.threads.tid = thread.tid;
         self.threads.controls = thread.controls;
         self.threads.cpu_time = thread.cpu_time;
-        self.cpu
-            .restore_registers(&thread.registers, !matches!(*stop, ThreadStop::Ready(_)))?;
+        self.cpu.restore_registers(
+            &thread.registers,
+            !matches!(*stop, ThreadStop::Ready { .. }),
+        )?;
         Ok(true)
     }
 

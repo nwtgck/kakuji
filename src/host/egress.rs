@@ -1,8 +1,9 @@
 mod channel;
+mod datagram;
 
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::io::{self, Read as _, Write as _};
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs as _};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs as _};
 use std::os::unix::net::UnixDatagram;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -10,9 +11,13 @@ use std::time::{Duration, Instant};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::io::Errno;
 
-use crate::network::{NetworkPolicy, NetworkTarget, is_reserved};
+use crate::network::{
+    Direction, NetworkPolicy, NetworkTarget, TcpKeepalive, Transport, is_reserved,
+};
 
-pub(crate) use channel::{Channel, MAX_PAYLOAD, MAX_STREAMS, PACKET_CAPACITY, Packet};
+pub(crate) use channel::{Channel, INCOMING_ID, MAX_PAYLOAD, MAX_STREAMS, PACKET_CAPACITY, Packet};
+
+use datagram::Datagrams;
 
 const MAX_DIALS: usize = 16;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -49,6 +54,9 @@ struct Broker {
     wake: UnixDatagram,
     notify: Arc<UnixDatagram>,
     dialing: usize,
+    listeners: Vec<(TcpListener, u16)>,
+    incoming_id: u32,
+    datagrams: Datagrams,
 }
 
 impl Broker {
@@ -57,8 +65,26 @@ impl Broker {
         let (wake, notify) = UnixDatagram::pair()?;
         wake.set_nonblocking(true)?;
         notify.set_nonblocking(true)?;
+        let mut listeners = Vec::new();
+        for forward in &policy.forwards {
+            if forward.direction == Direction::ToGuest && forward.transport == Transport::Tcp {
+                let listener = TcpListener::bind(forward.host).map_err(|error| {
+                    io::Error::new(error.kind(), format!("Binding {forward}: {error}"))
+                })?;
+                listener.set_nonblocking(true)?;
+                if forward.host.port() == 0 {
+                    eprintln!(
+                        "Published {} -> guest:{}/tcp",
+                        listener.local_addr()?,
+                        forward.guest
+                    );
+                }
+                listeners.push((listener, forward.guest));
+            }
+        }
         Ok(Self {
             channel,
+            datagrams: Datagrams::new(&policy)?,
             policy,
             streams: BTreeMap::new(),
             replies,
@@ -66,6 +92,8 @@ impl Broker {
             wake,
             notify: Arc::new(notify),
             dialing: 0,
+            listeners,
+            incoming_id: INCOMING_ID,
         })
     }
 
@@ -89,15 +117,30 @@ impl Broker {
             for (&id, stream) in &mut self.streams {
                 stream.flush(&mut self.channel, id)?;
             }
+            self.datagrams.pump(&mut self.channel)?;
 
             let mut interest = PollFlags::IN;
-            if self.channel.has_pending() || self.streams.values().any(Stream::has_output) {
+            if self.channel.has_pending()
+                || self.streams.values().any(Stream::has_output)
+                || self.datagrams.has_pending()
+            {
                 interest |= PollFlags::OUT;
             }
             let mut poll_fds = vec![
                 PollFd::new(&self.channel, interest),
                 PollFd::new(&self.wake, PollFlags::IN),
             ];
+            let listen_flags = if self.incoming_count() < MAX_STREAMS {
+                PollFlags::IN
+            } else {
+                PollFlags::empty()
+            };
+            poll_fds.extend(
+                self.listeners
+                    .iter()
+                    .map(|(listener, _)| PollFd::new(listener, listen_flags)),
+            );
+            let stream_start = poll_fds.len();
             let mut ids = Vec::new();
             for (&id, stream) in &self.streams {
                 if let Some(peer) = &stream.peer {
@@ -108,17 +151,31 @@ impl Broker {
                     }
                 }
             }
+            let stream_end = poll_fds.len();
+            self.datagrams.poll_fds(&mut poll_fds);
             match poll(&mut poll_fds, None) {
                 Ok(_) => {}
                 Err(rustix::io::Errno::INTR) => continue,
                 Err(error) => return Err(error.into()),
             }
             // Extract readiness before mutating the streams whose FDs were polled.
+            let listeners: Vec<_> = poll_fds[2..stream_start]
+                .iter()
+                .enumerate()
+                .filter_map(|(index, fd)| fd.revents().contains(PollFlags::IN).then_some(index))
+                .collect();
             let ready: Vec<_> = ids
                 .into_iter()
-                .zip(poll_fds[2..].iter().map(PollFd::revents))
+                .zip(
+                    poll_fds[stream_start..stream_end]
+                        .iter()
+                        .map(PollFd::revents),
+                )
                 .filter(|(_, events)| !events.is_empty())
                 .collect();
+            for listener in listeners {
+                self.accept(listener)?;
+            }
             for (id, readiness) in ready {
                 if let Some(stream) = self.streams.get_mut(&id) {
                     stream.service(readiness);
@@ -127,24 +184,73 @@ impl Broker {
         }
     }
 
+    fn incoming_count(&self) -> usize {
+        self.streams.range(INCOMING_ID..).count()
+    }
+
+    fn accept(&mut self, index: usize) -> io::Result<()> {
+        let (listener, port) = &self.listeners[index];
+        for _ in self.incoming_count()..MAX_STREAMS {
+            let peer = match listener.accept() {
+                Ok((peer, _)) => peer,
+                Err(error) if retry(&error) => break,
+                Err(error) => return Err(error),
+            };
+            peer.set_nonblocking(true)?;
+            peer.set_nodelay(true)?;
+            let id = self.incoming_id;
+            self.incoming_id = id.checked_add(1).ok_or_else(invalid_packet)?;
+            self.streams.insert(
+                id,
+                Stream {
+                    peer: Some(peer),
+                    announce: Some(*port),
+                    ..Stream::default()
+                },
+            );
+        }
+        Ok(())
+    }
+
     fn receive(&mut self, packet: Packet<'_>) -> io::Result<()> {
+        if let Packet::Datagram(id, port, data) = packet {
+            self.datagrams.receive(&self.policy, id, port, data);
+            return Ok(());
+        }
         let id = packet.id();
-        if let Packet::Open(_, destination) = packet {
-            if self.streams.len() >= MAX_STREAMS {
+        if matches!(packet, Packet::Open(..) | Packet::Forward(..)) {
+            if id >= INCOMING_ID || self.streams.range(..INCOMING_ID).count() >= MAX_STREAMS {
                 return Err(invalid_packet());
             }
             let Entry::Vacant(entry) = self.streams.entry(id) else {
                 return Err(invalid_packet());
             };
             let stream = entry.insert(Stream::default());
-            if !self.policy.allows(destination) {
+            let destination = match packet {
+                Packet::Open(_, destination) if self.policy.allows(destination) => {
+                    Some(NetworkTarget::from(destination))
+                }
+                Packet::Forward(_, port)
+                    if self.policy.forward_to_host(port, Transport::Tcp).is_some() =>
+                {
+                    Some(NetworkTarget::Forward(port))
+                }
+                _ => None,
+            };
+            if destination.is_none() {
                 stream.fail(13); // EACCES
             } else if self.dialing == MAX_DIALS {
                 stream.fail(105); // ENOBUFS
             } else {
                 let reply = self.reply.clone();
                 let notify = self.notify.clone();
-                let destination = NetworkTarget::from(destination);
+                let destination = destination.expect("checked network destination");
+                let forward = match &destination {
+                    NetworkTarget::Forward(port) => {
+                        self.policy.forward_to_host(*port, Transport::Tcp)
+                    }
+                    _ => None,
+                };
                 match std::thread::Builder::new()
                     .name("kakuji-dial".into())
                     .spawn(move || {
@@ -153,6 +259,7 @@ impl Broker {
                             NetworkTarget::Ip(socket) => {
                                 dial(std::iter::once(SocketAddr::V4(socket)))
                             }
+                            NetworkTarget::Forward(_) => dial(forward.into_iter()),
                         };
                         if reply.send((id, result)).is_ok() {
                             let _ = notify.send(&[1]);
@@ -187,6 +294,7 @@ impl Broker {
                 stream.end_write = true;
                 stream.finish_writing();
             }
+            Packet::Keepalive(_, keepalive) => stream.set_keepalive(keepalive),
             _ => return Err(invalid_packet()),
         }
         Ok(())
@@ -196,6 +304,8 @@ impl Broker {
 #[derive(Default)]
 struct Stream {
     peer: Option<TcpStream>,
+    keepalive: Option<TcpKeepalive>,
+    announce: Option<u16>,
     status: Option<i32>,
     failed: bool,
     outgoing: Option<(Vec<u8>, usize)>,
@@ -214,8 +324,31 @@ impl Stream {
             Ok(peer) => {
                 self.peer = Some(peer);
                 self.status = Some(0);
+                self.apply_keepalive();
             }
             Err(error) => self.fail(socket_errno(error)),
+        }
+    }
+
+    fn set_keepalive(&mut self, value: TcpKeepalive) {
+        self.keepalive = Some(value);
+        self.apply_keepalive();
+    }
+
+    fn apply_keepalive(&self) {
+        use rustix::net::sockopt;
+        let (Some(peer), Some(keepalive)) = (&self.peer, self.keepalive) else {
+            return;
+        };
+        // The host TCP connection has its own timers for the proxied socket.
+        let _ = sockopt::set_socket_keepalive(peer, keepalive.enabled);
+        if keepalive.enabled {
+            let _ = sockopt::set_tcp_keepidle(peer, Duration::from_secs(u64::from(keepalive.idle)));
+            let _ = sockopt::set_tcp_keepintvl(
+                peer,
+                Duration::from_secs(u64::from(keepalive.interval)),
+            );
+            let _ = sockopt::set_tcp_keepcnt(peer, u32::from(keepalive.probes));
         }
     }
 
@@ -227,7 +360,11 @@ impl Stream {
     }
 
     fn has_output(&self) -> bool {
-        self.status.is_some() || self.incoming.is_some() || self.ack || self.send_eof
+        self.announce.is_some()
+            || self.status.is_some()
+            || self.incoming.is_some()
+            || self.ack
+            || self.send_eof
     }
 
     fn interest(&self) -> PollFlags {
@@ -242,6 +379,12 @@ impl Stream {
     }
 
     fn flush(&mut self, channel: &mut Channel, id: u32) -> io::Result<()> {
+        if let Some(port) = self.announce {
+            if !channel.try_send(Packet::Incoming(id, port))? {
+                return Ok(());
+            }
+            self.announce = None;
+        }
         if let Some(error) = self.status {
             if !channel.try_send(Packet::Status(id, error))? {
                 return Ok(());

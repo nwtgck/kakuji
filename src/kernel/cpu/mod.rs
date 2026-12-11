@@ -23,8 +23,6 @@ use super::tmpfs::TempNode;
 
 const SLICE: u64 = 250_000;
 const MAX_PAGE_READ_BATCH: usize = 8;
-// Python imports can execute more than 64 million instructions between syscalls.
-const MAX_INSTRUCTIONS_PER_SYSCALL: u64 = 256_000_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Registers {
@@ -174,10 +172,6 @@ impl CpuProbe {
         Self::with_engine(kwemu::Kwemu::new(pipes))
     }
 
-    pub(super) fn rust() -> Self {
-        Self::with_engine(aarch64::Interpreter::new())
-    }
-
     pub(super) fn rust_with_limit(bytes: u64) -> Self {
         Self::with_engine(aarch64::Interpreter::with_limit(bytes))
     }
@@ -199,7 +193,7 @@ impl CpuProbe {
             crate::artifacts::CPU_HELPER,
         ))?);
         #[cfg(not(kakuji_kwemu))]
-        let mut cpu = Self::rust();
+        let mut cpu = Self::with_engine(aarch64::Interpreter::new());
         cpu.boot(pc, sp)?;
         Ok(cpu)
     }
@@ -354,24 +348,16 @@ impl CpuProbe {
 
     #[cfg(test)]
     pub(super) fn until_syscall(&mut self, vm: &AddressSpace<'_>) -> anyhow::Result<CpuEvent> {
-        self.run_to_event(vm, false, 0)
+        self.run_to_event(vm, false)
     }
 
     pub(super) fn run_to_event(
         &mut self,
         vm: &AddressSpace<'_>,
         preempt: bool,
-        previous_instructions: u64,
     ) -> anyhow::Result<CpuEvent> {
-        let starting_count = self.retired;
         loop {
             let event = self.run()?;
-            ensure!(
-                event.instructions - starting_count + previous_instructions
-                    <= MAX_INSTRUCTIONS_PER_SYSCALL,
-                "Guest did not reach a syscall after {MAX_INSTRUCTIONS_PER_SYSCALL} instructions at PC {:#x}",
-                event.pc
-            );
             match event.stop {
                 Stop::Budget if preempt => return Ok(event),
                 Stop::Budget => continue,

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::rc::Rc;
 
-use super::{EXECUTE, PAGE};
+use super::{EXECUTE, PAGE, WRITE};
 use crate::guest::memory_budget::Page as ManagedPage;
 use crate::guest::shared_memory::MemoryPage;
 
@@ -146,7 +146,8 @@ impl Pages {
         let mut executable_changed = false;
         for &index in self.mapped.range(range).map(|(_, index)| index) {
             let page = self.pages[index].as_mut().expect("mapped page");
-            executable_changed |= (page.permissions ^ permissions) & EXECUTE != 0;
+            executable_changed |= (page.permissions | permissions) & EXECUTE != 0
+                && (page.permissions ^ permissions) & (EXECUTE | WRITE) != 0;
             page.permissions = permissions;
         }
         executable_changed

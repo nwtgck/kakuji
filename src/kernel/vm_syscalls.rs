@@ -118,6 +118,16 @@ impl SyscallContext<'_, '_> {
             Ok(range) => range,
             Err(error) => return Ok(error.errno()),
         };
+        // /dev/zero creates a new zero-filled mapping with no file backing.
+        let file = if file != 0
+            && matches!(
+                self.task.file(file)?.data,
+                crate::image::FileData::Device(crate::image::Device::Zero)
+            ) {
+            0
+        } else {
+            file
+        };
         let mapping = if file != 0 {
             let handle = self.task.file(file)?;
             let offset = page_offset

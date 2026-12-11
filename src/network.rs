@@ -1,9 +1,32 @@
 use std::fmt;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::str::FromStr;
+
+mod forward;
+pub(crate) use forward::{Direction, Forward, Transport, parse_publish};
 
 pub(crate) const DNS_ADDRESS: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
 pub(crate) const PROXY_ADDRESS: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
+pub(crate) const MAX_DATAGRAM: usize = 65_507;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TcpKeepalive {
+    pub(crate) enabled: bool,
+    pub(crate) idle: u16,
+    pub(crate) interval: u16,
+    pub(crate) probes: u8,
+}
+
+impl Default for TcpKeepalive {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            idle: 7200,
+            interval: 75,
+            probes: 9,
+        }
+    }
+}
 
 pub(crate) fn is_reserved(address: Ipv4Addr) -> bool {
     matches!(address.octets(), [198, 18 | 19, ..])
@@ -88,6 +111,7 @@ impl fmt::Display for NetworkRule {
 pub(crate) struct NetworkPolicy {
     pub(crate) all: bool,
     pub(crate) rules: Vec<NetworkRule>,
+    pub(crate) forwards: Vec<Forward>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -99,13 +123,15 @@ pub(crate) enum Destination<'a> {
 pub(crate) enum NetworkTarget {
     Ip(SocketAddrV4),
     Name(String, u16),
+    Forward(u16),
 }
 
 impl NetworkTarget {
-    pub(crate) fn destination(&self) -> Destination<'_> {
+    pub(crate) fn destination(&self) -> Option<Destination<'_>> {
         match self {
-            Self::Ip(address) => Destination::Ip(*address),
-            Self::Name(name, port) => Destination::Name(name, *port),
+            Self::Ip(address) => Some(Destination::Ip(*address)),
+            Self::Name(name, port) => Some(Destination::Name(name, *port)),
+            Self::Forward(_) => None,
         }
     }
 }
@@ -121,7 +147,38 @@ impl From<Destination<'_>> for NetworkTarget {
 
 impl NetworkPolicy {
     pub(crate) fn enabled(&self) -> bool {
+        self.egress_enabled() || !self.forwards.is_empty()
+    }
+
+    pub(crate) fn egress_enabled(&self) -> bool {
         self.all || !self.rules.is_empty()
+    }
+
+    pub(crate) fn validate_forwards(&self) -> anyhow::Result<()> {
+        for (index, rule) in self.forwards.iter().enumerate() {
+            if rule.direction == Direction::ToHost {
+                anyhow::ensure!(
+                    !self.forwards[..index]
+                        .iter()
+                        .any(|previous| previous.direction == Direction::ToHost
+                            && previous.transport == rule.transport
+                            && previous.guest == rule.guest),
+                    "Duplicate guest port forwarding rule: {rule}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn forward_to_host(&self, port: u16, transport: Transport) -> Option<SocketAddr> {
+        self.forwards
+            .iter()
+            .find(|rule| {
+                rule.direction == Direction::ToHost
+                    && rule.transport == transport
+                    && rule.guest == port
+            })
+            .map(|rule| rule.host)
     }
 
     pub(crate) fn allows_lookup(&self, name: &str) -> bool {
@@ -218,6 +275,7 @@ mod tests {
         let policy = NetworkPolicy {
             rules: vec!["*.Demo.Test.:443".parse()?, "local.test:80".parse()?],
             all: false,
+            forwards: Vec::new(),
         };
         assert!(policy.allows(Destination::Name("a.demo.test", 443)));
         assert!(policy.allows(Destination::Name("b.a.demo.test", 443)));

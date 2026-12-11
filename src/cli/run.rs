@@ -6,7 +6,7 @@ use clap::Args;
 use crate::guest::run_image;
 use crate::host::gui::GuiAddress;
 use crate::host::process;
-use crate::network::{NetworkPolicy, NetworkRule};
+use crate::network::{Forward, NetworkPolicy, NetworkRule};
 
 #[derive(Args)]
 struct NetworkArgs {
@@ -16,6 +16,9 @@ struct NetworkArgs {
     /// Allow outbound TCP to any destination supported by the guest network.
     #[arg(long)]
     allow_net_all: bool,
+    /// Forward a TCP or UDP port between host and guest.
+    #[arg(long, value_name = "SOURCE=DESTINATION[/PROTOCOL]")]
+    port: Vec<Forward>,
 }
 
 impl From<NetworkArgs> for NetworkPolicy {
@@ -23,6 +26,7 @@ impl From<NetworkArgs> for NetworkPolicy {
         Self {
             all: args.allow_net_all,
             rules: args.allow_net,
+            forwards: args.port,
         }
     }
 }

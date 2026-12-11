@@ -3,6 +3,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::rc::{Rc, Weak};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::guest::shared_memory::{PAGE_SIZE, SharedMemory, SharedPage};
 
@@ -58,6 +59,7 @@ pub(super) struct TempNode {
     mode: Cell<u16>,
     owner: Cell<(u32, u32)>,
     links: Cell<u32>,
+    modified: Cell<Duration>,
     bytes: Option<RefCell<FileContents>>,
     link: Option<Vec<u8>>,
     pipe: RefCell<Weak<RefCell<Pipe>>>,
@@ -226,6 +228,7 @@ impl TempNode {
             mode: Cell::new(kind as u16 | mode),
             owner: Cell::new(owner),
             links: Cell::new(if kind == NodeKind::Directory { 2 } else { 1 }),
+            modified: Cell::new(wall_time()),
             bytes: (kind == NodeKind::File).then(|| RefCell::new(FileContents::Inline(Vec::new()))),
             link: None,
             pipe: RefCell::default(),
@@ -328,6 +331,7 @@ impl TempNode {
             owner: self.owner.get(),
             links: self.links.get(),
             device: 0,
+            modified: self.modified.get(),
             size: self.bytes.as_ref().map_or_else(
                 || self.link.as_ref().map_or(0, |link| link.len() as u64),
                 |data| data.borrow().len() as u64,
@@ -419,6 +423,9 @@ impl TempNode {
             FileContents::Shared(data) => data.write_at(offset, bytes)?,
         }
         self.account_resize(old, size);
+        if !bytes.is_empty() {
+            self.modified.set(wall_time());
+        }
         Ok(())
     }
 
@@ -436,6 +443,7 @@ impl TempNode {
             FileContents::Shared(data) => data.truncate(size)?,
         }
         self.account_resize(old, size);
+        self.modified.set(wall_time());
         Ok(())
     }
 
@@ -559,6 +567,12 @@ impl TempNode {
     pub(super) fn release_locks(&self, owner: u64) {
         self.locks.borrow_mut().retain(|lock| lock.owner != owner);
     }
+}
+
+fn wall_time() -> Duration {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
 }
 
 impl Drop for TempNode {

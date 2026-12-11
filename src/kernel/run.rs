@@ -40,14 +40,19 @@ mod dns;
 mod egress;
 #[path = "gui_bridge.rs"]
 mod gui_bridge;
+#[path = "port_bridge.rs"]
+mod port_bridge;
 #[path = "syscall.rs"]
 mod syscall;
 #[path = "tcp_loopback.rs"]
 mod tcp_loopback;
+#[path = "udp.rs"]
+mod udp;
 #[path = "unix_socket.rs"]
 mod unix_socket;
 use super::exec::ExecEntry;
 use gui_bridge::GuiBridge;
+use port_bridge::PortBridge;
 #[cfg(test)]
 use syscall::SYS_BRK;
 use syscall::{ChildStart, ExecRequest};
@@ -97,29 +102,25 @@ pub(crate) fn run_command(
             ELF_HWCAP_BASE | if sha2 { ELF_HWCAP_SHA2 } else { 0 },
         ),
         WorkerCpu::Rust { memory, .. } => {
-            if let Some(bytes) = memory {
-                let budget = crate::guest::memory_budget::MemoryBudget::new(bytes);
-                let shared = SharedMemory::with_budget(budget.clone());
-                rootfs.memory_budget = Some(budget);
-                rootfs.temporary.get_mut().use_budget(shared.clone(), bytes);
-                (
-                    shared,
-                    (0..count)
-                        .map(|_| CpuProbe::rust_with_limit(bytes))
-                        .collect::<Vec<_>>(),
-                    ELF_HWCAP_BASE,
-                )
-            } else {
-                (
-                    SharedMemory::in_memory(),
-                    (0..count).map(|_| CpuProbe::rust()).collect(),
-                    ELF_HWCAP_BASE,
-                )
-            }
+            let bytes = memory.unwrap_or(crate::host::memory::FALLBACK_GUEST_MEMORY);
+            let budget = crate::guest::memory_budget::MemoryBudget::new(bytes);
+            let shared = SharedMemory::with_budget(budget.clone());
+            rootfs.memory_budget = Some(budget);
+            rootfs.temporary.get_mut().use_budget(shared.clone(), bytes);
+            (
+                shared,
+                (0..count)
+                    .map(|_| CpuProbe::rust_with_limit(bytes))
+                    .collect::<Vec<_>>(),
+                ELF_HWCAP_BASE,
+            )
         }
     };
     rootfs.shared_memory = Some(shared_memory);
-    if outbound.is_some() {
+    if outbound
+        .as_ref()
+        .is_some_and(|(_, policy)| policy.egress_enabled())
+    {
         rootfs.install_resolver()?;
     }
     let workspaces: Vec<_> = (exec_workspace.start..exec_workspace.end)
@@ -184,6 +185,7 @@ pub(crate) fn run_command(
         init.attach_input(&mut memory, stdin)?;
         let unix_sockets = init.unix_sockets.clone();
         active[0] = Some(Process::new(init, symbols, None));
+        let mut ports = PortBridge::default();
         let status = schedule(
             &mut active,
             &mut spare,
@@ -191,11 +193,15 @@ pub(crate) fn run_command(
             &mut memory,
             &unix_sockets,
             gui.map(|channel| GuiBridge::new(channel, network.clone())),
+            &mut ports,
         )?;
         drop(active);
         drop(unix_sockets);
+        ports
+            .finish(&network)
+            .context("Flushing published TCP connections")?;
         if let Some(egress) = network.borrow_mut().egress.as_mut() {
-            egress.finish().context("Flushing outbound TCP")?;
+            egress.finish().context("Flushing the network broker")?;
         }
         status
     };
@@ -236,7 +242,7 @@ impl<'a, 'image> Process<'a, 'image> {
             kernel,
             symbols,
             parent,
-            stop: ThreadStop::Ready(0),
+            stop: ThreadStop::Ready { preempted: false },
             stopped: false,
             vfork_result: None,
             thread_syscalls: 0,
@@ -292,7 +298,7 @@ impl<'a, 'image> Process<'a, 'image> {
                     Step::Resume => {
                         self.thread_syscalls += 1;
                         if self.thread_syscalls >= THREAD_SYSCALL_QUANTUM
-                            || !matches!(self.stop, ThreadStop::Ready(0))
+                            || !matches!(self.stop, ThreadStop::Ready { preempted: false })
                         {
                             self.thread_syscalls = 0;
                             self.kernel.switch_thread(memory, &mut self.stop, false)?;
@@ -317,7 +323,8 @@ impl<'a, 'image> Process<'a, 'image> {
         service_host_io: bool,
     ) -> anyhow::Result<Step> {
         self.kernel.cpu.reconcile_shared_pages()?;
-        let event = match std::mem::replace(&mut self.stop, ThreadStop::Ready(0)) {
+        let event = match std::mem::replace(&mut self.stop, ThreadStop::Ready { preempted: false })
+        {
             ThreadStop::Retry(event, wait) => {
                 self.kernel.poll_wait = wait;
                 *event
@@ -326,16 +333,15 @@ impl<'a, 'image> Process<'a, 'image> {
                 self.kernel.cpu.syscall_result(result)?;
                 return Ok(Step::Resume);
             }
-            ThreadStop::Ready(instructions) => {
-                let previous = self.kernel.cpu.retired;
+            ThreadStop::Ready { .. } => {
                 let start = Instant::now();
                 let event = match self.kernel.cpu.run_to_event(
                     &self.kernel.task.user,
                     service_host_io
                         || self.kernel.threads.has_runnable()
+                        || peers.iter().any(Option::is_some)
                         || self.kernel.alarm.deadline.is_some()
                         || self.kernel.stdin.as_ref().is_some_and(|input| input.tty),
-                    instructions,
                 ) {
                     Ok(event) => event,
                     Err(error)
@@ -359,7 +365,7 @@ impl<'a, 'image> Process<'a, 'image> {
                 let cpu_time = &self.kernel.task.rootfs.cpu_time;
                 cpu_time.set(cpu_time.get() + elapsed);
                 if event.stop == Stop::Budget {
-                    self.stop = ThreadStop::Ready(instructions + event.instructions - previous);
+                    self.stop = ThreadStop::Ready { preempted: true };
                     return Ok(Step::Resume);
                 }
                 event
@@ -635,6 +641,7 @@ fn schedule<'a, 'image>(
     memory: &mut [u8],
     unix_sockets: &UnixSocketRegistry<'image>,
     mut gui: Option<GuiBridge>,
+    ports: &mut PortBridge,
 ) -> anyhow::Result<u8> {
     let mut previous_workspace = vec![0; KERNEL_MEMORY];
     let terminal_input = active[0]
@@ -666,10 +673,16 @@ fn schedule<'a, 'image>(
         if let Some(network) = active[0]
             .as_ref()
             .and_then(|init| init.kernel.network.as_ref())
-            && let Some(egress) = network.borrow_mut().egress.as_mut()
         {
-            service_host_io = true;
-            progressed |= egress.pump().context("Relaying outbound TCP")?;
+            let relayed = network
+                .borrow_mut()
+                .pump_egress()
+                .context("Relaying guest network traffic")?;
+            if let Some(relayed) = relayed {
+                service_host_io = true;
+                progressed |= relayed;
+                progressed |= ports.pump(network).context("Forwarding guest ports")?;
+            }
         }
         for index in 0..active.len() {
             let Some(mut process) = active[index].take() else {
@@ -798,7 +811,7 @@ fn schedule<'a, 'image>(
                 .flat_map(|proc| proc.kernel.sockets.values().cloned()),
         );
         if !progressed {
-            wait_for_guest(active, gui.as_ref())?;
+            wait_for_guest(active, gui.as_ref(), ports)?;
         }
     }
 }
@@ -806,6 +819,7 @@ fn schedule<'a, 'image>(
 fn wait_for_guest(
     active: &[Option<Process<'_, '_>>],
     gui: Option<&GuiBridge>,
+    ports: &PortBridge,
 ) -> anyhow::Result<()> {
     let network = active[0]
         .as_ref()
@@ -814,7 +828,11 @@ fn wait_for_guest(
     let egress_deadline =
         network.and_then(|network| network.borrow().egress.as_ref()?.next_deadline());
     let mut wait = PollWait {
-        deadline: network_deadline.into_iter().chain(egress_deadline).min(),
+        deadline: network_deadline
+            .into_iter()
+            .chain(egress_deadline)
+            .chain(ports.next_deadline())
+            .min(),
         ..PollWait::default()
     };
     let mut stdin = None;

@@ -152,8 +152,8 @@ fn dispatch(
         | SYS_SCHED_SETAFFINITY => loader.scheduler_call(memory, regs, index),
         SYS_NEWUNAME => {
             let address = read_u64(memory, regs + entry::PT_REGS_FIELD_1 as u64)?;
-            let name = super::super::initramfs::linked_uts_name()?;
-            Ok(if loader.store_user(address, name)? == 0 {
+            let name = super::super::initramfs::guest_uts_name()?;
+            Ok(if loader.store_user(address, &name)? == 0 {
                 0
             } else {
                 -14i64 as u64
@@ -258,6 +258,7 @@ const F_GETFD: u64 = 1;
 const F_SETFD: u64 = 2;
 const F_GETFL: u64 = 3;
 const F_SETFL: u64 = 4;
+const F_GETPIPE_SZ: u64 = 1032;
 const S_IFMT: u16 = 0o170000;
 const S_IFLNK: u16 = 0o120000;
 const S_IFDIR: u16 = 0o040000;
@@ -320,6 +321,7 @@ pub(super) struct SyscallContext<'a, 'image> {
     shared_file_states: BTreeMap<u64, Rc<FileState>>,
     stream_files: BTreeMap<u64, Rc<usize>>,
     stream_operations: u64,
+    zero_operations: u64,
     control_file: Option<u64>,
     control: Vec<u8>,
     pub(super) stdin: Option<GuestInput>,
@@ -685,6 +687,7 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
             shared_file_states: BTreeMap::new(),
             stream_files: BTreeMap::new(),
             stream_operations: 0,
+            zero_operations: 0,
             control_file: None,
             control: Vec::new(),
             stdin: None,
@@ -721,9 +724,8 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         Ok(context)
     }
 
-    fn install_streams(&mut self, memory: &mut [u8]) -> anyhow::Result<()> {
+    fn install_stream_operations(&mut self, memory: &mut [u8]) -> anyhow::Result<u64> {
         let ops = self.task.arena.allocate(io::FILE_OPERATIONS_SIZE)?;
-        self.stream_operations = ops;
         write_u64(
             memory,
             ops + io::FILE_OPERATIONS_FIELD_3 as u64,
@@ -739,6 +741,27 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
             ops + poll::FILE_OPERATIONS_FIELD_9 as u64,
             POLL_GUEST_STREAM,
         )?;
+        Ok(ops)
+    }
+
+    fn stream_operations_for(&self, data: &FileData<'_>) -> u64 {
+        if matches!(data, FileData::Device(Device::Zero)) {
+            self.zero_operations
+        } else {
+            self.stream_operations
+        }
+    }
+
+    fn install_streams(&mut self, memory: &mut [u8]) -> anyhow::Result<()> {
+        self.stream_operations = self.install_stream_operations(memory)?;
+        self.zero_operations = self.install_stream_operations(memory)?;
+        // The translated mmap check only tests whether this operation is present.
+        write_u64(
+            memory,
+            self.zero_operations + mmap::FILE_OPERATIONS_FIELD_12 as u64,
+            self.zero_operations,
+        )?;
+        let ops = self.stream_operations;
         for fd in 0..3 {
             let file = self.task.open(memory, FileData::Bytes(b""))?;
             let handle = self
@@ -755,6 +778,7 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
                 links: 1,
                 size: 0,
                 device: 0,
+                modified: Default::default(),
             });
             let access = if fd == 0 {
                 FMODE_READ | FMODE_CAN_READ
@@ -1304,7 +1328,7 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         } else if let Some(info) = &proc_file {
             (info.metadata(), None)
         } else {
-            match rootfs.resolve(path, follow, identity) {
+            match rootfs.resolve_for_open(path, follow, identity, flags & O_CREAT != 0) {
                 Ok(GuestPath::Temporary(path)) => {
                     let mode = read_u32(memory, options + open::OPEN_FLAGS_FIELD_1 as u64)? as u16;
                     return self.open_temporary(memory, path, flags, mode);
@@ -1315,7 +1339,6 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
                     }
                     (image.metadata(), Some(image))
                 }
-                Err(2) if flags & O_CREAT != 0 => return Ok(-30i64 as u64),
                 Err(error) => return Ok((-i64::from(error)) as u64),
             }
         };
@@ -1348,6 +1371,7 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
                 None,
             )
         };
+        let operations = self.stream_operations_for(&contents);
         let file = self.task.open(memory, contents)?;
         let handle = self
             .task
@@ -1359,11 +1383,7 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         handle.directory = entries;
         handle.directory_path = directory_path;
         let mode = if device {
-            write_u64(
-                memory,
-                file + io::FILE_FIELD_2 as u64,
-                self.stream_operations,
-            )?;
+            write_u64(memory, file + io::FILE_FIELD_2 as u64, operations)?;
             let readable = if flags & 3 != 1 {
                 FMODE_READ | FMODE_CAN_READ
             } else {
@@ -1406,6 +1426,7 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
             links: 1,
             size: 0,
             device: 0,
+            modified: Default::default(),
         });
         write_u32(
             memory,
@@ -1466,6 +1487,11 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
                 let address = read_u64(memory, regs + 16)?;
                 self.temporary_lock(memory, file, command, address)
             }
+            F_GETPIPE_SZ => Ok(if self.pipes.contains_key(&file) {
+                descriptors::PIPE_CAPACITY as u64
+            } else {
+                -9i64 as u64 // EBADF
+            }),
             1033 | 1034 => {
                 let handle = self.task.file(file)?;
                 let Some(node) = &handle.temporary else {
@@ -1494,7 +1520,7 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
                 write_u32(memory, offset, ((old & !mask) | (flags & mask)) as u32)?;
                 Ok(0)
             }
-            _ => bail!("Unsupported guest fcntl command {command}"),
+            _ => Ok(-22i64 as u64), // EINVAL
         }
     }
 
@@ -1662,12 +1688,23 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         }
     }
 
-    fn read_random(&mut self, mut address: u64, count: u64) -> anyhow::Result<u64> {
+    fn read_random(&mut self, address: u64, count: u64) -> anyhow::Result<u64> {
+        self.read_generated(address, count, |bytes| {
+            getrandom::fill(bytes).context("Obtaining host entropy")
+        })
+    }
+
+    fn read_generated(
+        &mut self,
+        mut address: u64,
+        count: u64,
+        mut fill: impl FnMut(&mut [u8]) -> anyhow::Result<()>,
+    ) -> anyhow::Result<u64> {
         let mut remaining = count;
         let mut data = [0; PAGE];
         while remaining > 0 {
             let bytes = &mut data[..remaining.min(PAGE as u64) as usize];
-            getrandom::fill(bytes).context("Obtaining host entropy")?;
+            fill(bytes)?;
             let left = self.cpu.user_write(&mut self.task.user, address, bytes)?;
             let copied = (bytes.len() - left) as u64;
             address += copied;
@@ -1742,7 +1779,8 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         if let FileData::Device(device) = self.task.file(file)?.data {
             return match device {
                 Device::Null => Ok(0),
-                Device::Urandom => self.read_random(address, count),
+                Device::Zero | Device::Full => self.read_generated(address, count, |_| Ok(())),
+                Device::Random | Device::Urandom => self.read_random(address, count),
             };
         }
         ensure!(pos != 0, "Seekable guest file read without a position");
@@ -1831,9 +1869,12 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         if !control
             && !stdout
             && stream != Some(2)
-            && matches!(self.task.file(file)?.data, FileData::Device(_))
+            && let FileData::Device(device) = self.task.file(file)?.data
         {
-            return Ok(count);
+            return Ok(match device {
+                Device::Full => -28i64 as u64, // ENOSPC
+                _ => count,
+            });
         }
         ensure!(
             control || stdout || stream == Some(2),
@@ -2212,6 +2253,13 @@ fn fill_kstat(memory: &mut [u8], target: u64, metadata: FileMetadata) -> anyhow:
         metadata.owner.1,
     )?;
     write_u64(memory, target + stat::KSTAT_FIELD_11 as u64, metadata.size)?;
+    let modified = target + stat::KSTAT_FIELD_13 as u64;
+    write_u64(memory, modified, metadata.modified.as_secs())?;
+    write_u64(
+        memory,
+        modified + 8,
+        u64::from(metadata.modified.subsec_nanos()),
+    )?;
     write_u64(
         memory,
         target + stat::KSTAT_FIELD_16 as u64,

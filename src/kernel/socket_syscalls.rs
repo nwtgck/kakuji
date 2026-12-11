@@ -5,9 +5,9 @@ use std::rc::Rc;
 use crate::image::FileData;
 use anyhow::Context as _;
 
-use super::super::dns::DnsSocket;
 use super::super::initramfs::FileMetadata;
 use super::super::tcp_loopback::{BUFFER_SIZE, WOULD_BLOCK};
+use super::super::udp::UdpSocket;
 use super::super::unix_socket::UnixSocket;
 use super::generated::numbers::{
     SYS_ACCEPT, SYS_ACCEPT4, SYS_BIND, SYS_CONNECT, SYS_GETPEERNAME, SYS_GETSOCKNAME,
@@ -20,8 +20,8 @@ use super::{
     write_u32, write_u64,
 };
 
-#[path = "dns_syscalls.rs"]
-mod dns_syscalls;
+#[path = "udp_syscalls.rs"]
+mod udp_syscalls;
 
 const AF_INET: u16 = 2;
 pub(super) const SOCK_STREAM: u32 = 1;
@@ -41,7 +41,7 @@ pub(super) fn errno(error: i32) -> u64 {
 
 pub(in super::super) enum Socket<'image> {
     Tcp(TcpSocket),
-    Dns(DnsSocket),
+    Udp(UdpSocket),
     Unix(UnixSocket<'image>),
 }
 
@@ -49,7 +49,7 @@ impl Socket<'_> {
     pub(super) fn nonblocking(&self) -> &Cell<bool> {
         match self {
             Self::Tcp(socket) => &socket.nonblocking,
-            Self::Dns(socket) => &socket.nonblocking,
+            Self::Udp(socket) => &socket.nonblocking,
             Self::Unix(socket) => &socket.nonblocking,
         }
     }
@@ -57,7 +57,7 @@ impl Socket<'_> {
     pub(super) fn poll_events(&self) -> u64 {
         match self {
             Self::Tcp(socket) => socket.poll_events(),
-            Self::Dns(socket) => socket.poll_state().0,
+            Self::Udp(socket) => socket.poll_state().0,
             Self::Unix(socket) => socket.poll_events(),
         }
     }
@@ -65,7 +65,7 @@ impl Socket<'_> {
     pub(super) fn poll_state(&self, edge: bool) -> (u64, [u64; 2]) {
         match self {
             Self::Tcp(socket) => socket.poll_state(edge),
-            Self::Dns(socket) => socket.poll_state(),
+            Self::Udp(socket) => socket.poll_state(),
             Self::Unix(socket) => (socket.poll_events(), socket.poll_revisions()),
         }
     }
@@ -101,9 +101,7 @@ impl<'image> SyscallContext<'_, 'image> {
             let nonblocking = kind & O_NONBLOCK != 0;
             let socket = match (kind & !SOCK_FLAGS, third) {
                 (SOCK_STREAM, 0 | IPPROTO_TCP) => Socket::Tcp(TcpSocket::new(network, nonblocking)),
-                (SOCK_DGRAM, 0 | IPPROTO_UDP) if network.borrow().egress.is_some() => {
-                    Socket::Dns(DnsSocket::new(network, nonblocking))
-                }
+                (SOCK_DGRAM, 0 | IPPROTO_UDP) => Socket::Udp(UdpSocket::new(network, nonblocking)),
                 _ => return Ok(errno(93)), // EPROTONOSUPPORT
             };
             return self.install_socket(memory, fd, socket, kind);
@@ -117,7 +115,7 @@ impl<'image> SyscallContext<'_, 'image> {
         };
         let socket = match &*socket {
             Socket::Tcp(socket) => socket,
-            Socket::Dns(socket) => return self.dns_call(memory, call, regs, socket, second, third),
+            Socket::Udp(socket) => return self.udp_call(memory, call, regs, socket, second, third),
             Socket::Unix(endpoint) => {
                 return self.unix_socket_call(memory, endpoint, &socket, call, regs);
             }
@@ -139,19 +137,26 @@ impl<'image> SyscallContext<'_, 'image> {
             SYS_SETSOCKOPT | SYS_GETSOCKOPT => {
                 const TCP_NODELAY: u64 = 1;
                 const TCP_KEEPIDLE: u64 = 4;
+                const TCP_KEEPINTVL: u64 = 5;
+                const TCP_KEEPCNT: u64 = 6;
                 const SOL_SOCKET: u64 = 1;
                 const SO_REUSEADDR: u64 = 2;
+                const SO_TYPE: u64 = 3;
                 const SO_ERROR: u64 = 4;
                 const SO_KEEPALIVE: u64 = 9;
                 let value = read_u64(memory, regs + 24)?;
                 let len = read_u64(memory, regs + 32)?;
+                let mut keepalive = socket.keepalive();
                 if call == SYS_GETSOCKOPT {
                     let option = match (second, third) {
                         (SOL_SOCKET, SO_ERROR) => socket.socket_error(),
+                        (SOL_SOCKET, SO_TYPE) => SOCK_STREAM,
                         (SOL_SOCKET, SO_REUSEADDR) => u32::from(socket.reuse_address()),
-                        (SOL_SOCKET, SO_KEEPALIVE) => u32::from(socket.keepalive()),
+                        (SOL_SOCKET, SO_KEEPALIVE) => u32::from(keepalive.enabled),
                         (IPPROTO_TCP, TCP_NODELAY) => u32::from(socket.no_delay()),
-                        (IPPROTO_TCP, TCP_KEEPIDLE) => socket.keepalive_idle(),
+                        (IPPROTO_TCP, TCP_KEEPIDLE) => u32::from(keepalive.idle),
+                        (IPPROTO_TCP, TCP_KEEPINTVL) => u32::from(keepalive.interval),
+                        (IPPROTO_TCP, TCP_KEEPCNT) => u32::from(keepalive.probes),
                         _ => return Ok(errno(92)), // ENOPROTOOPT
                     };
                     return self.store_socket_value(value, len, &option.to_le_bytes(), false);
@@ -165,10 +170,19 @@ impl<'image> SyscallContext<'_, 'image> {
                 let option = super::read_u32(&bytes, 0)? as u32;
                 match (second, third) {
                     (SOL_SOCKET, SO_REUSEADDR) => socket.set_reuse_address(option != 0),
-                    (SOL_SOCKET, SO_KEEPALIVE) => socket.set_keepalive(option != 0),
                     (IPPROTO_TCP, TCP_NODELAY) => socket.set_no_delay(option != 0),
-                    (IPPROTO_TCP, TCP_KEEPIDLE) => {
-                        return Ok(socket.set_keepalive_idle(option).map_or_else(errno, |()| 0));
+                    (SOL_SOCKET, SO_KEEPALIVE) => {
+                        keepalive.enabled = option != 0;
+                        socket.set_keepalive(keepalive);
+                    }
+                    (IPPROTO_TCP, TCP_KEEPIDLE | TCP_KEEPINTVL | TCP_KEEPCNT) => {
+                        match (third, option) {
+                            (TCP_KEEPIDLE, 1..=32767) => keepalive.idle = option as u16,
+                            (TCP_KEEPINTVL, 1..=32767) => keepalive.interval = option as u16,
+                            (TCP_KEEPCNT, 1..=127) => keepalive.probes = option as u8,
+                            _ => return Ok(errno(22)), // EINVAL
+                        }
+                        socket.set_keepalive(keepalive);
                     }
                     _ => return Ok(errno(92)),
                 }
@@ -263,6 +277,7 @@ impl<'image> SyscallContext<'_, 'image> {
             links: 1,
             size: 0,
             device: 0,
+            modified: Default::default(),
         });
         let fmode = FMODE_STREAM | FMODE_READ | FMODE_WRITE | FMODE_CAN_READ | FMODE_CAN_WRITE;
         write_u32(memory, file + io::FILE_FIELD_1 as u64, fmode)?;
@@ -344,7 +359,7 @@ impl<'image> SyscallContext<'_, 'image> {
     ) -> anyhow::Result<u64> {
         match socket {
             Socket::Tcp(socket) => self.tcp_send(socket, address, count, flags),
-            Socket::Dns(socket) => self.dns_send(socket, address, count, flags, None),
+            Socket::Udp(socket) => self.udp_send(socket, address, count, flags, None),
             Socket::Unix(socket) => self.unix_send(socket, address, count, flags),
         }
     }
@@ -358,7 +373,7 @@ impl<'image> SyscallContext<'_, 'image> {
     ) -> anyhow::Result<u64> {
         match socket {
             Socket::Tcp(socket) => self.tcp_receive(socket, address, count, flags),
-            Socket::Dns(socket) => self.dns_receive(socket, address, count, flags),
+            Socket::Udp(socket) => self.udp_receive(socket, address, count, flags, None),
             Socket::Unix(socket) => self.unix_receive(socket, address, count, flags),
         }
     }

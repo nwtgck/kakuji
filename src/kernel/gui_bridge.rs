@@ -160,7 +160,7 @@ impl Connection {
                 return Ok(false);
             }
             let target = SocketAddrV4::new(Ipv4Addr::LOCALHOST, GUEST_GUI_PORT);
-            match self.socket.connect(target) {
+            match self.socket.connect_local(target) {
                 Ok(()) => self.connecting = None,
                 Err(111 | 114 | 115) if now < deadline => {
                     self.connecting = Some((now + CONNECT_RETRY, deadline));

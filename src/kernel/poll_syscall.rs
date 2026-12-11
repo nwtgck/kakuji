@@ -5,7 +5,7 @@ use crate::guest::io::{
 };
 use crate::guest::memory::{read_u32, read_u64};
 use anyhow::{bail, ensure};
-use rustix::event::{PollFlags, Timespec, poll as host_poll};
+use rustix::event::{PollFlags, Timespec};
 
 use super::{EventFile, FILE_TABLE_SIZE, POLL_GUEST_STREAM, SyscallContext, entry, poll};
 
@@ -115,17 +115,14 @@ impl SyscallContext<'_, '_> {
                 if read_u64(&mask, 8)? != 8 {
                     return Ok(-22i64 as u64);
                 }
-                // Guest tasks cannot deliver signals while the worker is blocked.
-                // Validate the temporary mask without applying it to the host process.
+                // Validate the guest mask without changing the host process mask.
                 if self.cpu.user_read(&self.task.user, address, 8)?.is_none() {
                     return Ok(-14i64 as u64);
                 }
             }
         }
         let timeout_pointer = read_u64(memory, regs + 32)?;
-        let timeout = if timeout_pointer == 0 {
-            None
-        } else {
+        if timeout_pointer != 0 && self.poll_wait.deadline.is_none() {
             let Some(bytes) = self.cpu.user_read(&self.task.user, timeout_pointer, 16)? else {
                 return Ok(-14i64 as u64);
             };
@@ -134,8 +131,10 @@ impl SyscallContext<'_, '_> {
             if tv_sec < 0 || !(0..1_000_000_000).contains(&tv_nsec) {
                 return Ok(-22i64 as u64);
             }
-            Some(Timespec { tv_sec, tv_nsec })
-        };
+            let timeout = Duration::new(tv_sec as u64, tv_nsec as u32)
+                .min(Duration::from_nanos(i64::MAX as u64));
+            self.poll_wait.deadline = Instant::now().checked_add(timeout);
+        }
 
         let addresses = [
             read_u64(memory, regs + 8)?,
@@ -153,7 +152,6 @@ impl SyscallContext<'_, '_> {
             }
         }
 
-        let mut pending = Vec::new();
         let mut interest = PollFlags::empty();
         let mut ready = 0;
         let immediate_input = self
@@ -185,27 +183,20 @@ impl SyscallContext<'_, '_> {
                             .get(&file)
                             .map_or(PollFlags::empty(), EventFile::input_interest)
                     };
-                    if !waits_for_input.is_empty() {
-                        interest |= waits_for_input;
-                        pending.push((index, byte, bit, file));
-                    }
+                    interest |= waits_for_input;
                 }
             }
         }
-        if ready == 0 {
-            if let Some(input) = self.stdin.as_ref().filter(|_| !interest.is_empty()) {
-                let events = input.poll_for(interest, timeout.as_ref())?;
-                for (index, byte, bit, file) in pending {
-                    if self.descriptor_events(file, events) & SELECT_EVENTS[index] != 0
-                        && let Some(set) = &mut sets[index]
-                    {
-                        set[byte] |= bit;
-                        ready += 1;
-                    }
-                }
-            } else {
-                host_poll(&mut [], timeout.as_ref())?;
-            }
+        if ready == 0
+            && self
+                .poll_wait
+                .deadline
+                .is_none_or(|deadline| Instant::now() < deadline)
+        {
+            // Keep the original fd sets for the next scan while other guest tasks run.
+            self.poll_wait.stdin = interest;
+            self.waiting = true;
+            return Ok(0);
         }
 
         for (address, set) in addresses.into_iter().zip(sets) {

@@ -592,6 +592,33 @@ fn rust_engine_invalidates_decoded_writable_code_and_enforces_execute_permission
 }
 
 #[test]
+fn rust_engine_tracks_writes_after_protecting_a_cached_readonly_block() -> anyhow::Result<()> {
+    let mut registers = Registers::new(CODE, 0);
+    registers.x[1] = 0xd280_0060; // mov x0, #3
+    registers.x[2] = CODE + 8;
+    let mut engine = aarch64::Interpreter::new();
+    engine.reset(&registers)?;
+    engine.map_page(
+        CODE,
+        READ | EXECUTE,
+        text_page(&[
+            0xd503_201f, // nop
+            0xb900_0041, // str w1, [x2]
+            0xd280_0020, // mov x0, #1
+            0xd400_0001, // svc #0
+        ]),
+    )?;
+    assert_eq!(engine.run(1)?.stop, Stop::Budget);
+    engine.protect(CODE..CODE + PAGE as u64, READ | WRITE | EXECUTE)?;
+    engine.restore_registers(&registers, false)?;
+    let event = engine.run(4)?;
+    assert_eq!(event.stop, Stop::Syscall);
+    assert_eq!(event.instructions, 5);
+    assert_eq!(event.registers[0], 3);
+    Ok(())
+}
+
+#[test]
 fn rust_engine_refetches_the_next_instruction_after_a_guest_code_write() -> anyhow::Result<()> {
     let mut registers = Registers::new(CODE, 0);
     registers.x[1] = 0xd280_0060; // mov x0, #3

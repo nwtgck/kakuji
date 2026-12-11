@@ -31,7 +31,7 @@ kakuji run ./app.tar -- ls -la
 
 Select the experimental Rust AArch64 interpreter with `kakuji run --experimental-rust-cpu ./app.tar`. Application compatibility varies by interpreter.
 
-Use `kakuji run --memory 4G ./app.tar` to set the guest-wide RAM limit and select the Rust interpreter. Page memory is allocated on demand. The guest reports the limit through `/proc/meminfo` and `sysinfo()`.
+By default the Rust interpreter gives each guest a quarter of the host's RAM, capped at 4 GiB. On Linux this accounts for visible cgroup v2 memory limits. If the host limit cannot be determined, the default is 1 GiB. Use `kakuji run --memory 4G ./app.tar` to select the Rust interpreter and set a specific guest-wide limit. Page memory is allocated on demand. The guest reports the limit through `/proc/meminfo` and `sysinfo()`.
 
 Each guest has one virtual CPU, CPU 0. Linux CPU counts, affinity and topology files report that CPU.
 
@@ -58,14 +58,28 @@ kakuji run ./app.tar bash
 
 ### Outbound network access
 
-Outbound connections are denied by default. Guest loopback at `127.0.0.1` stays inside the guest. Use `--allow-net` to permit outbound TCP by IPv4 address, IPv4 CIDR, hostname, or hostname wildcard. Each rule can end with a destination port. Multiple rules are combined, and `--allow-net-all` allows all supported outbound TCP destinations.
+Outbound connections are denied by default. Guest loopback at `127.0.0.1` stays inside the guest unless a port is explicitly forwarded to the host. Use `--allow-net` to permit outbound TCP by IPv4 address, IPv4 CIDR, hostname, or hostname wildcard. Each rule can end with a destination port. Multiple rules are combined, and `--allow-net-all` allows all supported outbound TCP destinations.
 
 ```sh
 kakuji run --allow-net example.com:443 --allow-net '*.example.org:443' ./app.tar
 kakuji run --allow-net 192.168.1.10 --allow-net 192.168.2.0/24:8080 ./app.tar
 ```
 
-Hostname rules use the guest DNS resolver and apply to the name and port used when connecting. A wildcard matches subdomains. The broker relays the TCP stream, so the rule applies at connection time. The built-in DNS resolver supports IPv4 name lookups. External UDP and direct IPv6 connections are unavailable.
+Hostname rules use the guest DNS resolver and apply to the name and port used when connecting. A wildcard matches subdomains. The broker relays the TCP stream, so the rule applies at connection time. The built-in DNS resolver supports IPv4 name lookups. Use an explicit port forward to reach a host UDP endpoint.
+
+### Port forwarding
+
+`--port SOURCE=DESTINATION` forwards TCP by default. Add `/udp` to the destination for UDP. The option can be repeated.
+
+```sh
+kakuji run --port 8080=80 ./app.tar
+kakuji run --port host:0.0.0.0:8080=guest:80 ./app.tar
+kakuji run --port guest:5432=host:5432 ./app.tar
+kakuji run --port guest:8080=host:192.168.1.10:80 ./app.tar
+kakuji run --port 5353=53/udp --port guest:5053=host:53/udp ./app.tar
+```
+
+With no endpoint prefixes the source is on the host and the destination is in the guest. A bare host port uses `127.0.0.1`. Specify `0.0.0.0` on the host to publish on all IPv4 interfaces. For a guest-to-host rule, connect to the specified port on `127.0.0.1` inside the guest. The rule grants access to that one host destination. Other outbound connections still follow the network policy.
 
 ### Browser GUI
 
@@ -95,6 +109,13 @@ kakuji cont run -it alpine:3 sh
 ```
 
 `container run` uses `--pull=missing` by default. `--pull=always` refreshes the stored image and `--pull=never` uses the local copy. `-i` attaches standard input and `-t` allocates a pseudoterminal. A pull prepares the image for direct file-range reads on subsequent runs.
+
+Use `-p` or `--publish` with Docker's single-port syntax. A missing host IP publishes on all IPv4 interfaces. A missing host port selects an available port and prints it to standard error.
+
+```sh
+kakuji cont run -p 127.0.0.1:8080:80 example
+kakuji cont run -p 5353:53/udp example
+```
 
 Pull progress goes to standard error. With `container pull -q`, standard output contains only the resolved image name.
 

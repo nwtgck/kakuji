@@ -8,6 +8,9 @@ use anyhow::Context as _;
 #[derive(Clone, Copy)]
 pub(crate) enum Device {
     Null,
+    Zero,
+    Full,
+    Random,
     Urandom,
 }
 
@@ -15,6 +18,9 @@ impl Device {
     pub(crate) fn number(self) -> u32 {
         let minor = match self {
             Self::Null => 3,
+            Self::Zero => 5,
+            Self::Full => 7,
+            Self::Random => 8,
             Self::Urandom => 9,
         };
         (1 << 20) | minor

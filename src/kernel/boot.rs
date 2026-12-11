@@ -331,14 +331,16 @@ fn linked_banner() -> anyhow::Result<&'static [u8]> {
         .context("Truncated version banner")
 }
 
-pub(in crate::kernel) fn linked_uts_name() -> anyhow::Result<&'static [u8]> {
-    const UTS_NAME_BYTES: u64 = 6 * 65;
+const UTS_FIELD_BYTES: usize = 65;
+const UTS_NAME_BYTES: usize = 6 * UTS_FIELD_BYTES;
+
+pub(in crate::kernel) fn guest_uts_name() -> anyhow::Result<[u8; UTS_NAME_BYTES]> {
     let object = kernel_object(crate::artifacts::bytes!("version.o"))?;
     let symbol = object
         .symbol_by_name("init_uts_ns")
         .context("Missing initial UTS namespace")?;
     ensure!(
-        symbol.size() >= UTS_NAME_BYTES,
+        symbol.size() >= UTS_NAME_BYTES as u64,
         "Invalid initial UTS namespace size"
     );
     let section = object.section_by_index(
@@ -346,9 +348,14 @@ pub(in crate::kernel) fn linked_uts_name() -> anyhow::Result<&'static [u8]> {
             .section_index()
             .context("Missing UTS namespace section")?,
     )?;
-    section
-        .data_range(symbol.address(), UTS_NAME_BYTES)?
-        .context("Truncated initial UTS name")
+    let mut name: [u8; UTS_NAME_BYTES] = section
+        .data_range(symbol.address(), UTS_NAME_BYTES as u64)?
+        .context("Truncated initial UTS name")?
+        .try_into()?;
+    let nodename = &mut name[UTS_FIELD_BYTES..2 * UTS_FIELD_BYTES];
+    nodename.fill(0);
+    nodename[..b"kakuji".len()].copy_from_slice(b"kakuji");
+    Ok(name)
 }
 
 struct BootProbe {

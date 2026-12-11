@@ -1,6 +1,8 @@
 use std::net::SocketAddrV4;
 
-use super::super::super::dns::{self, DnsSocket};
+use crate::network::MAX_DATAGRAM;
+
+use super::super::super::udp::UdpSocket;
 use super::super::generated::numbers::{
     SYS_BIND, SYS_CONNECT, SYS_GETPEERNAME, SYS_GETSOCKNAME, SYS_GETSOCKOPT, SYS_RECVFROM,
     SYS_RECVMSG, SYS_SENDMMSG, SYS_SENDMSG, SYS_SENDTO, SYS_SETSOCKOPT,
@@ -12,14 +14,15 @@ use super::{
 
 const SOL_IP: u64 = 0;
 const IP_RECVERR: u64 = 11;
+const MSG_TRUNC: u64 = 0x20;
 
 impl SyscallContext<'_, '_> {
-    pub(super) fn dns_call(
+    pub(super) fn udp_call(
         &mut self,
         memory: &[u8],
         call: u64,
         regs: u64,
-        socket: &DnsSocket,
+        socket: &UdpSocket,
         second: u64,
         third: u64,
     ) -> anyhow::Result<u64> {
@@ -98,22 +101,22 @@ impl SyscallContext<'_, '_> {
                         Err(error) => return Ok(errno(error)),
                     }
                 };
-                self.dns_send(socket, second, third, flags, peer)
+                self.udp_send(socket, second, third, flags, peer)
             }
             SYS_RECVFROM => {
                 let flags = read_u64(memory, regs + 24)?;
-                let result = self.dns_receive(socket, second, third, flags)?;
                 let address = read_u64(memory, regs + 32)?;
-                if address != 0 && (result as i64) >= 0 {
-                    let length = read_u64(memory, regs + 40)?;
-                    if let Err(error) = self.write_socket_address(address, length, dns::ENDPOINT)? {
-                        return Ok(errno(error));
-                    }
-                }
-                Ok(result)
+                let length = read_u64(memory, regs + 40)?;
+                self.udp_receive(
+                    socket,
+                    second,
+                    third,
+                    flags,
+                    (address != 0).then_some((address, length)),
+                )
             }
             SYS_SENDMSG | SYS_RECVMSG => {
-                self.dns_message(socket, second, third, call == SYS_SENDMSG)
+                self.udp_message(socket, second, third, call == SYS_SENDMSG)
             }
             SYS_SENDMMSG => {
                 const MMSG_SIZE: u64 = 64;
@@ -126,7 +129,7 @@ impl SyscallContext<'_, '_> {
                     else {
                         return Ok(if sent == 0 { errno(EFAULT) } else { sent });
                     };
-                    let result = self.dns_message(socket, address, flags, true)?;
+                    let result = self.udp_message(socket, address, flags, true)?;
                     if (result as i64) < 0 {
                         return Ok(if sent == 0 { result } else { sent });
                     }
@@ -141,9 +144,9 @@ impl SyscallContext<'_, '_> {
         }
     }
 
-    pub(super) fn dns_send(
+    pub(super) fn udp_send(
         &mut self,
-        socket: &DnsSocket,
+        socket: &UdpSocket,
         address: u64,
         count: u64,
         flags: u64,
@@ -152,7 +155,7 @@ impl SyscallContext<'_, '_> {
         if flags & !(MSG_DONTWAIT | MSG_NOSIGNAL) != 0 {
             return Ok(errno(95));
         }
-        if count > dns::MAX_QUERY as u64 {
+        if count > MAX_DATAGRAM as u64 {
             return Ok(errno(90)); // EMSGSIZE
         }
         let Some(bytes) = self
@@ -164,36 +167,47 @@ impl SyscallContext<'_, '_> {
         Ok(self.socket_result(socket.nonblocking.get(), socket.send(&bytes, peer), flags))
     }
 
-    pub(super) fn dns_receive(
+    pub(super) fn udp_receive(
         &mut self,
-        socket: &DnsSocket,
+        socket: &UdpSocket,
         address: u64,
         count: u64,
         flags: u64,
+        source: Option<(u64, u64)>,
     ) -> anyhow::Result<u64> {
-        if flags & !(MSG_DONTWAIT | MSG_PEEK) != 0 {
+        if flags & !(MSG_DONTWAIT | MSG_PEEK | MSG_TRUNC) != 0 {
             return Ok(errno(95));
         }
         let result = socket.receive(
-            count.min(dns::MAX_QUERY as u64) as usize,
+            count.min(MAX_DATAGRAM as u64) as usize,
             flags & MSG_PEEK != 0,
             |data| Ok(data.len() - self.store_user(address, data)?),
         )?;
+        if let (Ok((_, _, peer)), Some((address, length))) = (result, source)
+            && let Err(error) = self.write_socket_address(address, length, peer)?
+        {
+            return Ok(errno(error));
+        }
         Ok(self.socket_result(
             socket.nonblocking.get(),
-            result.map(|(count, _)| count),
+            result.map(|(count, size, _)| if flags & MSG_TRUNC != 0 { size } else { count }),
             flags,
         ))
     }
 
-    fn dns_message(
+    fn udp_message(
         &mut self,
-        socket: &DnsSocket,
+        socket: &UdpSocket,
         address: u64,
         flags: u64,
         send: bool,
     ) -> anyhow::Result<u64> {
-        let allowed = MSG_DONTWAIT | if send { MSG_NOSIGNAL } else { MSG_PEEK };
+        let allowed = MSG_DONTWAIT
+            | if send {
+                MSG_NOSIGNAL
+            } else {
+                MSG_PEEK | MSG_TRUNC
+            };
         if flags & !allowed != 0 {
             return Ok(errno(95));
         }
@@ -205,7 +219,7 @@ impl SyscallContext<'_, '_> {
             if message.control_len != 0 {
                 return Ok(errno(95));
             }
-            if message.len > dns::MAX_QUERY as u64 {
+            if message.len > MAX_DATAGRAM as u64 {
                 return Ok(errno(90));
             }
             let peer = if message.name == 0 {
@@ -228,7 +242,7 @@ impl SyscallContext<'_, '_> {
             }
             socket.send(&data, peer)
         } else {
-            let count = message.len.min(dns::MAX_QUERY as u64) as usize;
+            let count = message.len.min(MAX_DATAGRAM as u64) as usize;
             let result = socket.receive(count, flags & MSG_PEEK != 0, |mut data| {
                 let mut received = 0;
                 for vector in &message.vectors {
@@ -245,21 +259,21 @@ impl SyscallContext<'_, '_> {
                 }
                 Ok(received)
             })?;
-            if let Ok((_, truncated)) = result {
+            if let Ok((copied, size, peer)) = result {
                 if message.name != 0
                     && let Err(error) =
-                        self.write_socket_address(message.name, address + 8, dns::ENDPOINT)?
+                        self.write_socket_address(message.name, address + 8, peer)?
                 {
                     return Ok(errno(error));
                 }
-                let output_flags: u32 = if truncated { 0x20 } else { 0 }; // MSG_TRUNC
+                let output_flags: u32 = if copied < size { MSG_TRUNC as u32 } else { 0 };
                 if self.store_user(address + 40, &[0; 8])? != 0
                     || self.store_user(address + 48, &output_flags.to_le_bytes())? != 0
                 {
                     return Ok(errno(EFAULT));
                 }
             }
-            result.map(|(count, _)| count)
+            result.map(|(count, size, _)| if flags & MSG_TRUNC != 0 { size } else { count })
         };
         Ok(self.socket_result(socket.nonblocking.get(), result, flags))
     }

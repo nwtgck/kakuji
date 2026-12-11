@@ -187,10 +187,12 @@ pub(crate) fn run_worker(
         network,
         process_limit,
     } = options;
+    network.validate_forwards()?;
     let gui = gui.map(GuiListener::bind).transpose()?;
     let image = open_image(image)?;
     let spool = tempfile::tempfile().context("Creating rootfs spool")?;
     let rust_cpu = rust_cpu || !cfg!(kakuji_kwemu);
+    let memory = memory.or_else(|| rust_cpu.then(super::memory::default_guest_memory));
     let cpu = WorkerCpu::Rust {
         process_limit: usize::from(process_limit),
         memory,
@@ -249,6 +251,9 @@ pub(crate) fn run_worker(
     }
     for rule in &network.rules {
         worker.arg("--allow-net").arg(rule.to_string());
+    }
+    for rule in &network.forwards {
+        worker.arg("--port").arg(rule.to_string());
     }
     if !argv.is_empty() {
         worker.arg("--").args(argv);

@@ -1,6 +1,6 @@
 use std::ffi::OsString;
-use std::io::{Read as _, Write as _};
-use std::net::{Ipv4Addr, TcpListener};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
@@ -42,6 +42,147 @@ fn run(image: &Path, args: &[&str], stdin: &[u8]) -> anyhow::Result<Output> {
 fn image() -> anyhow::Result<OsString> {
     std::env::var_os("KAKUJI_TEST_IMAGE")
         .context("Set KAKUJI_TEST_IMAGE to a linux/arm64 Python image tar")
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar and host loopback sockets"]
+fn forwards_tcp_and_udp_in_both_directions() -> anyhow::Result<()> {
+    let timeout = Duration::from_secs(15);
+    let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+    udp.set_read_timeout(Some(timeout))?;
+    let script = r#"
+import socket
+def read_all(peer):
+    return b''.join(iter(lambda: peer.recv(65536), b''))
+with socket.socket() as server, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as datagram:
+    server.bind(('0.0.0.0', 8080))
+    server.listen()
+    datagram.bind(('0.0.0.0', 5353))
+    print('ready', flush=True)
+    peer, address = server.accept()
+    with peer:
+        peer.sendall(read_all(peer))
+    for _ in range(3):
+        data, address = datagram.recvfrom(65535)
+        datagram.sendto(data, address)
+    with socket.create_connection(('127.0.0.1', 5432), timeout=10) as client:
+        client.sendall(b'guest tcp')
+        client.shutdown(socket.SHUT_WR)
+        assert read_all(client) == b'guest tcp'
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+        client.connect(('127.0.0.1', 5053))
+        client.send(b'guest udp')
+        assert client.recv(65535) == b'guest udp'
+        try:
+            client.sendto(b'unlisted', ('127.0.0.2', 5053))
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError('Unlisted UDP destination was allowed')
+"#;
+    let mut child = runner()
+        .args([
+            "--port",
+            "0=8080",
+            "--port",
+            "host:0.0.0.0:0=guest:5353/udp",
+        ])
+        .arg("--port")
+        .arg(format!("guest:5432=host:{}", tcp.local_addr()?))
+        .arg("--port")
+        .arg(format!("guest:5053=host:{}/udp", udp.local_addr()?.port()))
+        .arg(image()?)
+        .args(["--", "python3", "-c", script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stderr = BufReader::new(child.stderr.take().context("Missing Kakuji stderr")?);
+    let mut stdout = BufReader::new(child.stdout.take().context("Missing Kakuji stdout")?);
+    let exchange = (|| -> anyhow::Result<()> {
+        let mut line = String::new();
+        let mut publication = || -> anyhow::Result<SocketAddr> {
+            line.clear();
+            stderr.read_line(&mut line)?;
+            Ok(line
+                .strip_prefix("Published ")
+                .context("Expected a published address")?
+                .split_whitespace()
+                .next()
+                .context("Missing published address")?
+                .parse()?)
+        };
+        let published_tcp = publication()?;
+        let published_udp = publication()?;
+        anyhow::ensure!(published_udp.is_ipv4() && published_udp.ip().is_unspecified());
+        let mut ready = [PollFd::new(stdout.get_ref(), PollFlags::IN)];
+        anyhow::ensure!(
+            poll(
+                &mut ready,
+                Some(&Timespec {
+                    tv_sec: 30,
+                    tv_nsec: 0
+                })
+            )? != 0,
+            "Guest did not start"
+        );
+        line.clear();
+        stdout.read_line(&mut line)?;
+        anyhow::ensure!(line.trim_end() == "ready", "Guest did not listen");
+
+        let mut peer = TcpStream::connect_timeout(&published_tcp, timeout)?;
+        peer.set_read_timeout(Some(timeout))?;
+        peer.set_write_timeout(Some(timeout))?;
+        let payload = b"forwarded TCP".repeat(20_000);
+        peer.write_all(&payload)?;
+        peer.shutdown(Shutdown::Write)?;
+        let mut reply = Vec::new();
+        peer.read_to_end(&mut reply)?;
+        anyhow::ensure!(reply == payload, "TCP data changed");
+
+        let mut datagram = vec![0; 65535];
+        for payload in [b"one".to_vec(), vec![23; 60_000], Vec::new()] {
+            let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+            client.set_read_timeout(Some(timeout))?;
+            client.send_to(&payload, (Ipv4Addr::LOCALHOST, published_udp.port()))?;
+            let (length, _) = client.recv_from(&mut datagram)?;
+            anyhow::ensure!(&datagram[..length] == payload, "UDP payload changed");
+        }
+        let mut ready = [PollFd::new(&tcp, PollFlags::IN)];
+        anyhow::ensure!(
+            poll(
+                &mut ready,
+                Some(&Timespec {
+                    tv_sec: 15,
+                    tv_nsec: 0
+                })
+            )? != 0,
+            "No guest TCP connection"
+        );
+        let (mut peer, _) = tcp.accept()?;
+        peer.set_read_timeout(Some(timeout))?;
+        peer.set_write_timeout(Some(timeout))?;
+        reply.clear();
+        peer.read_to_end(&mut reply)?;
+        anyhow::ensure!(reply == b"guest tcp");
+        peer.write_all(&reply)?;
+        drop(peer);
+
+        let (length, source) = udp.recv_from(&mut datagram)?;
+        anyhow::ensure!(&datagram[..length] == b"guest udp");
+        udp.send_to(&datagram[..length], source)?;
+        Ok(())
+    })();
+    if exchange.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    let mut errors = String::new();
+    stderr.read_to_string(&mut errors)?;
+    exchange.with_context(|| format!("Guest errors: {errors}"))?;
+    anyhow::ensure!(status.success(), "{errors}");
+    Ok(())
 }
 
 #[test]
@@ -88,6 +229,7 @@ import errno, socket, sys
 def rejected(address, port, expected):
     with socket.socket() as client:
         client.settimeout(5)
+        assert client.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) == socket.SOCK_STREAM
         try:
             client.connect((address, port))
         except OSError as error:
@@ -97,7 +239,15 @@ def rejected(address, port, expected):
 
 def echo(address, port):
     data = b'test data' * 40_000
-    with socket.create_connection((address, port), timeout=5) as client:
+    with socket.socket() as client:
+        client.settimeout(5)
+        client.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for option, value in ((socket.TCP_KEEPIDLE, 5), (socket.TCP_KEEPINTVL, 2), (socket.TCP_KEEPCNT, 3)):
+            client.setsockopt(socket.IPPROTO_TCP, option, value)
+            assert client.getsockopt(socket.IPPROTO_TCP, option) == value
+        client.connect((address, port))
+        client.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 4)
+        assert client.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL) == 4
         client.sendall(data)
         client.shutdown(socket.SHUT_WR)
         reply = bytearray()
@@ -181,7 +331,7 @@ fn isolated_image_default_command_uses_stdio_and_returns_its_status() -> anyhow:
     host_file.write_all(b"host-only\n")?;
     let host_path = serde_json::to_string(&host_file.path().to_string_lossy())?;
     let script = format!(
-        r#"import ctypes, errno, fcntl, os, socket, stat, struct, sys, termios
+        r#"import ctypes, errno, fcntl, mmap, os, socket, stat, struct, subprocess, sys, termios
 assert os.uname().sysname == 'Linux' and os.uname().machine == 'aarch64'
 assert 0 < os.sysconf('SC_AVPHYS_PAGES') < os.sysconf('SC_PHYS_PAGES')
 assert os.cpu_count() == os.process_cpu_count() == 1
@@ -242,12 +392,34 @@ assert stat.S_ISCHR(os.fstat(null).st_mode)
 assert os.fstat(null).st_rdev == os.makedev(1, 3)
 assert os.write(null, b'discarded') == 9 and os.read(null, 16) == b''
 os.close(null)
-random = os.open('/dev/urandom', os.O_RDONLY)
-assert stat.S_ISCHR(os.fstat(random).st_mode)
-assert os.fstat(random).st_rdev == os.makedev(1, 9)
-data = os.read(random, 8193)
-assert len(data) == 8193 and any(data)
-os.close(random)
+with open('/dev/zero', 'r+b', buffering=0) as zero:
+    assert stat.S_ISCHR(os.fstat(zero.fileno()).st_mode)
+    assert os.fstat(zero.fileno()).st_rdev == os.makedev(1, 5)
+    assert zero.read(8193) == bytes(8193)
+    assert zero.write(b'discarded') == 9
+    with mmap.mmap(zero.fileno(), 4096, flags=mmap.MAP_PRIVATE) as mapping:
+        assert mapping[:] == bytes(4096)
+        mapping[1:3] = b'AB'
+        assert mapping[:4] == bytes((0, 65, 66, 0))
+    fd = zero.fileno()
+    mmap_child = 'import mmap,sys; assert mmap.mmap(int(sys.argv[1]), 4096)[:] == bytes(4096)'
+    subprocess.run([sys.executable, '-c', mmap_child, str(fd)], pass_fds=(fd,), check=True)
+with open('/dev/full', 'r+b', buffering=0) as full:
+    assert stat.S_ISCHR(os.fstat(full.fileno()).st_mode)
+    assert os.fstat(full.fileno()).st_rdev == os.makedev(1, 7)
+    assert full.read(17) == bytes(17)
+    try:
+        full.write(b'x')
+    except OSError as error:
+        assert error.errno == errno.ENOSPC
+    else:
+        raise AssertionError('writing /dev/full succeeded')
+for device, minor in (('random', 8), ('urandom', 9)):
+    with open('/dev/' + device, 'rb', buffering=0) as random:
+        assert stat.S_ISCHR(os.fstat(random.fileno()).st_mode)
+        assert os.fstat(random.fileno()).st_rdev == os.makedev(1, minor)
+        data = random.read(8193)
+        assert len(data) == 8193 and any(data)
 assert 'shm' in os.listdir('/dev') and os.stat('/dev/shm').st_mode & 0o7777 == 0o1777
 shm = os.open('/dev/shm/test', os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
 assert os.write(shm, b'shared namespace') == 16
@@ -485,6 +657,55 @@ print('guest job control')
 
 #[test]
 #[ignore = "requires a linux/arm64 Python image tar"]
+fn guest_yields_to_other_processes_during_computation() -> anyhow::Result<()> {
+    let image = image()?;
+    let script = r#"
+import os
+import struct
+import subprocess
+
+base, code_offset = 0x400000, 0x100
+iterations = 130_000_000
+instructions = [
+    0xd2800000 | ((iterations & 0xffff) << 5),  # movz x0, low
+    0xf2a00000 | ((iterations >> 16) << 5),     # movk x0, high, lsl 16
+    0xf1000400,                               # subs x0, x0, 1
+    0x54ffffe1,                               # b.ne back to subs
+    0xd2800540,                               # mov x0, 42
+    0xd2800ba8,                               # mov x8, __NR_exit
+    0xd4000001,                               # svc 0
+]
+code = struct.pack('<7I', *instructions)
+ident = b'\x7fELF\x02\x01\x01' + bytes(9)
+header = struct.pack('<16sHHIQQQIHHHHHH', ident, 2, 183, 1,
+                     base + code_offset, 64, 0, 0, 64, 56, 1, 0, 0, 0)
+size = code_offset + len(code)
+program = struct.pack('<IIQQQQQQ', 1, 5, 0, base, base, size, size, 4096)
+path = '/tmp/compute'
+with open(path, 'xb') as executable:
+    executable.write((header + program).ljust(code_offset, b'\0') + code)
+    os.fchmod(executable.fileno(), 0o700)
+
+with subprocess.Popen([path]) as child:
+    assert child.poll() is None
+    assert subprocess.check_output(['/bin/echo', 'peer']).strip() == b'peer'
+    assert child.wait() == 42
+"#;
+    let output = run(
+        Path::new(&image),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    anyhow::ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_executes_an_elf_written_to_a_temporary_file() -> anyhow::Result<()> {
     let image = image()?;
     let script = r#"import errno, os, shutil, subprocess
@@ -677,10 +898,17 @@ import os
 import sqlite3
 import subprocess
 import sys
+import time
 
 directory = '/tmp/kakuji-tests'
 assert os.access('/tmp', os.R_OK | os.W_OK | os.X_OK)
 assert not os.access('/etc', os.W_OK)
+try:
+    os.mkdir('/')
+except FileExistsError:
+    pass
+else:
+    raise AssertionError('mkdir succeeded on the existing root')
 mask = os.umask(0o077)
 os.mkdir(directory, 0o777)
 assert os.stat(directory).st_mode & 0o777 == 0o700
@@ -706,7 +934,11 @@ dir_fd = os.open(directory, os.O_DIRECTORY)
 os.mkdir('nested', dir_fd=dir_fd)
 lock_fd = os.open('lock', os.O_CREAT | os.O_RDWR, 0o600, dir_fd=dir_fd)
 assert os.stat('lock', dir_fd=dir_fd).st_size == 0
+created_mtime = os.fstat(lock_fd).st_mtime_ns
+assert abs(time.time_ns() - created_mtime) < 60_000_000_000
+time.sleep(0.001)
 assert os.write(lock_fd, b'abcdef') == 6
+assert os.stat('lock', dir_fd=dir_fd).st_mtime_ns > created_mtime
 assert os.pwritev(lock_fd, [b'X', b'YZ'], 1) == 3
 assert os.lseek(lock_fd, 0, os.SEEK_CUR) == 6
 first, second = bytearray(2), bytearray(3)
@@ -746,6 +978,12 @@ except OSError as error:
     assert error.errno == errno.EROFS
 else:
     raise AssertionError('the image was writable')
+try:
+    open(directory + '/missing', 'wb')
+except OSError as error:
+    assert error.errno == errno.ENOENT
+else:
+    raise AssertionError('created a file under a missing directory')
 with open('/tmp/kakuji-guest-only', 'w') as marker:
     marker.write('guest data')
 print('sqlite file ok')
@@ -831,6 +1069,39 @@ print('guest symlinks ok')
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(output.stdout, b"guest symlinks ok\n");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn rust_cpu_uses_a_shared_memory_budget_by_default() -> anyhow::Result<()> {
+    let script = r#"
+import ctypes, mmap
+with open('/proc/meminfo') as info:
+    total = int(info.readline().split()[1]) * 1024
+sysinfo = ctypes.create_string_buffer(112)
+assert ctypes.CDLL(None).sysinfo(sysinfo) == 0
+assert int.from_bytes(sysinfo.raw[32:40], 'little') == total
+assert 0 < total <= 4 * 1024 ** 3
+size = 72 * 1024 * 1024
+with mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS) as data:
+    for offset in range(0, size, 4096):
+        data[offset] = 42
+    assert data[-4096] == 42
+    data.madvise(mmap.MADV_DONTNEED)
+    assert data[-4096] == 0
+"#;
+    let output = Command::new(KAKUJI_BIN)
+        .args(["run", "--experimental-rust-cpu"])
+        .arg(image()?)
+        .args(["--", "python3", "-c", script])
+        .stdin(Stdio::null())
+        .output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     Ok(())
 }
 
@@ -961,8 +1232,22 @@ fn python_can_spawn_a_guest_command() -> anyhow::Result<()> {
             "python3",
             "-c",
             r#"
+import os
+import select
 import subprocess
 subprocess.run(["ls", "-la"], check=True)
+quiet, writer = os.pipe()
+try:
+    assert select.select([quiet], [], [], 0) == ([], [], [])
+    with subprocess.Popen(
+        ["/bin/sh", "-c", "printf ready"], stdout=subprocess.PIPE
+    ) as child:
+        assert select.select([quiet, child.stdout], [], [], 10) == ([child.stdout], [], [])
+        assert child.stdout.read() == b"ready"
+        assert child.wait() == 0
+finally:
+    os.close(quiet)
+    os.close(writer)
 subprocess.run(["/proc/self/exe", "-c", """
 import os
 pid = os.getpid()
@@ -1651,10 +1936,18 @@ print('signalfd ok')
 fn guest_epoll_observes_pipes_and_an_inherited_event_counter() -> anyhow::Result<()> {
     let image = image()?;
     let script = r#"
-import os, select, subprocess, sys
+import errno, fcntl, os, select, subprocess, sys
 
 event = os.eventfd(0, os.EFD_NONBLOCK | os.EFD_CLOEXEC | os.EFD_SEMAPHORE)
 reader, writer = os.pipe()
+assert fcntl.fcntl(reader, fcntl.F_GETPIPE_SZ) == fcntl.fcntl(writer, fcntl.F_GETPIPE_SZ) > 0
+for fd, command, expected in ((event, fcntl.F_GETPIPE_SZ, errno.EBADF), (reader, 0x7fff, errno.EINVAL)):
+    try:
+        fcntl.fcntl(fd, command)
+    except OSError as error:
+        assert error.errno == expected
+    else:
+        raise AssertionError('unexpected fcntl success')
 try:
     with select.epoll() as poll:
         poll.register(event, select.EPOLLIN | select.EPOLLONESHOT)

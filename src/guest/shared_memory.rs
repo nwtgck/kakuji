@@ -26,6 +26,7 @@ impl SharedMemory {
         Self::with_backing(Some(Rc::new(file)), None)
     }
 
+    #[cfg(test)]
     pub(crate) fn in_memory() -> Rc<Self> {
         Self::with_backing(None, None)
     }

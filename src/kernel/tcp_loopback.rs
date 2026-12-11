@@ -1,5 +1,5 @@
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::rc::Rc;
 use std::sync::{
@@ -15,9 +15,11 @@ use smoltcp::socket::tcp::{self, State};
 use smoltcp::time::Instant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpListenEndpoint};
 
-use crate::network::PROXY_ADDRESS;
+use crate::network::{PROXY_ADDRESS, TcpKeepalive, Transport};
 
 use super::egress::Egress;
+use super::udp::{ReceiveQueue, incoming_peer};
+use crate::host::egress::INCOMING_ID;
 
 pub(super) type SharedNetwork = Rc<RefCell<Network>>;
 pub(super) const WOULD_BLOCK: i32 = 11;
@@ -34,8 +36,8 @@ pub(super) struct Network {
     ports: BTreeMap<u16, Port>,
     listeners: BTreeMap<u16, Listener>,
     next_port: u16,
-    dns_ports: BTreeSet<u16>,
-    next_dns_port: u16,
+    udp_ports: BTreeMap<u16, Rc<ReceiveQueue>>,
+    next_udp_port: u16,
     start: HostInstant,
 }
 
@@ -71,29 +73,58 @@ impl Network {
             ports: BTreeMap::new(),
             listeners: BTreeMap::new(),
             next_port: FIRST_EPHEMERAL_PORT,
-            dns_ports: BTreeSet::new(),
-            next_dns_port: FIRST_EPHEMERAL_PORT,
+            udp_ports: BTreeMap::new(),
+            next_udp_port: FIRST_EPHEMERAL_PORT,
             start: HostInstant::now(),
         }
     }
 
-    pub(super) fn reserve_dns(&mut self, requested: u16) -> Result<u16, i32> {
+    pub(super) fn reserve_udp(
+        &mut self,
+        requested: u16,
+        queue: Rc<ReceiveQueue>,
+    ) -> Result<u16, i32> {
         let port = if requested != 0 {
             requested
         } else {
             (FIRST_EPHEMERAL_PORT..=u16::MAX)
                 .find_map(|_| {
-                    let port = self.next_dns_port;
-                    self.next_dns_port = port.checked_add(1).unwrap_or(FIRST_EPHEMERAL_PORT);
-                    (!self.dns_ports.contains(&port)).then_some(port)
+                    let port = self.next_udp_port;
+                    self.next_udp_port = port.checked_add(1).unwrap_or(FIRST_EPHEMERAL_PORT);
+                    (!self.udp_ports.contains_key(&port)).then_some(port)
                 })
                 .ok_or(98)?
         };
-        self.dns_ports.insert(port).then_some(port).ok_or(98) // EADDRINUSE
+        let std::collections::btree_map::Entry::Vacant(entry) = self.udp_ports.entry(port) else {
+            return Err(98); // EADDRINUSE
+        };
+        entry.insert(queue);
+        Ok(port)
     }
 
-    pub(super) fn release_dns(&mut self, port: u16) {
-        self.dns_ports.remove(&port);
+    pub(super) fn release_udp(&mut self, port: u16) {
+        self.udp_ports.remove(&port);
+    }
+
+    pub(super) fn deliver_udp(&self, port: u16, peer: SocketAddrV4, data: Vec<u8>) {
+        if let Some(queue) = self.udp_ports.get(&port) {
+            queue.deliver(Ipv4Addr::LOCALHOST, peer, data);
+        }
+    }
+
+    pub(super) fn pump_egress(&mut self) -> std::io::Result<Option<bool>> {
+        let Some(egress) = &mut self.egress else {
+            return Ok(None);
+        };
+        let progress = egress.pump()?;
+        for (id, port, data) in egress.datagrams() {
+            if id >= INCOMING_ID {
+                self.deliver_udp(port, incoming_peer(id), data);
+            } else if let Ok(local) = u16::try_from(id) {
+                self.deliver_udp(local, SocketAddrV4::new(Ipv4Addr::LOCALHOST, port), data);
+            }
+        }
+        Ok(Some(progress))
     }
 
     pub(super) fn next_deadline(&mut self) -> Option<HostInstant> {
@@ -240,8 +271,7 @@ pub(super) struct TcpSocket {
     pub(super) nonblocking: Cell<bool>,
     no_delay: Cell<bool>,
     reuse_address: Cell<bool>,
-    keepalive: Cell<bool>,
-    keepalive_idle: Cell<u32>,
+    keepalive: Cell<TcpKeepalive>,
     revisions: OnceCell<[Arc<PollRevision>; 2]>,
 }
 
@@ -262,8 +292,7 @@ impl TcpSocket {
             nonblocking: Cell::new(nonblocking),
             no_delay: Cell::new(false),
             reuse_address: Cell::new(false),
-            keepalive: Cell::new(false),
-            keepalive_idle: Cell::new(7200),
+            keepalive: Cell::default(),
             revisions: OnceCell::new(),
         }
     }
@@ -345,41 +374,37 @@ impl TcpSocket {
         }
     }
 
-    pub(super) fn keepalive(&self) -> bool {
+    pub(super) fn keepalive(&self) -> TcpKeepalive {
         self.keepalive.get()
     }
 
-    pub(super) fn set_keepalive(&self, value: bool) {
+    pub(super) fn set_keepalive(&self, value: TcpKeepalive) {
         self.keepalive.set(value);
-        self.refresh_keepalive();
-    }
-
-    pub(super) fn keepalive_idle(&self) -> u32 {
-        self.keepalive_idle.get()
-    }
-
-    pub(super) fn set_keepalive_idle(&self, value: u32) -> Result<(), i32> {
-        if !(1..=32767).contains(&value) {
-            return Err(22);
-        }
-        self.keepalive_idle.set(value);
-        self.refresh_keepalive();
-        Ok(())
-    }
-
-    fn refresh_keepalive(&self) {
-        if let Endpoint::Stream { handle, .. } = self.endpoint.get() {
-            let mut network = self.network.borrow_mut();
-            network
+        match self.endpoint.get() {
+            Endpoint::Stream { handle, .. } => self
+                .network
+                .borrow_mut()
                 .sockets
                 .get_mut::<tcp::Socket>(handle)
-                .set_keep_alive(self.keepalive_interval());
+                .set_keep_alive(self.keepalive_interval()),
+            Endpoint::Remote { id, .. } => {
+                self.network
+                    .borrow_mut()
+                    .egress
+                    .as_mut()
+                    .expect("network broker")
+                    .stream(id)
+                    .keepalive = Some(value);
+            }
+            _ => {}
         }
     }
 
     fn keepalive_interval(&self) -> Option<smoltcp::time::Duration> {
-        self.keepalive()
-            .then(|| smoltcp::time::Duration::from_secs(u64::from(self.keepalive_idle())))
+        let keepalive = self.keepalive();
+        keepalive
+            .enabled
+            .then(|| smoltcp::time::Duration::from_secs(u64::from(keepalive.idle)))
     }
 
     pub(super) fn reuse_address(&self) -> bool {
@@ -452,9 +477,20 @@ impl TcpSocket {
     }
 
     pub(super) fn connect(&self, peer: SocketAddrV4) -> Result<(), i32> {
-        if *peer.ip() != Ipv4Addr::LOCALHOST {
+        if *peer.ip() != Ipv4Addr::LOCALHOST
+            || self
+                .network
+                .borrow()
+                .egress
+                .as_ref()
+                .is_some_and(|egress| egress.redirects(peer, Transport::Tcp))
+        {
             return self.connect_remote(peer);
         }
+        self.connect_local(peer)
+    }
+
+    pub(super) fn connect_local(&self, peer: SocketAddrV4) -> Result<(), i32> {
         if peer.port() == 0 {
             return Err(111); // ECONNREFUSED
         }
@@ -524,6 +560,11 @@ impl TcpSocket {
 
     fn connect_remote(&self, peer: SocketAddrV4) -> Result<(), i32> {
         const ALREADY: i32 = 114;
+        let source = if *peer.ip() == Ipv4Addr::LOCALHOST {
+            Ipv4Addr::LOCALHOST
+        } else {
+            PROXY_ADDRESS
+        };
         let mut network = self.network.borrow_mut();
         if network.egress.is_none() {
             return Err(101); // ENETUNREACH
@@ -544,17 +585,25 @@ impl TcpSocket {
             socket => {
                 let (local, reserved) = match socket {
                     Endpoint::Unbound => (
-                        network
-                            .reserve(SocketAddrV4::new(PROXY_ADDRESS, 0), self.reuse_address())?,
+                        network.reserve(SocketAddrV4::new(source, 0), self.reuse_address())?,
                         true,
                     ),
                     Endpoint::Bound(address) if address.ip().is_unspecified() => {
-                        (SocketAddrV4::new(PROXY_ADDRESS, address.port()), false)
+                        (SocketAddrV4::new(source, address.port()), false)
+                    }
+                    Endpoint::Bound(address)
+                        if address.ip().is_loopback() && peer.ip().is_loopback() =>
+                    {
+                        (address, false)
                     }
                     Endpoint::Bound(_) => return Err(99), // EADDRNOTAVAIL
                     _ => return Err(22),                  // EINVAL
                 };
-                let result = network.egress.as_mut().expect("network broker").open(peer);
+                let result = network
+                    .egress
+                    .as_mut()
+                    .expect("network broker")
+                    .open(peer, self.keepalive());
                 return match result {
                     Ok(id) => {
                         self.endpoint.set(Endpoint::Remote {
@@ -642,7 +691,6 @@ impl TcpSocket {
         connection.no_delay.set(self.no_delay());
         connection.reuse_address.set(self.reuse_address());
         connection.keepalive.set(self.keepalive());
-        connection.keepalive_idle.set(self.keepalive_idle());
         connection.endpoint.set(Endpoint::Stream {
             handle,
             local: SocketAddrV4::new(local_ip, local.port),

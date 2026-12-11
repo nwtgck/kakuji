@@ -56,7 +56,7 @@ mod translated {
 
 #[path = "boot.rs"]
 mod boot;
-pub(super) use boot::linked_uts_name;
+pub(super) use boot::guest_uts_name;
 
 const TYPE_MASK: u16 = 0o170000;
 const REGULAR: u16 = 0o100000;
@@ -118,7 +118,7 @@ impl Node {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct FileMetadata {
     pub inode: u64,
     pub mode: u16,
@@ -126,6 +126,7 @@ pub(crate) struct FileMetadata {
     pub links: u32,
     pub size: u64,
     pub device: u32,
+    pub modified: std::time::Duration,
 }
 
 #[derive(Clone)]
@@ -172,6 +173,7 @@ impl<'a> ImagePath<'a> {
                 Payload::Device(device) => device.number(),
                 _ => 0,
             },
+            modified: Default::default(),
         }
     }
 
@@ -300,6 +302,9 @@ impl Rootfs {
             root.insert(b"dev", 0o040755, Payload::Directory);
         }
         root.insert(b"dev/null", 0o020666, Payload::Device(Device::Null));
+        root.insert(b"dev/zero", 0o020666, Payload::Device(Device::Zero));
+        root.insert(b"dev/full", 0o020666, Payload::Device(Device::Full));
+        root.insert(b"dev/random", 0o020666, Payload::Device(Device::Random));
         root.insert(b"dev/urandom", 0o020666, Payload::Device(Device::Urandom));
         root.insert(b"proc", 0o040555, Payload::Directory);
         // The guest scheduler exposes a single virtual CPU, CPU 0.
@@ -388,12 +393,22 @@ impl Rootfs {
         follow_final: bool,
         identity: FileIdentity<'_>,
     ) -> Result<GuestPath<'_>, i32> {
+        self.resolve_for_open(name, follow_final, identity, false)
+    }
+
+    pub(super) fn resolve_for_open(
+        &self,
+        name: &[u8],
+        follow_final: bool,
+        identity: FileIdentity<'_>,
+        create: bool,
+    ) -> Result<GuestPath<'_>, i32> {
         let link = if follow_final {
             FinalLink::Follow
         } else {
             FinalLink::FollowWithSlash
         };
-        self.resolve_path(name, link, identity)
+        self.resolve_path(name, link, identity, create)
     }
 
     pub(super) fn resolve_entry(
@@ -401,7 +416,7 @@ impl Rootfs {
         name: &[u8],
         identity: FileIdentity<'_>,
     ) -> Result<GuestPath<'_>, i32> {
-        self.resolve_path(name, FinalLink::Keep, identity)
+        self.resolve_path(name, FinalLink::Keep, identity, false)
     }
 
     fn resolve_path(
@@ -409,10 +424,12 @@ impl Rootfs {
         name: &[u8],
         final_link: FinalLink,
         identity: FileIdentity<'_>,
+        create: bool,
     ) -> Result<GuestPath<'_>, i32> {
         const ENOENT: i32 = 2;
         const EACCES: i32 = 13;
         const ENOTDIR: i32 = 20;
+        const EROFS: i32 = 30;
         const ENAMETOOLONG: i32 = 36;
         const ELOOP: i32 = 40;
         if name.is_empty() {
@@ -461,7 +478,10 @@ impl Rootfs {
                     }
                 } else {
                     let key = if path.is_empty() { b"." } else { &path[..] };
-                    let node = &self.nodes[*self.paths.get(key).ok_or(ENOENT)?];
+                    let Some(&id) = self.paths.get(key) else {
+                        return Err(if create && final_part { EROFS } else { ENOENT });
+                    };
+                    let node = &self.nodes[id];
                     (node.mode, node.owner, node.link(), false)
                 };
                 let follow = !final_part
