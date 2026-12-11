@@ -1,7 +1,9 @@
 use std::ffi::OsString;
 use std::io::{Read as _, Write as _};
+use std::net::{Ipv4Addr, TcpListener};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 use anyhow::Context as _;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -43,6 +45,135 @@ fn image() -> anyhow::Result<OsString> {
 }
 
 #[test]
+#[ignore = "requires a linux/arm64 Python image tar and host loopback sockets"]
+fn guest_tcp_uses_only_allowed_destinations() -> anyhow::Result<()> {
+    let image = image()?;
+    let host_name = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let port = host_name.local_addr()?.port();
+    let host_ip = TcpListener::bind((Ipv4Addr::new(127, 0, 0, 2), 0))?;
+    let ip_port = host_ip.local_addr()?.port();
+    let host_cidr = TcpListener::bind((Ipv4Addr::new(127, 0, 0, 5), 0))?;
+    let cidr_port = host_cidr.local_addr()?.port();
+    let server = |listener: TcpListener, connections| {
+        std::thread::spawn(move || -> anyhow::Result<()> {
+            for _ in 0..connections {
+                let mut fds = [PollFd::new(&listener, PollFlags::IN)];
+                anyhow::ensure!(
+                    poll(
+                        &mut fds,
+                        Some(&Timespec {
+                            tv_sec: 30,
+                            tv_nsec: 0
+                        })
+                    )? != 0,
+                    "Expected an outbound TCP connection"
+                );
+                let (mut peer, _) = listener.accept()?;
+                peer.set_read_timeout(Some(Duration::from_secs(10)))?;
+                peer.set_write_timeout(Some(Duration::from_secs(10)))?;
+                let mut data = Vec::new();
+                peer.read_to_end(&mut data)?;
+                anyhow::ensure!(data == b"test data".repeat(40_000));
+                peer.write_all(&data)?;
+            }
+            Ok(())
+        })
+    };
+    let named = server(host_name, 1);
+    let ip = server(host_ip, 2);
+    let cidr = server(host_cidr, 1);
+    let common = r#"
+import errno, socket, sys
+
+def rejected(address, port, expected):
+    with socket.socket() as client:
+        client.settimeout(5)
+        try:
+            client.connect((address, port))
+        except OSError as error:
+            assert error.errno == expected, error
+        else:
+            raise AssertionError((address, port))
+
+def echo(address, port):
+    data = b'test data' * 40_000
+    with socket.create_connection((address, port), timeout=5) as client:
+        client.sendall(data)
+        client.shutdown(socket.SHUT_WR)
+        reply = bytearray()
+        while block := client.recv(32768):
+            reply.extend(block)
+        assert reply == data, len(reply)
+"#;
+    let run = |options: &[&str], code: &str| -> anyhow::Result<()> {
+        let output = runner()
+            .args(options)
+            .arg(&image)
+            .args(["--", "python3", "-c", &format!("{common}\n{code}")])
+            .stdin(Stdio::null())
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    };
+    run(
+        &[],
+        &format!("rejected('127.0.0.2', {ip_port}, errno.ENETUNREACH)"),
+    )?;
+    run(
+        &[
+            "--allow-net",
+            &format!("LOCALHOST.:{port}"),
+            "--allow-net",
+            &format!("127.0.0.2:{ip_port}"),
+            "--allow-net",
+            &format!("127.0.0.4/30:{cidr_port}"),
+            "--allow-net",
+            &format!("*.demo.test:{port}"),
+        ],
+        &format!(
+            r#"
+def resolve(name):
+    return socket.getaddrinfo(name, None, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
+
+assert resolve('localhost') == resolve('LOCALHOST.') == '198.18.0.3'
+assert resolve('foo.demo.test') == '198.18.0.4'
+assert resolve('deep.foo.demo.test') == '198.18.0.5'
+for name in ('demo.test', 'onedemo.test', 'demo.test.invalid'):
+    try:
+        resolve(name)
+    except socket.gaierror:
+        pass
+    else:
+        raise AssertionError(name)
+wrong_port = {port} % 65535 + 1
+rejected('198.18.0.3', wrong_port, errno.EACCES)
+rejected('198.18.0.4', wrong_port, errno.EACCES)
+rejected('198.18.0.254', {port}, errno.EACCES)
+rejected('127.0.0.2', {ip_port} % 65535 + 1, errno.EACCES)
+rejected('127.0.0.3', {cidr_port}, errno.EACCES)
+echo('localhost', {port})
+echo('127.0.0.2', {ip_port})
+echo('127.0.0.5', {cidr_port})
+"#
+        ),
+    )?;
+    run(
+        &["--allow-net-all"],
+        &format!("echo('127.0.0.2', {ip_port})"),
+    )?;
+    for server in [named, ip, cidr] {
+        server
+            .join()
+            .map_err(|_| anyhow::anyhow!("TCP fixture panicked"))??;
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires a linux/arm64 Python image tar"]
 fn isolated_image_default_command_uses_stdio_and_returns_its_status() -> anyhow::Result<()> {
     let image = image()?;
@@ -53,7 +184,31 @@ fn isolated_image_default_command_uses_stdio_and_returns_its_status() -> anyhow:
         r#"import ctypes, errno, fcntl, os, socket, stat, struct, sys, termios
 assert os.uname().sysname == 'Linux' and os.uname().machine == 'aarch64'
 assert 0 < os.sysconf('SC_AVPHYS_PAGES') < os.sysconf('SC_PHYS_PAGES')
+assert os.cpu_count() == os.process_cpu_count() == 1
+assert os.sysconf('SC_NPROCESSORS_CONF') == os.sysconf('SC_NPROCESSORS_ONLN') == 1
+assert os.sched_getaffinity(0) == {{0}}
+os.sched_setaffinity(0, {{0, 1}})
+assert os.sched_getaffinity(0) == {{0}}
+try:
+    os.sched_setaffinity(0, {{1}})
+except OSError as error:
+    assert error.errno == errno.EINVAL
+else:
+    raise AssertionError('affinity excluded the only guest CPU')
+cpu_dir = '/sys/devices/system/cpu'
+for name in ('online', 'possible', 'present'):
+    assert open(f'{{cpu_dir}}/{{name}}').read().strip() == '0'
+assert not open(f'{{cpu_dir}}/offline').read().strip()
+for name in ('thread_siblings', 'core_cpus', 'package_cpus'):
+    assert int(open(f'{{cpu_dir}}/cpu0/topology/{{name}}').read(), 16) == 1
+assert open('/proc/cpuinfo').read().splitlines()[0].split(':')[1].strip() == '0'
+cpu_stats = [line.split() for line in open('/proc/stat') if line.startswith('cpu')]
+assert [name for name, *_ in cpu_stats] == ['cpu', 'cpu0']
+assert cpu_stats[0][1:] == cpu_stats[1][1:] and len(cpu_stats[1]) == 11
 libc = ctypes.CDLL(None, use_errno=True)
+cpu, node = ctypes.c_uint(1), ctypes.c_uint(1)
+assert libc.getcpu(ctypes.byref(cpu), ctypes.byref(node)) == 0
+assert cpu.value == node.value == 0
 timeval = (ctypes.c_long * 2)()
 timezone = (ctypes.c_int * 2)(1, 1)
 assert libc.gettimeofday(timeval, timezone) == 0
@@ -618,6 +773,112 @@ print('sqlite file ok')
         "{}",
         String::from_utf8_lossy(&other.stderr)
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn guest_tmpfs_links_resolve_inside_the_guest() -> anyhow::Result<()> {
+    let image = image()?;
+    let script = r#"
+import errno
+import os
+import socket
+import stat
+
+def expect_error(code, operation, *args, **kwargs):
+    try:
+        operation(*args, **kwargs)
+    except OSError as error:
+        assert error.errno == code, error
+    else:
+        raise AssertionError(f'{operation.__name__} succeeded')
+
+os.chdir('/tmp')
+os.mkdir('profile')
+directory = os.open('profile', os.O_DIRECTORY)
+os.symlink('../server', 'socket', dir_fd=directory)
+assert os.readlink('socket', dir_fd=directory) == '../server'
+assert stat.S_ISLNK(os.lstat('profile/socket').st_mode)
+assert os.lstat('profile/socket').st_size == len('../server')
+expect_error(errno.ENOENT, os.stat, 'profile/socket')
+expect_error(errno.EEXIST, os.open, 'profile/socket', os.O_CREAT | os.O_EXCL)
+expect_error(errno.ELOOP, os.open, 'profile/socket', os.O_NOFOLLOW)
+with socket.socket(socket.AF_UNIX) as server, socket.socket(socket.AF_UNIX) as client:
+    server.bind('server')
+    server.listen()
+    client.connect('profile/socket')
+    with server.accept()[0] as peer:
+        client.sendall(b'ok')
+        assert peer.recv(2) == b'ok'
+
+os.symlink('profile', 'alias')
+assert os.stat('alias/').st_ino == os.stat('profile').st_ino
+expect_error(errno.ENOTDIR, os.rmdir, 'alias/')
+os.unlink('alias/socket')
+assert stat.S_ISSOCK(os.lstat('server').st_mode)
+
+os.symlink('/bin', 'image')
+assert os.stat('image/sh').st_ino == os.stat('/bin/sh').st_ino
+os.symlink('cycle', 'cycle')
+expect_error(errno.ELOOP, os.stat, 'cycle')
+print('guest symlinks ok')
+"#;
+    let output = run(Path::new(&image), &["--", "python3", "-c", script], b"")?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"guest symlinks ok\n");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn selected_guest_memory_is_shared_across_processes() -> anyhow::Result<()> {
+    let image = image()?;
+    let script = r#"
+import ctypes
+import mmap
+import os
+import signal
+import struct
+
+assert int(open('/proc/meminfo').readline().split()[1]) == 64 * 1024
+info = ctypes.create_string_buffer(112)
+assert ctypes.CDLL(None).sysinfo(info) == 0
+assert struct.unpack_from('<Q', info, 32)[0] == 64 * 1024**2
+
+flags = mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
+data = mmap.mmap(-1, 32 * 1024**2, flags=flags)
+for offset in range(0, len(data), 4096):
+    data[offset] = 1
+child = os.fork()
+if child == 0:
+    another = mmap.mmap(-1, len(data), flags=flags)
+    for offset in range(0, len(another), 4096):
+        another[offset] = 2
+    os._exit(3)
+status = os.waitpid(child, 0)[1]
+assert os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGKILL, status
+assert data[0] == 1
+data.madvise(mmap.MADV_DONTNEED)
+assert data[0] == 0
+print('guest memory budget ok')
+"#;
+    let output = Command::new(KAKUJI_BIN)
+        .args(["run", "--memory", "64M"])
+        .arg(image)
+        .args(["--", "python3", "-c", script])
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"guest memory budget ok\n");
     Ok(())
 }
 

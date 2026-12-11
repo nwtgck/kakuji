@@ -18,4 +18,5 @@ macro_rules! bytes {
 
 pub(crate) use {artifact_path, bytes, source};
 
+#[cfg(kakuji_kwemu)]
 pub(crate) const CPU_HELPER: &str = artifact_path!("kakuji-cpu");

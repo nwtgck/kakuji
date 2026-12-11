@@ -1,7 +1,8 @@
 use std::fs::File;
-use std::io::{self, IoSlice, Read as _, Write as _};
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::os::unix::net::UnixDatagram;
+use std::io;
+use std::os::fd::{AsFd, BorrowedFd};
+
+use crate::host::channel::FramedChannel;
 
 pub(crate) const MAX_PAYLOAD: usize = 8192;
 const HEADER: usize = 5;
@@ -17,17 +18,20 @@ pub(crate) enum Packet<'a> {
     Close(u32),
 }
 
-pub(crate) struct GuiChannel(File);
+pub(crate) struct GuiChannel(FramedChannel<PACKET_CAPACITY>);
 
 impl GuiChannel {
     pub(super) fn pair() -> io::Result<(Self, Self)> {
-        let (launcher, worker) = UnixDatagram::pair()?;
-        launcher.set_nonblocking(true)?;
-        worker.set_nonblocking(true)?;
-        Ok((
-            Self(File::from(OwnedFd::from(launcher))),
-            Self(File::from(OwnedFd::from(worker))),
-        ))
+        let (launcher, worker) = FramedChannel::pair()?;
+        Ok((Self(launcher), Self(worker)))
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        self.0.has_pending()
+    }
+
+    pub(crate) fn flush_pending(&mut self) -> io::Result<bool> {
+        self.0.flush_pending()
     }
 
     pub(crate) fn try_send(&mut self, packet: Packet<'_>) -> io::Result<bool> {
@@ -42,32 +46,17 @@ impl GuiChannel {
         }
         let mut header = [tag; HEADER];
         header[1..].copy_from_slice(&id.to_le_bytes());
-        let parts = [IoSlice::new(&header), IoSlice::new(data)];
-        loop {
-            match self.0.write_vectored(&parts) {
-                Ok(n) if n == HEADER + data.len() => return Ok(true),
-                Ok(_) => return Err(io::ErrorKind::WriteZero.into()),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
-            }
-        }
+        self.0.try_send([&header, data, &[]])
     }
 
     pub(crate) fn try_receive<'a>(
         &mut self,
         buffer: &'a mut [u8; PACKET_CAPACITY],
     ) -> io::Result<Option<Packet<'a>>> {
-        let length = loop {
-            match self.0.read(buffer) {
-                Ok(n) => break n,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
-            }
+        let Some(received) = self.0.try_receive(buffer)? else {
+            return Ok(None);
         };
         let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Invalid GUI channel packet");
-        let received = buffer.get(..length).ok_or_else(invalid)?;
         let (&tag, remaining) = received.split_first().ok_or_else(invalid)?;
         let (id, data) = remaining.split_first_chunk::<4>().ok_or_else(invalid)?;
         let id = u32::from_le_bytes(*id);
@@ -87,7 +76,7 @@ impl GuiChannel {
 
 impl From<File> for GuiChannel {
     fn from(file: File) -> Self {
-        Self(file)
+        Self(file.into())
     }
 }
 

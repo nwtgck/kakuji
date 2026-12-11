@@ -14,6 +14,7 @@ const DIRECTORY: u16 = 0o040000;
 const REGULAR: u16 = 0o100000;
 const FIFO: u16 = 0o010000;
 const SOCKET: u16 = 0o140000;
+const SYMLINK: u16 = 0o120000;
 const TYPE_MASK: u16 = 0o170000;
 const FIRST_INODE: u64 = 1 << 61;
 const MAX_NODES: usize = 8192;
@@ -30,14 +31,13 @@ const EEXIST: i32 = 17;
 const ENOTDIR: i32 = 20;
 const EISDIR: i32 = 21;
 const ENOSPC: i32 = 28;
-const ENAMETOOLONG: i32 = 36;
 const ENOTEMPTY: i32 = 39;
 const EFAULT: i32 = 14;
 
-#[derive(Default)]
 struct Allocation {
     bytes: Cell<usize>,
     nodes: Cell<usize>,
+    limit: Cell<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -59,6 +59,7 @@ pub(super) struct TempNode {
     owner: Cell<(u32, u32)>,
     links: Cell<u32>,
     bytes: Option<RefCell<FileContents>>,
+    link: Option<Vec<u8>>,
     pipe: RefCell<Weak<RefCell<Pipe>>>,
     allocation: Rc<Allocation>,
     locks: RefCell<Vec<FileLock>>,
@@ -97,6 +98,7 @@ pub(super) enum NodeKind {
     Directory = DIRECTORY,
     Fifo = FIFO,
     Socket = SOCKET,
+    Symlink = SYMLINK,
 }
 
 enum FileContents {
@@ -225,6 +227,7 @@ impl TempNode {
             owner: Cell::new(owner),
             links: Cell::new(if kind == NodeKind::Directory { 2 } else { 1 }),
             bytes: (kind == NodeKind::File).then(|| RefCell::new(FileContents::Inline(Vec::new()))),
+            link: None,
             pipe: RefCell::default(),
             allocation,
             locks: RefCell::default(),
@@ -239,6 +242,10 @@ impl TempNode {
 
     pub(super) fn is_file(&self) -> bool {
         self.bytes.is_some()
+    }
+
+    pub(super) fn link(&self) -> Option<&[u8]> {
+        self.link.as_deref()
     }
 
     pub(super) fn is_fifo(&self) -> bool {
@@ -321,10 +328,10 @@ impl TempNode {
             owner: self.owner.get(),
             links: self.links.get(),
             device: 0,
-            size: self
-                .bytes
-                .as_ref()
-                .map_or(0, |data| data.borrow().len() as u64),
+            size: self.bytes.as_ref().map_or_else(
+                || self.link.as_ref().map_or(0, |link| link.len() as u64),
+                |data| data.borrow().len() as u64,
+            ),
         }
     }
 
@@ -390,7 +397,8 @@ impl TempNode {
                 .filter(|&room| room != 0)
                 .ok_or(EPERM);
         }
-        Ok((size + (MAX_BYTES - self.allocation.bytes.get()) as u64).saturating_sub(offset))
+        let room = self.allocation.limit.get() - self.allocation.bytes.get();
+        Ok(size.saturating_add(room as u64).saturating_sub(offset))
     }
 
     pub(super) fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<(), i32> {
@@ -432,7 +440,7 @@ impl TempNode {
     }
 
     fn check_growth(&self, old: usize, size: usize) -> Result<(), i32> {
-        if size.saturating_sub(old) > MAX_BYTES - self.allocation.bytes.get() {
+        if size.saturating_sub(old) > self.allocation.limit.get() - self.allocation.bytes.get() {
             return Err(ENOSPC);
         }
         Ok(())
@@ -561,12 +569,17 @@ impl Drop for TempNode {
                 .bytes
                 .set(self.allocation.bytes.get() - data.get_mut().len());
         }
+        if let Some(link) = &self.link {
+            self.allocation
+                .bytes
+                .set(self.allocation.bytes.get() - link.len());
+        }
     }
 }
 
 pub(super) struct TempPath {
     pub(super) path: Vec<u8>,
-    mount: &'static [u8],
+    pub(super) mount: &'static [u8],
     pub(super) trailing_slash: bool,
     pub(super) node: Option<Rc<TempNode>>,
 }
@@ -592,11 +605,16 @@ pub(super) struct TmpFs {
     entries: BTreeMap<Vec<u8>, Rc<TempNode>>,
     allocation: Rc<Allocation>,
     next_inode: u64,
+    memory: Option<Rc<SharedMemory>>,
 }
 
 impl Default for TmpFs {
     fn default() -> Self {
-        let allocation = Rc::<Allocation>::default();
+        let allocation = Rc::new(Allocation {
+            bytes: Cell::new(0),
+            nodes: Cell::new(0),
+            limit: Cell::new(MAX_BYTES),
+        });
         let entries = [TEMPORARY_MOUNT, SHARED_MOUNT]
             .into_iter()
             .enumerate()
@@ -615,11 +633,19 @@ impl Default for TmpFs {
             entries,
             allocation,
             next_inode: FIRST_INODE + 2,
+            memory: None,
         }
     }
 }
 
 impl TmpFs {
+    pub(super) fn use_budget(&mut self, memory: Rc<SharedMemory>, bytes: u64) {
+        self.allocation
+            .limit
+            .set(usize::try_from(bytes).unwrap_or(usize::MAX));
+        self.memory = Some(memory);
+    }
+
     pub(super) fn memfd(
         &mut self,
         name: Vec<u8>,
@@ -660,6 +686,9 @@ impl TmpFs {
         );
         self.next_inode += 1;
         node.links.set(0);
+        if let Some(memory) = &self.memory {
+            node.share(memory)?;
+        }
         Ok(node)
     }
 
@@ -670,63 +699,49 @@ impl TmpFs {
             .map(|(path, _)| path.as_slice())
     }
 
-    pub(super) fn resolve(
-        &self,
-        name: &[u8],
+    pub(super) fn at(&self, path: &[u8]) -> Option<(&'static [u8], Option<&Rc<TempNode>>)> {
+        let mount = [TEMPORARY_MOUNT, SHARED_MOUNT]
+            .into_iter()
+            .find(|mount| path == *mount || descendant(path, mount))?;
+        Some((mount, self.entries.get(path)))
+    }
+
+    pub(super) fn symlink(
+        &mut self,
+        path: &TempPath,
+        target: Vec<u8>,
         identity: FileIdentity<'_>,
-    ) -> Option<Result<TempPath, i32>> {
-        let mut components = name
-            .split(|&byte| byte == b'/')
-            .filter(|part| !part.is_empty());
-        let first = components.find(|&part| !matches!(part, b"." | b".."))?;
-        let mount = match first {
-            b"tmp" => TEMPORARY_MOUNT,
-            b"dev" if components.find(|&part| part != b".") == Some(b"shm") => SHARED_MOUNT,
-            _ => return None,
+    ) -> Result<(), i32> {
+        if path.trailing_slash && path.node.is_none() {
+            return Err(ENOENT);
+        }
+        let Some(bytes) = self.allocation.bytes.get().checked_add(target.len()) else {
+            return Err(ENOSPC);
         };
-        let mut path = mount.to_vec();
-        let mut node = Some(self.entries[mount].clone());
-        for part in components {
-            let Some(directory) = &node else {
-                return Some(Err(ENOENT));
-            };
-            if !directory.is_directory() {
-                return Some(Err(ENOTDIR));
-            }
-            if !directory.allows(identity, EXECUTE) {
-                return Some(Err(EACCES));
-            }
-            match part {
-                b"." => continue,
-                b".." if path == mount => return None,
-                b".." => path.truncate(parent(&path).len()),
-                part => {
-                    if part.len() > 255 {
-                        return Some(Err(ENAMETOOLONG));
-                    }
-                    path.push(b'/');
-                    path.extend_from_slice(part);
-                }
-            }
-            node = self.entries.get(&path).cloned();
+        if bytes > self.allocation.limit.get() {
+            return Err(ENOSPC);
         }
-        let trailing_slash = name.ends_with(b"/");
-        if trailing_slash && node.as_ref().is_some_and(|node| !node.is_directory()) {
-            return Some(Err(ENOTDIR));
-        }
-        Some(Ok(TempPath {
-            path,
-            mount,
-            trailing_slash,
-            node,
-        }))
+        self.create_node(path, 0o777, NodeKind::Symlink, Some(target), identity)?;
+        self.allocation.bytes.set(bytes);
+        Ok(())
     }
 
     pub(super) fn create(
         &mut self,
         path: &TempPath,
+        mode: u16,
+        kind: NodeKind,
+        identity: FileIdentity<'_>,
+    ) -> Result<Rc<TempNode>, i32> {
+        self.create_node(path, mode, kind, None, identity)
+    }
+
+    fn create_node(
+        &mut self,
+        path: &TempPath,
         mut mode: u16,
         kind: NodeKind,
+        target: Option<Vec<u8>>,
         identity: FileIdentity<'_>,
     ) -> Result<Rc<TempNode>, i32> {
         if self.entries.contains_key(&path.path) {
@@ -744,13 +759,20 @@ impl TmpFs {
         } else {
             identity.gid
         };
-        let node = Rc::new(TempNode::new(
+        let mut node = TempNode::new(
             self.next_inode,
             mode,
             (identity.uid, gid),
             kind,
             self.allocation.clone(),
-        ));
+        );
+        if let Some(memory) = &self.memory
+            && kind == NodeKind::File
+        {
+            node.share(memory)?;
+        }
+        node.link = target;
+        let node = Rc::new(node);
         self.next_inode += 1;
         self.entries.insert(path.path.clone(), node.clone());
         if kind == NodeKind::Directory {

@@ -236,7 +236,7 @@ impl<'image> SyscallContext<'_, 'image> {
         };
         let handle = self.task.file(file)?;
         Ok(OpenFile {
-            data: handle.data,
+            data: handle.data.clone(),
             metadata: handle.metadata,
             directory: handle.directory.clone(),
             directory_path: handle.directory_path.clone(),

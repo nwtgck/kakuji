@@ -1,5 +1,6 @@
 pub(crate) mod io;
 pub(crate) mod memory;
+pub(crate) mod memory_budget;
 pub(crate) mod shared_memory;
 
 use std::ffi::OsString;
@@ -34,5 +35,6 @@ pub(crate) fn run_image(files: WorkerFiles, command: Option<Vec<OsString>>) -> a
         &user,
         GuestInput::new(files.stdin, files.tty),
         files.gui,
+        files.egress,
     )
 }

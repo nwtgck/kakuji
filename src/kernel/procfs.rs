@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 
+use crate::kernel::GUEST_CPU_ID;
 use crate::kernel::initramfs::{DirectoryEntry, FileMetadata};
 
 use super::SyscallContext;
@@ -7,6 +8,54 @@ use super::SyscallContext;
 const PROC_INODE_BASE: u64 = 1 << 60;
 const DIRECTORY: u16 = 0o040555;
 const SYMLINK: u16 = 0o120777;
+const MEMINFO_INODE: u64 = PROC_INODE_BASE + (1 << 47);
+const CPUINFO_INODE: u64 = MEMINFO_INODE + 1;
+const STAT_INODE: u64 = MEMINFO_INODE + 2;
+
+pub(super) enum ProcFile {
+    MemoryInfo { total: u64, free: u64 },
+    CpuInfo { sha2: bool },
+    CpuStatistics { user: u128, idle: u128 },
+}
+
+impl ProcFile {
+    pub(super) fn metadata(&self) -> FileMetadata {
+        FileMetadata {
+            inode: match self {
+                Self::MemoryInfo { .. } => MEMINFO_INODE,
+                Self::CpuInfo { .. } => CPUINFO_INODE,
+                Self::CpuStatistics { .. } => STAT_INODE,
+            },
+            mode: 0o100444,
+            owner: (0, 0),
+            links: 1,
+            size: 0,
+            device: 0,
+        }
+    }
+
+    pub(super) fn data(&self) -> crate::image::FileData<'static> {
+        let contents = match self {
+            Self::MemoryInfo { total, free } => {
+                let total = total / 1024;
+                let free = free / 1024;
+                format!(
+                    "MemTotal:       {total:8} kB\nMemFree:        {free:8} kB\nMemAvailable:   {free:8} kB\nBuffers:               0 kB\nCached:                0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n"
+                )
+            }
+            Self::CpuInfo { sha2 } => format!(
+                "processor\t: {}\nFeatures\t: fp asimd crc32{}\nCPU architecture: 8\n\n",
+                GUEST_CPU_ID,
+                if *sha2 { " sha2" } else { "" },
+            ),
+            Self::CpuStatistics { user, idle } => {
+                let counters = format!("{user} 0 0 {idle} 0 0 0 0 0 0");
+                format!("cpu  {counters}\ncpu{GUEST_CPU_ID} {counters}\n")
+            }
+        };
+        crate::image::FileData::Generated(contents.into_bytes().into())
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum ProcDirectory {
@@ -70,6 +119,31 @@ enum ProcEntry {
 }
 
 impl SyscallContext<'_, '_> {
+    pub(super) fn proc_file(&self, path: &[u8]) -> Option<ProcFile> {
+        match path {
+            b"/proc/cpuinfo" | b"proc/cpuinfo" => Some(ProcFile::CpuInfo {
+                sha2: self.task.hwcap & super::super::ELF_HWCAP_SHA2 != 0,
+            }),
+            b"/proc/stat" | b"proc/stat" => {
+                // Linux reports CPU counters in 100 ticks per second on AArch64.
+                let user = self.task.rootfs.cpu_time.get().as_millis() / 10;
+                let uptime = self.clocks.elapsed().as_millis() / 10;
+                Some(ProcFile::CpuStatistics {
+                    user,
+                    idle: uptime.saturating_sub(user),
+                })
+            }
+            b"/proc/meminfo" | b"proc/meminfo" => {
+                let budget = self.task.rootfs.memory_budget.as_ref()?;
+                Some(ProcFile::MemoryInfo {
+                    total: budget.capacity(),
+                    free: budget.capacity() - budget.used(),
+                })
+            }
+            _ => None,
+        }
+    }
+
     fn proc_entry(&self, path: &[u8]) -> Option<ProcEntry> {
         use ProcEntry::{Directory, Fd};
         let mut components = path
@@ -199,6 +273,23 @@ impl SyscallContext<'_, '_> {
                     inode: PROC_INODE_BASE + 4,
                     kind: u64::from(SYMLINK >> 12),
                 });
+                entries.push(DirectoryEntry {
+                    name: Cow::Borrowed(b"cpuinfo"),
+                    inode: CPUINFO_INODE,
+                    kind: 8, // DT_REG
+                });
+                entries.push(DirectoryEntry {
+                    name: Cow::Borrowed(b"stat"),
+                    inode: STAT_INODE,
+                    kind: 8, // DT_REG
+                });
+                if self.task.rootfs.memory_budget.is_some() {
+                    entries.push(DirectoryEntry {
+                        name: Cow::Borrowed(b"meminfo"),
+                        inode: MEMINFO_INODE,
+                        kind: 8, // DT_REG
+                    });
+                }
             }
             ProcDirectory::Process(pid) => {
                 entries.push(directory_entry(

@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom};
+use std::rc::Rc;
 
 use anyhow::Context as _;
 
@@ -20,9 +21,10 @@ impl Device {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum FileData<'a> {
     Bytes(&'a [u8]),
+    Generated(Rc<[u8]>),
     Device(Device),
     File {
         source: &'a RefCell<File>,
@@ -32,15 +34,16 @@ pub(crate) enum FileData<'a> {
 }
 
 impl FileData<'_> {
-    pub(crate) fn len(self) -> u64 {
+    pub(crate) fn len(&self) -> u64 {
         match self {
             Self::Bytes(bytes) => bytes.len() as u64,
+            Self::Generated(bytes) => bytes.len() as u64,
             Self::Device(_) => 0,
-            Self::File { len, .. } => len,
+            Self::File { len, .. } => *len,
         }
     }
 
-    pub(crate) fn read_at(self, offset: u64, output: &mut [u8]) -> anyhow::Result<usize> {
+    pub(crate) fn read_at(&self, offset: u64, output: &mut [u8]) -> anyhow::Result<usize> {
         let count = self.len().saturating_sub(offset).min(output.len() as u64) as usize;
         if count == 0 {
             return Ok(0);
@@ -49,6 +52,10 @@ impl FileData<'_> {
         match self {
             Self::Device(_) => return Ok(0),
             Self::Bytes(bytes) => {
+                let start = usize::try_from(offset)?;
+                output.copy_from_slice(&bytes[start..start + count]);
+            }
+            Self::Generated(bytes) => {
                 let start = usize::try_from(offset)?;
                 output.copy_from_slice(&bytes[start..start + count]);
             }

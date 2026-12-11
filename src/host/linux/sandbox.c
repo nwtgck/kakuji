@@ -108,6 +108,10 @@ static const struct sock_filter terminal_ioctls[] = {
 };
 #endif
 
+/* Kakuji controls guest access through its CPU, syscall layer, and host I/O
+ * interfaces. Landlock and seccomp provide additional Linux host hardening.
+ * Host hardening is intended to be optional across platforms. This Linux
+ * implementation stops startup if either facility fails to install. */
 static int restrict_process(bool tty)
 {
     const char *parent = getenv("KAKUJI_PARENT_PID");

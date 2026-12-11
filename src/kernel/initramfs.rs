@@ -1,19 +1,23 @@
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
-use std::cell::RefCell;
-use std::collections::{BTreeMap, VecDeque};
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::fs::File;
 #[cfg(test)]
 use std::io::{Cursor, Read};
 use std::ops::Range;
 use std::rc::Rc;
+use std::time::Duration;
 
 #[cfg(test)]
 use crate::guest::memory::{read_c_string, read_u16, read_u32, read_u64, write_u64};
+use crate::guest::memory_budget::MemoryBudget;
 use crate::guest::shared_memory::SharedMemory;
 use crate::image::{Content, Device, FileData, ImageNode, ImageRootfs};
-use anyhow::{Context as _, bail, ensure};
+#[cfg(test)]
+use anyhow::ensure;
+use anyhow::{Context as _, bail};
 
 use super::FileSource;
 use super::credentials::{EXECUTE, FileIdentity};
@@ -58,12 +62,6 @@ const TYPE_MASK: u16 = 0o170000;
 const REGULAR: u16 = 0o100000;
 const DIRECTORY: u16 = 0o040000;
 
-pub(super) fn path_errno(error: anyhow::Error) -> i32 {
-    error
-        .downcast_ref::<std::io::Error>()
-        .and_then(std::io::Error::raw_os_error)
-        .unwrap_or(2)
-}
 #[cfg(test)]
 const SYMLINK: u16 = 0o120000;
 #[cfg(test)]
@@ -111,6 +109,15 @@ struct Node {
     payload: Payload,
 }
 
+impl Node {
+    fn link(&self) -> Option<&[u8]> {
+        match &self.payload {
+            Payload::Symlink(target) => Some(target),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct FileMetadata {
     pub inode: u64,
@@ -128,6 +135,55 @@ pub(crate) struct DirectoryEntry<'a> {
     pub kind: u64,
 }
 
+pub(super) enum GuestPath<'a> {
+    Image(ImagePath<'a>),
+    Temporary(TempPath),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FinalLink {
+    Follow,
+    FollowWithSlash,
+    Keep,
+}
+
+pub(super) struct ImagePath<'a> {
+    node: &'a Node,
+    path: Vec<u8>,
+    id: usize,
+}
+
+impl<'a> ImagePath<'a> {
+    pub(super) fn metadata(&self) -> FileMetadata {
+        FileMetadata {
+            inode: self.id as u64 + 1,
+            mode: self.node.mode,
+            owner: self.node.owner,
+            links: self.node.links,
+            size: match &self.node.payload {
+                Payload::Bundled(bytes) => bytes.len() as u64,
+                Payload::ImageFile { size, .. } => *size,
+                #[cfg(test)]
+                Payload::File { size, .. } => *size,
+                Payload::Symlink(target) => target.len() as u64,
+                _ => 0,
+            },
+            device: match self.node.payload {
+                Payload::Device(device) => device.number(),
+                _ => 0,
+            },
+        }
+    }
+
+    pub(super) fn link(&self) -> Option<&'a [u8]> {
+        self.node.link()
+    }
+
+    pub(super) fn data(&self, rootfs: &'a Rootfs) -> anyhow::Result<FileData<'a>> {
+        rootfs.node_data(self.node)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Rootfs {
     paths: BTreeMap<Vec<u8>, usize>,
@@ -135,6 +191,8 @@ pub(crate) struct Rootfs {
     image: Option<RefCell<File>>,
     pub(super) temporary: RefCell<TmpFs>,
     pub(super) shared_memory: Option<Rc<SharedMemory>>,
+    pub(super) memory_budget: Option<Rc<MemoryBudget>>,
+    pub(super) cpu_time: Cell<Duration>,
     pub(super) shared_futexes: Rc<super::futex_wait::SharedFutexes>,
     pub(super) sysv_shm: RefCell<super::sysv_shm::Segments>,
     pub(super) jobs: RefCell<super::job_control::JobControl>,
@@ -171,6 +229,31 @@ fn hex_value(byte: u8) -> Option<u8> {
 }
 
 impl Rootfs {
+    pub(super) fn install_resolver(&mut self) -> anyhow::Result<()> {
+        let etc = match self.resolve(b"/etc", true, FileIdentity::ROOT) {
+            Ok(GuestPath::Image(etc)) if matches!(etc.node.payload, Payload::Directory) => etc.path,
+            Err(2) if !self.paths.contains_key(b"etc".as_slice()) => {
+                self.insert(b"etc", DIRECTORY | 0o755, Payload::Directory);
+                b"etc".to_vec()
+            }
+            _ => anyhow::bail!(
+                "Cannot install the guest DNS resolver without an image /etc directory"
+            ),
+        };
+        let path = if etc == b"." {
+            b"resolv.conf".to_vec()
+        } else {
+            [etc.as_slice(), b"/resolv.conf"].concat()
+        };
+        let id = self.insert(
+            &path,
+            REGULAR | 0o444,
+            Payload::Bundled(b"nameserver 198.18.0.1\n"),
+        );
+        self.nodes[id].links = 1;
+        Ok(())
+    }
+
     fn from_image(image: ImageRootfs) -> Self {
         let mut root = Self {
             image: Some(RefCell::new(image.files)),
@@ -219,6 +302,46 @@ impl Rootfs {
         root.insert(b"dev/null", 0o020666, Payload::Device(Device::Null));
         root.insert(b"dev/urandom", 0o020666, Payload::Device(Device::Urandom));
         root.insert(b"proc", 0o040555, Payload::Directory);
+        // The guest scheduler exposes a single virtual CPU, CPU 0.
+        for directory in [
+            b"sys".as_slice(),
+            b"sys/devices",
+            b"sys/devices/system",
+            b"sys/devices/system/cpu",
+            b"sys/devices/system/cpu/cpu0",
+            b"sys/devices/system/cpu/cpu0/topology",
+        ] {
+            root.insert(directory, 0o040555, Payload::Directory);
+        }
+        for file in [
+            b"sys/devices/system/cpu/online".as_slice(),
+            b"sys/devices/system/cpu/possible",
+            b"sys/devices/system/cpu/present",
+            b"sys/devices/system/cpu/cpu0/topology/core_id",
+            b"sys/devices/system/cpu/cpu0/topology/physical_package_id",
+            b"sys/devices/system/cpu/cpu0/topology/cluster_id",
+            b"sys/devices/system/cpu/cpu0/topology/thread_siblings_list",
+            b"sys/devices/system/cpu/cpu0/topology/core_cpus_list",
+            b"sys/devices/system/cpu/cpu0/topology/core_siblings_list",
+            b"sys/devices/system/cpu/cpu0/topology/package_cpus_list",
+            b"sys/devices/system/cpu/cpu0/topology/cluster_cpus_list",
+        ] {
+            root.insert(file, REGULAR | 0o444, Payload::Bundled(b"0\n"));
+        }
+        for file in [
+            b"sys/devices/system/cpu/cpu0/topology/thread_siblings".as_slice(),
+            b"sys/devices/system/cpu/cpu0/topology/core_cpus",
+            b"sys/devices/system/cpu/cpu0/topology/core_siblings",
+            b"sys/devices/system/cpu/cpu0/topology/package_cpus",
+            b"sys/devices/system/cpu/cpu0/topology/cluster_cpus",
+        ] {
+            root.insert(file, REGULAR | 0o444, Payload::Bundled(b"1\n"));
+        }
+        root.insert(
+            b"sys/devices/system/cpu/offline",
+            REGULAR | 0o444,
+            Payload::Bundled(b"\n"),
+        );
         root.count_links();
         root
     }
@@ -259,69 +382,156 @@ impl Rootfs {
         Some([b"/".as_slice(), path.as_slice()].concat())
     }
 
-    fn resolve(
+    pub(super) fn resolve(
         &self,
-        path: &[u8],
+        name: &[u8],
         follow_final: bool,
         identity: FileIdentity<'_>,
-    ) -> anyhow::Result<(&Node, Vec<u8>)> {
-        let check_search = |node: &Node| -> anyhow::Result<()> {
-            if !identity.permits(node.mode, node.owner, EXECUTE) {
-                return Err(std::io::Error::from_raw_os_error(13).into());
-            }
-            Ok(())
+    ) -> Result<GuestPath<'_>, i32> {
+        let link = if follow_final {
+            FinalLink::Follow
+        } else {
+            FinalLink::FollowWithSlash
         };
-        if identity.uid != 0 {
-            check_search(&self.nodes[self.id(b".")?])?;
+        self.resolve_path(name, link, identity)
+    }
+
+    pub(super) fn resolve_entry(
+        &self,
+        name: &[u8],
+        identity: FileIdentity<'_>,
+    ) -> Result<GuestPath<'_>, i32> {
+        self.resolve_path(name, FinalLink::Keep, identity)
+    }
+
+    fn resolve_path(
+        &self,
+        name: &[u8],
+        final_link: FinalLink,
+        identity: FileIdentity<'_>,
+    ) -> Result<GuestPath<'_>, i32> {
+        const ENOENT: i32 = 2;
+        const EACCES: i32 = 13;
+        const ENOTDIR: i32 = 20;
+        const ENAMETOOLONG: i32 = 36;
+        const ELOOP: i32 = 40;
+        if name.is_empty() {
+            return Err(ENOENT);
         }
-        let mut pending: VecDeque<_> = path.split(|&byte| byte == b'/').collect();
-        let mut current = Vec::<&[u8]>::new();
-        let mut followed = 0;
-        while let Some(component) = pending.pop_front() {
-            match component {
-                b"" | b"." => continue,
-                b".." => {
-                    current.pop();
+        let root = self.paths.get(b".".as_slice()).ok_or(ENOENT)?;
+        let root = &self.nodes[*root];
+        if !identity.permits(root.mode, root.owner, EXECUTE) {
+            return Err(EACCES);
+        }
+        let temporary = self.temporary.borrow();
+        let mut name = Cow::Borrowed(name);
+        let mut path = Vec::with_capacity(name.len());
+        for _ in 0..=40 {
+            path.clear();
+            let trailing_slash = name.ends_with(b"/");
+            let mut parts = name
+                .split(|&byte| byte == b'/')
+                .filter(|part| !part.is_empty())
+                .peekable();
+            let mut part = parts.next().unwrap_or(b".");
+            let next_name = loop {
+                let parent_len = path.len();
+                match part {
+                    b"." => (),
+                    b".." => path.truncate(path.iter().rposition(|&b| b == b'/').unwrap_or(0)),
+                    part => {
+                        if part.len() > 255 {
+                            return Err(ENAMETOOLONG);
+                        }
+                        if !path.is_empty() {
+                            path.push(b'/');
+                        }
+                        path.extend_from_slice(part);
+                    }
+                }
+                let final_part = parts.peek().is_none();
+                let directory_required = !final_part || trailing_slash;
+                let (mode, owner, link, is_missing) = if let Some((_, node)) = temporary.at(&path) {
+                    match node {
+                        Some(node) => {
+                            let metadata = node.metadata();
+                            (metadata.mode, metadata.owner, node.link(), false)
+                        }
+                        None => (0, (0, 0), None, true),
+                    }
+                } else {
+                    let key = if path.is_empty() { b"." } else { &path[..] };
+                    let node = &self.nodes[*self.paths.get(key).ok_or(ENOENT)?];
+                    (node.mode, node.owner, node.link(), false)
+                };
+                let follow = !final_part
+                    || final_link == FinalLink::Follow
+                    || (trailing_slash && final_link == FinalLink::FollowWithSlash);
+                if let Some(target) = link
+                    && follow
+                {
+                    let mut next = Vec::new();
+                    if !target.starts_with(b"/") {
+                        next.extend_from_slice(&path[..parent_len]);
+                        next.push(b'/');
+                    }
+                    next.extend_from_slice(target);
+                    for part in parts {
+                        next.push(b'/');
+                        next.extend_from_slice(part);
+                    }
+                    if trailing_slash {
+                        next.push(b'/');
+                    }
+                    if next.len() >= super::address_space::PAGE {
+                        return Err(ENAMETOOLONG);
+                    }
+                    break next;
+                }
+                if is_missing && !final_part {
+                    return Err(ENOENT);
+                }
+                if directory_required && !is_missing && mode & TYPE_MASK != DIRECTORY {
+                    return Err(ENOTDIR);
+                }
+                if let Some(next) = parts.next() {
+                    if !identity.permits(mode, owner, EXECUTE) {
+                        return Err(EACCES);
+                    }
+                    part = next;
                     continue;
                 }
-                _ => {}
-            }
-            current.push(component);
-            let name = current.join(&b'/');
-            let node = &self.nodes[self.id(&name)?];
-            if let Payload::Symlink(target) = &node.payload {
-                if !follow_final && pending.is_empty() {
-                    return Ok((node, name));
+                if let Some((mount, node)) = temporary.at(&path) {
+                    return Ok(GuestPath::Temporary(TempPath {
+                        mount,
+                        path,
+                        trailing_slash,
+                        node: node.cloned(),
+                    }));
                 }
-                followed += 1;
-                ensure!(followed <= 40, "Too many guest rootfs symlinks");
-                current.pop();
-                if target.starts_with(b"/") {
-                    current.clear();
+                if path.is_empty() {
+                    path.push(b'.');
                 }
-                for part in target.rsplit(|&byte| byte == b'/') {
-                    pending.push_front(part);
-                }
-            } else if pending.is_empty() {
-                return Ok((node, name));
-            } else {
-                ensure!(
-                    matches!(node.payload, Payload::Directory),
-                    "Non-directory in guest rootfs path"
-                );
-                check_search(node)?;
-            }
+                let id = self.paths[&path];
+                return Ok(GuestPath::Image(ImagePath {
+                    node: &self.nodes[id],
+                    path,
+                    id,
+                }));
+            };
+            name = Cow::Owned(next_name);
         }
-        let name = if current.is_empty() {
-            b".".to_vec()
-        } else {
-            current.join(&b'/')
-        };
-        Ok((&self.nodes[self.id(&name)?], name))
+        Err(ELOOP)
     }
 
     pub(crate) fn file_data(&self, name: &[u8]) -> anyhow::Result<FileData<'_>> {
-        self.node_data(self.resolve(name, true, FileIdentity::ROOT)?.0)
+        let path = self
+            .resolve(name, true, FileIdentity::ROOT)
+            .map_err(std::io::Error::from_raw_os_error)?;
+        match path {
+            GuestPath::Image(image) => image.data(self),
+            GuestPath::Temporary(_) => bail!("Expected a guest image file"),
+        }
     }
 
     fn node_data<'a>(&'a self, node: &'a Node) -> anyhow::Result<FileData<'a>> {
@@ -364,22 +574,24 @@ impl Rootfs {
     ) -> Result<(Vec<u8>, FileSource<'_>), i32> {
         const ENOENT: i32 = 2;
         const EACCES: i32 = 13;
-        let (mut path, source) = if let Some(path) = self.temporary.borrow().resolve(name, identity)
-        {
-            let path = path?;
-            let node = path.node.ok_or(ENOENT)?;
-            if !node.is_file() || !node.allows(identity, EXECUTE) {
-                return Err(EACCES);
+        let (mut path, source) = match self.resolve(name, true, identity)? {
+            GuestPath::Temporary(path) => {
+                let node = path.node.ok_or(ENOENT)?;
+                if !node.is_file() || !node.allows(identity, EXECUTE) {
+                    return Err(EACCES);
+                }
+                (path.path, FileSource::Temporary(node))
             }
-            (path.path, FileSource::Temporary(node))
-        } else {
-            let (node, path) = self.resolve(name, true, identity).map_err(path_errno)?;
-            if node.mode & TYPE_MASK != REGULAR || !identity.permits(node.mode, node.owner, EXECUTE)
-            {
-                return Err(EACCES);
+            GuestPath::Image(image) => {
+                let node = image.node;
+                if node.mode & TYPE_MASK != REGULAR
+                    || !identity.permits(node.mode, node.owner, EXECUTE)
+                {
+                    return Err(EACCES);
+                }
+                let data = image.data(self).map_err(|_| EACCES)?;
+                (image.path, FileSource::Image(data))
             }
-            let data = self.node_data(node).map_err(|_| EACCES)?;
-            (path, FileSource::Image(data))
         };
         path.insert(0, b'/');
         Ok((path, source))
@@ -392,20 +604,19 @@ impl Rootfs {
     ) -> Result<WorkingDirectory, i32> {
         const ENOENT: i32 = 2;
         const ENOTDIR: i32 = 20;
-        if name.is_empty() {
-            return Err(ENOENT);
-        }
-        if let Some(path) = self.temporary.borrow().resolve(name, identity) {
-            let node = path?.node.ok_or(ENOENT)?;
-            if !node.is_directory() {
-                return Err(ENOTDIR);
+        let ImagePath { node, mut path, .. } = match self.resolve(name, true, identity)? {
+            GuestPath::Temporary(path) => {
+                let node = path.node.ok_or(ENOENT)?;
+                if !node.is_directory() {
+                    return Err(ENOTDIR);
+                }
+                if !node.allows(identity, EXECUTE) {
+                    return Err(13);
+                }
+                return Ok(WorkingDirectory::Temporary(node));
             }
-            if !node.allows(identity, EXECUTE) {
-                return Err(13);
-            }
-            return Ok(WorkingDirectory::Temporary(node));
-        }
-        let (node, mut path) = self.resolve(name, true, identity).map_err(path_errno)?;
+            GuestPath::Image(image) => image,
+        };
         if node.mode & TYPE_MASK != DIRECTORY {
             return Err(ENOTDIR);
         }
@@ -419,15 +630,10 @@ impl Rootfs {
         Ok(WorkingDirectory::Image(path))
     }
 
-    pub(crate) fn directory(
+    pub(super) fn directory(
         &self,
-        name: &[u8],
+        ImagePath { path, id, .. }: ImagePath<'_>,
     ) -> anyhow::Result<(Vec<u8>, Vec<DirectoryEntry<'_>>)> {
-        let (node, path) = self.resolve(name, true, FileIdentity::ROOT)?;
-        ensure!(
-            matches!(node.payload, Payload::Directory),
-            "Expected a guest rootfs directory"
-        );
         let parent = path
             .iter()
             .rposition(|&byte| byte == b'/')
@@ -436,7 +642,7 @@ impl Rootfs {
         let mut entries = vec![
             DirectoryEntry {
                 name: Cow::Borrowed(b"."),
-                inode: self.id(&path)? as u64 + 1,
+                inode: id as u64 + 1,
                 kind: directory_kind,
             },
             DirectoryEntry {
@@ -456,8 +662,8 @@ impl Rootfs {
             prefix.push(b'/');
         }
         let mount = match prefix.as_slice() {
-            b"" => Some((b"tmp".as_slice(), b"/tmp".as_slice())),
-            b"dev/" => Some((b"shm".as_slice(), b"/dev/shm".as_slice())),
+            b"" => Some((b"tmp".as_slice(), b"tmp".as_slice())),
+            b"dev/" => Some((b"shm".as_slice(), b"dev/shm".as_slice())),
             _ => None,
         };
         for (name, &id) in self.paths.range(prefix.clone()..) {
@@ -477,9 +683,8 @@ impl Rootfs {
         if let Some((name, path)) = mount {
             let temporary = self.temporary.borrow();
             let root = temporary
-                .resolve(path, FileIdentity::ROOT)
-                .and_then(Result::ok)
-                .and_then(|path| path.node)
+                .at(path)
+                .and_then(|(_, node)| node)
                 .context("Missing temporary guest filesystem mount")?;
             entries.push(DirectoryEntry {
                 name: Cow::Borrowed(name),
@@ -500,47 +705,14 @@ impl Rootfs {
     }
 
     #[cfg(test)]
-    pub(crate) fn file_metadata(&self, name: &[u8]) -> anyhow::Result<FileMetadata> {
-        Ok(self.lookup_metadata(name, true)?.0)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn lookup_metadata(
-        &self,
-        name: &[u8],
-        follow_final: bool,
-    ) -> anyhow::Result<(FileMetadata, Option<&[u8]>)> {
-        self.lookup_metadata_as(name, follow_final, FileIdentity::ROOT)
-    }
-
-    pub(super) fn lookup_metadata_as(
-        &self,
-        name: &[u8],
-        follow_final: bool,
-        identity: FileIdentity<'_>,
-    ) -> anyhow::Result<(FileMetadata, Option<&[u8]>)> {
-        let (node, path) = self.resolve(name, follow_final, identity)?;
-        let id = self.id(&path)?;
-        let (size, link) = match &node.payload {
-            Payload::Bundled(bytes) => (bytes.len() as u64, None),
-            Payload::ImageFile { size, .. } => (*size, None),
-            #[cfg(test)]
-            Payload::File { size, .. } => (*size, None),
-            Payload::Symlink(target) => (target.len() as u64, Some(target.as_slice())),
-            _ => (0, None),
-        };
-        let metadata = FileMetadata {
-            inode: u64::try_from(id)? + 1,
-            mode: node.mode,
-            owner: node.owner,
-            links: node.links,
-            size,
-            device: match node.payload {
-                Payload::Device(device) => device.number(),
-                _ => 0,
-            },
-        };
-        Ok((metadata, link))
+    pub(crate) fn file_metadata(&self, name: &[u8], follow: bool) -> anyhow::Result<FileMetadata> {
+        let path = self
+            .resolve(name, follow, FileIdentity::ROOT)
+            .map_err(std::io::Error::from_raw_os_error)?;
+        match path {
+            GuestPath::Image(image) => Ok(image.metadata()),
+            GuestPath::Temporary(path) => Ok(path.node.context("Missing guest file")?.metadata()),
+        }
     }
 
     #[cfg(test)]
@@ -946,6 +1118,7 @@ fn translated_script_exec_preserves_interpreter_arguments_and_errors() -> anyhow
     use super::{ElfLoader, KERNEL_MEMORY, PT_REGS_SP, check_initial_stack};
 
     let mut rootfs = Rootfs::default();
+    rootfs.insert(b".", DIRECTORY | 0o755, Payload::Directory);
     for (name, contents) in [
         (
             b"interpreter".as_slice(),
@@ -1012,7 +1185,7 @@ fn converted_parser_unpacks_bundled_init() -> anyhow::Result<()> {
     let rootfs = unpack(Cursor::new(archive), 617)?;
     let loaded = rootfs.file(b"/init")?;
     assert_eq!(loaded, init);
-    assert_eq!(rootfs.file_metadata(b"/init")?.mode, REGULAR | 0o755);
+    assert_eq!(rootfs.file_metadata(b"/init", true)?.mode, REGULAR | 0o755);
     assert_eq!(
         ElfFile64::<LittleEndian>::parse(loaded)?.architecture(),
         object::Architecture::Aarch64

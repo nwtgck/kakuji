@@ -8,6 +8,10 @@ use super::{
     write_u16, write_u32,
 };
 
+#[cfg(any(target_os = "macos", test))]
+#[path = "terminal_macos.rs"]
+mod macos;
+
 const TCGETS: u32 = 0x5401;
 const TCSETS: u32 = 0x5402;
 const TCSETSW: u32 = 0x5403;
@@ -144,24 +148,27 @@ impl SyscallContext<'_, '_> {
 
 // Linux AArch64 uses the asm-generic termios layout for TCGETS and TCSETS.
 const TERMIOS_SIZE: usize = 36;
-const SPECIAL_CODES: [SpecialCodeIndex; 17] = [
-    SpecialCodeIndex::VINTR,
-    SpecialCodeIndex::VQUIT,
-    SpecialCodeIndex::VERASE,
-    SpecialCodeIndex::VKILL,
-    SpecialCodeIndex::VEOF,
-    SpecialCodeIndex::VTIME,
-    SpecialCodeIndex::VMIN,
-    SpecialCodeIndex::VSWTC,
-    SpecialCodeIndex::VSTART,
-    SpecialCodeIndex::VSTOP,
-    SpecialCodeIndex::VSUSP,
-    SpecialCodeIndex::VEOL,
-    SpecialCodeIndex::VREPRINT,
-    SpecialCodeIndex::VDISCARD,
-    SpecialCodeIndex::VWERASE,
-    SpecialCodeIndex::VLNEXT,
-    SpecialCodeIndex::VEOL2,
+const SPECIAL_CODES: [Option<SpecialCodeIndex>; 17] = [
+    Some(SpecialCodeIndex::VINTR),
+    Some(SpecialCodeIndex::VQUIT),
+    Some(SpecialCodeIndex::VERASE),
+    Some(SpecialCodeIndex::VKILL),
+    Some(SpecialCodeIndex::VEOF),
+    Some(SpecialCodeIndex::VTIME),
+    Some(SpecialCodeIndex::VMIN),
+    #[cfg(target_os = "linux")]
+    Some(SpecialCodeIndex::VSWTC),
+    #[cfg(target_os = "macos")]
+    None,
+    Some(SpecialCodeIndex::VSTART),
+    Some(SpecialCodeIndex::VSTOP),
+    Some(SpecialCodeIndex::VSUSP),
+    Some(SpecialCodeIndex::VEOL),
+    Some(SpecialCodeIndex::VREPRINT),
+    Some(SpecialCodeIndex::VDISCARD),
+    Some(SpecialCodeIndex::VWERASE),
+    Some(SpecialCodeIndex::VLNEXT),
+    Some(SpecialCodeIndex::VEOL2),
 ];
 
 fn guest_winsize() -> rustix::io::Result<[u8; 8]> {
@@ -180,17 +187,26 @@ fn guest_winsize() -> rustix::io::Result<[u8; 8]> {
 fn guest_termios() -> rustix::io::Result<[u8; TERMIOS_SIZE]> {
     let termios = termios::tcgetattr(io::stdout())?;
     let mut bytes = [0; TERMIOS_SIZE];
-    for (slot, value) in bytes[..16].chunks_exact_mut(4).zip([
+    #[cfg(target_os = "linux")]
+    let flags = [
         termios.input_modes.bits(),
         termios.output_modes.bits(),
         termios.control_modes.bits(),
         termios.local_modes.bits(),
-    ]) {
+    ];
+    #[cfg(target_os = "macos")]
+    let flags = macos::linux_flags(&termios);
+    for (slot, value) in bytes[..16].chunks_exact_mut(4).zip(flags) {
         slot.copy_from_slice(&value.to_le_bytes());
     }
-    bytes[16] = termios.line_discipline;
+    #[cfg(target_os = "linux")]
+    {
+        bytes[16] = termios.line_discipline;
+    }
     for (byte, code) in bytes[17..].iter_mut().zip(SPECIAL_CODES) {
-        *byte = termios.special_codes[code];
+        if let Some(code) = code {
+            *byte = termios.special_codes[code];
+        }
     }
     Ok(bytes)
 }
@@ -205,14 +221,28 @@ fn set_guest_termios(
         Ok(termios) => termios,
         Err(error) => return Ok(Err(error)),
     };
-    let flags = |offset| crate::guest::memory::read_u32(bytes, offset).map(|flags| flags as u32);
-    termios.input_modes = termios::InputModes::from_bits_retain(flags(0)?);
-    termios.output_modes = termios::OutputModes::from_bits_retain(flags(4)?);
-    termios.control_modes = termios::ControlModes::from_bits_retain(flags(8)?);
-    termios.local_modes = termios::LocalModes::from_bits_retain(flags(12)?);
+    let flags = [
+        read_u32(bytes, 0)? as u32,
+        read_u32(bytes, 4)? as u32,
+        read_u32(bytes, 8)? as u32,
+        read_u32(bytes, 12)? as u32,
+    ];
+    #[cfg(target_os = "linux")]
+    {
+        termios.input_modes = termios::InputModes::from_bits_retain(flags[0]);
+        termios.output_modes = termios::OutputModes::from_bits_retain(flags[1]);
+        termios.control_modes = termios::ControlModes::from_bits_retain(flags[2]);
+        termios.local_modes = termios::LocalModes::from_bits_retain(flags[3]);
+    }
+    #[cfg(target_os = "macos")]
+    if let Err(error) = macos::apply_linux_flags(&mut termios, flags) {
+        return Ok(Err(error));
+    }
     // The worker retains the host PTY's line discipline.
     for (&byte, code) in bytes[17..].iter().zip(SPECIAL_CODES) {
-        termios.special_codes[code] = byte;
+        if let Some(code) = code {
+            termios.special_codes[code] = byte;
+        }
     }
     Ok(termios::tcsetattr(stdout, actions, &termios))
 }

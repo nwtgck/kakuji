@@ -119,6 +119,12 @@ enum Operation {
         elements: u32,
         operation: VectorOperation,
     },
+    ReduceExtremum {
+        dst: usize,
+        source: usize,
+        minimum: bool,
+        prefer_number: bool,
+    },
     ConvertInt {
         dst: usize,
         source: usize,
@@ -262,6 +268,18 @@ pub(super) struct Instruction {
 }
 
 pub(super) fn decode(word: u32) -> Option<Instruction> {
+    if matches!(word & 0xff7f_fc00, 0x6e30_f800 | 0x6e30_c800) {
+        return Some(Instruction {
+            word,
+            size: Size::Single,
+            operation: Operation::ReduceExtremum {
+                dst: (word & 31) as usize,
+                source: ((word >> 5) & 31) as usize,
+                minimum: word & (1 << 23) != 0,
+                prefer_number: word & (1 << 12) == 0,
+            },
+        });
+    }
     if let Some(vector) = decode_vector(word)
         .or_else(|| decode_indexed(word))
         .or_else(|| decode_compare_zero(word))
@@ -671,6 +689,30 @@ pub(super) fn step(regs: &mut Registers, instruction: Instruction) -> Result<(),
     }
     let size = instruction.size;
     match instruction.operation {
+        Operation::ReduceExtremum {
+            dst,
+            source,
+            minimum,
+            prefer_number,
+        } => {
+            use super::vector::lane;
+
+            let values = regs.simd[source];
+            let pair = |left, right| {
+                extremum(
+                    size,
+                    lane(values, left, 32),
+                    lane(values, right, 32),
+                    minimum,
+                    prefer_number,
+                )
+            };
+            let (low, low_flags) = pair(0, 1);
+            let (high, high_flags) = pair(2, 3);
+            let (result, flags) = extremum(size, low, high, minimum, prefer_number);
+            regs.simd[dst] = [result, 0];
+            regs.fpsr |= low_flags | high_flags | flags;
+        }
         Operation::Vector {
             dst,
             first,

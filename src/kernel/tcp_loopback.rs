@@ -1,5 +1,5 @@
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::rc::Rc;
 use std::sync::{
@@ -15,6 +15,10 @@ use smoltcp::socket::tcp::{self, State};
 use smoltcp::time::Instant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpListenEndpoint};
 
+use crate::network::PROXY_ADDRESS;
+
+use super::egress::Egress;
+
 pub(super) type SharedNetwork = Rc<RefCell<Network>>;
 pub(super) const WOULD_BLOCK: i32 = 11;
 pub(super) const BUFFER_SIZE: usize = 16 * 1024;
@@ -22,6 +26,7 @@ const MAX_TCP_SOCKETS: usize = 256;
 const FIRST_EPHEMERAL_PORT: u16 = 49152;
 
 pub(super) struct Network {
+    pub(super) egress: Option<Egress>,
     interface: Interface,
     device: Loopback,
     sockets: SocketSet<'static>,
@@ -29,6 +34,8 @@ pub(super) struct Network {
     ports: BTreeMap<u16, Port>,
     listeners: BTreeMap<u16, Listener>,
     next_port: u16,
+    dns_ports: BTreeSet<u16>,
+    next_dns_port: u16,
     start: HostInstant,
 }
 
@@ -46,7 +53,7 @@ struct Listener {
 }
 
 impl Network {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(egress: Option<Egress>) -> Self {
         let mut device = Loopback::new(Medium::Ip);
         let mut interface =
             Interface::new(Config::new(HardwareAddress::Ip), &mut device, Instant::ZERO);
@@ -56,6 +63,7 @@ impl Network {
                 .expect("room for the IPv4 loopback address");
         });
         Self {
+            egress,
             interface,
             device,
             sockets: SocketSet::new(Vec::new()),
@@ -63,8 +71,29 @@ impl Network {
             ports: BTreeMap::new(),
             listeners: BTreeMap::new(),
             next_port: FIRST_EPHEMERAL_PORT,
+            dns_ports: BTreeSet::new(),
+            next_dns_port: FIRST_EPHEMERAL_PORT,
             start: HostInstant::now(),
         }
+    }
+
+    pub(super) fn reserve_dns(&mut self, requested: u16) -> Result<u16, i32> {
+        let port = if requested != 0 {
+            requested
+        } else {
+            (FIRST_EPHEMERAL_PORT..=u16::MAX)
+                .find_map(|_| {
+                    let port = self.next_dns_port;
+                    self.next_dns_port = port.checked_add(1).unwrap_or(FIRST_EPHEMERAL_PORT);
+                    (!self.dns_ports.contains(&port)).then_some(port)
+                })
+                .ok_or(98)?
+        };
+        self.dns_ports.insert(port).then_some(port).ok_or(98) // EADDRINUSE
+    }
+
+    pub(super) fn release_dns(&mut self, port: u16) {
+        self.dns_ports.remove(&port);
     }
 
     pub(super) fn next_deadline(&mut self) -> Option<HostInstant> {
@@ -197,6 +226,12 @@ enum Endpoint {
         connecting: bool,
         owns_port: bool,
     },
+    Remote {
+        id: u32,
+        local: SocketAddrV4,
+        peer: SocketAddrV4,
+        connecting: bool,
+    },
 }
 
 pub(super) struct TcpSocket {
@@ -234,6 +269,35 @@ impl TcpSocket {
     }
 
     pub(super) fn socket_error(&self) -> u32 {
+        if let Endpoint::Remote {
+            id,
+            local,
+            peer,
+            connecting,
+        } = self.endpoint.get()
+        {
+            let mut network = self.network.borrow_mut();
+            let egress = network.egress.as_mut().expect("network broker");
+            let stream = egress.stream(id);
+            let error = stream.take_error();
+            if connecting {
+                if error != 0 {
+                    egress.close(id);
+                    self.endpoint.set(Endpoint::Bound(SocketAddrV4::new(
+                        Ipv4Addr::UNSPECIFIED,
+                        local.port(),
+                    )));
+                } else if stream.connected().is_ok() {
+                    self.endpoint.set(Endpoint::Remote {
+                        id,
+                        local,
+                        peer,
+                        connecting: false,
+                    });
+                }
+            }
+            return error;
+        }
         let Endpoint::Stream {
             handle,
             local,
@@ -331,7 +395,8 @@ impl TcpSocket {
                 local,
                 owns_port: true,
                 ..
-            } => local.port(),
+            }
+            | Endpoint::Remote { local, .. } => local.port(),
             _ => return,
         };
         if let Some(port) = self.network.borrow_mut().ports.get_mut(&port) {
@@ -388,7 +453,7 @@ impl TcpSocket {
 
     pub(super) fn connect(&self, peer: SocketAddrV4) -> Result<(), i32> {
         if *peer.ip() != Ipv4Addr::LOCALHOST {
-            return Err(101); // ENETUNREACH
+            return self.connect_remote(peer);
         }
         if peer.port() == 0 {
             return Err(111); // ECONNREFUSED
@@ -432,7 +497,7 @@ impl TcpSocket {
                 connecting: true,
                 ..
             } if pending == peer => (handle, local, false),
-            Endpoint::Stream { .. } => return Err(106), // EISCONN
+            Endpoint::Stream { .. } | Endpoint::Remote { .. } => return Err(106), // EISCONN
             _ => return Err(22),
         };
         network.poll();
@@ -454,6 +519,86 @@ impl TcpSocket {
             }
             _ if self.nonblocking.get() => Err(if started { 115 } else { 114 }),
             _ => Err(WOULD_BLOCK),
+        }
+    }
+
+    fn connect_remote(&self, peer: SocketAddrV4) -> Result<(), i32> {
+        const ALREADY: i32 = 114;
+        let mut network = self.network.borrow_mut();
+        if network.egress.is_none() {
+            return Err(101); // ENETUNREACH
+        }
+        let (id, local) = match self.endpoint.get() {
+            Endpoint::Remote {
+                id,
+                local,
+                peer: active,
+                connecting: true,
+            } => {
+                if active != peer {
+                    return Err(ALREADY);
+                }
+                (id, local)
+            }
+            Endpoint::Remote { .. } | Endpoint::Stream { .. } => return Err(106), // EISCONN
+            socket => {
+                let (local, reserved) = match socket {
+                    Endpoint::Unbound => (
+                        network
+                            .reserve(SocketAddrV4::new(PROXY_ADDRESS, 0), self.reuse_address())?,
+                        true,
+                    ),
+                    Endpoint::Bound(address) if address.ip().is_unspecified() => {
+                        (SocketAddrV4::new(PROXY_ADDRESS, address.port()), false)
+                    }
+                    Endpoint::Bound(_) => return Err(99), // EADDRNOTAVAIL
+                    _ => return Err(22),                  // EINVAL
+                };
+                let result = network.egress.as_mut().expect("network broker").open(peer);
+                return match result {
+                    Ok(id) => {
+                        self.endpoint.set(Endpoint::Remote {
+                            id,
+                            local,
+                            peer,
+                            connecting: true,
+                        });
+                        Err(if self.nonblocking.get() {
+                            115
+                        } else {
+                            WOULD_BLOCK
+                        }) // EINPROGRESS
+                    }
+                    Err(error) => {
+                        if reserved {
+                            network.release(local.port(), true);
+                        }
+                        Err(error)
+                    }
+                };
+            }
+        };
+        let egress = network.egress.as_mut().expect("network broker");
+        match egress.stream(id).connected() {
+            Ok(()) => {
+                self.endpoint.set(Endpoint::Remote {
+                    id,
+                    local,
+                    peer,
+                    connecting: false,
+                });
+                Ok(())
+            }
+            Err(WOULD_BLOCK) if self.nonblocking.get() => Err(ALREADY),
+            Err(WOULD_BLOCK) => Err(WOULD_BLOCK),
+            Err(error) => {
+                egress.close(id);
+                self.endpoint.set(Endpoint::Bound(SocketAddrV4::new(
+                    Ipv4Addr::UNSPECIFIED,
+                    local.port(),
+                )));
+                Err(error)
+            }
         }
     }
 
@@ -513,7 +658,8 @@ impl TcpSocket {
             Endpoint::Unbound => SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
             Endpoint::Bound(address)
             | Endpoint::Listener(address)
-            | Endpoint::Stream { local: address, .. } => address,
+            | Endpoint::Stream { local: address, .. }
+            | Endpoint::Remote { local: address, .. } => address,
         }
     }
 
@@ -524,11 +670,31 @@ impl TcpSocket {
                 connecting: false,
                 ..
             } => Ok(peer),
+            Endpoint::Remote { id, peer, .. } => self
+                .network
+                .borrow_mut()
+                .egress
+                .as_mut()
+                .expect("network broker")
+                .stream(id)
+                .connected()
+                .map(|()| peer)
+                .map_err(|_| 107),
             _ => Err(107), // ENOTCONN
         }
     }
 
     pub(super) fn shutdown_write(&self) {
+        if let Endpoint::Remote { id, .. } = self.endpoint.get() {
+            self.network
+                .borrow_mut()
+                .egress
+                .as_mut()
+                .expect("network broker")
+                .stream(id)
+                .shutdown_write();
+            return;
+        }
         if let Endpoint::Stream { handle, .. } = self.endpoint.get() {
             let mut network = self.network.borrow_mut();
             network.sockets.get_mut::<tcp::Socket>(handle).close();
@@ -537,6 +703,16 @@ impl TcpSocket {
     }
 
     pub(super) fn send(&self, data: &[u8]) -> Result<usize, i32> {
+        if let Endpoint::Remote { id, .. } = self.endpoint.get() {
+            return self
+                .network
+                .borrow_mut()
+                .egress
+                .as_mut()
+                .expect("network broker")
+                .stream(id)
+                .send(data);
+        }
         let Endpoint::Stream { handle, .. } = self.endpoint.get() else {
             return Err(107); // ENOTCONN
         };
@@ -563,6 +739,16 @@ impl TcpSocket {
         peek: bool,
         store: impl FnOnce(&[u8]) -> anyhow::Result<usize>,
     ) -> anyhow::Result<Result<usize, i32>> {
+        if let Endpoint::Remote { id, .. } = self.endpoint.get() {
+            return self
+                .network
+                .borrow_mut()
+                .egress
+                .as_mut()
+                .expect("network broker")
+                .stream(id)
+                .receive(count, peek, store);
+        }
         let Endpoint::Stream { handle, .. } = self.endpoint.get() else {
             return Ok(Err(107)); // ENOTCONN
         };
@@ -610,8 +796,16 @@ impl TcpSocket {
         const POLLHUP: u64 = 0x0010;
         const POLLRDHUP: u64 = 0x2000;
         let mut network = self.network.borrow_mut();
-        network.poll();
         let endpoint = self.endpoint.get();
+        if let Endpoint::Remote { id, .. } = endpoint {
+            return network
+                .egress
+                .as_mut()
+                .expect("network broker")
+                .stream(id)
+                .poll_state();
+        }
+        network.poll();
         let revisions = edge.then(|| self.revisions.get_or_init(Default::default));
         let handle = match endpoint {
             Endpoint::Unbound | Endpoint::Bound(_) => return (0, [0; 2]),
@@ -638,6 +832,7 @@ impl TcpSocket {
                 return (u64::from(ready) * READABLE, [revision, 0]);
             }
             Endpoint::Stream { handle, .. } => handle,
+            Endpoint::Remote { .. } => unreachable!("Network broker handled remote socket"),
         };
         let socket = network.sockets.get_mut::<tcp::Socket>(handle);
         let revisions = if let Some(revisions) = revisions {
@@ -705,6 +900,10 @@ impl Drop for TcpSocket {
                 network.closing.push(handle);
                 network.poll();
                 network.release(local.port(), owns_port);
+            }
+            Endpoint::Remote { id, local, .. } => {
+                network.egress.as_mut().expect("network broker").close(id);
+                network.release(local.port(), true);
             }
         }
     }

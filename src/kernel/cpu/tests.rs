@@ -1,12 +1,16 @@
+#[cfg(kakuji_kwemu)]
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::guest::shared_memory::SharedMemory;
 
-use super::{Access, EXECUTE, Engine, PAGE, READ, Registers, Stop, WRITE, aarch64, kwemu};
+#[cfg(kakuji_kwemu)]
+use super::kwemu;
+use super::{Access, EXECUTE, Engine, PAGE, READ, Registers, Stop, WRITE, aarch64};
 
 const CODE: u64 = 0x1_0000;
 const DATA: u64 = 0x3_0000;
+#[cfg(kakuji_kwemu)]
 const ARITHMETIC: &[u32] = &[
     0x9100_0400, // add x0, x0, #1
     0x9b03_0042, // madd x2, x2, x3, x0
@@ -14,6 +18,7 @@ const ARITHMETIC: &[u32] = &[
     0x54ff_ffa1, // b.ne to the first instruction
     0xd400_0001, // svc #0
 ];
+#[cfg(kakuji_kwemu)]
 const REGISTER_COPIES: &[u32] = &[
     0x9280_0002, // mov x2, #-1
     0xeb1f_005f, // cmp x2, xzr
@@ -28,6 +33,7 @@ const REGISTER_COPIES: &[u32] = &[
     0xf100_03ec, // subs x12, sp, #0
     0xd400_0001, // svc #0
 ];
+#[cfg(kakuji_kwemu)]
 const CRC: &[u32] = &[
     0xf2e2_4683, // movk x3, #0x1234, lsl #48
     0x1ac3_4029, // crc32b w9, w1, w3
@@ -44,6 +50,7 @@ const CRC: &[u32] = &[
     0xd50b_7524, // ic ivau, x4
     0xd400_0001, // svc #0
 ];
+#[cfg(kakuji_kwemu)]
 const MEMORY: &[u32] = &[
     0xf940_0080, // ldr x0, [x4]
     0x9100_0400, // add x0, x0, #1
@@ -52,6 +59,7 @@ const MEMORY: &[u32] = &[
     0x54ff_ff81, // b.ne to the first instruction
     0xd400_0001, // svc #0
 ];
+#[cfg(kakuji_kwemu)]
 const SYSCALLS: &[u32] = &[
     0xd280_1588, // mov x8, #172
     0xd400_0001, // svc #0
@@ -61,6 +69,7 @@ const SYSCALLS: &[u32] = &[
     0xd280_0ba8, // mov x8, #93
     0xd400_0001, // svc #0
 ];
+#[cfg(kakuji_kwemu)]
 const VECTOR: &[u32] = &[
     0x4f07_a7e1, // movi v1.8h, #0xff, lsl #8
     0x0e21_4022, // addhn v2.8b, v1.8h, v1.8h
@@ -69,6 +78,34 @@ const VECTOR: &[u32] = &[
     0x4e18_3fe0, // mov x0, v31.d[1]
     0xd400_0001, // svc #0
 ];
+#[cfg(kakuji_kwemu)]
+const VECTOR_CLZ: &[u32] = &[
+    0x4f00_e504, // movi v4.16b, #0x08
+    0x4f00_e405, // movi v5.16b, #0
+    0x4f04_e406, // movi v6.16b, #0x80
+    0x6e20_4884, // clz v4.16b, v4.16b
+    0x2e20_48a5, // clz v5.8b, v5.8b
+    0x2e60_48c7, // clz v7.4h, v6.4h
+    0x6e60_48c8, // clz v8.8h, v6.8h
+    0x2ea0_48c9, // clz v9.2s, v6.2s
+    0x6ea0_48ca, // clz v10.4s, v6.4s
+    0xd400_0001, // svc #0
+];
+#[cfg(kakuji_kwemu)]
+const FLOAT_EXTREMA_REDUCTION: &[u32] = &[
+    0x4f03_f600, // fmov v0.4s, #1.0
+    0x1e30_1001, // fmov s1, #-2.0
+    0x6e1c_0420, // mov v0.s[3], v1.s[0]
+    0x6eb0_f804, // fminv s4, v0.4s
+    0x6e30_f805, // fmaxv s5, v0.4s
+    0x52af_f802, // mov w2, #0x7fc00000
+    0x4e0c_1c40, // mov v0.s[1], w2
+    0x6eb0_f806, // fminv s6, v0.4s
+    0x6eb0_c807, // fminnmv s7, v0.4s
+    0x6e30_c808, // fmaxnmv s8, v0.4s
+    0xd400_0001, // svc #0
+];
+#[cfg(kakuji_kwemu)]
 const SCALAR_INTEGER_COMPARISONS: &[u32] = &[
     0x6f07_e7e0, // movi v0.2d, #0xffffffffffffffff
     0x6f00_e401, // movi v1.2d, #0
@@ -82,6 +119,7 @@ const SCALAR_INTEGER_COMPARISONS: &[u32] = &[
     0x7ee0_8c08, // cmeq d8, d0, d0
     0xd400_0001, // svc #0
 ];
+#[cfg(kakuji_kwemu)]
 const ROUNDED_SHIFTS: &[u32] = &[
     0x4f07_a7f1, // movi v17.8h, #0xff, lsl #8
     0x4f04_e420, // movi v0.16b, #0x81
@@ -96,6 +134,7 @@ const ROUNDED_SHIFTS: &[u32] = &[
     0x5f7f_3424, // srsra d4, d1, #1
     0xd400_0001, // svc #0
 ];
+#[cfg(kakuji_kwemu)]
 const WIDEN_ARITHMETIC: &[u32] = &[
     0x4f07_e7c0, // movi v0.16b, #0xfe
     0x4f05_a4e1, // movi v1.8h, #0xa7, lsl #8
@@ -110,6 +149,7 @@ const WIDEN_ARITHMETIC: &[u32] = &[
     0x2ea1_30a8, // usubw v8.2d, v5.2d, v1.2s
     0xd400_0001, // svc #0
 ];
+#[cfg(kakuji_kwemu)]
 const EXTRACT: &[u32] = &[
     0x4f07_a7e1, // movi v1.8h, #0xff, lsl #8
     0x4f05_8662, // movi v2.8h, #0xb3
@@ -123,6 +163,7 @@ const EXTRACT: &[u32] = &[
     0x1383_00c9, // extr w9, w6, w3, #0
     0xd400_0001, // svc #0
 ];
+#[cfg(kakuji_kwemu)]
 const PERMUTE: &[u32] = &[
     0x4f00_e6bf, // movi v31.16b, #0x15
     0x4f00_e440, // movi v0.16b, #2
@@ -224,6 +265,7 @@ const PERMUTE: &[u32] = &[
     0x0e25_7c86, // saba v6.8b, v4.8b, v5.8b
     0xd400_0001, // svc #0
 ];
+#[cfg(kakuji_kwemu)]
 const EXCLUSIVE: &[u32] = &[
     0xc85f_7c85, // ldxr x5, [x4]
     0x9100_04a5, // add x5, x5, #1
@@ -271,6 +313,7 @@ const FLOAT_ARITHMETIC: &[u32] = &[
     0xd400_0001, // svc #0
 ];
 
+#[cfg(kakuji_kwemu)]
 const FIXED_POINT: &[u32] = &[
     0x1e02_fc20, // scvtf s0, w1, #1
     0x1280_2007, // mov w7, #-257
@@ -309,6 +352,7 @@ const FIXED_POINT: &[u32] = &[
     0xd400_0001, // svc #0
 ];
 
+#[cfg(kakuji_kwemu)]
 const INDEXED_FLOAT: &[u32] = &[
     0x4f07_f600, // fmov v0.4s, #-1.0
     0x4f00_f403, // fmov v3.4s, #2.0
@@ -324,6 +368,7 @@ const INDEXED_FLOAT: &[u32] = &[
     0x4fc8_9907, // fmul v7.2d, v8.2d, v8.d[1]
     0xd400_0001, // svc #0
 ];
+#[cfg(kakuji_kwemu)]
 const VECTOR_ROUND: &[u32] = &[
     0x4f07_f600, // fmov v0.4s, #-1.0
     0x4f00_f584, // fmov v4.4s, #3.5
@@ -365,6 +410,7 @@ const VECTOR_ROUND: &[u32] = &[
     0x4e61_790a, // fcvtl2 v10.2d, v8.4s
     0xd400_0001, // svc #0
 ];
+#[cfg(kakuji_kwemu)]
 const VECTOR_FLOAT: &[u32] = &[
     0x0f00_0461, // movi v1.2s, #3
     0x2e21_d822, // ucvtf v2.2s, v1.2s
@@ -468,6 +514,7 @@ fn run_case(
     ))
 }
 
+#[cfg(kakuji_kwemu)]
 fn page_transfers(engine: &mut dyn Engine) -> anyhow::Result<Duration> {
     engine.reset(&Registers::new(CODE, 0))?;
     let start = Instant::now();
@@ -484,6 +531,7 @@ fn page_transfers(engine: &mut dyn Engine) -> anyhow::Result<Duration> {
 }
 
 #[test]
+#[cfg(kakuji_kwemu)]
 fn rust_engine_matches_kwemu_on_arithmetic_memory_and_syscalls() -> anyhow::Result<()> {
     let mut reference = kwemu::Kwemu::start(Path::new(crate::artifacts::CPU_HELPER))?;
     let mut candidate = aarch64::Interpreter::new();
@@ -494,6 +542,8 @@ fn rust_engine_matches_kwemu_on_arithmetic_memory_and_syscalls() -> anyhow::Resu
         (MEMORY, false),
         (SYSCALLS, true),
         (VECTOR, false),
+        (VECTOR_CLZ, false),
+        (FLOAT_EXTREMA_REDUCTION, false),
         (SCALAR_INTEGER_COMPARISONS, false),
         (ROUNDED_SHIFTS, false),
         (WIDEN_ARITHMETIC, false),
@@ -606,6 +656,21 @@ fn rust_engine_handles_scalar_float() -> anyhow::Result<()> {
 }
 
 #[test]
+fn rust_engine_widens_absolute_differences() {
+    let mut registers = Registers::new(CODE, 0);
+    registers.simd[19] = [0xffff_ffff_ffff_ffff, 0];
+    let uabdl = super::vector::decode(0x2e32_7262).expect("uabdl");
+    super::vector::step(&mut registers, uabdl);
+    assert_eq!(registers.simd[2], [0x00ff_00ff_00ff_00ff; 2]);
+    registers.simd[0] = [0xffff_ffff_ffff_ffff; 2];
+    registers.simd[1] = [0, 0x8000_8000_8000_8000];
+    registers.simd[2] = [0, 0x7fff_7fff_7fff_7fff];
+    let sabal2 = super::vector::decode(0x4e62_5020).expect("sabal2");
+    super::vector::step(&mut registers, sabal2);
+    assert_eq!(registers.simd[0], [0x0000_fffe_0000_fffe; 2]);
+}
+
+#[test]
 fn rust_engine_updates_protection_and_unmaps_hot_and_cold_pages() -> anyhow::Result<()> {
     let mut engine = aarch64::Interpreter::new();
     let adjacent = DATA + PAGE as u64;
@@ -671,6 +736,7 @@ fn rust_shared_write_clears_exclusive_reservations_through_aliases() -> anyhow::
 }
 
 #[test]
+#[cfg(kakuji_kwemu)]
 #[ignore = "CPU throughput measurement"]
 fn compare_cpu_throughput() -> anyhow::Result<()> {
     let mut reference = kwemu::Kwemu::start(Path::new(crate::artifacts::CPU_HELPER))?;

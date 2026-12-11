@@ -6,6 +6,7 @@ use std::rc::Rc;
 use anyhow::{Context as _, ensure};
 use pages::{Contents, Page, Pages};
 
+use crate::guest::memory_budget::Page as ManagedPage;
 use crate::guest::shared_memory::{MemoryPage, SharedPage};
 
 use super::super::address_space::USER_END;
@@ -81,6 +82,7 @@ pub(super) struct Interpreter {
     awaiting_result: bool,
     reservation: Option<Reservation>,
     pages: Pages,
+    mapping_limit: usize,
     blocks: Box<[Option<Block>]>,
     block_evictions: usize,
     decode_buffer: Vec<Op>,
@@ -95,10 +97,19 @@ impl Interpreter {
             awaiting_result: false,
             reservation: None,
             pages: Pages::new(),
+            mapping_limit: 2 * MAX_RESIDENT_PAGES,
             blocks: Box::new([]),
             block_evictions: 0,
             decode_buffer: Vec::new(),
             code_generation: 0,
+        }
+    }
+
+    pub(super) fn with_limit(bytes: u64) -> Self {
+        let pages = usize::try_from(bytes / PAGE as u64).unwrap_or(usize::MAX);
+        Self {
+            mapping_limit: pages.saturating_mul(2),
+            ..Self::new()
         }
     }
 
@@ -108,7 +119,7 @@ impl Interpreter {
             "Invalid CPU page"
         );
         ensure!(
-            self.pages.len() < 2 * MAX_RESIDENT_PAGES,
+            self.pages.len() < self.mapping_limit,
             "Guest resident page limit reached"
         );
         ensure!(
@@ -363,6 +374,11 @@ impl Interpreter {
             // Validate both pages before a store that can be retried on a fault.
             self.page(address, Access::Write)?;
             self.page(address + first as u64, Access::Write)?;
+            self.pages
+                .get(base + PAGE as u64)
+                .expect("validated second page")
+                .prepare_write()
+                .map_err(|_| Stop::OutOfMemory)?;
         }
         let page = self
             .pages
@@ -372,6 +388,7 @@ impl Interpreter {
                 address,
                 access: Access::Write,
             })?;
+        page.prepare_write().map_err(|_| Stop::OutOfMemory)?;
         if self.reservation.as_ref().is_some_and(|reservation| {
             reservation.address < address + data.len() as u64
                 && address < reservation.address + reservation.len
@@ -517,7 +534,7 @@ impl Interpreter {
             AtomicMode::LoadExclusive => {
                 let page = self.page(address, Access::Read)?;
                 let shared = match &page.contents {
-                    Contents::Private(_) => None,
+                    Contents::Private(_) | Contents::Managed(_) => None,
                     Contents::Shared(page) => Some((page.clone(), page.write_revision())),
                 };
                 self.reservation = Some(Reservation {
@@ -1023,6 +1040,22 @@ impl Engine for Interpreter {
 
     fn map_page(&mut self, base: u64, permissions: u64, bytes: [u8; PAGE]) -> anyhow::Result<()> {
         self.map(base, permissions, Contents::Private(Box::new(bytes)))
+    }
+
+    fn map_managed(
+        &mut self,
+        base: u64,
+        permissions: u64,
+        page: Rc<ManagedPage>,
+    ) -> anyhow::Result<()> {
+        self.map(base, permissions, Contents::Managed(page))
+    }
+
+    fn managed_page(&mut self, base: u64) -> Option<Rc<ManagedPage>> {
+        match &self.pages.get(base)?.contents {
+            Contents::Managed(page) => Some(page.clone()),
+            _ => None,
+        }
     }
 
     fn map_shared(&mut self, base: u64, permissions: u64, page: &SharedPage) -> anyhow::Result<()> {

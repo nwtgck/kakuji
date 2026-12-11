@@ -6,6 +6,7 @@ mod guest;
 mod host;
 mod image;
 mod kernel;
+mod network;
 
 #[doc(hidden)]
 pub use cli::run_cli;

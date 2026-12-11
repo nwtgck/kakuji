@@ -9,6 +9,15 @@ const ARTIFACTS_DIR_ENV: &str = "KAKUJI_ARTIFACTS_DIR";
 
 fn main() -> io::Result<()> {
     println!("cargo:rerun-if-env-changed={ARTIFACTS_DIR_ENV}");
+    println!("cargo:rustc-check-cfg=cfg(kakuji_kwemu)");
+    let target_os = env::var("CARGO_CFG_TARGET_OS").map_err(io::Error::other)?;
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").map_err(io::Error::other)?;
+    let kwemu = target_os == "linux"
+        && target_arch == "aarch64"
+        && env::var_os("CARGO_FEATURE_KWEMU").is_some();
+    if kwemu {
+        println!("cargo:rustc-cfg=kakuji_kwemu");
+    }
     let root = PathBuf::from(
         env::var_os("CARGO_MANIFEST_DIR")
             .ok_or_else(|| io::Error::other("Missing package directory"))?,
@@ -46,15 +55,13 @@ fn main() -> io::Result<()> {
             format.escape_default(),
         )));
     }
-    let sandbox = artifact_dir.join("worker-sandbox.o");
-    if !sandbox.is_file() {
-        return Err(io::Error::other(format!(
-            "Missing worker sandbox object {}",
-            sandbox.display()
-        )));
+    if target_os == "linux" {
+        let sandbox = require_artifact(&artifact_dir, "worker-sandbox.o")?;
+        println!("cargo:rustc-link-arg-bin=kakuji={}", sandbox.display());
     }
-    println!("cargo:rerun-if-changed={}", sandbox.display());
-    println!("cargo:rustc-link-arg-bin=kakuji={}", sandbox.display());
+    if kwemu {
+        require_artifact(&artifact_dir, "kakuji-cpu")?;
+    }
 
     println!(
         "cargo:rustc-env={ARTIFACTS_DIR_ENV}={}",
@@ -72,16 +79,20 @@ fn main() -> io::Result<()> {
         "init_task.o",
         "version.o",
         "guest-init",
-        "kakuji-cpu",
     ] {
-        let path = artifact_dir.join(file);
-        if !path.is_file() {
-            return Err(io::Error::other(format!(
-                "Missing Kakuji build artifact {}",
-                path.display()
-            )));
-        }
-        println!("cargo:rerun-if-changed={}", path.display());
+        require_artifact(&artifact_dir, file)?;
     }
     Ok(())
+}
+
+fn require_artifact(dir: &std::path::Path, file: &str) -> io::Result<PathBuf> {
+    let path = dir.join(file);
+    if !path.is_file() {
+        return Err(io::Error::other(format!(
+            "Missing Kakuji build artifact {}",
+            path.display()
+        )));
+    }
+    println!("cargo:rerun-if-changed={}", path.display());
+    Ok(path)
 }

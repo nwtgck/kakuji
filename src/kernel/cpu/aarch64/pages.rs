@@ -3,6 +3,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use super::{EXECUTE, PAGE};
+use crate::guest::memory_budget::Page as ManagedPage;
 use crate::guest::shared_memory::MemoryPage;
 
 const HOT_PAGES: usize = 512;
@@ -14,24 +15,34 @@ pub(super) struct Page {
 
 pub(super) enum Contents {
     Private(Box<[u8; PAGE]>),
+    Managed(Rc<ManagedPage>),
     Shared(Rc<MemoryPage>),
 }
 
 impl Page {
     fn is_private(&self) -> bool {
-        matches!(self.contents, Contents::Private(_))
+        !matches!(self.contents, Contents::Shared(_))
     }
 
     pub(super) fn with_bytes<T>(&self, read: impl FnOnce(&[u8; PAGE]) -> T) -> T {
         match &self.contents {
             Contents::Private(bytes) => read(bytes),
+            Contents::Managed(page) => read(&page.bytes()),
             Contents::Shared(page) => read(&page.bytes()),
         }
+    }
+
+    pub(super) fn prepare_write(&mut self) -> std::io::Result<()> {
+        if let Contents::Managed(page) = &mut self.contents {
+            ManagedPage::copy_for_write(page)?;
+        }
+        Ok(())
     }
 
     pub(super) fn write(&mut self, start: usize, bytes: &[u8]) {
         match &mut self.contents {
             Contents::Private(page) => page[start..start + bytes.len()].copy_from_slice(bytes),
+            Contents::Managed(page) => page.write(start, bytes),
             Contents::Shared(page) => page.write(start, bytes),
         }
     }

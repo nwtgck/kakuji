@@ -5,13 +5,14 @@ use std::rc::Rc;
 use crate::image::FileData;
 use anyhow::Context as _;
 
+use super::super::dns::DnsSocket;
 use super::super::initramfs::FileMetadata;
 use super::super::tcp_loopback::{BUFFER_SIZE, WOULD_BLOCK};
 use super::super::unix_socket::UnixSocket;
 use super::generated::numbers::{
     SYS_ACCEPT, SYS_ACCEPT4, SYS_BIND, SYS_CONNECT, SYS_GETPEERNAME, SYS_GETSOCKNAME,
     SYS_GETSOCKOPT, SYS_LISTEN, SYS_RECVFROM, SYS_RECVMSG, SYS_SENDMSG, SYS_SENDTO, SYS_SETSOCKOPT,
-    SYS_SOCKET, SYS_SOCKETPAIR,
+    SYS_SHUTDOWN, SYS_SOCKET, SYS_SOCKETPAIR,
 };
 use super::{
     Descriptor, FILE_TABLE_SIZE, FMODE_CAN_READ, FMODE_CAN_WRITE, FMODE_READ, FMODE_STREAM,
@@ -19,9 +20,14 @@ use super::{
     write_u32, write_u64,
 };
 
+#[path = "dns_syscalls.rs"]
+mod dns_syscalls;
+
 const AF_INET: u16 = 2;
 pub(super) const SOCK_STREAM: u32 = 1;
 const IPPROTO_TCP: u64 = 6;
+const SOCK_DGRAM: u32 = 2;
+const IPPROTO_UDP: u64 = 17;
 pub(super) const SOCK_FLAGS: u32 = O_CLOEXEC as u32 | O_NONBLOCK;
 const SOCKADDR_IN_SIZE: usize = 16;
 pub(super) const MSG_PEEK: u64 = 0x02;
@@ -35,6 +41,7 @@ pub(super) fn errno(error: i32) -> u64 {
 
 pub(in super::super) enum Socket<'image> {
     Tcp(TcpSocket),
+    Dns(DnsSocket),
     Unix(UnixSocket<'image>),
 }
 
@@ -42,6 +49,7 @@ impl Socket<'_> {
     pub(super) fn nonblocking(&self) -> &Cell<bool> {
         match self {
             Self::Tcp(socket) => &socket.nonblocking,
+            Self::Dns(socket) => &socket.nonblocking,
             Self::Unix(socket) => &socket.nonblocking,
         }
     }
@@ -49,6 +57,7 @@ impl Socket<'_> {
     pub(super) fn poll_events(&self) -> u64 {
         match self {
             Self::Tcp(socket) => socket.poll_events(),
+            Self::Dns(socket) => socket.poll_state().0,
             Self::Unix(socket) => socket.poll_events(),
         }
     }
@@ -56,6 +65,7 @@ impl Socket<'_> {
     pub(super) fn poll_state(&self, edge: bool) -> (u64, [u64; 2]) {
         match self {
             Self::Tcp(socket) => socket.poll_state(edge),
+            Self::Dns(socket) => socket.poll_state(),
             Self::Unix(socket) => (socket.poll_events(), socket.poll_revisions()),
         }
     }
@@ -82,17 +92,21 @@ impl<'image> SyscallContext<'_, 'image> {
                 return Ok(errno(97)); // EAFNOSUPPORT
             }
             let kind = second as u32;
-            if kind & !SOCK_FLAGS != SOCK_STREAM || !matches!(third, 0 | IPPROTO_TCP) {
-                return Ok(errno(93)); // EPROTONOSUPPORT
-            }
             let Some(network) = self.network.clone() else {
                 return Ok(errno(38)); // ENOSYS
             };
             let Some(fd) = self.free_socket_fd() else {
                 return Ok(errno(24)); // EMFILE
             };
-            let socket = TcpSocket::new(network, kind & O_NONBLOCK != 0);
-            return self.install_socket(memory, fd, Socket::Tcp(socket), kind);
+            let nonblocking = kind & O_NONBLOCK != 0;
+            let socket = match (kind & !SOCK_FLAGS, third) {
+                (SOCK_STREAM, 0 | IPPROTO_TCP) => Socket::Tcp(TcpSocket::new(network, nonblocking)),
+                (SOCK_DGRAM, 0 | IPPROTO_UDP) if network.borrow().egress.is_some() => {
+                    Socket::Dns(DnsSocket::new(network, nonblocking))
+                }
+                _ => return Ok(errno(93)), // EPROTONOSUPPORT
+            };
+            return self.install_socket(memory, fd, socket, kind);
         }
 
         let Some(file) = self.descriptor_file(first as u32) else {
@@ -103,6 +117,7 @@ impl<'image> SyscallContext<'_, 'image> {
         };
         let socket = match &*socket {
             Socket::Tcp(socket) => socket,
+            Socket::Dns(socket) => return self.dns_call(memory, call, regs, socket, second, third),
             Socket::Unix(endpoint) => {
                 return self.unix_socket_call(memory, endpoint, &socket, call, regs);
             }
@@ -120,6 +135,7 @@ impl<'image> SyscallContext<'_, 'image> {
                 }
             }
             SYS_LISTEN => socket.listen(second as i32),
+            SYS_SHUTDOWN if second == 1 => socket.peer_addr().map(|_| socket.shutdown_write()),
             SYS_SETSOCKOPT | SYS_GETSOCKOPT => {
                 const TCP_NODELAY: u64 = 1;
                 const TCP_KEEPIDLE: u64 = 4;
@@ -328,6 +344,7 @@ impl<'image> SyscallContext<'_, 'image> {
     ) -> anyhow::Result<u64> {
         match socket {
             Socket::Tcp(socket) => self.tcp_send(socket, address, count, flags),
+            Socket::Dns(socket) => self.dns_send(socket, address, count, flags, None),
             Socket::Unix(socket) => self.unix_send(socket, address, count, flags),
         }
     }
@@ -341,6 +358,7 @@ impl<'image> SyscallContext<'_, 'image> {
     ) -> anyhow::Result<u64> {
         match socket {
             Socket::Tcp(socket) => self.tcp_receive(socket, address, count, flags),
+            Socket::Dns(socket) => self.dns_receive(socket, address, count, flags),
             Socket::Unix(socket) => self.unix_receive(socket, address, count, flags),
         }
     }

@@ -9,12 +9,17 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 
 use anyhow::{Context as _, ensure};
-use rustix::fs::{MemfdFlags, Mode, OFlags, SealFlags};
+#[cfg(kakuji_kwemu)]
+use rustix::fs::{MemfdFlags, SealFlags};
+use rustix::fs::{Mode, OFlags};
 use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
     SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
 };
 
+use crate::network::NetworkPolicy;
+
+use super::egress::{self, Channel};
 use super::environment;
 use super::gui::{GuiAddress, GuiListener, bridge::GuiChannel};
 use super::terminal::Terminal;
@@ -23,7 +28,12 @@ pub(crate) const RUN_WORKER_COMMAND: &str = "__run-worker";
 pub(crate) const PREPARE_WORKER_COMMAND: &str = "__prepare-worker";
 const DEFAULT_PROCESS_LIMIT: u8 = 8;
 pub(crate) const MAX_PROCESS_LIMIT: u8 = 24;
-const WORKER_FD_COUNT: usize = 4 + 2 * MAX_PROCESS_LIMIT as usize;
+const WORKER_FD_COUNT: usize = if cfg!(kakuji_kwemu) {
+    4 + 2 * MAX_PROCESS_LIMIT as usize
+} else {
+    3
+};
+#[cfg(kakuji_kwemu)]
 const WORKER_SHA2: u8 = 0x80;
 
 pub(crate) fn default_process_limit(gui: bool) -> u8 {
@@ -38,10 +48,13 @@ pub(crate) struct RunOptions {
     pub(crate) tty: bool,
     pub(crate) stdin: bool,
     pub(crate) rust_cpu: bool,
+    pub(crate) memory: Option<u64>,
     pub(crate) gui: Option<GuiAddress>,
+    pub(crate) network: NetworkPolicy,
     pub(crate) process_limit: u8,
 }
 
+#[cfg(kakuji_kwemu)]
 pub(crate) struct CpuPipes {
     pub(crate) input: File,
     pub(crate) output: File,
@@ -54,9 +67,11 @@ pub(crate) struct WorkerFiles {
     pub(crate) tty: bool,
     pub(crate) cpu: WorkerCpu,
     pub(crate) gui: Option<GuiChannel>,
+    pub(crate) egress: Option<(Channel, NetworkPolicy)>,
 }
 
 pub(crate) enum WorkerCpu {
+    #[cfg(kakuji_kwemu)]
     Kwemu {
         shared_memory: File,
         pipes: Vec<CpuPipes>,
@@ -64,6 +79,7 @@ pub(crate) enum WorkerCpu {
     },
     Rust {
         process_limit: usize,
+        memory: Option<u64>,
     },
 }
 
@@ -94,6 +110,7 @@ pub(crate) fn current_executable() -> anyhow::Result<PathBuf> {
     std::env::current_exe().context("Locating the Kakuji executable")
 }
 
+#[cfg(kakuji_kwemu)]
 pub(crate) fn new_shared_memory() -> anyhow::Result<File> {
     let file = File::from(
         rustix::fs::memfd_create(
@@ -107,6 +124,7 @@ pub(crate) fn new_shared_memory() -> anyhow::Result<File> {
     Ok(file)
 }
 
+#[cfg(kakuji_kwemu)]
 pub(crate) fn start_cpu(
     executable: &Path,
     shared_memory: &File,
@@ -164,18 +182,23 @@ pub(crate) fn run_worker(
         tty,
         stdin: attach_input,
         rust_cpu,
+        memory,
         gui,
+        network,
         process_limit,
     } = options;
     let gui = gui.map(GuiListener::bind).transpose()?;
     let image = open_image(image)?;
     let spool = tempfile::tempfile().context("Creating rootfs spool")?;
+    let rust_cpu = rust_cpu || !cfg!(kakuji_kwemu);
+    let cpu = WorkerCpu::Rust {
+        process_limit: usize::from(process_limit),
+        memory,
+    };
+    #[cfg(kakuji_kwemu)]
     let mut helpers = Vec::new();
-    let cpu = if rust_cpu {
-        WorkerCpu::Rust {
-            process_limit: usize::from(process_limit),
-        }
-    } else {
+    #[cfg(kakuji_kwemu)]
+    let cpu = if !rust_cpu {
         let shared_memory = new_shared_memory()?;
         let sibling = executable.with_file_name("kakuji-cpu");
         let executable = if sibling.is_file() {
@@ -197,6 +220,8 @@ pub(crate) fn run_worker(
             pipes,
             sha2,
         }
+    } else {
+        cpu
     };
     let terminal = tty
         .then(Terminal::open)
@@ -213,8 +238,17 @@ pub(crate) fn run_worker(
     if rust_cpu {
         worker.arg("--experimental-rust-cpu");
     }
+    if let Some(bytes) = memory {
+        worker.arg("--memory").arg(bytes.to_string());
+    }
     if gui.is_some() {
         worker.arg("--gui");
+    }
+    if network.all {
+        worker.arg("--allow-net-all");
+    }
+    for rule in &network.rules {
+        worker.arg("--allow-net").arg(rule.to_string());
     }
     if !argv.is_empty() {
         worker.arg("--").args(argv);
@@ -237,21 +271,22 @@ pub(crate) fn run_worker(
         .unwrap_or_else(|| stdin.as_fd());
     let mut fds = Vec::with_capacity(WORKER_FD_COUNT);
     fds.extend([image.as_fd(), spool.as_fd(), input]);
-    let mut marker = if tty { b'T' } else { b'F' };
-    if let WorkerCpu::Kwemu {
+    let marker = if tty { b'T' } else { b'F' };
+    #[cfg(kakuji_kwemu)]
+    let marker = if let WorkerCpu::Kwemu {
         shared_memory,
         pipes,
         sha2,
     } = &cpu
     {
-        if *sha2 {
-            marker |= WORKER_SHA2;
-        }
         fds.push(shared_memory.as_fd());
         for protocol in pipes {
             fds.extend([protocol.input.as_fd(), protocol.output.as_fd()]);
         }
-    }
+        marker | if *sha2 { WORKER_SHA2 } else { 0 }
+    } else {
+        marker
+    };
     send_files(&control, marker, &fds)?;
     let _gui_server = if let Some((listener, launcher, guest)) = gui {
         send_files(&control, b'G', &[guest.as_fd()])?;
@@ -259,6 +294,10 @@ pub(crate) fn run_worker(
     } else {
         None
     };
+    if network.enabled() {
+        let worker = egress::open(network).context("Starting the network broker")?;
+        send_files(&control, b'N', &[worker.as_fd()])?;
+    }
     drop((image, spool, cpu));
     if let Some(terminal) = terminal {
         terminal
@@ -360,13 +399,14 @@ fn send_files(
         ancillary.push(SendAncillaryMessage::ScmRights(fds)),
         "Worker descriptor list does not fit"
     );
-    let sent = sendmsg(
-        control,
-        &[IoSlice::new(&[kind])],
-        &mut ancillary,
-        SendFlags::NOSIGNAL,
-    )
-    .context("Passing files to the isolated worker")?;
+    #[cfg(target_os = "macos")]
+    rustix::net::sockopt::set_socket_nosigpipe(control, true)?;
+    #[cfg(target_os = "macos")]
+    let flags = SendFlags::empty();
+    #[cfg(target_os = "linux")]
+    let flags = SendFlags::NOSIGNAL;
+    let sent = sendmsg(control, &[IoSlice::new(&[kind])], &mut ancillary, flags)
+        .context("Passing files to the isolated worker")?;
     ensure!(sent == 1, "Could not send the worker descriptors");
     Ok(())
 }
@@ -410,11 +450,15 @@ fn receive_file_list(count: usize) -> anyhow::Result<(u8, Vec<File>)> {
     let mut byte = [0];
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(WORKER_FD_COUNT))];
     let mut ancillary = RecvAncillaryBuffer::new(&mut space);
+    #[cfg(target_os = "macos")]
+    let flags = RecvFlags::empty();
+    #[cfg(target_os = "linux")]
+    let flags = RecvFlags::CMSG_CLOEXEC;
     let message = recvmsg(
         io::stdin(),
         &mut [IoSliceMut::new(&mut byte)],
         &mut ancillary,
-        RecvFlags::CMSG_CLOEXEC,
+        flags,
     )
     .context("Receiving the worker descriptors")?;
     ensure!(
@@ -432,7 +476,22 @@ fn receive_file_list(count: usize) -> anyhow::Result<(u8, Vec<File>)> {
         fds.extend(received.map(File::from));
     }
     ensure!(fds.len() == count, "Incorrect worker descriptor count");
+    #[cfg(target_os = "macos")]
+    for fd in &fds {
+        rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC)?;
+    }
     Ok((byte[0], fds))
+}
+
+#[cfg(target_os = "macos")]
+fn announce_worker_ready() -> anyhow::Result<()> {
+    let control = io::stdin();
+    rustix::net::sockopt::set_socket_nosigpipe(&control, true)?;
+    ensure!(
+        rustix::net::send(&control, b"K", SendFlags::empty())? == 1,
+        "Could not announce worker readiness"
+    );
+    Ok(())
 }
 
 pub(crate) fn receive_prepare_files() -> anyhow::Result<[File; 2]> {
@@ -440,6 +499,8 @@ pub(crate) fn receive_prepare_files() -> anyhow::Result<[File; 2]> {
         environment::worker_mode() == Some(false),
         "Prepare an image with kakuji prepare"
     );
+    #[cfg(target_os = "macos")]
+    announce_worker_ready()?;
     receive_files(b'P')
 }
 
@@ -447,8 +508,12 @@ pub(crate) fn receive_worker_files(
     rust_cpu: bool,
     gui: bool,
     process_limit: u8,
+    memory: Option<u64>,
+    network: NetworkPolicy,
 ) -> anyhow::Result<WorkerFiles> {
     let tty = environment::worker_mode().context("Start a guest with kakuji run")?;
+    #[cfg(target_os = "macos")]
+    announce_worker_ready()?;
     let marker = if tty { b'T' } else { b'F' };
     if rust_cpu {
         let [image, spool, stdin] = receive_files(marker)?;
@@ -459,10 +524,26 @@ pub(crate) fn receive_worker_files(
             tty,
             cpu: WorkerCpu::Rust {
                 process_limit: usize::from(process_limit),
+                memory,
             },
             gui: receive_gui_channel(gui)?,
+            egress: receive_egress(network)?,
         });
     }
+    #[cfg(not(kakuji_kwemu))]
+    anyhow::bail!("This build requires the Rust CPU worker");
+    #[cfg(kakuji_kwemu)]
+    receive_kwemu_files(marker, tty, gui, process_limit, network)
+}
+
+#[cfg(kakuji_kwemu)]
+fn receive_kwemu_files(
+    marker: u8,
+    tty: bool,
+    gui: bool,
+    process_limit: u8,
+    network: NetworkPolicy,
+) -> anyhow::Result<WorkerFiles> {
     let count = usize::from(process_limit);
     let (received, files) = receive_file_list(4 + count * 2)?;
     ensure!(
@@ -494,7 +575,16 @@ pub(crate) fn receive_worker_files(
             sha2,
         },
         gui: receive_gui_channel(gui)?,
+        egress: receive_egress(network)?,
     })
+}
+
+fn receive_egress(policy: NetworkPolicy) -> anyhow::Result<Option<(Channel, NetworkPolicy)>> {
+    if !policy.enabled() {
+        return Ok(None);
+    }
+    let [file] = receive_files(b'N')?;
+    Ok(Some((Channel::from(file), policy)))
 }
 
 fn receive_gui_channel(enabled: bool) -> anyhow::Result<Option<GuiChannel>> {

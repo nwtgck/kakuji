@@ -73,7 +73,14 @@ impl GuiListener {
                     closing: None,
                     generation: 0,
                 };
-                if let Err(error) = server.run(&stop) {
+                if let Err(error) = server.run(&stop)
+                    && !matches!(
+                        error.kind(),
+                        io::ErrorKind::UnexpectedEof
+                            | io::ErrorKind::BrokenPipe
+                            | io::ErrorKind::ConnectionReset
+                    )
+                {
                     eprintln!("kakuji: GUI server: {error:#}");
                 }
             })
@@ -113,6 +120,7 @@ struct Server {
 impl Server {
     fn run(&mut self, stop: &AtomicBool) -> io::Result<()> {
         while !stop.load(Ordering::Relaxed) {
+            self.channel.flush_pending()?;
             self.accept()?;
             self.handle_http();
             self.handle_viewer()?;
@@ -255,7 +263,7 @@ impl Server {
             descriptors.push(PollFd::new(&self.listener, PollFlags::IN));
         }
         let mut bridge_events = PollFlags::empty();
-        if self.closing.is_some() {
+        if self.closing.is_some() || self.channel.has_pending() {
             bridge_events |= PollFlags::OUT;
         }
         if let Some(viewer) = &self.viewer {

@@ -51,7 +51,10 @@ use address_space::{
 use initramfs::Rootfs;
 use translated::*;
 
-const KERNEL_MEMORY: usize = 128 * 1024;
+const KERNEL_MEMORY: usize = 256 * 1024;
+// Guest tasks share one virtual CPU regardless of the host CPU count.
+const GUEST_CPU_ID: u32 = 0;
+const GUEST_CPU_MASK: u64 = 1 << GUEST_CPU_ID;
 // Both CPU engines implement AArch64 FP, Advanced SIMD, and CRC32 instructions.
 const ELF_HWCAP_BASE: u64 = (1 << 0) | (1 << 1) | (1 << 7);
 const ELF_HWCAP_SHA2: u64 = 1 << 6;
@@ -132,7 +135,7 @@ impl<'a> FileHandle<'a> {
     fn source(&self) -> FileSource<'a> {
         match &self.temporary {
             Some(node) => FileSource::Temporary(node.clone()),
-            None => FileSource::Image(self.data),
+            None => FileSource::Image(self.data.clone()),
         }
     }
 }
@@ -284,7 +287,7 @@ impl<'a> ElfLoader<'a> {
             executable_path: Vec::new(),
             files: BTreeMap::new(),
             allocations: BTreeSet::new(),
-            user: AddressSpace::default(),
+            user: AddressSpace::with_budget(rootfs.memory_budget.clone()),
             // The T0SZ field describes a 48-bit EL0 address space.
             tcr_el1: 16 << 16,
             exec_started: false,

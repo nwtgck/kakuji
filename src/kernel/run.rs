@@ -1,7 +1,5 @@
 use std::cell::RefCell;
 use std::ops::Range;
-#[cfg(test)]
-use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -11,10 +9,11 @@ use crate::guest::memory::read_u64;
 use crate::guest::memory::{read_c_string, read_u16, read_u32};
 use crate::guest::shared_memory::SharedMemory;
 use crate::host::gui::bridge::GuiChannel;
-use crate::host::process::WorkerCpu;
+use crate::host::{egress::Channel, process::WorkerCpu};
 #[cfg(test)]
 use crate::image::FileData;
 use crate::image::ImageRootfs;
+use crate::network::NetworkPolicy;
 use anyhow::{Context as _, bail, ensure};
 
 #[cfg(test)]
@@ -25,7 +24,9 @@ use super::address_space::{PAGE, PRIVATE_MEMORY_LIMIT};
 #[cfg(test)]
 use super::cpu::Access;
 use super::cpu::{CpuEvent, CpuProbe, Registers, Stop, UserString};
-use super::job_control::{ExitStatus, SIGCONT, SIGINT, SIGQUIT, SIGSTOP, SIGTSTP, SignalInfo};
+use super::job_control::{
+    ExitStatus, SIGCONT, SIGINT, SIGKILL, SIGQUIT, SIGSTOP, SIGTSTP, SignalInfo,
+};
 use super::{
     ELF_HWCAP_BASE, ELF_HWCAP_SHA2, ElfLoader, KERNEL_MEMORY, PT_REGS_PC, PT_REGS_SP, Symbols,
     initramfs,
@@ -33,6 +34,10 @@ use super::{
 #[cfg(test)]
 use super::{USER_STACK_BYTES, load_elf_binary};
 
+#[path = "dns.rs"]
+mod dns;
+#[path = "egress.rs"]
+mod egress;
 #[path = "gui_bridge.rs"]
 mod gui_bridge;
 #[path = "syscall.rs"]
@@ -67,10 +72,12 @@ pub(crate) fn run_command(
     user: &str,
     stdin: GuestInput,
     gui: Option<GuiChannel>,
+    outbound: Option<(Channel, NetworkPolicy)>,
 ) -> anyhow::Result<u8> {
     let count = match &cpu {
+        #[cfg(kakuji_kwemu)]
         WorkerCpu::Kwemu { pipes, .. } => pipes.len(),
-        WorkerCpu::Rust { process_limit } => *process_limit,
+        WorkerCpu::Rust { process_limit, .. } => *process_limit,
     };
     let initramfs::BootedRootfs {
         mut rootfs,
@@ -79,6 +86,7 @@ pub(crate) fn run_command(
         init_task,
     } = initramfs::boot_rootfs(image, count * KERNEL_MEMORY)?;
     let (shared_memory, mut cpus, hwcap) = match cpu {
+        #[cfg(kakuji_kwemu)]
         WorkerCpu::Kwemu {
             shared_memory,
             pipes,
@@ -88,13 +96,32 @@ pub(crate) fn run_command(
             pipes.into_iter().map(CpuProbe::new).collect::<Vec<_>>(),
             ELF_HWCAP_BASE | if sha2 { ELF_HWCAP_SHA2 } else { 0 },
         ),
-        WorkerCpu::Rust { .. } => (
-            SharedMemory::in_memory(),
-            (0..count).map(|_| CpuProbe::rust()).collect(),
-            ELF_HWCAP_BASE,
-        ),
+        WorkerCpu::Rust { memory, .. } => {
+            if let Some(bytes) = memory {
+                let budget = crate::guest::memory_budget::MemoryBudget::new(bytes);
+                let shared = SharedMemory::with_budget(budget.clone());
+                rootfs.memory_budget = Some(budget);
+                rootfs.temporary.get_mut().use_budget(shared.clone(), bytes);
+                (
+                    shared,
+                    (0..count)
+                        .map(|_| CpuProbe::rust_with_limit(bytes))
+                        .collect::<Vec<_>>(),
+                    ELF_HWCAP_BASE,
+                )
+            } else {
+                (
+                    SharedMemory::in_memory(),
+                    (0..count).map(|_| CpuProbe::rust()).collect(),
+                    ELF_HWCAP_BASE,
+                )
+            }
+        }
     };
     rootfs.shared_memory = Some(shared_memory);
+    if outbound.is_some() {
+        rootfs.install_resolver()?;
+    }
     let workspaces: Vec<_> = (exec_workspace.start..exec_workspace.end)
         .step_by(KERNEL_MEMORY)
         .map(|start| start..start + KERNEL_MEMORY)
@@ -150,20 +177,27 @@ pub(crate) fn run_command(
                     String::from_utf8_lossy(working_dir)
                 )
             })?;
-        let network = Rc::new(RefCell::new(Network::new()));
+        let egress = outbound.map(|(channel, policy)| egress::Egress::new(channel, policy));
+        let network = Rc::new(RefCell::new(Network::new(egress)));
         init.network = Some(network.clone());
         rootfs.jobs.borrow_mut().start(init.task.pid, stdin.tty);
         init.attach_input(&mut memory, stdin)?;
         let unix_sockets = init.unix_sockets.clone();
         active[0] = Some(Process::new(init, symbols, None));
-        schedule(
+        let status = schedule(
             &mut active,
             &mut spare,
             &workspaces,
             &mut memory,
             &unix_sockets,
-            gui.map(|channel| GuiBridge::new(channel, network)),
-        )?
+            gui.map(|channel| GuiBridge::new(channel, network.clone())),
+        )?;
+        drop(active);
+        drop(unix_sockets);
+        if let Some(egress) = network.borrow_mut().egress.as_mut() {
+            egress.finish().context("Flushing outbound TCP")?;
+        }
+        status
     };
     for cpu in cpus {
         cpu.finish()?;
@@ -213,7 +247,7 @@ impl<'a, 'image> Process<'a, 'image> {
         &mut self,
         memory: &mut [u8],
         peers: &[Option<Process<'_, '_>>],
-        gui: bool,
+        service_host_io: bool,
     ) -> anyhow::Result<Step> {
         self.kernel.expire_alarm();
         if self.vfork_result.is_some() {
@@ -253,7 +287,7 @@ impl<'a, 'image> Process<'a, 'image> {
         }
         for _ in 0..self.kernel.threads.count() {
             if !matches!(self.stop, ThreadStop::Futex(_)) {
-                match self.step_thread(memory, peers, gui)? {
+                match self.step_thread(memory, peers, service_host_io)? {
                     Step::Wait => {}
                     Step::Resume => {
                         self.thread_syscalls += 1;
@@ -280,7 +314,7 @@ impl<'a, 'image> Process<'a, 'image> {
         &mut self,
         memory: &mut [u8],
         peers: &[Option<Process<'_, '_>>],
-        gui: bool,
+        service_host_io: bool,
     ) -> anyhow::Result<Step> {
         self.kernel.cpu.reconcile_shared_pages()?;
         let event = match std::mem::replace(&mut self.stop, ThreadStop::Ready(0)) {
@@ -295,20 +329,35 @@ impl<'a, 'image> Process<'a, 'image> {
             ThreadStop::Ready(instructions) => {
                 let previous = self.kernel.cpu.retired;
                 let start = Instant::now();
-                let event = self
-                    .kernel
-                    .cpu
-                    .run_to_event(
-                        &self.kernel.task.user,
-                        gui || self.kernel.threads.has_runnable()
-                            || self.kernel.alarm.deadline.is_some()
-                            || self.kernel.stdin.as_ref().is_some_and(|input| input.tty),
-                        instructions,
-                    )
-                    .with_context(|| format!("Running guest PID {}", self.kernel.task.pid))?;
+                let event = match self.kernel.cpu.run_to_event(
+                    &self.kernel.task.user,
+                    service_host_io
+                        || self.kernel.threads.has_runnable()
+                        || self.kernel.alarm.deadline.is_some()
+                        || self.kernel.stdin.as_ref().is_some_and(|input| input.tty),
+                    instructions,
+                ) {
+                    Ok(event) => event,
+                    Err(error)
+                        if self.kernel.task.rootfs.memory_budget.is_some()
+                            && error
+                                .downcast_ref::<std::io::Error>()
+                                .and_then(std::io::Error::raw_os_error)
+                                == Some(12) =>
+                    {
+                        return Ok(Step::Exit(ExitStatus::Signaled(SIGKILL)));
+                    }
+                    Err(error) => {
+                        return Err(error).with_context(|| {
+                            format!("Running guest PID {}", self.kernel.task.pid)
+                        });
+                    }
+                };
                 let elapsed = start.elapsed();
                 self.kernel.threads.cpu_time += elapsed;
                 self.kernel.threads.process_cpu_time += elapsed;
+                let cpu_time = &self.kernel.task.rootfs.cpu_time;
+                cpu_time.set(cpu_time.get() + elapsed);
                 if event.stop == Stop::Budget {
                     self.stop = ThreadStop::Ready(instructions + event.instructions - previous);
                     return Ok(Step::Resume);
@@ -613,6 +662,15 @@ fn schedule<'a, 'image>(
             Some(bridge) => bridge.pump().context("Forwarding the guest GUI")?,
             None => false,
         };
+        let mut service_host_io = gui.is_some();
+        if let Some(network) = active[0]
+            .as_ref()
+            .and_then(|init| init.kernel.network.as_ref())
+            && let Some(egress) = network.borrow_mut().egress.as_mut()
+        {
+            service_host_io = true;
+            progressed |= egress.pump().context("Relaying outbound TCP")?;
+        }
         for index in 0..active.len() {
             let Some(mut process) = active[index].take() else {
                 continue;
@@ -621,7 +679,7 @@ fn schedule<'a, 'image>(
             process
                 .kernel
                 .set_child_task(child_slot.map(|slot| workspaces[slot].start as u64));
-            match process.step(memory, active, gui.is_some())? {
+            match process.step(memory, active, service_host_io)? {
                 Step::Wait => {
                     active[index] = Some(process);
                     continue;
@@ -753,8 +811,10 @@ fn wait_for_guest(
         .as_ref()
         .and_then(|init| init.kernel.network.as_ref());
     let network_deadline = network.and_then(|network| network.borrow_mut().next_deadline());
+    let egress_deadline =
+        network.and_then(|network| network.borrow().egress.as_ref()?.next_deadline());
     let mut wait = PollWait {
-        deadline: network_deadline,
+        deadline: network_deadline.into_iter().chain(egress_deadline).min(),
         ..PollWait::default()
     };
     let mut stdin = None;
@@ -784,7 +844,15 @@ fn wait_for_guest(
     });
     let io_ready = match stdin {
         Some(input) => {
-            input.wait_for_io(wait.stdin, timeout.as_ref(), gui.map(GuiBridge::poll_fd))?
+            let network = network.map(|network| network.borrow());
+            let outbound = network
+                .as_ref()
+                .and_then(|network| network.egress.as_ref()?.poll_fd());
+            input.wait_for_io(
+                wait.stdin,
+                timeout.as_ref(),
+                [gui.map(GuiBridge::poll_fd), outbound],
+            )?
         }
         None => false,
     };
@@ -1055,10 +1123,7 @@ fn continue_dynamic_loader(
                     .as_deref()
                     .filter(|path| !path.is_empty() && *path != b"/proc/self/exe")
                 {
-                    let (metadata, _) = kernel
-                        .task
-                        .rootfs
-                        .lookup_metadata(path, flags & 0x100 == 0)?;
+                    let metadata = kernel.task.rootfs.file_metadata(path, flags & 0x100 == 0)?;
                     assert_eq!(
                         read_u64(&bytes, syscall::STAT_FIELD_1 as u64)?,
                         metadata.inode
@@ -1125,7 +1190,6 @@ fn continue_dynamic_loader(
 
 #[test]
 fn resident_pages_follow_mapping_changes() -> anyhow::Result<()> {
-    let helper = Path::new(crate::artifacts::CPU_HELPER);
     let mut vm = AddressSpace::default();
     let code = 0x10000;
     let data = 0x20000;
@@ -1148,7 +1212,7 @@ fn resident_pages_follow_mapping_changes() -> anyhow::Result<()> {
     vm.map(data, PAGE as u64, READ | WRITE, fixed, None)?;
     assert_eq!(vm.write(data, &42u64.to_le_bytes()), 0);
     vm.protect(page.clone(), VM_MAY_ACCESS | READ)?;
-    let mut cpu = CpuProbe::start(helper, code, 0)?;
+    let mut cpu = CpuProbe::start(code, 0)?;
     assert_eq!(cpu.until_syscall(&vm)?.registers[0], 42);
 
     vm.protect(page.clone(), VM_MAY_ACCESS | READ | WRITE)?;
@@ -1193,7 +1257,6 @@ fn resident_pages_follow_mapping_changes() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires KAKUJI_TEST_IMAGE with a linux/arm64 Python image tar"]
 fn loaded_programs_resume_after_linux_syscalls() -> anyhow::Result<()> {
-    let helper = Path::new(crate::artifacts::CPU_HELPER);
     let rootfs = initramfs::python_rootfs()?;
     let programs: &[(&[u8], &[&[u8]])] = &[
         (
@@ -1218,7 +1281,7 @@ fn loaded_programs_resume_after_linux_syscalls() -> anyhow::Result<()> {
         );
         let initial_pc = read_u64(&memory, loader.stack + PT_REGS_PC)?;
         let initial_sp = read_u64(&memory, loader.stack + PT_REGS_SP)?;
-        let mut cpu = CpuProbe::start(helper, initial_pc, initial_sp)?;
+        let mut cpu = CpuProbe::start(initial_pc, initial_sp)?;
         let event = cpu.until_syscall(&loader.user)?;
         assert!(event.instructions > 0);
         assert_eq!(
@@ -1370,7 +1433,7 @@ fn loaded_programs_resume_after_linux_syscalls() -> anyhow::Result<()> {
                 .cpu
                 .user_read(&kernel.task.user, address, syscall::STAT_SIZE)?
                 .context("Missing guest fstat output")?;
-            let metadata = rootfs.file_metadata(&path)?;
+            let metadata = rootfs.file_metadata(&path, true)?;
             assert_eq!(
                 read_u64(&bytes, syscall::STAT_FIELD_1 as u64)?,
                 metadata.inode

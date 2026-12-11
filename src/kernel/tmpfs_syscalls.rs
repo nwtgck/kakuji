@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::rc::Rc;
 
 use crate::kernel::credentials::{READ, WRITE};
-use crate::kernel::initramfs::{WorkingDirectory, path_errno};
+use crate::kernel::initramfs::{GuestPath, WorkingDirectory};
 use anyhow::Context as _;
 
 use super::generated::numbers::{
@@ -155,15 +155,11 @@ impl SyscallContext<'_, '_> {
                 };
                 let rootfs = self.task.rootfs;
                 let identity = self.task.credentials.file_identity(false);
-                match rootfs.temporary.borrow().resolve(&name, identity) {
-                    Some(path) => path.and_then(|path| path.node.ok_or(2)),
-                    None => {
-                        let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
-                        rootfs
-                            .lookup_metadata_as(&name, follow, identity)
-                            .map_err(path_errno)
-                            .and(Err(30))
-                    }
+                let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+                match rootfs.resolve(&name, follow, identity) {
+                    Ok(GuestPath::Temporary(path)) => path.node.ok_or(2),
+                    Ok(GuestPath::Image(_)) => Err(30),
+                    Err(error) => Err(error),
                 }
             }
         };
@@ -176,6 +172,8 @@ impl SyscallContext<'_, '_> {
         let first = read_u32(memory, args)? as u32;
         let result = if matches!(call, SYS_FCHOWN | SYS_FCHOWNAT) {
             node.change_owner(identity, first, read_u32(memory, args + 8)? as u32)
+        } else if node.link().is_some() {
+            Err(95) // EOPNOTSUPP
         } else {
             node.change_mode(identity, first as u16)
         };
@@ -259,6 +257,9 @@ impl SyscallContext<'_, '_> {
         let node = if let Some(node) = &path.node {
             if flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL) {
                 return Ok(errno(17)); // EEXIST
+            }
+            if node.link().is_some() {
+                return Ok(errno(40)); // ELOOP
             }
             let access = if read { READ } else { 0 }
                 | if write || flags & O_TRUNC != 0 {
@@ -414,13 +415,14 @@ impl SyscallContext<'_, '_> {
         if call == SYS_UNLINKAT && option & !AT_REMOVEDIR != 0 {
             return Ok(errno(EINVAL));
         }
-        let mut temporary = self.task.rootfs.temporary.borrow_mut();
+        let rootfs = self.task.rootfs;
         let identity = self.task.credentials.file_identity(false);
-        let path = match temporary.resolve(&name, identity) {
-            Some(Ok(path)) => path,
-            Some(Err(error)) => return Ok(errno(error)),
-            None => return Ok(errno(30)), // EROFS
+        let path = match rootfs.resolve_entry(&name, identity) {
+            Ok(GuestPath::Temporary(path)) => path,
+            Ok(GuestPath::Image(_)) => return Ok(errno(30)), // EROFS
+            Err(error) => return Ok(errno(error)),
         };
+        let mut temporary = rootfs.temporary.borrow_mut();
         let result = match call {
             SYS_MKNODAT if option as u16 & S_IFMT != S_IFIFO => Err(1), // EPERM
             SYS_MKDIRAT | SYS_MKNODAT => temporary
@@ -439,6 +441,35 @@ impl SyscallContext<'_, '_> {
             _ => unreachable!("Not a temporary path syscall"),
         };
         Ok(result.map_or_else(errno, |()| 0))
+    }
+
+    pub(super) fn symlink_at(&mut self, memory: &[u8], regs: u64) -> anyhow::Result<u64> {
+        let target = match self
+            .cpu
+            .user_c_string(&self.task.user, read_u64(memory, regs)?)?
+        {
+            UserString::Value(target) if !target.is_empty() => target,
+            UserString::Value(_) => return Ok(errno(2)), // ENOENT
+            UserString::Fault => return Ok(errno(EFAULT)),
+            UserString::TooLong => return Ok(errno(36)), // ENAMETOOLONG
+        };
+        let fd = read_u32(memory, regs + 8)? as i32;
+        let name = match self.load_at_path(fd, read_u64(memory, regs + 16)?)? {
+            Ok(name) => name,
+            Err(error) => return Ok(errno(error)),
+        };
+        let rootfs = self.task.rootfs;
+        let identity = self.task.credentials.file_identity(false);
+        let path = match rootfs.resolve_entry(&name, identity) {
+            Ok(GuestPath::Temporary(path)) => path,
+            Ok(GuestPath::Image(_)) => return Ok(errno(30)), // EROFS
+            Err(error) => return Ok(errno(error)),
+        };
+        Ok(rootfs
+            .temporary
+            .borrow_mut()
+            .symlink(&path, target, identity)
+            .map_or_else(errno, |()| 0))
     }
 
     fn load_at_path(&mut self, fd: i32, address: u64) -> anyhow::Result<Result<Vec<u8>, i32>> {
@@ -481,18 +512,20 @@ impl SyscallContext<'_, '_> {
             Ok(name) => name,
             Err(error) => return Ok(errno(error)),
         };
-        let mut temporary = self.task.rootfs.temporary.borrow_mut();
+        let rootfs = self.task.rootfs;
         let identity = self.task.credentials.file_identity(false);
         let (from, to) = match (
-            temporary.resolve(&from, identity),
-            temporary.resolve(&to, identity),
+            rootfs.resolve_entry(&from, identity),
+            rootfs.resolve_entry(&to, identity),
         ) {
-            (Some(Ok(from)), Some(Ok(to))) => (from, to),
-            (Some(Err(error)), _) | (_, Some(Err(error))) => return Ok(errno(error)),
-            (None, None) => return Ok(errno(30)), // EROFS
-            _ => return Ok(errno(18)),            // EXDEV
+            (Ok(GuestPath::Temporary(from)), Ok(GuestPath::Temporary(to))) => (from, to),
+            (Err(error), _) | (_, Err(error)) => return Ok(errno(error)),
+            (Ok(GuestPath::Image(_)), Ok(GuestPath::Image(_))) => return Ok(errno(30)), // EROFS
+            _ => return Ok(errno(18)),                                                  // EXDEV
         };
-        Ok(temporary
+        Ok(rootfs
+            .temporary
+            .borrow_mut()
             .rename(&from, &to, mode, identity)
             .map_or_else(errno, |()| 0))
     }

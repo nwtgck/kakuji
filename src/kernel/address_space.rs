@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, ensure};
 
+use crate::guest::memory_budget::{MemoryBudget, Page};
 #[cfg(test)]
 use crate::image::FileData;
 
@@ -71,14 +72,46 @@ struct Mapping<'a> {
     id: u64,
 }
 
+#[derive(Clone)]
+enum PrivatePage {
+    Heap(Arc<[u8; PAGE]>),
+    Managed(Rc<Page>),
+}
+
 #[derive(Clone, Default)]
 pub(super) struct AddressSpace<'a> {
     mappings: BTreeMap<u64, Mapping<'a>>,
-    private_pages: BTreeMap<u64, Arc<[u8; PAGE]>>,
+    private_pages: BTreeMap<u64, PrivatePage>,
     next_mapping: u64,
+    budget: Option<Rc<MemoryBudget>>,
 }
 
 impl<'a> AddressSpace<'a> {
+    pub(super) fn with_budget(budget: Option<Rc<MemoryBudget>>) -> Self {
+        Self {
+            budget,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn managed_page(&self, base: u64) -> anyhow::Result<Option<Rc<Page>>> {
+        let Some(budget) = &self.budget else {
+            return Ok(None);
+        };
+        if let Some(PrivatePage::Managed(page)) = self.private_pages.get(&base) {
+            return Ok(Some(page.clone()));
+        }
+        Ok(Some(budget.allocate(&self.materialize(base)?)?))
+    }
+
+    pub(super) fn snapshot_managed_page(&mut self, base: u64, page: Rc<Page>) {
+        self.private_pages.insert(base, PrivatePage::Managed(page));
+    }
+
+    pub(super) fn has_budget(&self) -> bool {
+        self.budget.is_some()
+    }
+
     pub fn range(start: u64, bytes: u64) -> Result<Range<u64>, MapError> {
         if start % PAGE_SIZE != 0 || bytes == 0 {
             return Err(MapError::Invalid);
@@ -284,7 +317,12 @@ impl<'a> AddressSpace<'a> {
             child.private_pages.get(&base),
         ) {
             (None, None) => true,
-            (Some(before), Some(after)) => Arc::ptr_eq(before, after),
+            (Some(PrivatePage::Heap(before)), Some(PrivatePage::Heap(after))) => {
+                Arc::ptr_eq(before, after)
+            }
+            (Some(PrivatePage::Managed(before)), Some(PrivatePage::Managed(after))) => {
+                Rc::ptr_eq(before, after)
+            }
             _ => false,
         }
     }
@@ -388,22 +426,35 @@ impl<'a> AddressSpace<'a> {
         Ok(())
     }
 
-    fn writable_page(&mut self, base: u64) -> anyhow::Result<&mut [u8; PAGE]> {
+    fn write_private(&mut self, base: u64, offset: usize, bytes: &[u8]) -> anyhow::Result<()> {
         let (_, mapping) = self.mapping_at(base).context("Guest page is not mapped")?;
         ensure!(mapping.flags & WRITE != 0, "Guest mapping is not writable");
         if !self.private_pages.contains_key(&base) {
-            ensure!(
-                self.private_pages.len() < MAX_PRIVATE_PAGES,
-                "Guest private page limit reached"
-            );
-            let page = self.materialize(base)?;
-            self.private_pages.insert(base, Arc::new(page));
+            let page = if let Some(page) = self.managed_page(base)? {
+                PrivatePage::Managed(page)
+            } else {
+                ensure!(
+                    self.private_pages.len() < MAX_PRIVATE_PAGES,
+                    "Guest private page limit reached"
+                );
+                PrivatePage::Heap(Arc::new(self.materialize(base)?))
+            };
+            self.private_pages.insert(base, page);
         }
-        let bytes = self
+        match self
             .private_pages
             .get_mut(&base)
-            .context("Missing private guest page")?;
-        Ok(Arc::make_mut(bytes))
+            .context("Missing private guest page")?
+        {
+            PrivatePage::Heap(page) => {
+                Arc::make_mut(page)[offset..offset + bytes.len()].copy_from_slice(bytes)
+            }
+            PrivatePage::Managed(page) => {
+                Page::copy_for_write(page)?;
+                page.write(offset, bytes);
+            }
+        }
+        Ok(())
     }
 
     pub fn clear_user(&mut self, mut address: u64, mut remaining: u64) -> u64 {
@@ -460,11 +511,8 @@ impl<'a> AddressSpace<'a> {
                 if page.write(offset, &data[..count]).is_err() {
                     break;
                 }
-            } else {
-                let Ok(bytes) = self.writable_page(base) else {
-                    break;
-                };
-                bytes[offset..offset + count].copy_from_slice(&data[..count]);
+            } else if self.write_private(base, offset, &data[..count]).is_err() {
+                break;
             }
             address += count as u64;
             data = &data[count..];
@@ -531,7 +579,10 @@ impl<'a> AddressSpace<'a> {
             .mapping_at(base)
             .with_context(|| format!("Guest page is not mapped at {base:#x}"))?;
         if let Some(bytes) = self.private_pages.get(&base) {
-            return Ok(**bytes);
+            return Ok(match bytes {
+                PrivatePage::Heap(bytes) => **bytes,
+                PrivatePage::Managed(page) => *page.bytes(),
+            });
         }
         let mut page = [0; PAGE];
         if let Some((data, offset)) = &mapping.file {
@@ -567,7 +618,8 @@ impl<'a> AddressSpace<'a> {
                     || self.private_pages.len() < MAX_PRIVATE_PAGES,
                 "Guest private page limit reached"
             );
-            self.private_pages.insert(base, Arc::new(bytes));
+            self.private_pages
+                .insert(base, PrivatePage::Heap(Arc::new(bytes)));
         }
         Ok(())
     }

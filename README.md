@@ -31,6 +31,10 @@ kakuji run ./app.tar -- ls -la
 
 Select the experimental Rust AArch64 interpreter with `kakuji run --experimental-rust-cpu ./app.tar`. Application compatibility varies by interpreter.
 
+Use `kakuji run --memory 4G ./app.tar` to set the guest-wide RAM limit and select the Rust interpreter. Page memory is allocated on demand. The guest reports the limit through `/proc/meminfo` and `sysinfo()`.
+
+Each guest has one virtual CPU, CPU 0. Linux CPU counts, affinity and topology files report that CPU.
+
 Prepare an image once to skip layer decompression on subsequent runs. Use the
 same version of Kakuji to prepare and run the image.
 
@@ -51,6 +55,17 @@ kakuji run ./app.tar bash
 ```
 
 `--tty` forces a pseudoterminal and combines the guest's standard output and standard error. `--no-tty` keeps the streams separate. In an interactive shell, Ctrl+C and Ctrl+Z are sent to the foreground guest job.
+
+### Outbound network access
+
+Outbound connections are denied by default. Guest loopback at `127.0.0.1` stays inside the guest. Use `--allow-net` to permit outbound TCP by IPv4 address, IPv4 CIDR, hostname, or hostname wildcard. Each rule can end with a destination port. Multiple rules are combined, and `--allow-net-all` allows all supported outbound TCP destinations.
+
+```sh
+kakuji run --allow-net example.com:443 --allow-net '*.example.org:443' ./app.tar
+kakuji run --allow-net 192.168.1.10 --allow-net 192.168.2.0/24:8080 ./app.tar
+```
+
+Hostname rules use the guest DNS resolver and apply to the name and port used when connecting. A wildcard matches subdomains. The broker relays the TCP stream, so the rule applies at connection time. The built-in DNS resolver supports IPv4 name lookups. External UDP and direct IPv6 connections are unavailable.
 
 ### Browser GUI
 
@@ -124,6 +139,20 @@ cargo run --release -- run ./app.tar
 ```
 
 The build tool writes to `target/kakuji-artifacts` by default. To use a different output directory, pass it as the tool's third argument and set `KAKUJI_ARTIFACTS_DIR` when building Kakuji. The executable accepts `kakuji-cpu` from that artifact directory or beside the `kakuji` binary.
+
+### Build on Apple Silicon
+
+Generate the Linux guest artifacts with the Linux build above. Use that artifact directory on the Mac, either through a shared checkout or by copying it. Run the following from the Kakuji checkout on the Mac.
+
+```sh
+npm ci --prefix assets/gui --ignore-scripts
+export KAKUJI_ARTIFACTS_DIR="$PWD/target/kakuji-artifacts"
+cargo build --release --locked --no-default-features
+./target/release/kakuji run ./app.tar -- python3 -c 'print(42)'
+./target/release/kakuji run --tty ./app.tar -- sh
+```
+
+The Apple Silicon build uses the Rust CPU. It reads the Linux guest data from the artifact directory. The Linux worker sandbox object and CPU helper are optional inputs for this build. The guest uses the same Kakuji memory and syscall boundaries as on Linux.
 
 ## Tests
 

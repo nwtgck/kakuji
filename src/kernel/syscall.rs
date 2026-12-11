@@ -13,7 +13,7 @@ use anyhow::{Context as _, bail, ensure};
 use super::super::address_space::{
     MAP_FIXED_NOREPLACE, MAP_PRIVATE, PAGE, PRIVATE_MEMORY_LIMIT, READ, WRITE,
 };
-use super::super::initramfs::{FileMetadata, WorkingDirectory, path_errno};
+use super::super::initramfs::{FileMetadata, GuestPath, WorkingDirectory};
 use super::super::{
     ElfLoader, PT_REGS_PC, PT_REGS_SP, Symbols, USER_STACK_BYTES, destination, translated,
 };
@@ -146,9 +146,10 @@ fn dispatch(
         SYS_SETGROUPS | SYS_GETGROUPS => loader.group_list(memory, regs, index == SYS_SETGROUPS),
         SYS_CAPGET | SYS_CAPSET => loader.capability_call(memory, regs, index == SYS_CAPSET),
         SYS_SCHED_YIELD => Ok(0),
-        SYS_SCHED_GETSCHEDULER | SYS_SCHED_GETPARAM | SYS_SCHED_GETAFFINITY => {
-            loader.scheduler_query(memory, regs, index)
-        }
+        SYS_SCHED_GETSCHEDULER
+        | SYS_SCHED_GETPARAM
+        | SYS_SCHED_GETAFFINITY
+        | SYS_SCHED_SETAFFINITY => loader.scheduler_call(memory, regs, index),
         SYS_NEWUNAME => {
             let address = read_u64(memory, regs + entry::PT_REGS_FIELD_1 as u64)?;
             let name = super::super::initramfs::linked_uts_name()?;
@@ -180,9 +181,10 @@ fn dispatch(
         | SYS_EPOLL_PWAIT2 => loader.event_syscall(memory, index, regs),
         SYS_SOCKET | SYS_SOCKETPAIR | SYS_BIND | SYS_LISTEN | SYS_CONNECT | SYS_ACCEPT
         | SYS_ACCEPT4 | SYS_GETSOCKNAME | SYS_GETPEERNAME | SYS_GETSOCKOPT | SYS_SETSOCKOPT
-        | SYS_SHUTDOWN | SYS_SENDMSG | SYS_RECVMSG | SYS_SENDTO | SYS_RECVFROM => {
+        | SYS_SHUTDOWN | SYS_SENDMSG | SYS_RECVMSG | SYS_SENDTO | SYS_RECVFROM | SYS_SENDMMSG => {
             loader.socket_call(memory, index, regs)
         }
+        SYS_SYMLINKAT => loader.symlink_at(memory, regs),
         SYS_READLINKAT => stat::__arm64_sys_readlinkat(memory, symbols, loader, regs),
         SYS_NEWFSTAT => stat::__arm64_sys_newfstat(memory, symbols, loader, regs),
         SYS_NEWFSTATAT => stat::__arm64_sys_newfstatat(memory, symbols, loader, regs),
@@ -894,6 +896,12 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
     fn system_info(&mut self, memory: &[u8], regs: u64) -> anyhow::Result<u64> {
         let address = read_u64(memory, regs + entry::PT_REGS_FIELD_1 as u64)?;
         let (total, used, tasks) = self.guest_usage;
+        let (total, used) = self
+            .task
+            .rootfs
+            .memory_budget
+            .as_ref()
+            .map_or((total, used), |budget| (budget.capacity(), budget.used()));
         // Linux AArch64 sysinfo stores memory amounts in multiples of mem_unit.
         let mut info = [0; 112];
         info[..8].copy_from_slice(&self.clocks.elapsed().as_secs().to_le_bytes());
@@ -1082,40 +1090,34 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
                 };
                 let mut read_only = true;
                 let (mut metadata, mut link) = if let Some((metadata, target)) = &proc_link {
-                    (*metadata, target.as_deref())
+                    (*metadata, target.clone())
                 } else if let Some((_, file)) = proc_fd {
                     (self.file_metadata(file)?, None)
                 } else if let Some(directory) = self.proc_directory(resolved_name) {
                     (directory.metadata(self.threads.count()), None)
+                } else if let Some(info) = self.proc_file(resolved_name) {
+                    (info.metadata(), None)
                 } else {
                     let identity = self.task.credentials.file_identity(self.checking_access);
-                    match rootfs.temporary.borrow().resolve(resolved_name, identity) {
-                        Some(Ok(path)) => {
+                    match rootfs.resolve(resolved_name, follow || executable_link, identity) {
+                        Ok(GuestPath::Temporary(path)) => {
                             let Some(node) = path.node else {
                                 return Ok(-2i64 as u64);
                             };
                             read_only = false;
-                            (node.metadata(), None)
+                            (node.metadata(), node.link().map(<[u8]>::to_vec))
                         }
-                        Some(Err(error)) => return Ok((-i64::from(error)) as u64),
-                        None => {
-                            match rootfs.lookup_metadata_as(
-                                resolved_name,
-                                follow || executable_link,
-                                identity,
-                            ) {
-                                Ok(found) => found,
-                                Err(error) => return Ok(-i64::from(path_errno(error)) as u64),
-                            }
+                        Ok(GuestPath::Image(image)) => {
+                            (image.metadata(), image.link().map(<[u8]>::to_vec))
                         }
+                        Err(error) => return Ok((-i64::from(error)) as u64),
                     }
                 };
                 if executable_link && !follow {
                     metadata.mode = S_IFLNK | 0o777;
                     metadata.size = resolved_name.len() as u64;
-                    link = Some(resolved_name);
+                    link = Some(resolved_name.to_vec());
                 }
-                let link = link.map(<[u8]>::to_vec);
                 write_u32(
                     memory,
                     scratch.dentry,
@@ -1288,46 +1290,41 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         };
         let path = path.as_ref();
         let path = self.task.executable_alias(path).unwrap_or(path);
-        let follow = flags & O_NOFOLLOW == 0;
+        let exclusive = flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL);
+        let follow = flags & O_NOFOLLOW == 0 && !exclusive;
         let rootfs = self.task.rootfs;
         let identity = self.task.credentials.file_identity(false);
-        let temporary = rootfs.temporary.borrow().resolve(path, identity);
-        if let Some(temporary) = temporary {
-            let path = match temporary {
-                Ok(path) => path,
-                Err(error) => return Ok((-i64::from(error)) as u64),
-            };
-            let mode = read_u32(memory, options + open::OPEN_FLAGS_FIELD_1 as u64)? as u16;
-            return self.open_temporary(memory, path, flags, mode);
-        }
         if !follow && self.proc_self_link(path).is_some() {
             return Ok(-40i64 as u64); // ELOOP
         }
         let proc_directory = self.proc_directory(path);
-        let metadata = match proc_directory {
-            Some(directory) => Ok((directory.metadata(self.threads.count()), None)),
-            None => rootfs.lookup_metadata_as(path, follow, identity),
+        let proc_file = self.proc_file(path);
+        let (metadata, image) = if let Some(directory) = proc_directory {
+            (directory.metadata(self.threads.count()), None)
+        } else if let Some(info) = &proc_file {
+            (info.metadata(), None)
+        } else {
+            match rootfs.resolve(path, follow, identity) {
+                Ok(GuestPath::Temporary(path)) => {
+                    let mode = read_u32(memory, options + open::OPEN_FLAGS_FIELD_1 as u64)? as u16;
+                    return self.open_temporary(memory, path, flags, mode);
+                }
+                Ok(GuestPath::Image(image)) => {
+                    if image.link().is_some() {
+                        return Ok(if exclusive { -17i64 } else { -40i64 } as u64);
+                    }
+                    (image.metadata(), Some(image))
+                }
+                Err(2) if flags & O_CREAT != 0 => return Ok(-30i64 as u64),
+                Err(error) => return Ok((-i64::from(error)) as u64),
+            }
         };
-        if let Err(error) = &metadata
-            && error
-                .downcast_ref::<std::io::Error>()
-                .and_then(std::io::Error::raw_os_error)
-                == Some(13)
-        {
-            return Ok(-13i64 as u64);
-        }
-        let device = matches!(&metadata, Ok((metadata, _)) if metadata.device != 0);
+        let device = metadata.device != 0;
         if !device && (flags & O_CREAT != 0 || access & MAY_WRITE != 0) {
             return Ok(-30i64 as u64);
         }
-        if device && flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL) {
+        if exclusive {
             return Ok(-17i64 as u64);
-        }
-        let Ok((metadata, link)) = metadata else {
-            return Ok(-2i64 as u64);
-        };
-        if link.is_some() {
-            return Ok(-40i64 as u64);
         }
         let directory = metadata.mode & S_IFMT == S_IFDIR;
         if flags & O_DIRECTORY != 0 && !directory {
@@ -1339,11 +1336,17 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         let (contents, entries, directory_path) = if directory {
             let (path, entries) = match proc_directory {
                 Some(directory) => (directory.path(), self.proc_entries(directory)),
-                None => rootfs.directory(path)?,
+                None => rootfs.directory(image.context("Missing guest image directory")?)?,
             };
             (FileData::Bytes(b""), Some(entries), Some(path))
+        } else if let Some(info) = proc_file {
+            (info.data(), None, None)
         } else {
-            (rootfs.file_data(path)?, None, None)
+            (
+                image.context("Missing guest image file")?.data(rootfs)?,
+                None,
+                None,
+            )
         };
         let file = self.task.open(memory, contents)?;
         let handle = self
@@ -1586,6 +1589,9 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         const SHARED: u64 = 0x0010;
         const CLOCK_REALTIME: u64 = 0x0020;
         match (call, args) {
+            // libc probes for priority inheritance with FUTEX_UNLOCK_PI.
+            ("futex_lock_pi" | "futex_unlock_pi" | "futex_wait_requeue_pi", _)
+            | ("futex_requeue", &[_, _, _, _, _, _, _, 1]) => Ok(-38i64 as u64), // ENOSYS
             ("futex_wake", &[address, flags, _, count, bitset]) => {
                 ensure!(
                     flags & SIZE_MASK == WORD_SIZE && flags & ROBUST_UNLOCK == 0,
@@ -1661,14 +1667,7 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         let mut data = [0; PAGE];
         while remaining > 0 {
             let bytes = &mut data[..remaining.min(PAGE as u64) as usize];
-            let length = loop {
-                match rustix::rand::getrandom(&mut *bytes, rustix::rand::GetRandomFlags::empty()) {
-                    Err(rustix::io::Errno::INTR) => continue,
-                    result => break result.context("Obtaining host entropy")?,
-                }
-            };
-            ensure!(length != 0, "Host entropy source returned EOF");
-            let bytes = &bytes[..length];
+            getrandom::fill(bytes).context("Obtaining host entropy")?;
             let left = self.cpu.user_write(&mut self.task.user, address, bytes)?;
             let copied = (bytes.len() - left) as u64;
             address += copied;
@@ -1766,7 +1765,7 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         if handle.directory.is_some() {
             return Ok(-21i64 as u64);
         }
-        let source = handle.data;
+        let source = handle.data.clone();
         let temporary = handle.temporary.clone();
         let size = temporary
             .as_ref()

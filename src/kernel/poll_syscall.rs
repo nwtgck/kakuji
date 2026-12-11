@@ -1,18 +1,15 @@
 use std::time::{Duration, Instant};
 
+use crate::guest::io::{
+    POLLERR, POLLHUP, POLLIN, POLLPRI, POLLRDBAND, POLLRDNORM, stdin_poll_flags,
+};
 use crate::guest::memory::{read_u32, read_u64};
 use anyhow::{bail, ensure};
 use rustix::event::{PollFlags, Timespec, poll as host_poll};
 
 use super::{EventFile, FILE_TABLE_SIZE, POLL_GUEST_STREAM, SyscallContext, entry, poll};
 
-const POLLIN: u64 = 0x0001;
-const POLLPRI: u64 = 0x0002;
 const POLLOUT: u64 = 0x0004;
-const POLLERR: u64 = 0x0008;
-const POLLHUP: u64 = 0x0010;
-const POLLRDNORM: u64 = 0x0040;
-const POLLRDBAND: u64 = 0x0080;
 const POLLWRNORM: u64 = 0x0100;
 const POLLWRBAND: u64 = 0x0200;
 const SELECT_EVENTS: [u64; 3] = [
@@ -320,8 +317,7 @@ impl SyscallContext<'_, '_> {
         }
         if self.stdio_index(file) == Some(0) {
             let key = read_u64(memory, table + poll::POLL_TABLE_STRUCT_FIELD_1 as u64)?;
-            let interest = PollFlags::from_bits_truncate(key as u16)
-                & (PollFlags::IN | PollFlags::PRI | PollFlags::RDNORM | PollFlags::RDBAND);
+            let interest = stdin_poll_flags(key);
             self.poll_wait.stdin |= interest;
             return self.stdin_ready(interest);
         }

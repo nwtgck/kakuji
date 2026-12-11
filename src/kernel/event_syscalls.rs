@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use rustix::event::PollFlags;
 
+use crate::guest::io::stdin_poll_flags;
 use crate::image::FileData;
 use crate::kernel::job_control::{JobControl, SIGKILL, SIGSTOP, signal_bit};
 
@@ -206,9 +207,7 @@ impl Epoll<'_> {
             if let WatchTarget::Stdio(stream) = &watch.target
                 && stream.upgrade().as_deref() == Some(&0)
             {
-                interest |= PollFlags::HUP
-                    | (PollFlags::from_bits_truncate(watch.events as u16)
-                        & (PollFlags::IN | PollFlags::PRI | PollFlags::RDNORM | PollFlags::RDBAND));
+                interest |= PollFlags::HUP | stdin_poll_flags(u64::from(watch.events));
             }
         }
         interest

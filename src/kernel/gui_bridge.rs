@@ -48,7 +48,7 @@ impl GuiBridge {
     }
 
     pub(super) fn pump(&mut self) -> anyhow::Result<bool> {
-        let mut progress = false;
+        let mut progress = self.channel.has_pending() && self.channel.flush_pending()?;
         let mut packet_buffer = [0; PACKET_CAPACITY];
         for _ in 0..PUMP_BUDGET {
             let mut moved = false;
@@ -134,10 +134,11 @@ impl GuiBridge {
         {
             interest |= PollFlags::IN;
         }
-        if self
-            .connection
-            .as_ref()
-            .is_some_and(|active| active.output != Output::Empty)
+        if self.channel.has_pending()
+            || self
+                .connection
+                .as_ref()
+                .is_some_and(|active| active.output != Output::Empty)
         {
             interest |= PollFlags::OUT;
         }

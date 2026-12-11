@@ -1,6 +1,7 @@
 mod aarch64;
 mod decode;
 mod float;
+#[cfg(kakuji_kwemu)]
 mod kwemu;
 #[cfg(test)]
 mod tests;
@@ -8,13 +9,13 @@ mod vector;
 
 use std::collections::BTreeMap;
 use std::ops::Range;
-#[cfg(test)]
-use std::path::Path;
 use std::rc::Rc;
 
 use anyhow::{Context as _, bail, ensure};
 
+use crate::guest::memory_budget::Page;
 use crate::guest::shared_memory::SharedPage;
+#[cfg(kakuji_kwemu)]
 use crate::host::process::CpuPipes;
 
 use super::address_space::{AddressSpace, EXECUTE, PAGE, READ, WRITE};
@@ -73,11 +74,16 @@ impl Access {
 pub(super) enum Stop {
     Budget,
     Syscall,
-    Fault { address: u64, access: Access },
+    Fault {
+        address: u64,
+        access: Access,
+    },
     Illegal(u32),
     Breakpoint(u32),
     Misaligned(u64),
+    #[cfg(kakuji_kwemu)]
     Interrupt,
+    OutOfMemory,
 }
 
 trait Engine {
@@ -90,6 +96,17 @@ trait Engine {
         awaiting_result: bool,
     ) -> anyhow::Result<()>;
     fn map_page(&mut self, base: u64, permissions: u64, bytes: [u8; PAGE]) -> anyhow::Result<()>;
+    fn map_managed(
+        &mut self,
+        _base: u64,
+        _permissions: u64,
+        _page: Rc<Page>,
+    ) -> anyhow::Result<()> {
+        bail!("This CPU cannot map memory managed by the guest budget")
+    }
+    fn managed_page(&mut self, _base: u64) -> Option<Rc<Page>> {
+        None
+    }
     fn map_shared(&mut self, base: u64, permissions: u64, page: &SharedPage) -> anyhow::Result<()>;
     fn read_page(&mut self, base: u64) -> anyhow::Result<[u8; PAGE]>;
     fn read_pages(&mut self, addresses: &[u64], pages: &mut [[u8; PAGE]]) -> anyhow::Result<()> {
@@ -152,12 +169,17 @@ impl CpuProbe {
         self.resident.len()
     }
 
+    #[cfg(kakuji_kwemu)]
     pub(super) fn new(pipes: CpuPipes) -> Self {
         Self::with_engine(kwemu::Kwemu::new(pipes))
     }
 
     pub(super) fn rust() -> Self {
         Self::with_engine(aarch64::Interpreter::new())
+    }
+
+    pub(super) fn rust_with_limit(bytes: u64) -> Self {
+        Self::with_engine(aarch64::Interpreter::with_limit(bytes))
     }
 
     fn with_engine(engine: impl Engine + 'static) -> Self {
@@ -171,8 +193,13 @@ impl CpuProbe {
     }
 
     #[cfg(test)]
-    pub(super) fn start(helper: &Path, pc: u64, sp: u64) -> anyhow::Result<Self> {
-        let mut cpu = Self::with_engine(kwemu::Kwemu::start(helper)?);
+    pub(super) fn start(pc: u64, sp: u64) -> anyhow::Result<Self> {
+        #[cfg(kakuji_kwemu)]
+        let mut cpu = Self::with_engine(kwemu::Kwemu::start(std::path::Path::new(
+            crate::artifacts::CPU_HELPER,
+        ))?);
+        #[cfg(not(kakuji_kwemu))]
+        let mut cpu = Self::rust();
         cpu.boot(pc, sp)?;
         Ok(cpu)
     }
@@ -215,6 +242,16 @@ impl CpuProbe {
             .resident
             .iter()
             .filter_map(|(&base, &kind)| (kind == ResidentPage::PrivateSnapshot).then_some(base));
+        if vm.has_budget() {
+            for base in private_pages {
+                let page = self
+                    .engine
+                    .managed_page(base)
+                    .context("Missing budgeted CPU page")?;
+                vm.snapshot_managed_page(base, page);
+            }
+            return Ok(());
+        }
         let mut addresses = [0; MAX_PAGE_READ_BATCH];
         let mut pages = [[0; PAGE]; MAX_PAGE_READ_BATCH];
         loop {
@@ -299,8 +336,12 @@ impl CpuProbe {
             );
             ResidentPage::Shared
         } else {
-            self.engine
-                .map_page(base, permissions, vm.materialize(base)?)?;
+            if let Some(page) = vm.managed_page(base)? {
+                self.engine.map_managed(base, permissions, page)?;
+            } else {
+                self.engine
+                    .map_page(base, permissions, vm.materialize(base)?)?;
+            }
             if permissions & WRITE != 0 || vm.private_file_can_change(base) {
                 ResidentPage::PrivateSnapshot
             } else {
@@ -335,6 +376,7 @@ impl CpuProbe {
                 Stop::Budget if preempt => return Ok(event),
                 Stop::Budget => continue,
                 Stop::Syscall => return Ok(event),
+                Stop::OutOfMemory => return Err(std::io::Error::from_raw_os_error(12).into()),
                 Stop::Fault { address, access } => self
                     .resolve_page(vm, address, access)
                     .with_context(|| format!("Resolving EL0 page fault at PC {:#x}", event.pc))?,

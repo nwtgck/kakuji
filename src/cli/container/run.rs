@@ -70,7 +70,9 @@ pub(super) fn run(args: RunArgs) -> anyhow::Result<u8> {
             tty: args.tty,
             stdin: args.interactive,
             rust_cpu: false,
+            memory: None,
             gui: None,
+            network: Default::default(),
             process_limit: process::default_process_limit(false),
         },
     )

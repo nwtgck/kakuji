@@ -3,7 +3,8 @@ use crate::guest::memory::{read_c_string, read_u32, read_u64, write_u32};
 use anyhow::{Context as _, bail, ensure};
 
 use super::generated::numbers::{
-    SYS_SETGID, SYS_SETREGID, SYS_SETRESGID, SYS_SETRESUID, SYS_SETREUID, SYS_SETUID,
+    SYS_SCHED_SETAFFINITY, SYS_SETGID, SYS_SETREGID, SYS_SETRESGID, SYS_SETRESUID, SYS_SETREUID,
+    SYS_SETUID,
 };
 use super::threads::{CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_PARENT_SETTID, CLONE_THREAD};
 use super::{
@@ -12,6 +13,7 @@ use super::{
 };
 use crate::kernel::credentials::Ids;
 use crate::kernel::job_control::{ExitStatus, SIGCHLD, SignalInfo};
+use crate::kernel::{GUEST_CPU_ID, GUEST_CPU_MASK};
 
 const CLONE_VM: u64 = 0x100;
 const CLONE_VFORK: u64 = 0x4000;
@@ -179,9 +181,9 @@ impl SyscallContext<'_, '_> {
     }
 
     pub(super) fn get_cpu(&mut self, memory: &[u8], regs: u64) -> anyhow::Result<u64> {
-        for offset in [entry::PT_REGS_FIELD_1 as u64, 8] {
+        for (offset, id) in [(entry::PT_REGS_FIELD_1 as u64, GUEST_CPU_ID), (8, 0)] {
             let address = read_u64(memory, regs + offset)?;
-            if address != 0 && self.store_user(address, &[0; 4])? != 0 {
+            if address != 0 && self.store_user(address, &id.to_le_bytes())? != 0 {
                 return Ok(-14i64 as u64);
             }
         }
@@ -309,7 +311,7 @@ impl SyscallContext<'_, '_> {
         pid == 0 || self.threads.ids().any(|tid| tid == pid) || self.children.contains_key(&pid)
     }
 
-    pub(super) fn scheduler_query(
+    pub(super) fn scheduler_call(
         &mut self,
         memory: &[u8],
         regs: u64,
@@ -331,8 +333,29 @@ impl SyscallContext<'_, '_> {
         let (address, value, result): (u64, &[u8], u64) = match syscall {
             SYS_SCHED_GETSCHEDULER => return Ok(0), // SCHED_OTHER
             SYS_SCHED_GETPARAM => (arg, &[0; 4], 0),
-            SYS_SCHED_GETAFFINITY => (read_u64(memory, regs + 16)?, &1u64.to_le_bytes(), 8),
-            _ => unreachable!("Not a scheduler query"),
+            SYS_SCHED_GETAFFINITY => (
+                read_u64(memory, regs + 16)?,
+                &GUEST_CPU_MASK.to_le_bytes(),
+                8,
+            ),
+            SYS_SCHED_SETAFFINITY => {
+                let len = (arg as u32).min(8) as usize;
+                if len == 0 {
+                    return Ok(-22i64 as u64); // EINVAL
+                }
+                let address = read_u64(memory, regs + 16)?;
+                let Some(mask) = self.cpu.user_read(&self.task.user, address, len)? else {
+                    return Ok(-14i64 as u64); // EFAULT
+                };
+                let mut word = [0; 8];
+                word[..len].copy_from_slice(&mask);
+                return Ok(if u64::from_le_bytes(word) & GUEST_CPU_MASK != 0 {
+                    0
+                } else {
+                    -22i64 as u64 // EINVAL
+                });
+            }
+            _ => unreachable!("Not a scheduler syscall"),
         };
         Ok(if self.store_user(address, value)? == 0 {
             result

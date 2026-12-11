@@ -86,6 +86,12 @@ pub(super) enum Op {
         source: usize,
         full: bool,
     },
+    CountLeadingZeros {
+        dst: usize,
+        source: usize,
+        bits: u32,
+        elements: u32,
+    },
     SumLanes {
         dst: usize,
         source: usize,
@@ -174,6 +180,15 @@ pub(super) enum Op {
         upper: bool,
         signed: bool,
         operation: MultiplyResult,
+    },
+    WidenDifference {
+        dst: usize,
+        first: usize,
+        second: usize,
+        bits: u32,
+        upper: bool,
+        signed: bool,
+        accumulate: bool,
     },
     WidenPairs {
         dst: usize,
@@ -367,6 +382,18 @@ pub(super) fn decode(word: u32) -> Option<Op> {
             full,
         });
     }
+    if word & 0xbf3f_fc00 == 0x2e20_4800 {
+        let bits = 8 << field(word, 22, 3);
+        if bits == 64 {
+            return None;
+        }
+        return Some(Op::CountLeadingZeros {
+            dst,
+            source: first,
+            bits,
+            elements: (if full { 128 } else { 64 }) / bits,
+        });
+    }
     if encoding == 0x5ef1_b800 {
         return Some(Op::SumLanes {
             dst,
@@ -554,6 +581,17 @@ pub(super) fn decode(word: u32) -> Option<Op> {
             signed: field(word, 29, 1) == 0,
             wide_first: field(word, 12, 1) != 0,
             subtract: field(word, 13, 1) != 0,
+        });
+    }
+    if bits < 64 && matches!(word & 0x9f20_fc00, 0x0e20_5000 | 0x0e20_7000) {
+        return Some(Op::WidenDifference {
+            dst,
+            first,
+            second,
+            bits,
+            upper: full,
+            signed: field(word, 29, 1) == 0,
+            accumulate: field(word, 13, 1) == 0,
         });
     }
     if bits < 64 && word & 0x9f3f_bc00 == 0x0e20_2800 {
@@ -943,6 +981,25 @@ pub(super) fn step(regs: &mut Registers, op: Op) {
                 u64::from_le_bytes(half.to_le_bytes().map(|byte| byte.count_ones() as u8))
             });
             regs.simd[dst] = [low, if full { high } else { 0 }];
+        }
+        Op::CountLeadingZeros {
+            dst,
+            source,
+            bits,
+            elements,
+        } => {
+            let source = regs.simd[source];
+            let mut result = [0; 2];
+            for index in 0..elements {
+                let value = lane(source, index, bits);
+                put_lane(
+                    &mut result,
+                    index,
+                    bits,
+                    u64::from(value.leading_zeros() - (64 - bits)),
+                );
+            }
+            regs.simd[dst] = result;
         }
         Op::SumLanes {
             dst,
@@ -1427,6 +1484,39 @@ pub(super) fn step(regs: &mut Registers, op: Op) {
                     lhs.wrapping_sub(rhs)
                 } else {
                     lhs.wrapping_add(rhs)
+                };
+                put_lane(&mut result, index, wide_bits, value);
+            }
+            regs.simd[dst] = result;
+        }
+        Op::WidenDifference {
+            dst,
+            first,
+            second,
+            bits,
+            upper,
+            signed,
+            accumulate,
+        } => {
+            let first = regs.simd[first];
+            let second = regs.simd[second];
+            let previous = regs.simd[dst];
+            let elements = 64 / bits;
+            let offset = if upper { elements } else { 0 };
+            let wide_bits = bits * 2;
+            let mut result = [0; 2];
+            for index in 0..elements {
+                let lhs = lane(first, index + offset, bits);
+                let rhs = lane(second, index + offset, bits);
+                let difference = if signed {
+                    sign_extend(lhs, bits).abs_diff(sign_extend(rhs, bits))
+                } else {
+                    lhs.abs_diff(rhs)
+                };
+                let value = if accumulate {
+                    difference.wrapping_add(lane(previous, index, wide_bits))
+                } else {
+                    difference
                 };
                 put_lane(&mut result, index, wide_bits, value);
             }

@@ -7,6 +7,41 @@ use std::rc::Rc;
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
+// Linux AArch64 poll bits used by the guest. Host flags use their own ABI.
+pub(crate) const POLLIN: u64 = 0x0001;
+pub(crate) const POLLPRI: u64 = 0x0002;
+pub(crate) const POLLERR: u64 = 0x0008;
+pub(crate) const POLLHUP: u64 = 0x0010;
+const POLLNVAL: u64 = 0x0020;
+pub(crate) const POLLRDNORM: u64 = 0x0040;
+pub(crate) const POLLRDBAND: u64 = 0x0080;
+
+const INPUT_FLAGS: [(u64, PollFlags); 4] = [
+    (POLLIN, PollFlags::IN),
+    (POLLPRI, PollFlags::PRI),
+    (POLLRDNORM, PollFlags::RDNORM),
+    (POLLRDBAND, PollFlags::RDBAND),
+];
+
+pub(crate) fn stdin_poll_flags(guest_events: u64) -> PollFlags {
+    INPUT_FLAGS
+        .into_iter()
+        .filter_map(|(guest, host)| (guest_events & guest != 0).then_some(host))
+        .fold(PollFlags::empty(), |flags, host| flags | host)
+}
+
+fn guest_stdin_events(host_events: PollFlags) -> u64 {
+    INPUT_FLAGS
+        .into_iter()
+        .chain([
+            (POLLERR, PollFlags::ERR),
+            (POLLHUP, PollFlags::HUP),
+            (POLLNVAL, PollFlags::NVAL),
+        ])
+        .filter_map(|(guest, host)| host_events.contains(host).then_some(guest))
+        .fold(0, |events, guest| events | guest)
+}
+
 #[derive(Clone)]
 pub(crate) struct GuestInput {
     file: Rc<RefCell<BufReader<File>>>,
@@ -63,7 +98,7 @@ impl GuestInput {
         let input = self.file.borrow();
         let read = interest & (PollFlags::IN | PollFlags::RDNORM);
         if !read.is_empty() && !input.buffer().is_empty() {
-            return Ok(u64::from(read.bits() as u16));
+            return Ok(guest_stdin_events(read));
         }
         let mut fd = [PollFd::new(input.get_ref(), interest)];
         match poll(&mut fd, timeout) {
@@ -71,7 +106,7 @@ impl GuestInput {
             Err(rustix::io::Errno::INTR) => return Ok(0),
             Err(error) => return Err(error.into()),
         }
-        Ok(u64::from(fd[0].revents().bits() as u16))
+        Ok(guest_stdin_events(fd[0].revents()))
     }
 
     pub(crate) fn read_terminal_signals(&self, output: &mut [u8]) -> anyhow::Result<usize> {
@@ -94,14 +129,14 @@ impl GuestInput {
         &self,
         interest: PollFlags,
         timeout: Option<&Timespec>,
-        extra: Option<(BorrowedFd<'_>, PollFlags)>,
+        extra: [Option<(BorrowedFd<'_>, PollFlags)>; 2],
     ) -> anyhow::Result<bool> {
         let control = std::io::stdin();
         let input = self.file.borrow();
         if interest.intersects(PollFlags::IN | PollFlags::RDNORM) && !input.buffer().is_empty() {
             return Ok(true);
         }
-        let mut fds = std::array::from_fn::<_, 3, _>(|_| PollFd::new(&control, PollFlags::empty()));
+        let mut fds = std::array::from_fn::<_, 4, _>(|_| PollFd::new(&control, PollFlags::empty()));
         let mut count = 0;
         if self.control_open.get() {
             fds[count] = PollFd::new(&control, PollFlags::IN);
@@ -111,7 +146,7 @@ impl GuestInput {
             fds[count] = PollFd::new(input.get_ref(), interest);
             count += 1;
         }
-        if let Some((fd, flags)) = extra {
+        for (fd, flags) in extra.into_iter().flatten() {
             fds[count] = PollFd::from_borrowed_fd(fd, flags);
             count += 1;
         }

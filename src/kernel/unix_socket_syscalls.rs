@@ -14,6 +14,7 @@ use super::{
     read_u64,
 };
 use crate::kernel::credentials::WRITE;
+use crate::kernel::initramfs::GuestPath;
 use crate::kernel::tmpfs::NodeKind;
 
 pub(super) const AF_UNIX: u16 = 1;
@@ -142,17 +143,24 @@ impl<'image> SyscallContext<'_, 'image> {
                     Err(error) => return Ok(errno(error)),
                 };
                 let identity = self.task.credentials.file_identity(false);
-                let mut temporary = self.task.rootfs.temporary.borrow_mut();
-                let path = match temporary.resolve(&path, identity) {
-                    Some(Ok(path)) => path,
-                    Some(Err(error)) => return Ok(errno(error)),
-                    None => return Ok(errno(if call == SYS_BIND { 30 } else { 2 })),
+                let rootfs = self.task.rootfs;
+                let path = if call == SYS_CONNECT {
+                    rootfs.resolve(&path, true, identity)
+                } else {
+                    rootfs.resolve_entry(&path, identity)
+                };
+                let path = match path {
+                    Ok(GuestPath::Temporary(path)) => path,
+                    Ok(GuestPath::Image(_)) => {
+                        return Ok(errno(if call == SYS_BIND { 30 } else { 2 }));
+                    }
+                    Err(error) => return Ok(errno(error)),
                 };
                 if call == SYS_BIND {
                     if !socket.can_bind() {
                         return Ok(errno(22));
                     }
-                    let node = match temporary.create(
+                    let node = match rootfs.temporary.borrow_mut().create(
                         &path,
                         0o777 & !self.umask,
                         NodeKind::Socket,
@@ -162,7 +170,6 @@ impl<'image> SyscallContext<'_, 'image> {
                         Err(17) => return Ok(errno(98)),
                         Err(error) => return Ok(errno(error)),
                     };
-                    drop(temporary);
                     let result = socket.bind(name);
                     self.unix_sockets.bind(node.metadata().inode, handle);
                     return Ok(result.map_or_else(errno, |()| 0));
@@ -173,7 +180,6 @@ impl<'image> SyscallContext<'_, 'image> {
                 if !node.allows(identity, WRITE) {
                     return Ok(errno(13));
                 }
-                drop(temporary);
                 let Some(peer) = self.unix_sockets.bound(node.metadata().inode) else {
                     return Ok(errno(111));
                 };
