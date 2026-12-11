@@ -1,0 +1,4 @@
+[build]
+target = "host-tuple"
+# Shared checkouts can be reached through different paths on each host.
+build-dir = "{workspace-root}/target/build-cache/{workspace-path-hash}"

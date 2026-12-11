@@ -104,7 +104,7 @@ On Linux, named images are stored under `$XDG_DATA_HOME/kakuji/`, with `~/.local
 
 The submodules pin the Linux and unkernel sources. The build was tested with Rust 1.100.1, Clang 18.1.3, Zig 0.16.0, and standard Kbuild host tools including Make, Flex, Bison, and M4.
 
-Kbuild produces the LLVM IR and object files. The artifact builder translates the Linux code Kakuji uses into Rust and builds the helper binaries. Cargo reuses those artifacts when compiling and running Kakuji.
+Kbuild produces the LLVM IR and object files. The artifact builder translates the Linux code Kakuji uses into Rust and builds the helper binaries. Cargo reuses those artifacts when compiling and running Kakuji. By default, Cargo places the executable under `target/<host-target>/release` and uses a build cache for the absolute checkout path.
 
 Install the locked GUI assets once before building. Kakuji embeds the browser
 modules and WebAssembly, so Node.js and npm are build dependencies only.
@@ -148,8 +148,8 @@ Generate the Linux guest artifacts with the Linux build above. Use that artifact
 npm ci --prefix assets/gui --ignore-scripts
 export KAKUJI_ARTIFACTS_DIR="$PWD/target/kakuji-artifacts"
 cargo build --release --locked --no-default-features
-./target/release/kakuji run ./app.tar -- python3 -c 'print(42)'
-./target/release/kakuji run --tty ./app.tar -- sh
+./target/aarch64-apple-darwin/release/kakuji run ./app.tar -- python3 -c 'print(42)'
+./target/aarch64-apple-darwin/release/kakuji run --tty ./app.tar -- sh
 ```
 
 The Apple Silicon build uses the Rust CPU. It reads the Linux guest data from the artifact directory. The Linux worker sandbox object and CPU helper are optional inputs for this build. The guest uses the same Kakuji memory and syscall boundaries as on Linux.
