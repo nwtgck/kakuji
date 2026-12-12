@@ -35,7 +35,7 @@ impl SyscallContext<'_, '_> {
                 let result = if call == SYS_BIND {
                     socket.bind(address)
                 } else {
-                    socket.connect(address)
+                    socket.connect(address, self.events())
                 };
                 Ok(result.map_or_else(errno, |()| 0))
             }
@@ -164,7 +164,11 @@ impl SyscallContext<'_, '_> {
         else {
             return Ok(errno(EFAULT));
         };
-        Ok(self.socket_result(socket.nonblocking.get(), socket.send(&bytes, peer), flags))
+        Ok(self.socket_result(
+            socket.nonblocking.get(),
+            socket.send(&bytes, peer, self.events()),
+            flags,
+        ))
     }
 
     pub(super) fn udp_receive(
@@ -240,7 +244,7 @@ impl SyscallContext<'_, '_> {
                 };
                 data.extend_from_slice(&bytes);
             }
-            socket.send(&data, peer)
+            socket.send(&data, peer, self.events())
         } else {
             let count = message.len.min(MAX_DATAGRAM as u64) as usize;
             let result = socket.receive(count, flags & MSG_PEEK != 0, |mut data| {

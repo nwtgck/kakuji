@@ -1,3 +1,4 @@
+pub(crate) mod diagnostic;
 pub(crate) mod io;
 pub(crate) mod memory;
 pub(crate) mod memory_budget;
@@ -23,7 +24,33 @@ fn guest_environment(configured: &[String], tty: bool) -> Vec<&[u8]> {
     env
 }
 
-pub(crate) fn run_image(files: WorkerFiles, command: Option<Vec<OsString>>) -> anyhow::Result<u8> {
+pub(crate) fn run_image(
+    mut files: WorkerFiles,
+    command: Option<Vec<OsString>>,
+) -> anyhow::Result<u8> {
+    let clock = std::cell::OnceCell::new();
+    let start = || *clock.get_or_init(std::time::Instant::now);
+    let events = files
+        .event_log
+        .take()
+        .map(|file| diagnostic::JsonLines::new(file, "event log", start()));
+    if let Some(file) = files.profile.take() {
+        let log = diagnostic::JsonLines::new(file, "profile", start());
+        let mut profile = crate::kernel::Profile::new(log, files.tty);
+        let result = launch(files, command, events, &mut profile);
+        profile.finish(result.as_ref().ok().copied());
+        result
+    } else {
+        launch(files, command, events, &mut ())
+    }
+}
+
+fn launch(
+    files: WorkerFiles,
+    command: Option<Vec<OsString>>,
+    events: Option<diagnostic::JsonLines>,
+    observer: &mut impl crate::kernel::Observer,
+) -> anyhow::Result<u8> {
     let (
         Launch {
             argv,
@@ -33,6 +60,9 @@ pub(crate) fn run_image(files: WorkerFiles, command: Option<Vec<OsString>>) -> a
         },
         rootfs,
     ) = image::load(files.image, files.spool, command).context("Preparing the guest rootfs")?;
+    if let Some(profile) = observer.profile() {
+        profile.image_loaded();
+    }
     let argv = argv
         .iter()
         .map(|arg| arg.as_encoded_bytes())
@@ -45,8 +75,11 @@ pub(crate) fn run_image(files: WorkerFiles, command: Option<Vec<OsString>>) -> a
         &env,
         working_dir.as_bytes(),
         &user,
-        GuestInput::new(files.stdin, files.tty),
+        GuestInput::new(files.stdin, files.tty, files.signals),
+        files.mounts,
         files.gui,
         files.egress,
+        events,
+        observer,
     )
 }

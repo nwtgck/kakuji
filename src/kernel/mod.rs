@@ -17,14 +17,17 @@ use object::{
 mod address_space;
 mod cpu;
 mod credentials;
+mod event_log;
 mod futex_wait;
+mod guest_bind;
 #[path = "run.rs"]
 mod run;
-pub(crate) use run::run_command;
+pub(crate) use run::{Observer, Profile, run_command};
 #[path = "initramfs.rs"]
 mod initramfs;
 mod inotify;
 mod job_control;
+mod load;
 mod sysv_shm;
 mod tmpfs;
 
@@ -52,7 +55,10 @@ use address_space::{
 use initramfs::Rootfs;
 use translated::*;
 
-const FILE_TABLE_SIZE: u32 = 1024;
+// New processes initially use Linux's traditional soft limit. A guest can
+// raise it within this ceiling. Unused translated file slots stay untouched.
+const DEFAULT_NOFILE: u32 = 1024;
+const FILE_TABLE_SIZE: u32 = 4096;
 // Each live descriptor may need its own translated struct file and inode.
 // Leave room for the ELF loader and syscall metadata as well.
 const FILE_SLOT_BYTES: usize = FILE_SIZE.next_multiple_of(16) + INODE_SIZE.next_multiple_of(16);
@@ -112,12 +118,16 @@ impl Arena {
 }
 
 struct FileHandle<'a> {
+    // Extra descriptors for the same translated file in this process.
+    // Fork and exec rebuild this count from the inherited descriptor table.
+    duplicates: u32,
+    opener: Rc<()>,
     data: FileData<'a>,
-    open: bool,
     inode: u64,
     metadata: Option<initramfs::FileMetadata>,
     directory: Option<Vec<initramfs::DirectoryEntry<'a>>>,
     directory_path: Option<Vec<u8>>,
+    binding: guest_bind::Binding,
     temporary: Option<Rc<tmpfs::TempNode>>,
     notify_open: Option<Rc<inotify::OpenFile>>,
 }
@@ -169,6 +179,9 @@ struct ElfLoader<'a> {
     arena: Arena,
     allocations: BTreeSet<u64>,
     files: BTreeMap<u64, FileHandle<'a>>,
+    // Recycle translated file and inode storage, not the data owned by a
+    // closed handle. Opening a file should not scan every live descriptor.
+    free_files: Vec<(u64, u64)>,
     user: AddressSpace<'a>,
     current_task: u64,
     pid: u64,
@@ -292,6 +305,7 @@ impl<'a> ElfLoader<'a> {
             pid: 1,
             executable_path: Vec::new(),
             files: BTreeMap::new(),
+            free_files: Vec::new(),
             allocations: BTreeSet::new(),
             user: AddressSpace::with_budget(rootfs.memory_budget.clone()),
             // The T0SZ field describes a 48-bit EL0 address space.
@@ -306,8 +320,8 @@ impl<'a> ElfLoader<'a> {
     }
 
     fn open(&mut self, memory: &mut [u8], data: FileData<'a>) -> anyhow::Result<u64> {
-        let (file, inode) = match self.files.iter().find(|(_, handle)| !handle.open) {
-            Some((&file, handle)) => (file, handle.inode),
+        let (file, inode) = match self.free_files.pop() {
+            Some(slot) => slot,
             None => (
                 self.arena.allocate(FILE_SIZE)?,
                 self.arena.allocate(INODE_SIZE)?,
@@ -318,12 +332,14 @@ impl<'a> ElfLoader<'a> {
         self.files.insert(
             file,
             FileHandle {
+                duplicates: 0,
+                opener: self.credentials.instance.clone(),
                 data,
-                open: true,
                 inode,
                 metadata: None,
                 directory: None,
                 directory_path: None,
+                binding: guest_bind::Binding::default(),
                 temporary: None,
                 notify_open: None,
             },
@@ -376,10 +392,18 @@ impl<'a> ElfLoader<'a> {
             .then_some(self.executable_path.as_slice())
     }
 
+    fn close_handle(&mut self, file: u64) -> anyhow::Result<()> {
+        let handle = self
+            .files
+            .remove(&file)
+            .context("Invalid guest file release")?;
+        self.free_files.push((file, handle.inode));
+        Ok(())
+    }
+
     fn file(&self, file: u64) -> anyhow::Result<&FileHandle<'a>> {
         self.files
             .get(&file)
-            .filter(|handle| handle.open)
             .context("Invalid guest ELF file handle")
     }
 
@@ -440,10 +464,7 @@ impl<'a> ElfLoader<'a> {
                     read_u32(memory, inode + INODE_FIELD_38 as u64)? == 0,
                     "Interpreter was closed before restoring write access"
                 );
-                self.files
-                    .get_mut(&file)
-                    .context("Invalid ELF file handle")?
-                    .open = false;
+                self.close_handle(file)?;
             }
             ("begin_new_exec", &[bprm]) => {
                 ensure!(
@@ -726,10 +747,7 @@ fn loads_python_interpreter_and_init() -> anyhow::Result<()> {
         assert_eq!(status, 0, "Linux exec loader returned errno {status}");
         assert!(loader.exec_finalized);
         assert!(loader.allocations.is_empty());
-        assert_eq!(
-            loader.files.values().filter(|handle| handle.open).count(),
-            1
-        );
+        assert_eq!(loader.files.len(), 1);
         assert_eq!(read_u64(&memory, loader.current_task)? & (1 << 22), 0);
 
         let pc = read_u64(&memory, loader.stack + PT_REGS_PC)?;

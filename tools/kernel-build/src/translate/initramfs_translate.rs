@@ -153,9 +153,7 @@ pub(super) fn translate(
                     prefix.split_ascii_whitespace().last() == Some(returns),
                     "Wrong type for {name}"
                 );
-                let (args, _) = args
-                    .split_once(')')
-                    .context("Missing parameter list terminator")?;
+                let args = super::syntax::arguments(args)?;
                 let spec = FunctionSpec {
                     name,
                     returns,

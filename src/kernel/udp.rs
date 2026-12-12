@@ -4,7 +4,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::rc::Rc;
 
 use crate::host::egress::INCOMING_ID;
-use crate::network::{MAX_DATAGRAM, PROXY_ADDRESS, Transport};
+use crate::network::{Destination, MAX_DATAGRAM, PROXY_ADDRESS, Transport};
 
 use super::dns;
 use super::tcp_loopback::{SharedNetwork, WOULD_BLOCK};
@@ -77,19 +77,20 @@ impl UdpSocket {
         Ok(())
     }
 
-    pub(super) fn connect(&self, peer: SocketAddrV4) -> Result<(), i32> {
-        self.route(peer)?;
+    pub(super) fn connect(&self, peer: SocketAddrV4, events: super::Events<'_>) -> Result<(), i32> {
+        self.route(peer, events)?;
         self.queue.peer.set(Some(peer));
         Ok(())
     }
 
-    fn route(&self, peer: SocketAddrV4) -> Result<(), i32> {
+    fn route(&self, peer: SocketAddrV4, events: super::Events<'_>) -> Result<(), i32> {
         let loopback = *peer.ip() == Ipv4Addr::LOCALHOST;
         let allowed = loopback
             || self.network.borrow().egress.as_ref().is_some_and(|egress| {
                 peer == dns::ENDPOINT && egress.allows_dns() || incoming_id(peer).is_some()
             });
         if !allowed || peer.port() == 0 {
+            events.denied("udp", Destination::Ip(peer), "unsupported_route");
             return Err(13); // EACCES
         }
         if self.queue.bound.get().is_none() {
@@ -114,12 +115,17 @@ impl UdpSocket {
         self.queue.peer.get().ok_or(107) // ENOTCONN
     }
 
-    pub(super) fn send(&self, data: &[u8], peer: Option<SocketAddrV4>) -> Result<usize, i32> {
+    pub(super) fn send(
+        &self,
+        data: &[u8],
+        peer: Option<SocketAddrV4>,
+        events: super::Events<'_>,
+    ) -> Result<usize, i32> {
         if data.len() > MAX_DATAGRAM {
             return Err(90); // EMSGSIZE
         }
         let peer = peer.or(self.queue.peer.get()).ok_or(89)?; // EDESTADDRREQ
-        self.route(peer)?;
+        self.route(peer, events)?;
         let mut network = self.network.borrow_mut();
         let local = self.local_addr();
         if peer == dns::ENDPOINT {
@@ -127,7 +133,7 @@ impl UdpSocket {
                 return Err(90);
             }
             let egress = network.egress.as_mut().expect("DNS network policy");
-            if let Some(response) = dns::answer(data, egress) {
+            if let Some(response) = dns::answer(data, egress, events) {
                 self.queue.push(peer, response);
             }
         } else if let Some(egress) = network.egress.as_mut()

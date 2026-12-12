@@ -7,24 +7,29 @@ use anyhow::Context as _;
 
 use super::super::initramfs::{DirectoryEntry, FileMetadata};
 use super::generated::numbers::{
-    SYS_CLOSE_RANGE, SYS_DUP, SYS_DUP3, SYS_FCNTL, SYS_GETDENTS64, SYS_IOCTL, SYS_LSEEK, SYS_MMAP,
-    SYS_PIPE2, SYS_PREADV2, SYS_PWRITE64, SYS_PWRITEV, SYS_PWRITEV2, SYS_READ, SYS_READV,
-    SYS_WRITE, SYS_WRITEV,
+    SYS_CLOSE_RANGE, SYS_COPY_FILE_RANGE, SYS_DUP, SYS_DUP3, SYS_FCNTL, SYS_GETDENTS64, SYS_IOCTL,
+    SYS_LSEEK, SYS_MMAP, SYS_PIPE2, SYS_PREADV2, SYS_PWRITE64, SYS_PWRITEV, SYS_PWRITEV2, SYS_READ,
+    SYS_READV, SYS_SENDFILE64, SYS_SPLICE, SYS_WRITE, SYS_WRITEV,
 };
 use super::{
-    Descriptor, FILE_TABLE_SIZE, FMODE_CAN_READ, FMODE_CAN_WRITE, FMODE_READ, FMODE_STREAM,
-    FMODE_WRITE, O_CLOEXEC, O_NONBLOCK, S_IFIFO, Socket, SyscallContext, entry, io, read_u32,
-    read_u64, write_u16, write_u32, write_u64,
+    Descriptor, FMODE_CAN_READ, FMODE_CAN_WRITE, FMODE_READ, FMODE_STREAM, FMODE_WRITE, O_CLOEXEC,
+    O_NONBLOCK, S_IFIFO, Socket, Stream, SyscallContext, entry, io, read_u32, read_u64, write_u16,
+    write_u32, write_u64,
 };
 use crate::kernel::tmpfs::TempNode;
 
-pub(super) const PIPE_CAPACITY: usize = 64 * 1024;
+#[path = "descriptors/reopen.rs"]
+mod reopen;
+
+// Bound each guest pipe independently of the host's tunables. Capacity
+// describes how much data may be queued, not an eager allocation.
+pub(super) const MAX_PIPE_SIZE: usize = 64 * 1024;
 const PIPE_BUF: usize = 4096;
 const CLOSE_RANGE_CLOEXEC: u32 = 4;
 const CLOSE_RANGE_UNSHARE: u32 = 2;
 
-#[derive(Default)]
 pub(in crate::kernel) struct Pipe {
+    capacity: usize,
     bytes: VecDeque<u8>,
     readers: usize,
     writers: usize,
@@ -32,6 +37,21 @@ pub(in crate::kernel) struct Pipe {
     writer_generation: u64,
     read_revision: u64,
     write_revision: u64,
+}
+
+impl Default for Pipe {
+    fn default() -> Self {
+        Self {
+            capacity: MAX_PIPE_SIZE,
+            bytes: VecDeque::new(),
+            readers: 0,
+            writers: 0,
+            reader_generation: 0,
+            writer_generation: 0,
+            read_revision: 0,
+            write_revision: 0,
+        }
+    }
 }
 
 pub(super) struct PipeEnd {
@@ -88,6 +108,47 @@ impl PipeEnd {
         count != 0 || generation != current
     }
 
+    pub(super) fn capacity(&self) -> u64 {
+        self.pipe.borrow().capacity as u64
+    }
+
+    pub(super) fn resize(&self, bytes: u32) -> u64 {
+        let Some(size) = bytes.max(super::PAGE as u32).checked_next_power_of_two() else {
+            return -22i64 as u64; // EINVAL
+        };
+        let size = size as usize;
+        if size > MAX_PIPE_SIZE {
+            return -1i64 as u64; // EPERM
+        }
+        let mut pipe = self.pipe.borrow_mut();
+        if size < pipe.bytes.len() {
+            return -16i64 as u64; // EBUSY
+        }
+        if size > pipe.capacity && pipe.bytes.len() == pipe.capacity {
+            pipe.write_revision = pipe.write_revision.wrapping_add(1);
+        }
+        pipe.bytes.shrink_to(size);
+        pipe.capacity = size;
+        size as u64
+    }
+
+    pub(super) fn same_pipe(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.pipe, &other.pipe)
+    }
+
+    // Reserve no bytes across guest scheduling points. The socket receive
+    // callback runs synchronously and can only consume this much input.
+    pub(super) fn splice_room(&self) -> Result<usize, i32> {
+        let pipe = self.pipe.borrow();
+        if pipe.readers == 0 {
+            return Err(32); // EPIPE
+        }
+        match pipe.capacity - pipe.bytes.len() {
+            0 => Err(11), // EAGAIN
+            room => Ok(room),
+        }
+    }
+
     pub(super) fn read(
         &self,
         count: u64,
@@ -101,7 +162,7 @@ impl PipeEnd {
             return Ok(if pipe.writers == 0 { 0 } else { -11i64 as u64 });
         }
         let count = count.min(pipe.bytes.len() as u64) as usize;
-        let was_full = pipe.bytes.len() == PIPE_CAPACITY;
+        let was_full = pipe.bytes.len() == pipe.capacity;
         let copied = copy(&pipe.bytes.make_contiguous()[..count])?;
         pipe.bytes.drain(..copied);
         if was_full && copied != 0 {
@@ -114,10 +175,10 @@ impl PipeEnd {
         })
     }
 
-    pub(super) fn write(
+    pub(super) fn write<B: AsRef<[u8]>>(
         &self,
         count: u64,
-        read: impl FnOnce(usize) -> anyhow::Result<Option<Vec<u8>>>,
+        read: impl FnOnce(usize) -> anyhow::Result<Option<B>>,
     ) -> anyhow::Result<u64> {
         let mut pipe = self.pipe.borrow_mut();
         if count == 0 {
@@ -126,7 +187,7 @@ impl PipeEnd {
         if pipe.readers == 0 {
             return Ok(-32i64 as u64);
         }
-        let available = PIPE_CAPACITY - pipe.bytes.len();
+        let available = pipe.capacity - pipe.bytes.len();
         if available == 0 || (count <= PIPE_BUF as u64 && count > available as u64) {
             return Ok(-11i64 as u64);
         }
@@ -134,7 +195,7 @@ impl PipeEnd {
         let Some(bytes) = read(count)? else {
             return Ok(-14i64 as u64);
         };
-        pipe.bytes.extend(bytes);
+        pipe.bytes.extend(bytes.as_ref());
         pipe.read_revision = pipe.read_revision.wrapping_add(1);
         Ok(count as u64)
     }
@@ -149,7 +210,7 @@ impl PipeEnd {
         let pipe = self.pipe.borrow();
         let mut events = 0;
         if self.writable {
-            let ready = if pipe.bytes.len() < PIPE_CAPACITY {
+            let ready = if pipe.bytes.len() < pipe.capacity {
                 POLLOUT | POLLWRNORM
             } else {
                 0
@@ -184,22 +245,27 @@ impl Drop for PipeEnd {
 }
 
 pub(in crate::kernel) struct FileState {
+    // Only the original redirected stdin description publishes its file
+    // position to the launcher. A procfs reopen gets an independent offset.
+    pub(super) sync_input: Cell<bool>,
     pub(super) position: Cell<u64>,
     pub(super) flags: Cell<u32>,
 }
 
 #[derive(Clone)]
 pub(in super::super) struct OpenFile<'image> {
+    opener: Rc<()>,
     data: FileData<'image>,
     metadata: Option<FileMetadata>,
     directory: Option<Vec<DirectoryEntry<'image>>>,
     directory_path: Option<Vec<u8>>,
+    binding: crate::kernel::guest_bind::Binding,
     temporary: Option<Rc<TempNode>>,
     notify_open: Option<Rc<crate::kernel::inotify::OpenFile>>,
     mode: u32,
     flags: u32,
     state: Option<Rc<FileState>>,
-    stdio: Option<Rc<usize>>,
+    stdio: Option<Rc<Stream>>,
     pipe: Option<Rc<PipeEnd>>,
     pub(in super::super) socket: Option<Rc<Socket<'image>>>,
     event: Option<super::EventFile<'image>>,
@@ -220,6 +286,7 @@ impl<'image> SyscallContext<'_, 'image> {
             .entry(file)
             .or_insert_with(|| {
                 Rc::new(FileState {
+                    sync_input: Cell::new(false),
                     position: Cell::new(position),
                     flags: Cell::new(flags),
                 })
@@ -237,10 +304,12 @@ impl<'image> SyscallContext<'_, 'image> {
         };
         let handle = self.task.file(file)?;
         Ok(OpenFile {
+            opener: handle.opener.clone(),
             data: handle.data.clone(),
             metadata: handle.metadata,
             directory: handle.directory.clone(),
             directory_path: handle.directory_path.clone(),
+            binding: handle.binding.clone(),
             temporary: handle.temporary.clone(),
             notify_open: handle.notify_open.clone(),
             mode,
@@ -274,6 +343,31 @@ impl<'image> SyscallContext<'_, 'image> {
             .collect::<anyhow::Result<_>>()?))
     }
 
+    pub(super) fn fadvise(&self, memory: &[u8], regs: u64) -> anyhow::Result<u64> {
+        let fd = read_u32(memory, regs + entry::PT_REGS_FIELD_1 as u64)? as u32;
+        let Some(file) = self.descriptor_file(fd) else {
+            return Ok(-9i64 as u64); // EBADF
+        };
+        if self.pipes.contains_key(&file)
+            || self
+                .task
+                .file(file)?
+                .metadata
+                .is_some_and(|m| m.mode & super::S_IFMT == S_IFIFO)
+        {
+            return Ok(-29i64 as u64); // ESPIPE
+        }
+        let offset = read_u64(memory, regs + 8)? as i64;
+        let len = read_u64(memory, regs + 16)? as i64;
+        let advice = read_u32(memory, regs + 24)? as u32;
+        // Like generic_fadvise on a filesystem without a backing device,
+        // validate all six POSIX hints without changing host cache policy.
+        if offset < 0 || len < 0 || advice > 5 {
+            return Ok(-22i64 as u64); // EINVAL
+        }
+        Ok(0)
+    }
+
     fn install_file_description(
         &mut self,
         memory: &mut [u8],
@@ -286,12 +380,19 @@ impl<'image> SyscallContext<'_, 'image> {
             .files
             .get_mut(&file)
             .context("Missing installed file")?;
-        if let Some(metadata) = description.metadata {
+        if let Some(metadata) = description
+            .temporary
+            .as_ref()
+            .map(|node| node.metadata())
+            .or(description.metadata)
+        {
             write_u16(memory, handle.inode, metadata.mode)?;
         }
+        handle.opener = description.opener;
         handle.metadata = description.metadata;
         handle.directory = description.directory;
         handle.directory_path = description.directory_path;
+        handle.binding = description.binding;
         handle.temporary = description.temporary;
         handle.notify_open = description.notify_open;
         write_u32(memory, file + io::FILE_FIELD_1 as u64, description.mode)?;
@@ -390,16 +491,29 @@ impl<'image> SyscallContext<'_, 'image> {
         let mut addresses = BTreeMap::new();
         for (old, description) in inherited.files {
             let file = self.install_file_description(memory, description)?;
-            addresses.insert(old, file);
+            addresses.insert(old, (file, false));
         }
         for (fd, mut slot) in inherited.descriptors {
-            slot.file = Some(
-                *addresses
-                    .get(&slot.file.context("Missing inherited descriptor")?)
-                    .context("Missing inherited file address")?,
-            );
+            let (file, seen) = addresses
+                .get_mut(&slot.file.context("Missing inherited descriptor")?)
+                .context("Missing inherited file address")?;
+            if *seen {
+                self.retain_file(*file)?;
+            }
+            *seen = true;
+            slot.file = Some(*file);
             self.files.insert(fd, slot);
         }
+        Ok(())
+    }
+
+    fn retain_file(&mut self, file: u64) -> anyhow::Result<()> {
+        let handle = self
+            .task
+            .files
+            .get_mut(&file)
+            .context("Missing duplicated file")?;
+        handle.duplicates += 1;
         Ok(())
     }
 
@@ -412,14 +526,18 @@ impl<'image> SyscallContext<'_, 'image> {
         if let Some(node) = &handle.temporary {
             node.release_locks(self.task.pid);
         }
-        if self.files.values().any(|slot| slot.file == Some(file)) {
+        debug_assert_eq!(
+            handle.duplicates as usize,
+            self.files
+                .values()
+                .filter(|slot| slot.file == Some(file))
+                .count()
+        );
+        if handle.duplicates > 0 {
+            handle.duplicates -= 1;
             return Ok(());
         }
-        handle.open = false;
-        handle.directory = None;
-        handle.directory_path = None;
-        handle.notify_open = None;
-        handle.temporary = None;
+        self.task.close_handle(file)?;
         self.pipes.remove(&file);
         if self.sockets.remove(&file).is_some() {
             self.unix_sockets.roots_changed();
@@ -433,22 +551,32 @@ impl<'image> SyscallContext<'_, 'image> {
         Ok(())
     }
 
-    pub(super) fn shared_file_state(&self, registers: &[u64; 31]) -> Option<(u64, Rc<FileState>)> {
+    pub(super) fn shared_file_state(
+        &self,
+        registers: &[u64; 31],
+    ) -> [Option<(u64, Rc<FileState>)>; 2] {
         if self.shared_file_states.is_empty() {
-            return None;
+            return [None, None];
         }
+        let lookup = |fd: u64| {
+            let file = self.descriptor_file(fd as u32)?;
+            self.shared_file_states
+                .get(&file)
+                .map(|state| (file, state.clone()))
+        };
         let fd = match registers[8] {
+            SYS_COPY_FILE_RANGE | SYS_SPLICE => {
+                return [lookup(registers[0]), lookup(registers[2])];
+            }
+            SYS_SENDFILE64 => return [lookup(registers[0]), lookup(registers[1])],
             SYS_MMAP => registers[4],
             SYS_READ | SYS_READV | SYS_PREADV2 | SYS_WRITE | SYS_WRITEV | SYS_PWRITE64
             | SYS_PWRITEV | SYS_PWRITEV2 | SYS_GETDENTS64 | SYS_LSEEK | SYS_FCNTL | SYS_IOCTL => {
                 registers[0]
             }
-            _ => return None,
+            _ => return [None, None],
         };
-        let file = self.descriptor_file(fd as u32)?;
-        self.shared_file_states
-            .get(&file)
-            .map(|state| (file, state.clone()))
+        [lookup(fd), None]
     }
 
     pub(super) fn descriptor_call(
@@ -463,7 +591,7 @@ impl<'image> SyscallContext<'_, 'image> {
         let fd = first as u32;
         match call {
             SYS_PIPE2 => self.pipe2(memory, first, second),
-            SYS_DUP => self.duplicate(fd, 0, false),
+            SYS_DUP => self.duplicate(memory, fd, 0, false),
             SYS_DUP3 => {
                 if fd == second || third & !(O_CLOEXEC as u32) != 0 {
                     return Ok(-22i64 as u64);
@@ -471,9 +599,11 @@ impl<'image> SyscallContext<'_, 'image> {
                 let Some(file) = self.descriptor_file(fd) else {
                     return Ok(-9i64 as u64);
                 };
-                if second >= FILE_TABLE_SIZE {
+                if second >= self.fd_limit(memory)? {
                     return Ok(-9i64 as u64);
                 }
+                // Both descriptor numbers may already refer to this file.
+                self.retain_file(file)?;
                 let previous = self.files.insert(
                     second,
                     Descriptor {
@@ -508,8 +638,30 @@ impl<'image> SyscallContext<'_, 'image> {
         }
     }
 
+    pub(super) fn available_fds(&self, minimum: u32, limit: u32) -> impl Iterator<Item = u32> + '_ {
+        // A dense table is common when opening a sequence of files. Avoid
+        // searching all lower descriptors again on every open.
+        let count = self.files.len() as u32;
+        let dense = self
+            .files
+            .last_key_value()
+            .is_some_and(|(&last, _)| last + 1 == count);
+        let first = if dense { minimum.max(count) } else { minimum };
+        (first..limit).filter(|fd| !self.files.contains_key(fd))
+    }
+
+    pub(super) fn free_fd(&self, memory: &[u8]) -> anyhow::Result<Option<u32>> {
+        Ok(self.available_fds(0, self.fd_limit(memory)?).next())
+    }
+
+    pub(super) fn free_fd_pair(&self, memory: &[u8]) -> anyhow::Result<Option<[u32; 2]>> {
+        let mut free = self.available_fds(0, self.fd_limit(memory)?);
+        Ok(free.next().zip(free.next()).map(|(a, b)| [a, b]))
+    }
+
     pub(super) fn duplicate(
         &mut self,
+        memory: &[u8],
         fd: u32,
         minimum: u32,
         close_on_exec: bool,
@@ -517,13 +669,10 @@ impl<'image> SyscallContext<'_, 'image> {
         let Some(file) = self.descriptor_file(fd) else {
             return Ok(-9i64 as u64);
         };
-        if minimum >= FILE_TABLE_SIZE {
-            return Ok(-22i64 as u64);
-        }
-        let Some(new_fd) = (minimum..FILE_TABLE_SIZE).find(|fd| !self.files.contains_key(fd))
-        else {
+        let Some(new_fd) = self.available_fds(minimum, self.fd_limit(memory)?).next() else {
             return Ok(-24i64 as u64);
         };
+        self.retain_file(file)?;
         self.files.insert(
             new_fd,
             Descriptor {
@@ -538,8 +687,7 @@ impl<'image> SyscallContext<'_, 'image> {
         if flags & !(O_CLOEXEC as u32 | O_NONBLOCK) != 0 {
             return Ok(-22i64 as u64);
         }
-        let mut available = (0..FILE_TABLE_SIZE).filter(|fd| !self.files.contains_key(fd));
-        let (Some(read), Some(write)) = (available.next(), available.next()) else {
+        let Some([read, write]) = self.free_fd_pair(memory)? else {
             return Ok(-24i64 as u64);
         };
         let mut pair = [0; 8];
@@ -562,10 +710,11 @@ impl<'image> SyscallContext<'_, 'image> {
                 .metadata = Some(FileMetadata {
                 inode: pipe_inode,
                 mode,
-                owner: (0, 0),
+                owner: self.task.credentials.effective(),
                 links: 1,
                 size: 0,
                 device: 0,
+                filesystem: crate::kernel::initramfs::Filesystem::Pipe,
                 ..FileMetadata::default()
             });
             let fmode = [FMODE_READ | FMODE_CAN_READ, FMODE_WRITE | FMODE_CAN_WRITE][access];

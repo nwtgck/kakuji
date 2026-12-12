@@ -16,7 +16,7 @@ Kakuji means "each individually" in Japanese. Its first part, *kaku*, also sound
 
 ## Usage
 
-Kakuji runs a `linux/arm64` image on Linux AArch64 and macOS on Apple silicon. The image is read-only. Each guest has its own writable `/tmp`, which is discarded when the guest exits. TCP is available on `127.0.0.1` within each guest.
+Kakuji runs a `linux/arm64` image on Linux AArch64 and macOS on Apple silicon. Each guest can create files and directories alongside the image contents. New entries are private to that guest and disappear when it exits. Files supplied by the image are still read-only. TCP is available on `127.0.0.1` within each guest.
 
 The image export below uses [Docker API 1.48 or later](https://docs.docker.com/reference/cli/docker/image/save/#save-a-specific-platform---platform).
 
@@ -34,6 +34,8 @@ Both `kakuji run` and `kakuji container run` use the Rust AArch64 interpreter by
 By default the Rust interpreter gives each guest a quarter of the host's RAM, capped at 4 GiB. On Linux this accounts for visible cgroup v2 memory limits. If the host limit cannot be determined, the default is 1 GiB. Use `kakuji run --memory 4G ./app.tar` to set a specific guest-wide limit. Page memory is allocated on demand. The guest reports the limit through `/proc/meminfo` and `sysinfo()`.
 
 Each guest has one virtual CPU, CPU 0. Linux CPU counts, affinity and topology files report that CPU.
+
+The Rust interpreter allows up to 24 guest processes by default, including init. It initializes process slots on demand. Use `kakuji run --process-limit 8 ./app.tar` to set a lower limit. The diagnostic `kwemu` backend starts one helper per slot and defaults to 8 slots, or 24 with `--gui`.
 
 Prepare an image once to skip layer decompression on subsequent runs. Use the
 same version of Kakuji to prepare and run the image.
@@ -55,6 +57,63 @@ kakuji run ./app.tar bash
 ```
 
 `--tty` forces a pseudoterminal and combines the guest's standard output and standard error. `--no-tty` keeps the streams separate. In an interactive shell, Ctrl+C and Ctrl+Z are sent to the foreground guest job.
+
+### Share host files
+
+Use `--mount` to share an existing host file or directory as read-only. Use `--mount-rw` to let the guest change it. Writes and deletions affect the host immediately and persist after the guest exits. Repeat either option to share more paths.
+
+```sh
+mkdir -p data results
+kakuji run --mount ./data=/data ./app.tar -- ls -la /data
+kakuji run --mount host:./data=guest:/data --mount-rw ./results=/out ./app.tar -- sh -c 'ls /data > /out/files'
+kakuji cont run -v ./data:/data:ro -v ./results:/out alpine:3 sh -c 'ls /data > /out/files'
+```
+
+The short form `./data=/data` means `host:./data=guest:/data`. Guest destinations must be absolute and must not overlap. Kakuji creates missing parent directories in the guest. The reverse direction (`guest:/data=host:./data`) is reserved and returns an error. Docker-style `container run -v` and `--volume` default to read-write and accept `:ro` and `:rw` for bind mounts.
+
+Kakuji opens shared files on demand. Symlinks inside a share resolve in the guest namespace. Share only paths you intend to expose to the guest. Host shares do not support special files, hard link creation, changes of ownership, or shared memory mappings.
+
+Inside a guest running as root, `mount --bind` can give a guest directory a second name. The mount exists only in that guest. It cannot overlap a host share. Recursive and stacked bind mounts are unsupported.
+
+```sh
+kakuji run ./app.tar -- sh -c 'mkdir /view && mount --bind /var /view && ls /view && umount /view'
+```
+
+### Guest event log
+
+Use `--event-log PATH` to diagnose a guest without mixing diagnostics into its output. Kakuji creates a new file on the host with owner-only permissions. Choose a fresh path for each run. You can read the JSON Lines file while the guest is running.
+
+```sh
+kakuji run --event-log ./events.jsonl --allow-net example.com:443 ./app.tar bash
+```
+
+Each line includes the elapsed microseconds since guest initialization (`elapsed_us`), the guest `pid` and `tid`, and one of these events.
+
+- `syscall.unsupported` records an `ENOSYS` result with the AArch64 syscall number and its name when known. For `prctl`, `operation` identifies the requested operation. Programs sometimes probe a feature and successfully fall back.
+- `socket.unsupported_option` records `ENOPROTOOPT` for `getsockopt` or `setsockopt`, including the socket protocol, numeric socket level and option number. The option value is never logged.
+- `network.denied` records the protocol, destination, port when applicable, and reason. The built-in resolver can report a denied name. If networking is disabled and the guest cannot reach its own DNS server, the destination may be that server's IP address.
+- `cpu.unsupported_instruction` records the guest program counter and instruction word in hexadecimal when the CPU reports an illegal instruction. The word may itself be invalid.
+- `cpu.memory_fault` records the guest program counter, address, access type and signal code when a guest memory access causes `SIGSEGV`. Normal demand paging produces no event.
+
+For both CPU events, `action` is `handler` when Kakuji transfers control to the guest signal handler or `terminate` when the fault ends that process. A program can handle a fault and continue. An unhandled illegal instruction or invalid memory access in the main command normally gives exit status 132 or 139, respectively.
+
+The log can contain guest addresses, hostnames and IP addresses. Kakuji omits command text, environment variables and packet contents. Repeated events produce separate lines. A write failure stops logging and produces a warning while the guest continues.
+
+### Guest profiling
+
+`--profile PATH` writes timing data to a new owner-only JSON Lines file. To view updates during an interactive session, run `tail -f ./profile.jsonl` in another terminal. You can also use `--event-log` with a separate path. Both files use the same monotonic clock, starting in the worker before image loading. Image downloads and launcher startup are outside the measurement.
+
+```sh
+kakuji run --profile ./profile.jsonl --event-log ./events.jsonl ./app.tar bash
+```
+
+- `profile.start` and `profile.ready` mark the start of image loading and the point when the guest is ready to execute. The latter splits setup into `image_us` and `boot_us`.
+- `profile.sample` gives cumulative totals roughly once a second while the guest runs, including while it waits for input. `profile.finish` adds the guest exit code, or `null` if the worker encountered an error.
+- `stdio.input` marks a successful guest read from standard input or the terminal. `stdio.output` marks the first guest write to standard output, standard error or the terminal, and the first such write after input. `since_input_us` measures time since the latest read. No stream contents are recorded. Host terminal echo is excluded. A guest line editor or background job can produce the first write before a command finishes.
+
+All durations are wall time in microseconds. `setup_us` covers image loading and initialization. `cpu_us` covers the guest interpreter and page faults. It includes `page_fault_us`, the time spent resolving the `page_faults` reported by the guest CPU. `instructions` counts retired guest instructions across processes and threads. `syscall_us` covers syscall handling, `idle_us` measures scheduler waits, and `other_us` includes scheduling, process setup and diagnostic overhead.
+
+Each syscall row counts new calls and retries separately. Its `time_us` includes the work of retries and excludes time spent asleep in the scheduler. Out-of-table syscall numbers share a single row with a null number. Profiling adds measurement overhead and is off by default.
 
 ### Outbound network access
 
@@ -171,9 +230,9 @@ linux_make olddefconfig
 linux_make -j4 init/version.o
 linux_make -j4 \
   init/main.ll init/version.ll init/init_task.o init/initramfs.ll lib/string.ll mm/memblock.ll \
-  arch/arm64/kernel/syscall.ll arch/arm64/kernel/sys.ll mm/mmap.ll mm/util.ll mm/vma.ll mm/mprotect.ll \
+  arch/arm64/kernel/syscall.ll arch/arm64/kernel/sys.ll mm/mmap.ll mm/util.ll mm/vma.ll mm/mprotect.ll mm/mremap.ll mm/msync.ll \
   kernel/fork.ll kernel/futex/syscalls.ll kernel/sys_ni.ll kernel/sys.ll drivers/char/random.ll lib/iov_iter.ll \
-  kernel/time/posix-timers.ll kernel/time/time.ll fs/d_path.ll fs/stat.ll fs/open.ll fs/read_write.ll \
+  kernel/time/posix-timers.ll kernel/time/time.ll fs/d_path.ll fs/stat.ll fs/statfs.ll fs/open.ll fs/utimes.ll fs/read_write.ll fs/splice.ll \
   fs/readdir.ll fs/select.ll kernel/signal.ll kernel/exit.ll fs/exec.ll fs/binfmt_elf.ll \
   fs/binfmt_script.ll
 

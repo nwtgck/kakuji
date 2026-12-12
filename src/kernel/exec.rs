@@ -447,19 +447,11 @@ impl ElfLoader<'_> {
                     self.call(memory, "kfree", &[interp])?;
                 }
                 let file = read_u64(memory, bprm + exec::LINUX_BINPRM_FIELD_11 as u64)?;
-                self.files
-                    .get_mut(&file)
-                    .context("Unexpected Linux exec handle")?
-                    .open = false;
+                self.close_handle(file)?;
             }
             ("do_close_execat", &[0]) => {}
             ("do_close_execat", &[file]) => {
-                let handle = self
-                    .files
-                    .get_mut(&file)
-                    .context("Unknown Linux exec file")?;
-                ensure!(handle.open, "Linux exec tried to close a released file");
-                handle.open = false;
+                self.close_handle(file)?;
             }
             _ => bail!("Unsupported Linux exec operation {call}({args:?})"),
         }

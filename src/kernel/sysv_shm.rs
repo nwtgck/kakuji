@@ -209,6 +209,10 @@ impl Segment {
 }
 
 impl Attachment {
+    pub(super) fn relocated(&self, base: u64) -> Rc<Self> {
+        self.segment.attach(base, self.pid)
+    }
+
     pub(super) fn inherit(&self, pid: u32) -> Rc<Self> {
         self.segment.attach(self.base, pid)
     }

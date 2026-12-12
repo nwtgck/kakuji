@@ -20,14 +20,22 @@ Options:
       --memory <SIZE>
           Limit guest RAM (bytes, K, M, or G)
       --process-limit <COUNT>
-          Maximum number of guest processes, including init. Defaults to 8, or 24 with a GUI
+          Maximum number of guest processes, including init. Defaults to 24. With kwemu, the default is 8 unless a GUI is requested
       --gui <PORT_OR_ADDRESS>
           Serve the guest GUI over HTTP. Anyone who can connect can control it
+      --event-log <PATH>
+          Write guest compatibility and network denial events to a new JSON Lines file
+      --profile <PATH>
+          Write guest timing and syscall statistics to a new JSON Lines file
       --allow-net <DESTINATION>
           Allow outbound TCP to a name, IPv4 address, or CIDR, optionally with a port
       --allow-net-all
           Allow outbound TCP to any destination supported by the guest network
       --port <SOURCE=DESTINATION[/PROTOCOL]>
           Forward a TCP or UDP port between host and guest
+      --mount <SOURCE=DESTINATION>
+          Share a host path with the guest as read-only. Repeat for more paths
+      --mount-rw <SOURCE=DESTINATION>
+          Share a host path with the guest and allow changes to the host
   -h, --help
           Print help

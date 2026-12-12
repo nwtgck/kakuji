@@ -1,0 +1,229 @@
+use super::{Path, image, run};
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn guest_additions_merge_with_the_image_and_disappear_at_exit() -> anyhow::Result<()> {
+    let script = r#"
+import errno, os, subprocess, sys
+
+def fails(code, fn, *args):
+    try:
+        fn(*args)
+    except OSError as e:
+        assert e.errno == code, (fn, args, e)
+    else:
+        raise AssertionError((fn, args))
+
+assert not os.path.exists('/root/.kakuji-history')
+original = set(os.listdir('/root'))
+assert os.access('/root', os.W_OK)
+parent = os.stat('/root')
+with open('/root/.kakuji-history', 'a+') as f:
+    f.write('first\n')
+    f.flush()
+    assert os.readlink(f'/proc/self/fd/{f.fileno()}') == '/root/.kakuji-history'
+    assert os.fstat(f.fileno()).st_dev == parent.st_dev
+    assert os.fstatvfs(f.fileno()).f_fsid == os.statvfs('/').f_fsid
+    assert os.fstatvfs(f.fileno()).f_bavail > 0
+    assert set(os.listdir('/root')) == original | {'.kakuji-history'}
+    subprocess.run([sys.executable, '-S', '-c', '''
+with open("/root/.kakuji-history", "a+") as f:
+    f.seek(0)
+    assert f.read() == "first\\n"
+    f.write("second\\n")
+'''], check=True)
+    f.seek(0)
+    assert f.read() == 'first\nsecond\n'
+
+os.makedirs('/root/.cache-kakuji/a/b')
+os.chdir('/root/.cache-kakuji/a/b')
+assert os.getcwd() == '/root/.cache-kakuji/a/b'
+assert os.stat('../../..').st_ino == parent.st_ino
+os.symlink('../../../.kakuji-history', 'history')
+assert open('history').read() == 'first\nsecond\n'
+os.link('history', '/etc/kakuji-link', follow_symlinks=False)
+assert os.readlink('/etc/kakuji-link') == '../../../.kakuji-history'
+os.unlink('/etc/kakuji-link')
+os.rename('/root/.cache-kakuji', '/kakuji-moved')
+assert os.getcwd() == '/kakuji-moved/a/b'
+assert 'kakuji-moved' in os.listdir('/')
+assert 'passwd' in os.listdir('/etc')
+fails(errno.EXDEV, os.rename, '/root/.kakuji-history', '/tmp/history')
+fails(errno.ENOENT, open, '/root/uncreated-dir/file', 'w')
+fails(errno.EROFS, open, '/proc/kakuji-file', 'w')
+fails(errno.EROFS, open, '/sys/kakuji-file', 'w')
+fails(errno.EROFS, open, '/dev/kakuji-file', 'w')
+os.chdir('/')
+os.setuid(65534)
+fails(errno.EACCES, open, '/etc/kakuji-denied', 'w')
+fails(errno.EACCES, open, '/root/.kakuji-history', 'r')
+"#;
+    let image = image()?;
+    for program in [
+        script,
+        "import os; assert not os.path.exists('/root/.kakuji-history') and not os.path.exists('/kakuji-moved')",
+    ] {
+        let output = run(
+            Path::new(&image),
+            &["--", "python3", "-S", "-c", program],
+            b"",
+        )?;
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn guest_bind_preserves_names_inodes_and_mount_boundaries() -> anyhow::Result<()> {
+    let script = r#"
+import ctypes, errno, os
+libc = ctypes.CDLL(None, use_errno=True)
+def bind(src, dst, flags=4096, error=0):
+    rc = libc.mount(src, dst, None, flags, None)
+    assert (rc, ctypes.get_errno() if rc else 0) == (-int(bool(error)), error), (src, dst, rc, ctypes.get_errno(), error)
+def unmount(dst, flags=0, error=0):
+    rc = libc.umount2(dst, flags)
+    assert (rc, ctypes.get_errno() if rc else 0) == (-int(bool(error)), error), (dst, rc, ctypes.get_errno(), error)
+def fails(code, fn, *args):
+    try:
+        fn(*args)
+    except OSError as e:
+        assert e.errno == code, (fn, args, e)
+    else:
+        raise AssertionError((fn, args))
+def read(path):
+    with open(path, 'rb') as f:
+        return f.read()
+
+os.chdir('/')
+os.mkdir('/my-test')
+with open('/my-test/hidden', 'wb') as f:
+    f.write(b'hidden')
+bind(b'/var', b'/my-test/')
+assert os.path.samefile('/var', '/my-test')
+assert os.path.samefile('/var/log', '/my-test/log')
+assert not os.path.exists('/my-test/hidden')
+assert b' 0:1 /var /my-test rw - ramfs rootfs rw\n' in read('/proc/self/mountinfo')
+assert b'rootfs /my-test ramfs rw 0 0\n' in read('/proc/mounts')
+with open('/my-test/file', 'wb') as f:
+    f.write(b'written')
+    assert os.readlink('/proc/self/fd/%d' % f.fileno()) == '/my-test/file'
+    unmount(b'/my-test', error=errno.EBUSY)
+assert read('/var/file') == b'written'
+with open('/var/file', 'ab') as f:
+    f.write(b' twice')
+assert read('/my-test/file') == b'written twice'
+os.chdir('/my-test/log')
+assert os.getcwd() == '/my-test/log', os.getcwd()
+unmount(b'/my-test', error=errno.EBUSY)
+os.chdir('../..')
+assert os.getcwd() == '/'
+unmount(b'/my-test/log', error=errno.EINVAL)
+unmount(b'/var', error=errno.EINVAL)
+unmount(b'/my-test')
+assert read('/my-test/hidden') == b'hidden'
+assert not os.path.exists('/my-test/file')
+assert read('/var/file') == b'written twice'
+assert b' /my-test ' not in read('/proc/self/mountinfo')
+
+os.makedirs('/tmp/source/sub')
+os.makedirs('/target/point')
+os.symlink('../sibling', '/tmp/source/link')
+os.symlink('point', '/target/alias')
+os.mkdir('/target/sibling')
+os.chdir('/target')
+bind(b'/tmp/source', b'alias')
+assert os.path.samefile('point/link', 'sibling')
+assert os.path.samefile('point/..', '.')
+assert os.path.samefile('point/sub/../..', '.')
+assert b' 0:2 /source /target/point rw - tmpfs tmpfs rw\n' in read('/proc/self/mountinfo')
+fails(errno.EBUSY, os.rmdir, 'point')
+fails(errno.EBUSY, os.rename, '/tmp/source', '/tmp/elsewhere')
+fails(errno.EBUSY, os.rename, '/target', '/elsewhere')
+with open('point/sub/from', 'w') as f:
+    f.write('ok')
+fails(errno.EXDEV, os.link, 'point/sub/from', '/tmp/source/to')
+fails(errno.EXDEV, os.rename, 'point/sub/from', '/tmp/source/to')
+os.rename('point/sub/from', 'point/sub/to')
+assert read('/tmp/source/sub/to') == b'ok'
+fd = os.open('point/sub', os.O_RDONLY | os.O_DIRECTORY)
+os.rename('point/sub', 'point/moved')
+assert os.readlink('/proc/self/fd/%d' % fd) == '/target/point/moved'
+assert os.stat('../..', dir_fd=fd).st_ino == os.stat('.').st_ino
+os.fchdir(fd)
+assert os.getcwd() == '/target/point/moved', os.getcwd()
+os.chdir('/target')
+unmount(b'alias', error=errno.EBUSY)
+os.close(fd)
+unmount(b'alias', 8, error=errno.EINVAL)
+unmount(b'alias')
+assert os.listdir('point') == []
+bind(b'/tmp/source', b'/tmp/source/moved', error=errno.EINVAL)
+bind(b'/tmp/source', b'/target/point', 4096 | 16384, error=errno.EOPNOTSUPP)
+bind(b'/tmp/source', b'/target/missing', error=errno.ENOENT)
+bind(b'/tmp/source', b'/my-test/hidden', error=errno.ENOTDIR)
+bind(b'/', b'/target/point', error=errno.EOPNOTSUPP)
+os.mkdir(b'/tmp/space \t\n\\\xff')
+bind(b'/var', b'/tmp/space \t\n\\\xff')
+assert b' 2 0:1 /var /tmp/space\\040\\011\\012\\134\xff rw ' in read('/proc/self/mountinfo')
+unmount(b'/tmp/space \t\n\\\xff')
+os.makedirs('/nested/middle/new')
+bind(b'/nested/middle/new', b'/target/point')
+os.mkdir('/target/point/more')
+assert os.path.samefile('/target/point/more', '/nested/middle/new/more')
+os.chmod('/nested/middle/new', 0o700)
+os.setuid(65534)
+fails(errno.EACCES, os.stat, '/target/point/more')
+bind(b'/var', b'/my-test', error=errno.EPERM)
+unmount(b'/target/point', error=errno.EPERM)
+print('ok')
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"ok\n");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn syncfs_checks_descriptors_on_guest_filesystems() -> anyhow::Result<()> {
+    let script = r#"
+import ctypes, errno, os
+libc = ctypes.CDLL(None, use_errno=True)
+def sync(fd, expected=0):
+    result = libc.syncfs(fd)
+    assert result == (0 if not expected else -1)
+    if expected:
+        assert ctypes.get_errno() == expected
+sync(-1, errno.EBADF)
+fd = os.open('/tmp', os.O_PATH)
+sync(fd, errno.EBADF)
+os.close(fd)
+for directory in ('/', '/tmp', '/dev/shm'):
+    fd = os.open(directory, os.O_DIRECTORY)
+    sync(fd)
+    os.close(fd)
+    sync(fd, errno.EBADF)
+with open('/tmp/data', 'wb') as output:
+    output.write(b'persist for this guest')
+    output.flush()
+    sync(output.fileno())
+os.sync()
+assert open('/tmp/data', 'rb').read() == b'persist for this guest'
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}

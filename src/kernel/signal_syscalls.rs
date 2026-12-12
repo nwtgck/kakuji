@@ -1,8 +1,10 @@
 use crate::image::FileData;
 use crate::kernel::FileSource;
 use crate::kernel::address_space::{EXECUTE, PAGE, READ, USER_END, VM_MAY_ACCESS};
-use crate::kernel::cpu::Registers;
-use crate::kernel::job_control::{SIGCHLD, SIGCONT, SIGKILL, SIGSTOP, SignalInfo, signal_bit};
+use crate::kernel::cpu::{CpuFault, Registers};
+use crate::kernel::job_control::{
+    SIGCHLD, SIGCONT, SIGILL, SIGKILL, SIGSEGV, SIGSTOP, SignalInfo, signal_bit,
+};
 use anyhow::Context as _;
 
 use super::generated::{numbers, signal};
@@ -24,7 +26,8 @@ const UNBLOCKABLE: u64 = signal_bit(SIGKILL) | signal_bit(SIGSTOP);
 const UCONTEXT: u64 = 128;
 const STACK: u64 = UCONTEXT + 16;
 const MASK: u64 = UCONTEXT + 40;
-const GENERAL_REGS: u64 = UCONTEXT + 176 + 8;
+const FAULT_ADDRESS: u64 = UCONTEXT + 176;
+const GENERAL_REGS: u64 = FAULT_ADDRESS + 8;
 const SP: u64 = GENERAL_REGS + 31 * 8;
 const PC: u64 = SP + 8;
 const PSTATE: u64 = PC + 8;
@@ -37,7 +40,22 @@ const SIGRETURN: [u8; 8] = [0x68, 0x11, 0x80, 0xd2, 1, 0, 0, 0xd4]; // mov x8, #
 
 pub(in super::super) enum Delivery {
     Default(u8),
-    Handler(SignalInfo, SignalAction),
+    Handler(Signal, SignalAction),
+}
+
+pub(in super::super) enum Signal {
+    Queued(SignalInfo),
+    Fault(CpuFault),
+}
+
+impl Signal {
+    fn number(&self) -> u8 {
+        match self {
+            Self::Queued(info) => info.number,
+            Self::Fault(CpuFault::Illegal(_)) => SIGILL,
+            Self::Fault(CpuFault::Memory { .. }) => SIGSEGV,
+        }
+    }
 }
 
 pub(in super::super) struct SignalAction {
@@ -91,7 +109,149 @@ impl SignalStack {
     }
 }
 
+// Linux validates the signed IDs and constructs siginfo_t in do_tkill.
+// Resolve the target against the scheduler's live guest tasks after dispatch.
+pub(super) struct ThreadSignal {
+    tgid: u64,
+    tid: u64,
+    number: u32,
+    info: SignalInfo,
+}
+
+impl ThreadSignal {
+    pub(super) fn read(
+        memory: &[u8],
+        tgid: u64,
+        tid: u64,
+        number: u64,
+        info: u64,
+    ) -> anyhow::Result<Self> {
+        let fields = info + signal::ANON_12_FIELD_3 as u64;
+        Ok(Self {
+            tgid,
+            tid,
+            number: number as u32,
+            info: SignalInfo {
+                number: read_u32(memory, info)? as u8,
+                code: read_u32(memory, info + signal::ANON_12_FIELD_2 as u64)? as i32,
+                sender_pid: read_u32(memory, fields)? as u32,
+                sender_uid: read_u32(memory, fields + signal::ANON_16_FIELD_1 as u64)? as u32,
+                status: 0,
+            },
+        })
+    }
+}
+
 impl SyscallContext<'_, '_> {
+    pub(in super::super) fn finish_thread_signal(
+        &mut self,
+        peers: &[Option<super::super::Process<'_, '_>>],
+    ) -> anyhow::Result<u64> {
+        let request = self
+            .thread_signal
+            .take()
+            .context("Missing translated thread signal")?;
+        let lookup = |ctx: &SyscallContext<'_, '_>| {
+            let pid = ctx.task.pid;
+            ((request.tgid == 0 || request.tgid == pid)
+                && ctx.threads.ids().any(|tid| tid == request.tid))
+            .then_some((pid, ctx.task.credentials.user))
+        };
+        let Some((pid, recipient)) =
+            lookup(self).or_else(|| peers.iter().flatten().find_map(|p| lookup(&p.kernel)))
+        else {
+            return Ok(-3i64 as u64); // ESRCH
+        };
+        if request.number > 64 {
+            return Ok(-22i64 as u64); // EINVAL
+        }
+        let caller = self.task.credentials.user;
+        let mut jobs = self.task.rootfs.jobs.borrow_mut();
+        if pid != self.task.pid
+            && !self.task.credentials.root()
+            && ![recipient.real, recipient.saved]
+                .iter()
+                .any(|&id| id == caller.real || id == caller.effective)
+            && !(request.info.number == SIGCONT && jobs.session(pid) == jobs.session(self.task.pid))
+        {
+            return Ok(-1i64 as u64); // EPERM
+        }
+        // Signal zero performs the same lookup and permission checks.
+        if request.number != 0
+            && let Err(errno) = jobs.queue_thread_signal(pid, request.tid, request.info)
+        {
+            return Ok(-i64::from(errno) as u64);
+        }
+        Ok(0)
+    }
+
+    // Linux has validated the wait set and inverted it into a blocked mask.
+    // Use the same pending queues as signalfd and normal signal delivery.
+    pub(super) fn dequeue_signal(
+        &mut self,
+        memory: &mut [u8],
+        blocked: u64,
+        address: u64,
+    ) -> anyhow::Result<u64> {
+        let interested = !read_u64(memory, blocked)?;
+        let Some(info) = self.task.rootfs.jobs.borrow_mut().take_pending_signal(
+            self.task.pid,
+            self.threads.tid(),
+            interested,
+        ) else {
+            return Ok(0);
+        };
+        let target = super::destination(memory, address, signal::KERNEL_SIGINFO_SIZE)?;
+        write_queued_signal(target, info)?;
+        Ok(u64::from(info.number))
+    }
+
+    pub(super) fn signal_timeout(
+        &mut self,
+        memory: &mut [u8],
+        timeout: u64,
+    ) -> anyhow::Result<u64> {
+        use std::time::{Duration, Instant};
+        // Let the translated function restore the original mask, then
+        // resume this syscall on the cooperative scheduler's next wakeup.
+        // Its relative timeout must not restart on unrelated wakeups.
+        write_u32(
+            memory,
+            self.task.current_task + signal::TASK_STRUCT_FIELD_1 as u64,
+            0,
+        )?;
+        let now = Instant::now();
+        if timeout != 0 && self.poll_wait.deadline.is_none() {
+            self.poll_wait.deadline =
+                now.checked_add(Duration::from_nanos(read_u64(memory, timeout)?));
+        }
+        self.waiting = self.poll_wait.deadline.is_none_or(|end| now < end);
+        Ok(0)
+    }
+
+    pub(super) fn signal_pending(&mut self, memory: &[u8], regs: u64) -> anyhow::Result<u64> {
+        let address = read_u64(memory, regs)?;
+        let size = read_u64(memory, regs + 8)?;
+        if size > 8 {
+            return Ok(-22i64 as u64);
+        }
+        let pending = self
+            .task
+            .rootfs
+            .jobs
+            .borrow()
+            .signals(self.task.pid, self.threads.tid())
+            .mask();
+        let mask = pending & read_u64(memory, self.blocked_offset())?;
+        Ok(
+            if size != 0 && self.store_user(address, &mask.to_le_bytes()[..size as usize])? != 0 {
+                -14i64 as u64
+            } else {
+                0
+            },
+        )
+    }
+
     fn action_offset(&self, number: u8) -> u64 {
         self.sighand
             + signal::SIGHAND_STRUCT_FIELD_3 as u64
@@ -125,8 +285,8 @@ impl SyscallContext<'_, '_> {
                 .rootfs
                 .jobs
                 .borrow()
-                .pending_signal(self.task.pid, !mask)
-                .is_some()
+                .signals(self.task.pid, self.threads.tid())
+                .has(!mask)
             {
                 // Recheck delivery before waiting for host I/O.
                 self.poll_wait.deadline = Some(std::time::Instant::now());
@@ -136,38 +296,68 @@ impl SyscallContext<'_, '_> {
         Ok(-4i64 as u64) // EINTR once a signal runs its handler
     }
 
-    pub(in super::super) fn next_job_signal(
+    fn signal_action(&self, memory: &[u8], number: u8) -> anyhow::Result<SignalAction> {
+        let offset = self.action_offset(number);
+        Ok(SignalAction {
+            handler: read_u64(memory, offset)?,
+            flags: read_u64(memory, offset + signal::SIGACTION_FIELD_1 as u64)?,
+            restorer: read_u64(memory, offset + signal::SIGACTION_FIELD_2 as u64)?,
+            mask: read_u64(memory, offset + signal::SIGACTION_FIELD_3 as u64)?,
+        })
+    }
+
+    // A synchronous exception belongs to the faulting thread. Blocking or
+    // ignoring it cannot resume the same instruction indefinitely.
+    pub(in super::super) fn cpu_signal(
         &self,
         memory: &[u8],
-        stopped: bool,
-    ) -> anyhow::Result<Option<Delivery>> {
-        let jobs = &self.task.rootfs.jobs;
-        let blocked = read_u64(memory, self.blocked_offset())?;
-        while let Some(info) = jobs
-            .borrow_mut()
-            .take_signal(self.task.pid, blocked, stopped)
+        fault: CpuFault,
+    ) -> anyhow::Result<Delivery> {
+        let info = Signal::Fault(fault);
+        let number = info.number();
+        let action = self.signal_action(memory, number)?;
+        if action.handler <= 1 || read_u64(memory, self.blocked_offset())? & signal_bit(number) != 0
         {
+            return Ok(Delivery::Default(number));
+        }
+        Ok(Delivery::Handler(info, action))
+    }
+
+    pub(in super::super) fn next_job_signal(
+        &mut self,
+        memory: &mut [u8],
+        stopped: bool,
+        stop: &mut ThreadStop,
+    ) -> anyhow::Result<Option<Delivery>> {
+        let blocked = read_u64(memory, self.blocked_offset())?;
+        loop {
+            let pending = self.task.rootfs.jobs.borrow_mut().take_signal(
+                self.task.pid,
+                stopped,
+                |owner, number| {
+                    self.threads
+                        .recipient(owner, blocked, signal_bit(number) & !UNBLOCKABLE)
+                },
+            );
+            let Some((tid, info)) = pending else {
+                return Ok(None);
+            };
             let number = info.number;
-            let offset = self.action_offset(number);
-            let handler = read_u64(memory, offset)?;
             if matches!(number, SIGKILL | SIGSTOP) || number == SIGCONT && stopped {
                 return Ok(Some(Delivery::Default(number)));
             }
-            if handler > 1 {
-                let action = SignalAction {
-                    handler,
-                    flags: read_u64(memory, offset + signal::SIGACTION_FIELD_1 as u64)?,
-                    restorer: read_u64(memory, offset + signal::SIGACTION_FIELD_2 as u64)?,
-                    mask: read_u64(memory, offset + signal::SIGACTION_FIELD_3 as u64)?,
-                };
-                return Ok(Some(Delivery::Handler(info, action)));
+            let action = self.signal_action(memory, number)?;
+            if action.handler > 1 {
+                self.activate_recipient(memory, stop, tid)?;
+                return Ok(Some(Delivery::Handler(Signal::Queued(info), action)));
             }
-            if self.task.pid != 1 && handler == 0 && !matches!(number, SIGCHLD | SIGCONT | 23 | 28)
+            if self.task.pid != 1
+                && action.handler == 0
+                && !matches!(number, SIGCHLD | SIGCONT | 23 | 28)
             {
                 return Ok(Some(Delivery::Default(number)));
             }
         }
-        Ok(None)
     }
 
     pub(in super::super) fn inherit_signals(
@@ -214,9 +404,10 @@ impl SyscallContext<'_, '_> {
         &mut self,
         memory: &mut [u8],
         stop: &mut ThreadStop,
-        info: SignalInfo,
+        info: Signal,
         action: SignalAction,
     ) -> anyhow::Result<bool> {
+        let number = info.number();
         let mut saved = self.cpu.save_registers()?;
         let restore_signal_mask = match stop {
             ThreadStop::Retry(_, wait) => wait.restore_signal_mask,
@@ -269,10 +460,10 @@ impl SyscallContext<'_, '_> {
             self.signal_trampoline()?
         };
         if action.flags & SA_RESETHAND != 0 {
-            write_u64(memory, self.action_offset(info.number), 0)?;
+            write_u64(memory, self.action_offset(number), 0)?;
         }
         let defer = if action.flags & SA_NODEFER == 0 {
-            signal_bit(info.number)
+            signal_bit(number)
         } else {
             0
         };
@@ -289,7 +480,7 @@ impl SyscallContext<'_, '_> {
             }
             .write(memory, task)?;
         }
-        saved.x[0] = u64::from(info.number);
+        saved.x[0] = u64::from(number);
         if action.flags & SA_SIGINFO != 0 {
             saved.x[1] = base;
             saved.x[2] = base + UCONTEXT;
@@ -370,18 +561,41 @@ impl SyscallContext<'_, '_> {
     }
 }
 
+fn write_queued_signal(bytes: &mut [u8], info: SignalInfo) -> anyhow::Result<()> {
+    bytes.fill(0);
+    write_u32(bytes, 0, u32::from(info.number))?;
+    write_u32(bytes, 8, info.code as u32)?;
+    write_u32(bytes, 16, info.sender_pid)?;
+    write_u32(bytes, 20, info.sender_uid)?;
+    write_u32(bytes, 24, info.status)?;
+    Ok(())
+}
+
 fn signal_frame(
     regs: &Registers,
     stack: &SignalStack,
     blocked: u64,
-    info: SignalInfo,
+    info: Signal,
 ) -> anyhow::Result<[u8; FRAME_SIZE]> {
     let mut bytes = [0; FRAME_SIZE];
-    write_u32(&mut bytes, 0, u32::from(info.number))?;
-    write_u32(&mut bytes, 8, info.code as u32)?;
-    write_u32(&mut bytes, 16, info.sender_pid)?;
-    write_u32(&mut bytes, 20, info.sender_uid)?;
-    write_u32(&mut bytes, 24, info.status)?;
+    write_u32(&mut bytes, 0, u32::from(info.number()))?;
+    match info {
+        Signal::Queued(info) => {
+            write_queued_signal(&mut bytes[..signal::KERNEL_SIGINFO_SIZE], info)?
+        }
+        Signal::Fault(CpuFault::Illegal(_)) => {
+            write_u32(&mut bytes, 8, 1)?; // ILL_ILLOPC
+            write_u64(&mut bytes, 16, regs.pc)?; // si_addr
+        }
+        Signal::Fault(CpuFault::Memory {
+            address, mapped, ..
+        }) => {
+            let code = if mapped { 2 } else { 1 }; // SEGV_ACCERR or SEGV_MAPERR
+            write_u32(&mut bytes, 8, code)?;
+            write_u64(&mut bytes, 16, address)?; // si_addr
+            write_u64(&mut bytes, FAULT_ADDRESS, address)?;
+        }
+    }
     write_u64(&mut bytes, STACK, stack.pointer)?;
     let stack_flags = if stack.contains(regs.sp) {
         stack.flags | SS_ONSTACK
@@ -417,6 +631,7 @@ fn restartable(call: u64) -> bool {
             | numbers::SYS_READV
             | numbers::SYS_WRITEV
             | numbers::SYS_WAIT4
+            | numbers::SYS_WAITID
             | numbers::SYS_ACCEPT
             | numbers::SYS_ACCEPT4
             | numbers::SYS_SENDTO

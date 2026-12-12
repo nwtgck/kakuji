@@ -53,7 +53,12 @@ impl Egress {
         }
     }
 
-    pub(super) fn open(&mut self, peer: SocketAddrV4, keepalive: TcpKeepalive) -> Result<u32, i32> {
+    pub(super) fn open(
+        &mut self,
+        peer: SocketAddrV4,
+        keepalive: TcpKeepalive,
+        events: super::Events<'_>,
+    ) -> Result<u32, i32> {
         let target = if self.redirects(peer, Transport::Tcp) {
             NetworkTarget::Forward(peer.port())
         } else {
@@ -64,6 +69,7 @@ impl Egress {
                     Destination::Name(name, peer.port())
                 });
             if !self.policy.allows(destination) {
+                events.denied("tcp", destination, "policy");
                 return Err(13); // EACCES
             }
             destination.into()

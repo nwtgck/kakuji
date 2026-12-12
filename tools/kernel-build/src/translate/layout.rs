@@ -1,5 +1,6 @@
 use std::fmt::Write as _;
 use std::io::BufRead;
+use std::path::Path;
 
 use anyhow::{Context as _, ensure};
 use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
@@ -28,6 +29,24 @@ pub struct Layout {
 }
 
 impl Layout {
+    // Keep the structure definitions and private symbols from the same scan
+    // that produced the IR for Clang's target-specific sizes and offsets.
+    pub(super) fn compile(
+        input: &Path,
+        names: &[&'static str],
+        work: &Path,
+        unit: &str,
+    ) -> anyhow::Result<Self> {
+        let (mut layout, source) = Self::from_ir(super::open_ir(input)?, names)
+            .with_context(|| format!("Reading type definitions from {}", input.display()))?;
+        let ir = work.join(format!("{unit}-layout.ll"));
+        let object = work.join(format!("{unit}-layout.o"));
+        std::fs::write(&ir, source)?;
+        crate::command::compile_ir(&ir, &object, &[])?;
+        layout.read_constants(&std::fs::read(object)?)?;
+        Ok(layout)
+    }
+
     pub fn from_ir(reader: impl BufRead, names: &[&'static str]) -> anyhow::Result<(Self, String)> {
         let mut source = String::new();
         let mut structures = Vec::new();
@@ -60,13 +79,8 @@ impl Layout {
             let Some(&ir_name) = names.iter().find(|&&candidate| candidate == name) else {
                 continue;
             };
-            let fields = definition
-                .strip_prefix("{ ")
-                .context("Expected a regular structure type")?;
-            let fields = fields
-                .strip_suffix(" }")
-                .context("Unclosed structure type")?;
-            let fields = fields.split(", ").map(str::to_owned).collect();
+            let fields = super::syntax::structure_fields(definition)
+                .with_context(|| format!("Reading fields of {name}"))?;
             structures.push(Structure {
                 ir_name,
                 constant: ir_name
@@ -194,7 +208,16 @@ impl Layout {
     }
 
     pub fn size(&self, name: &str) -> anyhow::Result<u64> {
-        Ok(self.structure(name)?.size)
+        if name.starts_with('[') {
+            let (count, element) = super::ir::array_type(name)?;
+            return count
+                .checked_mul(self.size(element)?)
+                .context("IR array size overflow");
+        }
+        if name.starts_with('%') {
+            return Ok(self.structure(name)?.size);
+        }
+        super::ir::scalar_size(name)
     }
 
     pub fn address(&self, arguments: &str) -> anyhow::Result<Address> {
@@ -205,11 +228,7 @@ impl Layout {
             .unwrap_or(arguments);
         let mut arguments = arguments.split(", ");
         let mut element = arguments.next().context("Missing address type")?;
-        let stride = if element.starts_with('%') {
-            self.size(element)?
-        } else {
-            super::ir::scalar_size(element)?
-        };
+        let stride = self.size(element)?;
         let base = arguments
             .next()
             .and_then(|term| term.strip_prefix("ptr "))
@@ -235,11 +254,7 @@ impl Layout {
                     .context("Unsupported array field index type")?
                     .parse()?;
                 let (length, child) = super::ir::array_type(element)?;
-                let stride = if child.starts_with('%') {
-                    self.size(child)?
-                } else {
-                    super::ir::scalar_size(child)?
-                };
+                let stride = self.size(child)?;
                 let delta = match index {
                     Operand::Bits(value) => {
                         ensure!(value < length, "Array field index out of bounds");

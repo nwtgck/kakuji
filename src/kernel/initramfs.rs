@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::fs::File;
 #[cfg(test)]
@@ -22,29 +22,30 @@ use rustix::fs::Timespec;
 
 use super::FileSource;
 use super::credentials::{EXECUTE, FileIdentity};
+use super::guest_bind::{BindTable, Binding};
 use super::tmpfs::{TempNode, TempPath, TmpFs};
 
 #[derive(Clone)]
 pub(super) enum WorkingDirectory {
-    Image(Vec<u8>),
-    Temporary(Rc<TempNode>),
+    Image(Vec<u8>, Binding),
+    Temporary(Rc<TempNode>, Binding),
 }
 
 impl Default for WorkingDirectory {
     fn default() -> Self {
-        Self::Image(b"/".to_vec())
+        Self::Image(b"/".to_vec(), Binding::default())
     }
 }
 
 impl WorkingDirectory {
     pub(super) fn path(&self, rootfs: &Rootfs) -> Option<Cow<'_, [u8]>> {
         match self {
-            Self::Image(path) => Some(Cow::Borrowed(path)),
-            Self::Temporary(node) => rootfs
+            Self::Image(path, binding) => Some(binding.visible(Cow::Borrowed(path))),
+            Self::Temporary(node, binding) => rootfs
                 .temporary
                 .borrow()
-                .path_of(node)
-                .map(|path| Cow::Owned([b"/", path].concat())),
+                .absolute_path(node, false)
+                .map(|path| binding.visible(Cow::Owned(path))),
         }
     }
 }
@@ -112,6 +113,17 @@ struct Node {
 }
 
 impl Node {
+    fn size(&self) -> u64 {
+        match &self.payload {
+            Payload::Bundled(bytes) => bytes.len() as u64,
+            Payload::ImageFile { size, .. } => *size,
+            #[cfg(test)]
+            Payload::File { size, .. } => *size,
+            Payload::Symlink(target) => target.len() as u64,
+            _ => 0,
+        }
+    }
+
     fn link(&self) -> Option<&[u8]> {
         match &self.payload {
             Payload::Symlink(target) => Some(target),
@@ -120,8 +132,33 @@ impl Node {
     }
 }
 
+// Minor numbers on guest device major 0. Store the identity with the inode
+// so that stat, statfs and procfs agree even after the last unlink.
+#[derive(Clone, Copy, Default)]
+#[repr(u32)]
+pub(super) enum Filesystem {
+    #[default]
+    Image = 1,
+    Temporary = 2,
+    Shared = 3,
+    Proc = 4,
+    Pipe = 5,
+    Socket = 6,
+    Anonymous = 7,
+    DevPts = 8,
+    Host = 9,
+    HostReadOnly = 10,
+}
+
+impl Filesystem {
+    pub(super) fn read_only(self) -> bool {
+        matches!(self, Self::Proc | Self::HostReadOnly)
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct FileMetadata {
+    pub(super) filesystem: Filesystem,
     pub inode: u64,
     pub mode: u16,
     pub owner: (u32, u32),
@@ -130,7 +167,9 @@ pub(crate) struct FileMetadata {
     // Sparse files report allocated 512-byte blocks separately from logical size.
     pub allocated_blocks: Option<u64>,
     pub device: u32,
+    pub accessed: Timespec,
     pub modified: Timespec,
+    pub changed: Timespec,
 }
 
 #[derive(Clone)]
@@ -150,34 +189,68 @@ enum FinalLink {
     Follow,
     FollowWithSlash,
     Keep,
+    KeepParentForDots,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LastComponent {
+    Normal,
+    Dot,
+    DotDot,
+    Root,
+}
+
+pub(super) struct EntryTarget<'a> {
+    pub(super) last: LastComponent,
+    // For special components this is the containing directory.
+    pub(super) path: GuestPath<'a>,
+}
+
+impl EntryTarget<'_> {
+    pub(super) fn parent_mount(&self) -> Option<&[u8]> {
+        match &self.path {
+            GuestPath::Image(_) => None,
+            GuestPath::Temporary(path) if path.host.is_some() => {
+                path.host.as_ref().map(|h| h.mount.target.as_slice())
+            }
+            GuestPath::Temporary(path)
+                if self.last == LastComponent::Normal && path.path == path.mount =>
+            {
+                None
+            }
+            GuestPath::Temporary(path) => Some(path.mount),
+        }
+    }
 }
 
 pub(super) struct ImagePath<'a> {
     node: &'a Node,
-    path: Vec<u8>,
+    pub(super) path: Vec<u8>,
+    pub(super) binding: Binding,
     id: usize,
+    changed_directory: Option<Rc<TempNode>>,
 }
 
 impl<'a> ImagePath<'a> {
     pub(super) fn metadata(&self) -> FileMetadata {
+        if let Some(directory) = &self.changed_directory {
+            return directory.metadata();
+        }
         FileMetadata {
             inode: self.id as u64 + 1,
             mode: self.node.mode,
             owner: self.node.owner,
             links: self.node.links,
-            size: match &self.node.payload {
-                Payload::Bundled(bytes) => bytes.len() as u64,
-                Payload::ImageFile { size, .. } => *size,
-                #[cfg(test)]
-                Payload::File { size, .. } => *size,
-                Payload::Symlink(target) => target.len() as u64,
-                _ => 0,
-            },
+            filesystem: Filesystem::Image,
+            size: self.node.size(),
             device: match self.node.payload {
                 Payload::Device(device) => device.number(),
                 _ => 0,
             },
+            // Image metadata only records mtime. Keep the other timestamps at zero.
+            accessed: Timespec::default(),
             modified: self.node.modified,
+            changed: Timespec::default(),
             allocated_blocks: None,
         }
     }
@@ -193,13 +266,18 @@ impl<'a> ImagePath<'a> {
 
 #[derive(Default)]
 pub(crate) struct Rootfs {
+    pub(super) binds: RefCell<BindTable>,
+    pub(super) mounts: Vec<Rc<crate::host::mount::Mount>>,
     paths: BTreeMap<Vec<u8>, usize>,
     nodes: Vec<Node>,
+    image_usage: OnceCell<(u64, u64)>,
     image: Option<RefCell<File>>,
     pub(super) temporary: RefCell<TmpFs>,
     pub(super) shared_memory: Option<Rc<SharedMemory>>,
     pub(super) memory_budget: Option<Rc<MemoryBudget>>,
     pub(super) cpu_time: Cell<Duration>,
+    pub(super) load: super::load::LoadAverage,
+    pub(super) event_log: Option<crate::guest::diagnostic::JsonLines>,
     pub(super) shared_futexes: Rc<super::futex_wait::SharedFutexes>,
     pub(super) sysv_shm: RefCell<super::sysv_shm::Segments>,
     pub(super) jobs: RefCell<super::job_control::JobControl>,
@@ -236,6 +314,19 @@ fn hex_value(byte: u8) -> Option<u8> {
 }
 
 impl Rootfs {
+    pub(super) fn image_usage(&self) -> (u64, u64) {
+        // Count each hard-linked inode once. The image is immutable after boot.
+        *self.image_usage.get_or_init(|| {
+            let mut blocks = 0;
+            let mut files = 0;
+            for node in self.nodes.iter().filter(|node| node.links != 0) {
+                blocks += node.size().div_ceil(super::address_space::PAGE as u64);
+                files += 1;
+            }
+            (blocks, files)
+        })
+    }
+
     pub(super) fn install_resolver(&mut self) -> anyhow::Result<()> {
         let etc = match self.resolve(b"/etc", true, FileIdentity::ROOT) {
             Ok(GuestPath::Image(etc)) if matches!(etc.node.payload, Payload::Directory) => etc.path,
@@ -308,11 +399,20 @@ impl Rootfs {
         {
             root.insert(b"dev", 0o040755, Payload::Directory);
         }
+        root.insert(b"dev/tty", 0o020666, Payload::Device(Device::Tty));
         root.insert(b"dev/null", 0o020666, Payload::Device(Device::Null));
         root.insert(b"dev/zero", 0o020666, Payload::Device(Device::Zero));
         root.insert(b"dev/full", 0o020666, Payload::Device(Device::Full));
         root.insert(b"dev/random", 0o020666, Payload::Device(Device::Random));
         root.insert(b"dev/urandom", 0o020666, Payload::Device(Device::Urandom));
+        for (name, target) in [
+            (b"dev/fd".as_slice(), b"/proc/self/fd".as_slice()),
+            (b"dev/stdin", b"/proc/self/fd/0"),
+            (b"dev/stdout", b"/proc/self/fd/1"),
+            (b"dev/stderr", b"/proc/self/fd/2"),
+        ] {
+            root.insert(name, 0o120777, Payload::Symlink(target.to_vec()));
+        }
         root.insert(b"proc", 0o040555, Payload::Directory);
         // The guest scheduler exposes a single virtual CPU, CPU 0.
         for directory in [
@@ -395,6 +495,11 @@ impl Rootfs {
         Some([b"/".as_slice(), path.as_slice()].concat())
     }
 
+    pub(super) fn image_link(&self, inode: u64) -> Option<&[u8]> {
+        let id = usize::try_from(inode.checked_sub(1)?).ok()?;
+        self.nodes.get(id)?.link()
+    }
+
     pub(super) fn resolve(
         &self,
         name: &[u8],
@@ -424,7 +529,168 @@ impl Rootfs {
         name: &[u8],
         identity: FileIdentity<'_>,
     ) -> Result<GuestPath<'_>, i32> {
-        self.resolve_path(name, FinalLink::Keep, identity, false)
+        self.resolve_path(name, FinalLink::Keep, identity, true)
+    }
+
+    // Like Linux filename_parentat, retain the last component's identity until
+    // the caller has checked the parent paths and their mounts.
+    pub(super) fn entry_target(
+        &self,
+        name: &[u8],
+        identity: FileIdentity<'_>,
+    ) -> Result<EntryTarget<'_>, i32> {
+        let last = match name.rsplit(|&b| b == b'/').find(|part| !part.is_empty()) {
+            Some(b".") => LastComponent::Dot,
+            Some(b"..") => LastComponent::DotDot,
+            None => LastComponent::Root,
+            _ => LastComponent::Normal,
+        };
+        let path = self.resolve_path(name, FinalLink::KeepParentForDots, identity, true)?;
+        Ok(EntryTarget { last, path })
+    }
+
+    pub(super) fn install_mounts(
+        &mut self,
+        mounts: Vec<Rc<crate::host::mount::Mount>>,
+    ) -> anyhow::Result<()> {
+        for mount in &mounts {
+            self.prepare_mount_path(mount).with_context(|| {
+                format!(
+                    "Preparing guest mount /{}",
+                    String::from_utf8_lossy(&mount.target)
+                )
+            })?;
+        }
+        self.mounts = mounts;
+        Ok(())
+    }
+
+    fn prepare_mount_path(&self, mount: &crate::host::mount::Mount) -> anyhow::Result<()> {
+        // Create missing parents only in the guest. Do not let image links
+        // silently redirect a caller's choice of destination.
+        for end in mount
+            .target
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &b)| (b == b'/').then_some(i))
+            .chain(std::iter::once(mount.target.len()))
+        {
+            let last = end == mount.target.len();
+            let kind = match self
+                .resolve_entry(&mount.target[..end], FileIdentity::ROOT)
+                .map_err(std::io::Error::from_raw_os_error)?
+            {
+                GuestPath::Image(image) => image.node.mode & TYPE_MASK,
+                GuestPath::Temporary(path) => match &path.node {
+                    Some(node) => node.metadata().mode & TYPE_MASK,
+                    None if last => return Ok(()),
+                    None => {
+                        self.temporary
+                            .borrow_mut()
+                            .create(
+                                &path,
+                                0o755,
+                                super::tmpfs::NodeKind::Directory,
+                                FileIdentity::ROOT,
+                            )
+                            .map_err(std::io::Error::from_raw_os_error)?;
+                        DIRECTORY
+                    }
+                },
+            };
+            let expected = if last && !mount.directory {
+                REGULAR
+            } else {
+                DIRECTORY
+            };
+            if kind != expected {
+                bail!("Guest mount path contains a link or has the wrong file type");
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn contains_host_mount(&self, path: &[u8]) -> bool {
+        self.mounts.iter().any(|m| {
+            m.target
+                .strip_prefix(path)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
+        })
+    }
+
+    fn host_entry(&self, path: &[u8]) -> Option<crate::host::mount::Entry> {
+        self.mounts.iter().find_map(|mount| {
+            let suffix = path.strip_prefix(mount.target.as_slice())?;
+            let relative = if suffix.is_empty() {
+                suffix
+            } else {
+                suffix.strip_prefix(b"/")?
+            };
+            Some(crate::host::mount::Entry {
+                mount: mount.clone(),
+                path: relative.to_vec(),
+            })
+        })
+    }
+
+    fn append_mounts(&self, path: &[u8], entries: &mut Vec<DirectoryEntry<'_>>) {
+        for mount in &self.mounts {
+            let (parent, name) = mount
+                .target
+                .iter()
+                .rposition(|&b| b == b'/')
+                .map_or((&b""[..], mount.target.as_slice()), |i| {
+                    (&mount.target[..i], &mount.target[i + 1..])
+                });
+            if parent != path {
+                continue;
+            }
+            entries.retain(|entry| entry.name.as_ref() != name);
+            entries.push(DirectoryEntry {
+                name: Cow::Owned(name.to_vec()),
+                inode: mount.inode(mount.root_inode),
+                kind: u64::from(if mount.directory { DIRECTORY } else { REGULAR } >> 12),
+            });
+        }
+    }
+
+    fn host_directory(
+        &self,
+        path: &TempPath,
+        host: &crate::host::mount::Entry,
+    ) -> Result<Vec<DirectoryEntry<'static>>, i32> {
+        let directory = u64::from(DIRECTORY >> 12);
+        let parent = path
+            .path
+            .iter()
+            .rposition(|&b| b == b'/')
+            .map_or(&b"."[..], |i| &path.path[..i]);
+        let parent = match self.resolve(parent, true, FileIdentity::ROOT)? {
+            GuestPath::Image(image) => image.metadata(),
+            GuestPath::Temporary(path) => path.node.ok_or(2)?.metadata(),
+        };
+        let mut entries = vec![
+            DirectoryEntry {
+                name: Cow::Borrowed(b"."),
+                inode: path.node.as_ref().ok_or(2)?.metadata().inode,
+                kind: directory,
+            },
+            DirectoryEntry {
+                name: Cow::Borrowed(b".."),
+                inode: parent.inode,
+                kind: directory,
+            },
+        ];
+        entries.extend(
+            host.list()?
+                .into_iter()
+                .map(|(name, inode, mode)| DirectoryEntry {
+                    name: Cow::Owned(name),
+                    inode: host.mount.inode(inode),
+                    kind: u64::from(mode >> 12),
+                }),
+        );
+        Ok(entries)
     }
 
     fn resolve_path(
@@ -449,21 +715,28 @@ impl Rootfs {
             return Err(EACCES);
         }
         let temporary = self.temporary.borrow();
+        let binds = self.binds.borrow();
         let mut name = Cow::Borrowed(name);
         let mut path = Vec::with_capacity(name.len());
         for _ in 0..=40 {
             path.clear();
+            let mut binding = Binding::default();
             let trailing_slash = name.ends_with(b"/");
             let mut parts = name
                 .split(|&byte| byte == b'/')
                 .filter(|part| !part.is_empty())
                 .peekable();
             let mut part = parts.next().unwrap_or(b".");
+            let mut current: Option<(&'static [u8], Option<&Rc<TempNode>>)> = None;
             let next_name = loop {
                 let parent_len = path.len();
+                let final_part = parts.peek().is_none();
+                let mut entered = false;
                 match part {
                     b"." => (),
-                    b".." => path.truncate(path.iter().rposition(|&b| b == b'/').unwrap_or(0)),
+                    // Do not cross a mount boundary for a terminal ".." entry.
+                    b".." if final_part && final_link == FinalLink::KeepParentForDots => (),
+                    b".." => binding.ascend(&mut path),
                     part => {
                         if part.len() > 255 {
                             return Err(ENAMETOOLONG);
@@ -472,11 +745,91 @@ impl Rootfs {
                             path.push(b'/');
                         }
                         path.extend_from_slice(part);
+                        if let Some(mount) = binds.enter(&mut path) {
+                            binding = mount;
+                            entered = true;
+                            current = None;
+                        }
                     }
                 }
-                let final_part = parts.peek().is_none();
                 let directory_required = !final_part || trailing_slash;
-                let (mode, owner, link, is_missing) = if let Some((_, node)) = temporary.at(&path) {
+                let host = self.host_entry(&path);
+                if let Some(root) = &host
+                    && root.mount.directory
+                    && root.path.is_empty()
+                    && identity.uid == 0
+                    && !final_part
+                {
+                    // Root may traverse any guest directory. The launcher can
+                    // check a whole ordinary path without following links.
+                    // Fall back to the full guest walk for links, dots and
+                    // errors (including missing ancestors on creation).
+                    current = None;
+                    let mut tail = parts.clone();
+                    part = parts.next().ok_or(ENOENT)?;
+                    if parts.peek().is_some()
+                        && tail
+                            .clone()
+                            .all(|p| !matches!(p, b"." | b"..") && p.len() <= 255)
+                    {
+                        let mut relative = tail.next().ok_or(ENOENT)?.to_vec();
+                        for component in tail {
+                            relative.push(b'/');
+                            relative.extend_from_slice(component);
+                        }
+                        let entry = crate::host::mount::Entry {
+                            mount: root.mount.clone(),
+                            path: relative,
+                        };
+                        if let Ok(info) = entry.metadata()
+                            && info.link.is_none()
+                        {
+                            if trailing_slash && info.mode & TYPE_MASK != DIRECTORY {
+                                return Err(ENOTDIR);
+                            }
+                            path.push(b'/');
+                            path.extend_from_slice(&entry.path);
+                            let node = temporary.mounted_node(entry.clone(), info, None)?;
+                            return Ok(GuestPath::Temporary(TempPath {
+                                binding,
+                                host: Some(entry),
+                                path,
+                                mount: b"",
+                                trailing_slash,
+                                node: Some(node),
+                                image_parent: None,
+                            }));
+                        }
+                    }
+                    continue;
+                }
+                current = if host.is_some() {
+                    None
+                } else {
+                    match (current, part) {
+                        (Some((mount, Some(parent))), part) if !matches!(part, b"." | b"..") => {
+                            Some((mount, temporary.child(parent, part)))
+                        }
+                        _ => temporary.at(&path).or_else(|| {
+                            temporary
+                                .image_child(&path, entered || matches!(part, b"." | b".."))
+                                .map(|node| (b"".as_slice(), Some(node)))
+                        }),
+                    }
+                };
+                let mut mounted = None;
+                let (mode, owner, link, is_missing) = if let Some(host) = &host {
+                    match host.metadata() {
+                        Ok(info) => {
+                            mounted = Some(temporary.mounted_node(host.clone(), info, None)?);
+                            let node = mounted.as_ref().ok_or(ENOENT)?;
+                            let metadata = node.metadata();
+                            (metadata.mode, metadata.owner, node.link(), false)
+                        }
+                        Err(ENOENT) if final_part && create => (0, (0, 0), None, true),
+                        Err(e) => return Err(e),
+                    }
+                } else if let Some((_, node)) = current {
                     match node {
                         Some(node) => {
                             let metadata = node.metadata();
@@ -487,7 +840,40 @@ impl Rootfs {
                 } else {
                     let key = if path.is_empty() { b"." } else { &path[..] };
                     let Some(&id) = self.paths.get(key) else {
-                        return Err(if create && final_part { EROFS } else { ENOENT });
+                        if !create || !final_part {
+                            return Err(ENOENT);
+                        }
+                        // The guest kernel owns these namespaces. A missing
+                        // virtual file must not become a regular image file.
+                        if matches!(
+                            path.split(|&b| b == b'/').next(),
+                            Some(b"proc" | b"sys" | b"dev")
+                        ) {
+                            return Err(EROFS);
+                        }
+                        let parent = if parent_len == 0 {
+                            b"."
+                        } else {
+                            &path[..parent_len]
+                        };
+                        let id = *self.paths.get(parent).ok_or(ENOENT)?;
+                        let node = &self.nodes[id];
+                        return Ok(GuestPath::Temporary(TempPath {
+                            binding,
+                            host: None,
+                            image_parent: Some(FileMetadata {
+                                inode: id as u64 + 1,
+                                mode: node.mode,
+                                owner: node.owner,
+                                modified: node.modified,
+                                links: node.links,
+                                ..FileMetadata::default()
+                            }),
+                            mount: b"",
+                            path,
+                            trailing_slash,
+                            node: None,
+                        }));
                     };
                     let node = &self.nodes[id];
                     (node.mode, node.owner, node.link(), false)
@@ -500,7 +886,9 @@ impl Rootfs {
                 {
                     let mut next = Vec::new();
                     if !target.starts_with(b"/") {
-                        next.extend_from_slice(&path[..parent_len]);
+                        next.extend_from_slice(
+                            &binding.visible(Cow::Borrowed(&path[..parent_len])),
+                        );
                         next.push(b'/');
                     }
                     next.extend_from_slice(target);
@@ -511,9 +899,8 @@ impl Rootfs {
                     if trailing_slash {
                         next.push(b'/');
                     }
-                    if next.len() >= super::address_space::PAGE {
-                        return Err(ENAMETOOLONG);
-                    }
+                    // Each guest-supplied string is already bounded. Prefixes
+                    // from a cwd, dirfd or followed link can exceed PATH_MAX.
                     break next;
                 }
                 if is_missing && !final_part {
@@ -529,19 +916,36 @@ impl Rootfs {
                     part = next;
                     continue;
                 }
-                if let Some((mount, node)) = temporary.at(&path) {
+                if host.is_some() {
                     return Ok(GuestPath::Temporary(TempPath {
+                        binding,
+                        host,
+                        path,
+                        mount: b"",
+                        trailing_slash,
+                        node: mounted,
+                        image_parent: None,
+                    }));
+                }
+                if let Some((mount, node)) = current {
+                    return Ok(GuestPath::Temporary(TempPath {
+                        binding,
+                        host: None,
+                        image_parent: None,
                         mount,
                         path,
                         trailing_slash,
                         node: node.cloned(),
                     }));
                 }
+                let changed_directory = temporary.image_dir(&path).cloned();
                 if path.is_empty() {
                     path.push(b'.');
                 }
                 let id = self.paths[&path];
                 return Ok(GuestPath::Image(ImagePath {
+                    binding,
+                    changed_directory,
                     node: &self.nodes[id],
                     path,
                     id,
@@ -602,12 +1006,15 @@ impl Rootfs {
     ) -> Result<(Vec<u8>, FileSource<'_>), i32> {
         const ENOENT: i32 = 2;
         const EACCES: i32 = 13;
-        let (mut path, source) = match self.resolve(name, true, identity)? {
+        let resolved = self.resolve(name, true, identity)?;
+        let binding = resolved.binding().clone();
+        let (mut path, source) = match resolved {
             GuestPath::Temporary(path) => {
                 let node = path.node.ok_or(ENOENT)?;
                 if !node.is_file() || !node.allows(identity, EXECUTE) {
                     return Err(EACCES);
                 }
+                node.open_mounted(true, false, false)?;
                 (path.path, FileSource::Temporary(node))
             }
             GuestPath::Image(image) => {
@@ -622,7 +1029,7 @@ impl Rootfs {
             }
         };
         path.insert(0, b'/');
-        Ok((path, source))
+        Ok((binding.visible(Cow::Owned(path)).into_owned(), source))
     }
 
     pub(super) fn working_directory(
@@ -632,7 +1039,12 @@ impl Rootfs {
     ) -> Result<WorkingDirectory, i32> {
         const ENOENT: i32 = 2;
         const ENOTDIR: i32 = 20;
-        let ImagePath { node, mut path, .. } = match self.resolve(name, true, identity)? {
+        let ImagePath {
+            node,
+            mut path,
+            binding,
+            ..
+        } = match self.resolve(name, true, identity)? {
             GuestPath::Temporary(path) => {
                 let node = path.node.ok_or(ENOENT)?;
                 if !node.is_directory() {
@@ -641,7 +1053,7 @@ impl Rootfs {
                 if !node.allows(identity, EXECUTE) {
                     return Err(13);
                 }
-                return Ok(WorkingDirectory::Temporary(node));
+                return Ok(WorkingDirectory::Temporary(node, path.binding));
             }
             GuestPath::Image(image) => image,
         };
@@ -655,12 +1067,17 @@ impl Rootfs {
             return Ok(WorkingDirectory::default());
         }
         path.insert(0, b'/');
-        Ok(WorkingDirectory::Image(path))
+        Ok(WorkingDirectory::Image(path, binding))
     }
 
     pub(super) fn directory(
         &self,
-        ImagePath { path, id, .. }: ImagePath<'_>,
+        ImagePath {
+            path,
+            id,
+            changed_directory,
+            ..
+        }: ImagePath<'_>,
     ) -> anyhow::Result<(Vec<u8>, Vec<DirectoryEntry<'_>>)> {
         let parent = path
             .iter()
@@ -719,8 +1136,14 @@ impl Rootfs {
                 inode: root.metadata().inode,
                 kind: directory_kind,
             });
+        }
+        if let Some(node) = &changed_directory {
+            entries.extend(self.temporary.borrow().children(node));
+        }
+        if mount.is_some() || changed_directory.is_some() {
             entries[2..].sort_unstable_by(|left, right| left.name.cmp(&right.name));
         }
+        self.append_mounts(&absolute[1..], &mut entries);
         Ok((absolute, entries))
     }
 
@@ -728,8 +1151,15 @@ impl Rootfs {
         &self,
         path: &TempPath,
     ) -> anyhow::Result<Result<Vec<DirectoryEntry<'static>>, i32>> {
+        if let Some(host) = &path.host {
+            return Ok(self.host_directory(path, host));
+        }
         let root_inode = self.id(path.mount_parent())? as u64 + 1;
-        Ok(self.temporary.borrow().directory(path, root_inode))
+        let mut result = self.temporary.borrow().directory(path, root_inode);
+        if let Ok(entries) = &mut result {
+            self.append_mounts(&path.path, entries);
+        }
+        Ok(result)
     }
 
     #[cfg(test)]

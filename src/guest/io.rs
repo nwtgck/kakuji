@@ -1,9 +1,10 @@
 use std::cell::{Cell, RefCell};
 use std::fs::File;
-use std::io::{BufRead as _, BufReader};
-use std::os::fd::BorrowedFd;
+use std::io::{BufRead as _, BufReader, Seek as _};
+use std::os::fd::{AsFd as _, BorrowedFd};
 use std::os::unix::fs::FileTypeExt as _;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
@@ -44,18 +45,37 @@ fn guest_stdin_events(host_events: PollFlags) -> u64 {
 
 #[derive(Clone)]
 pub(crate) struct GuestInput {
-    file: Rc<RefCell<BufReader<File>>>,
+    file: Rc<RefCell<BufReader<Arc<File>>>>,
     pub(crate) tty: bool,
     control_open: Rc<Cell<bool>>,
+    signals: Option<Rc<File>>,
 }
 
 impl GuestInput {
-    pub(crate) fn new(input: File, tty: bool) -> Self {
+    pub(crate) fn new(input: File, tty: bool, signals: Option<File>) -> Self {
         Self {
-            file: Rc::new(RefCell::new(BufReader::new(input))),
+            file: Rc::new(RefCell::new(BufReader::new(Arc::new(input)))),
             tty,
             control_open: Rc::new(Cell::new(tty)),
+            signals: signals.map(Rc::new),
         }
+    }
+
+    pub(crate) fn character_device(&self) -> bool {
+        self.file
+            .borrow()
+            .get_ref()
+            .metadata()
+            .is_ok_and(|metadata| metadata.file_type().is_char_device())
+    }
+
+    pub(crate) fn regular_file(&self) -> Option<(Arc<File>, u64)> {
+        let mut file = self.file.borrow().get_ref().clone();
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let position = file.stream_position().ok()?;
+        Some((file, position))
     }
 
     pub(crate) fn read(
@@ -117,7 +137,11 @@ impl GuestInput {
         if !self.control_open.get() {
             return Ok(0);
         }
-        let control = std::io::stdin();
+        let stdin = std::io::stdin();
+        let control = self
+            .signals
+            .as_deref()
+            .map_or_else(|| stdin.as_fd(), |file| file.as_fd());
         let mut fd = [PollFd::new(&control, PollFlags::IN)];
         if poll(&mut fd, Some(&Timespec::default()))? == 0 {
             return Ok(0);
@@ -129,16 +153,22 @@ impl GuestInput {
         Ok(count)
     }
 
+    // None means there are no descriptors. Otherwise distinguish a timeout
+    // from readiness so a profiler sample does not wake a blocked guest.
     pub(crate) fn wait_for_io(
         &self,
         interest: PollFlags,
         timeout: Option<&Timespec>,
         extra: [Option<(BorrowedFd<'_>, PollFlags)>; 2],
-    ) -> anyhow::Result<bool> {
-        let control = std::io::stdin();
+    ) -> anyhow::Result<Option<bool>> {
+        let stdin = std::io::stdin();
+        let control = self
+            .signals
+            .as_deref()
+            .map_or_else(|| stdin.as_fd(), |file| file.as_fd());
         let input = self.file.borrow();
         if interest.intersects(PollFlags::IN | PollFlags::RDNORM) && !input.buffer().is_empty() {
-            return Ok(true);
+            return Ok(Some(true));
         }
         let mut fds = std::array::from_fn::<_, 4, _>(|_| PollFd::new(&control, PollFlags::empty()));
         let mut count = 0;
@@ -155,10 +185,11 @@ impl GuestInput {
             count += 1;
         }
         if count == 0 {
-            return Ok(false);
+            return Ok(None);
         }
         match poll(&mut fds[..count], timeout) {
-            Ok(_) | Err(rustix::io::Errno::INTR) => Ok(true),
+            Ok(count) => Ok(Some(count != 0)),
+            Err(rustix::io::Errno::INTR) => Ok(Some(true)),
             Err(error) => Err(error.into()),
         }
     }

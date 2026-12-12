@@ -15,7 +15,7 @@ use smoltcp::socket::tcp::{self, State};
 use smoltcp::time::Instant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpListenEndpoint};
 
-use crate::network::{PROXY_ADDRESS, TcpKeepalive, Transport};
+use crate::network::{Destination, PROXY_ADDRESS, TcpKeepalive, Transport};
 
 use super::egress::Egress;
 use super::udp::{ReceiveQueue, incoming_peer};
@@ -24,6 +24,9 @@ use crate::host::egress::INCOMING_ID;
 pub(super) type SharedNetwork = Rc<RefCell<Network>>;
 pub(super) const WOULD_BLOCK: i32 = 11;
 pub(super) const BUFFER_SIZE: usize = 16 * 1024;
+// Leave room for a burst before the peer starts reading. Keep the send
+// queue and the per-syscall copy buffer at one chunk each.
+const RECEIVE_QUEUE_BYTES: usize = 2 * BUFFER_SIZE;
 const MAX_TCP_SOCKETS: usize = 256;
 const FIRST_EPHEMERAL_PORT: u16 = 49152;
 
@@ -158,7 +161,7 @@ impl Network {
             return Err(105); // ENOBUFS
         }
         Ok(self.sockets.add(tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0; BUFFER_SIZE]),
+            tcp::SocketBuffer::new(vec![0; RECEIVE_QUEUE_BYTES]),
             tcp::SocketBuffer::new(vec![0; BUFFER_SIZE]),
         )))
     }
@@ -476,7 +479,7 @@ impl TcpSocket {
         Ok(())
     }
 
-    pub(super) fn connect(&self, peer: SocketAddrV4) -> Result<(), i32> {
+    pub(super) fn connect(&self, peer: SocketAddrV4, events: super::Events<'_>) -> Result<(), i32> {
         if *peer.ip() != Ipv4Addr::LOCALHOST
             || self
                 .network
@@ -485,7 +488,7 @@ impl TcpSocket {
                 .as_ref()
                 .is_some_and(|egress| egress.redirects(peer, Transport::Tcp))
         {
-            return self.connect_remote(peer);
+            return self.connect_remote(peer, events);
         }
         self.connect_local(peer)
     }
@@ -558,7 +561,7 @@ impl TcpSocket {
         }
     }
 
-    fn connect_remote(&self, peer: SocketAddrV4) -> Result<(), i32> {
+    fn connect_remote(&self, peer: SocketAddrV4, events: super::Events<'_>) -> Result<(), i32> {
         const ALREADY: i32 = 114;
         let source = if *peer.ip() == Ipv4Addr::LOCALHOST {
             Ipv4Addr::LOCALHOST
@@ -567,6 +570,7 @@ impl TcpSocket {
         };
         let mut network = self.network.borrow_mut();
         if network.egress.is_none() {
+            events.denied("tcp", Destination::Ip(peer), "disabled");
             return Err(101); // ENETUNREACH
         }
         let (id, local) = match self.endpoint.get() {
@@ -599,11 +603,11 @@ impl TcpSocket {
                     Endpoint::Bound(_) => return Err(99), // EADDRNOTAVAIL
                     _ => return Err(22),                  // EINVAL
                 };
-                let result = network
-                    .egress
-                    .as_mut()
-                    .expect("network broker")
-                    .open(peer, self.keepalive());
+                let result = network.egress.as_mut().expect("network broker").open(
+                    peer,
+                    self.keepalive(),
+                    events,
+                );
                 return match result {
                     Ok(id) => {
                         self.endpoint.set(Endpoint::Remote {

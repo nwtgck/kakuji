@@ -12,13 +12,16 @@ mod elf_translate;
 mod initramfs_translate;
 mod ir;
 mod layout;
+mod pipeline;
+mod syntax;
 mod syscall_translate;
 
 use ir::{
     Address, Call, Comparison, Expression, Function, FunctionMode, Instruction, Operand,
     QuadBinary, Terminator, Width,
 };
-use layout::{Layout, MEMBLOCK_STRUCTURES, TASK_STRUCTURES};
+use layout::Layout;
+pub(crate) use pipeline::generate;
 
 struct FunctionSpec {
     name: &'static str,
@@ -49,21 +52,6 @@ impl Emission {
         }
     }
 }
-
-const STRING: &[FunctionSpec] = &[
-    FunctionSpec {
-        name: "strnchr",
-        returns: "ptr",
-        params: &["ptr", "i64", "i32"],
-        takes_memblock: false,
-    },
-    FunctionSpec {
-        name: "memscan",
-        returns: "ptr",
-        params: &["ptr", "i32", "i64"],
-        takes_memblock: false,
-    },
-];
 
 const MEMBLOCK: &[FunctionSpec] = &[
     FunctionSpec {
@@ -285,6 +273,7 @@ fn emit_expression(expression: &Expression) -> String {
             QuadBinary::BitAnd => format!("{left} & {right}"),
             QuadBinary::BitOr => format!("{left} | {right}"),
             QuadBinary::Min => format!("{left}.min({right})"),
+            QuadBinary::SignedMin => format!("({left} as i64).min({right} as i64) as u64"),
             QuadBinary::Max => format!("{left}.max({right})"),
         },
         Expression::MemblockResizeBeforeEnabled => {
@@ -721,7 +710,7 @@ fn translate_module(
                     prefix.split_ascii_whitespace().last() == Some(spec.returns),
                     "Unexpected return type for {name}"
                 );
-                let (params, _) = tail.split_once(')').context("Unclosed parameter list")?;
+                let params = syntax::arguments(tail)?;
                 let mode = if emission.arm64() {
                     FunctionMode::Arm64Elf
                 } else {
@@ -750,114 +739,4 @@ fn open_ir(path: &Path) -> anyhow::Result<BufReader<File>> {
     Ok(BufReader::new(
         File::open(path).with_context(|| format!("Reading {}", path.display()))?,
     ))
-}
-
-pub(crate) fn generate(
-    mode: &str,
-    path: &Path,
-    inputs: &[&Path],
-    mut output: impl Write,
-) -> anyhow::Result<()> {
-    let (specs, layout, imports) = match (mode, inputs) {
-        (mode @ ("layout-ir" | "task-layout-ir"), []) => {
-            let names = if mode == "layout-ir" {
-                MEMBLOCK_STRUCTURES
-            } else {
-                TASK_STRUCTURES
-            };
-            let (_, source) = Layout::from_ir(open_ir(path)?, names)?;
-            output.write_all(source.as_bytes())?;
-            return Ok(output.flush()?);
-        }
-        ("string", []) => (STRING, None, "read_byte"),
-        ("memblock", [constants]) => {
-            let (mut layout, _) = Layout::from_ir(open_ir(path)?, MEMBLOCK_STRUCTURES)?;
-            layout.read_constants(&std::fs::read(constants)?)?;
-            (
-                MEMBLOCK,
-                Some(layout),
-                "{EarlyKernelFault, check_guest_frame, move_bytes, read_byte, read_u32, read_u64, write_u32, write_u64}",
-            )
-        }
-        ("boot", [version, fork, strings, constants]) => {
-            let fork = Path::new(fork);
-            let (mut layout, _) = Layout::from_ir(open_ir(fork)?, TASK_STRUCTURES)?;
-            layout.read_constants(&std::fs::read(constants)?)?;
-            boot_translate::translate(
-                path,
-                Path::new(version),
-                fork,
-                Path::new(strings),
-                &layout,
-                &mut output,
-            )?;
-            return Ok(output.flush()?);
-        }
-        ("initramfs-layout-ir", []) => {
-            let (_, source) = Layout::from_ir(open_ir(path)?, initramfs_translate::STRUCTURES)?;
-            output.write_all(source.as_bytes())?;
-            return Ok(output.flush()?);
-        }
-        ("initramfs", [constants]) => {
-            let (mut layout, _) = Layout::from_ir(open_ir(path)?, initramfs_translate::STRUCTURES)?;
-            layout.read_constants(&std::fs::read(constants)?)?;
-            initramfs_translate::translate(path, &layout, &mut output)?;
-            return Ok(output.flush()?);
-        }
-        ("elf-layout-ir", []) => {
-            let (_, source) = Layout::from_ir(open_ir(path)?, elf_translate::STRUCTURES)?;
-            output.write_all(source.as_bytes())?;
-            return Ok(output.flush()?);
-        }
-        ("elf", [constants]) => {
-            let (mut layout, _) = Layout::from_ir(open_ir(path)?, elf_translate::STRUCTURES)?;
-            layout.read_constants(&std::fs::read(constants)?)?;
-            elf_translate::translate(path, &layout, &mut output)?;
-            return Ok(output.flush()?);
-        }
-        ("exec-layout-ir", []) => {
-            let (_, source) = Layout::from_ir(open_ir(path)?, elf_translate::EXEC_STRUCTURES)?;
-            output.write_all(source.as_bytes())?;
-            return Ok(output.flush()?);
-        }
-        ("exec", [constants, script]) => {
-            let (mut layout, _) = Layout::from_ir(open_ir(path)?, elf_translate::EXEC_STRUCTURES)?;
-            layout.read_constants(&std::fs::read(constants)?)?;
-            elf_translate::translate_exec(path, Path::new(script), &layout, &mut output)?;
-            return Ok(output.flush()?);
-        }
-        ("init-process", []) => {
-            elf_translate::translate_init(path, &mut output)?;
-            return Ok(output.flush()?);
-        }
-        (kind, []) if syscall_translate::layout_types(kind).is_some() => {
-            let names =
-                syscall_translate::layout_types(kind).context("Missing syscall layout unit")?;
-            let (_, source) = Layout::from_ir(open_ir(path)?, names)?;
-            output.write_all(source.as_bytes())?;
-            return Ok(output.flush()?);
-        }
-        ("svc", [layouts]) => {
-            syscall_translate::translate(path, Path::new(layouts), &mut output)?;
-            return Ok(output.flush()?);
-        }
-        _ => bail!("Unknown translation unit or invalid inputs: {mode}"),
-    };
-    writeln!(
-        output,
-        "// Generated by kakuji-kernel-build from upstream Linux LLVM IR."
-    )?;
-    writeln!(output, "use crate::guest::memory::{imports};")?;
-    writeln!(output, "pub use crate::guest::memory::MemoryFault;\n")?;
-    if let Some(layout) = &layout {
-        layout.emit_constants(&mut output)?;
-    }
-    translate_module(
-        open_ir(path)?,
-        &mut output,
-        specs,
-        layout.as_ref(),
-        Emission::Plain,
-    )?;
-    Ok(output.flush()?)
 }

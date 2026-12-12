@@ -8,6 +8,33 @@ use std::time::Duration;
 use anyhow::Context as _;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
+#[path = "run/event_log.rs"]
+mod event_log;
+#[path = "run/fd_links.rs"]
+mod fd_links;
+#[path = "run/limits.rs"]
+mod limits;
+#[path = "run/links.rs"]
+mod links;
+#[path = "run/memory.rs"]
+mod memory;
+#[path = "run/mounts.rs"]
+mod mounts;
+#[path = "run/pidfd.rs"]
+mod pidfd;
+#[path = "run/procfs.rs"]
+mod procfs;
+#[path = "run/profile.rs"]
+mod profile;
+#[path = "run/rootfs.rs"]
+mod rootfs;
+#[path = "run/signals.rs"]
+mod signals;
+#[path = "run/timers.rs"]
+mod timers;
+#[path = "run/transfer.rs"]
+mod transfer;
+
 const KAKUJI_BIN: &str = env!("CARGO_BIN_EXE_kakuji");
 
 fn test_kwemu() -> bool {
@@ -608,6 +635,72 @@ fn bash_can_wait_for_a_background_job_across_input_lines() -> anyhow::Result<()>
 
 #[test]
 #[ignore = "requires a linux/arm64 Python image tar"]
+fn guest_getrusage_accounts_for_threads_and_reaped_children() -> anyhow::Result<()> {
+    let image = image()?;
+    let script = r#"
+import ctypes, errno, os, resource, signal, sys, threading
+
+libc = ctypes.CDLL(None, use_errno=True)
+for who, expected in ((-2, errno.EINVAL), (2, errno.EINVAL), (0, errno.EFAULT)):
+    assert libc.getrusage(who, None) == -1
+    assert ctypes.get_errno() == expected
+
+def work():
+    return sum(i * i for i in range(30000))
+
+get = resource.getrusage
+before = get(resource.RUSAGE_SELF)
+work()
+after = get(resource.RUSAGE_SELF)
+assert after.ru_utime > before.ru_utime
+assert after.ru_maxrss >= before.ru_maxrss > 0
+samples = []
+def thread():
+    start = get(resource.RUSAGE_THREAD)
+    work()
+    samples.extend([start.ru_utime, get(resource.RUSAGE_THREAD).ru_utime,
+                    get(resource.RUSAGE_SELF).ru_utime])
+runner = threading.Thread(target=thread)
+runner.start()
+runner.join()
+assert samples[0] < samples[1] < samples[2], samples
+
+initial = get(resource.RUSAGE_CHILDREN)
+pid = os.fork()
+if pid == 0:
+    work()
+    os.kill(os.getpid(), signal.SIGSTOP)
+    os.execl(sys.executable, sys.executable, '-S', '-c', 'sum(range(1000))')
+child, status, stopped = os.wait4(pid, os.WUNTRACED)
+assert child == pid and os.WIFSTOPPED(status)
+assert get(resource.RUSAGE_CHILDREN).ru_utime == initial.ru_utime
+os.kill(pid, signal.SIGCONT)
+child, status, usage = os.wait4(pid, 0)
+assert child == pid and status == 0
+assert usage.ru_utime >= stopped.ru_utime > 0
+assert usage.ru_maxrss >= stopped.ru_maxrss > 0
+reaped = get(resource.RUSAGE_CHILDREN)
+assert abs(reaped.ru_utime - initial.ru_utime - usage.ru_utime) < 0.000002
+assert reaped.ru_maxrss == max(initial.ru_maxrss, usage.ru_maxrss)
+print('getrusage ok')
+"#;
+    let output = run(
+        Path::new(&image),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"getrusage ok\n");
+    assert!(output.stderr.is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_process_group_waits_report_stop_continue_and_signal_exit() -> anyhow::Result<()> {
     let image = image()?;
     let script = r#"
@@ -797,6 +890,68 @@ print('guest working directory')
 
 #[test]
 #[ignore = "requires a linux/arm64 Python image tar"]
+fn guest_thread_names_follow_fork_exec_and_thread_switches() -> anyhow::Result<()> {
+    let image = image()?;
+    let script = r#"
+import ctypes, errno, os, threading
+libc = ctypes.CDLL(None, use_errno=True)
+
+def get_name():
+    buf = ctypes.create_string_buffer(b'?' * 16, 16)
+    assert libc.prctl(16, buf, 0, 0, 0) == 0
+    assert buf.raw == buf.value.ljust(16, b'\0')
+    return buf.value
+
+def set_name(value):
+    assert libc.prctl(15, value, 0, 0, 0) == 0
+    assert get_name() == value.split(b'\0')[0][:15]
+
+def comm(directory):
+    with open('/proc/' + directory + '/comm', 'rb') as f:
+        return f.read()
+
+assert get_name() == b'python3'
+for option in (15, 16):
+    assert libc.prctl(option, None, 0, 0, 0) == -1 and ctypes.get_errno() == errno.EFAULT
+assert get_name() == b'python3'
+set_name(b'x' * 14 + b'\xfftail')
+assert comm('self') == b'x' * 14 + b'\xff\n'
+set_name(b'main\0tail')
+pid = os.fork()
+if not pid:
+    assert get_name() == b'main'
+    set_name(b'child')
+    os.execv('/bin/sh', ['different-argv-zero', '-c',
+                         'read name < /proc/self/comm; test "$name" = sh'])
+assert os.waitpid(pid, 0)[1] == 0
+assert get_name() == b'main'
+
+seen = []
+def worker():
+    set_name(b'worker')
+    tid = str(threading.get_native_id())
+    assert os.readlink('/proc/thread-self') == f'{os.getpid()}/task/{tid}'
+    assert 'comm' in os.listdir('/proc/thread-self')
+    seen.append((comm('self'), comm('self/task/' + tid), comm('thread-self'), get_name()))
+
+t = threading.Thread(target=worker)
+t.start()
+t.join()
+assert seen == [(b'main\n', b'worker\n', b'worker\n', b'worker')]
+assert get_name() == b'main'
+"#;
+    let output = run(
+        Path::new(&image),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_python_threads_share_memory_and_synchronize() -> anyhow::Result<()> {
     let image = image()?;
     let script = r#"
@@ -901,6 +1056,264 @@ print('guest threads synchronized')
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(output.stdout, b"guest threads synchronized\n");
+    assert!(output.stderr.is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn guest_utimensat_handles_path_descriptor_and_omitted_times() -> anyhow::Result<()> {
+    let image = image()?;
+    let script = r#"
+import ctypes, errno, os, struct
+libc = ctypes.CDLL(None, use_errno=True)
+cwd, empty, nofollow = -100, 0x1000, 0x100
+now, omit = (1 << 30) - 1, (1 << 30) - 2
+
+def update(fd, path, times, flags=0, error=0):
+    if isinstance(times, tuple):
+        times = (ctypes.c_int64 * 4)(*times)
+    rc = libc.syscall(88, fd, path, times, flags)  # AArch64 utimensat
+    assert (0 if rc == 0 else ctypes.get_errno()) == error, (rc, ctypes.get_errno(), error)
+
+def pair(path):
+    st = os.fstat(path) if isinstance(path, int) else os.lstat(path)
+    return st.st_atime_ns, st.st_mtime_ns
+
+os.chdir('/tmp')
+os.mkdir('times')
+directory = os.open('times', os.O_RDONLY | os.O_DIRECTORY)
+fd = os.open('times/f', os.O_RDWR | os.O_CREAT, 0o600)
+os.symlink('f', 'times/link')
+os.utime('link', ns=(-123, 9876543210), dir_fd=directory)
+assert pair(fd) == (-123, 9876543210), pair(fd)
+update(directory, b'link', (42, 1, 0, 0), nofollow)
+assert pair('times/link') == (42000000001, 0)
+assert pair(fd) == (-123, 9876543210)
+update(fd, None, (0, 0, 0, omit))
+assert pair('times/f') == (0, 9876543210)
+update(fd, b'', (0, omit, 0, 13), empty)
+assert pair(fd) == (0, 13)
+update(cwd, b'times', (17, 0, 23, 5))
+assert pair(directory) == (17000000000, 23000000005)
+update(cwd, b'missing', (0, omit, 0, omit), -1)
+update(cwd, b'missing', (0, -1, 0, now), error=errno.ENOENT)
+update(fd, None, (0, 10**10, 0, omit), error=errno.EINVAL)
+update(fd, None, (0, omit, 0, -1), error=errno.EINVAL)
+update(fd, None, 1, error=errno.EFAULT)
+update(fd, None, None, nofollow, errno.EINVAL)
+update(-1, None, None, error=errno.EBADF)
+update(fd, b'', None, error=errno.ENOENT)
+assert pair(fd) == (0, 13)
+watch = libc.inotify_init1(os.O_NONBLOCK)
+assert libc.inotify_add_watch(watch, b'times/f', 7) >= 0
+for spec, mask in [((0, now, 0, omit), 1), ((0, omit, 0, now), 2), (None, 4)]:
+    update(fd, None, spec)
+    assert struct.unpack_from('iI', os.read(watch, 256))[1] == mask
+a, m = pair(fd)
+assert a == m and a > 0
+os.unlink('times/f')
+update(fd, b'', (10, 0, 20, 1), empty)
+assert pair(fd) == (10000000000, 20000000001)
+os.fchmod(fd, 0o666)
+os.setuid(65534)
+update(fd, None, None)
+update(fd, None, (0, now, 0, now))
+update(fd, None, (0, now, 0, omit), error=errno.EPERM)
+update(fd, None, (1, 0, 2, 0), error=errno.EPERM)
+print('utimensat ok')
+"#;
+    let output = run(
+        Path::new(&image),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"utimensat ok\n");
+    assert!(output.stderr.is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn guest_truncate_follows_paths_and_updates_open_files() -> anyhow::Result<()> {
+    let image = image()?;
+    let script = r#"
+import ctypes, errno, os, struct
+
+def fails(path, length, expected):
+    try:
+        os.truncate(path, length)
+    except OSError as error:
+        assert error.errno == expected, (path, error)
+    else:
+        raise AssertionError((path, length))
+
+os.chdir('/tmp')
+fails('missing', -1, errno.EINVAL)
+fails('missing', 0, errno.ENOENT)
+fails('', 0, errno.ENOENT)
+fails('.', 0, errno.EISDIR)
+fails('/dev/null', 0, errno.EINVAL)
+fails('/etc/passwd', 0, errno.EROFS)
+os.mkfifo('fifo')
+fails('fifo', 0, errno.EINVAL)
+os.symlink('target', 'link')
+fails('link', 0, errno.ENOENT)
+with open('target', 'w+b', buffering=0) as out:
+    out.write(b'abcdef')
+    libc = ctypes.CDLL(None)
+    watch = libc.inotify_init1(os.O_NONBLOCK)
+    assert watch >= 0
+    wd = libc.inotify_add_watch(watch, b'target', 2)  # IN_MODIFY
+    assert wd >= 0
+    os.truncate('link', 2)
+    assert struct.unpack('iIII', os.read(watch, 16)) == (wd, 2, 0, 0)
+    os.close(watch)
+    assert out.tell() == 6 and os.fstat(out.fileno()).st_size == 2
+    os.truncate('/tmp/target', 8193)
+    assert os.pread(out.fileno(), 8193, 0) == b'ab' + bytes(8191)
+    os.truncate('/proc/self/fd/%d' % out.fileno(), 0)
+    assert os.stat('target').st_size == 0
+os.chmod('target', 0o444)
+os.setuid(65534)
+fails('target', 3, errno.EACCES)
+print('truncate ok')
+"#;
+    let output = run(
+        Path::new(&image),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"truncate ok\n");
+    assert!(output.stderr.is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn guest_user_xattrs_follow_inodes_and_enforce_access() -> anyhow::Result<()> {
+    let image = image()?;
+    let script = r#"
+import ctypes, errno, os, stat, struct
+
+def fails(expected, fn, *args, **kwargs):
+    try:
+        fn(*args, **kwargs)
+    except OSError as e:
+        assert e.errno == expected, (fn, e)
+    else:
+        raise AssertionError((fn, expected))
+
+os.chdir('/tmp')
+name = 'user.test'
+assert os.listxattr('/etc/passwd') == []
+fails(errno.ENODATA, os.getxattr, '/etc/passwd', name)
+fails(errno.EROFS, os.setxattr, '/etc/passwd', name, b'1')
+fails(errno.EROFS, os.removexattr, '/etc/passwd', name)
+fails(errno.ENOENT, os.listxattr, 'missing')
+fails(errno.EBADF, os.listxattr, 12345)
+os.mknod('target', 0o600)
+os.mknod('other', stat.S_IFREG | 0o600)
+assert stat.S_ISREG(os.stat('target').st_mode)
+assert stat.S_ISREG(os.stat('other').st_mode)
+fails(errno.EEXIST, os.mknod, 'target', 0o600)
+os.symlink('target', 'link')
+assert not os.listxattr('target')
+fd = os.open('target', os.O_RDONLY)
+os.utime('target', ns=(123, 456))
+libc = ctypes.CDLL(None, use_errno=True)
+watch = libc.inotify_init1(os.O_NONBLOCK)
+wd = libc.inotify_add_watch(watch, b'target', 4)
+assert wd >= 0
+os.setxattr(fd, name, b'a\0b', os.XATTR_CREATE)
+assert struct.unpack('iIII', os.read(watch, 16)) == (wd, 4, 0, 0)
+assert os.fstat(fd).st_mtime_ns == 456
+assert os.getxattr('link', name) == b'a\0b'
+assert os.getxattr('/proc/self/fd/%d' % fd, name) == b'a\0b'
+assert os.listxattr(fd) == [name]
+assert not os.listxattr('link', follow_symlinks=False)
+fails(errno.ENODATA, os.getxattr, 'link', name, follow_symlinks=False)
+fails(errno.EPERM, os.setxattr, 'link', name, b'1', follow_symlinks=False)
+fails(errno.EEXIST, os.setxattr, 'link', name, b'1', os.XATTR_CREATE)
+fails(errno.ENODATA, os.setxattr, fd, 'user.other', b'1', os.XATTR_REPLACE)
+fails(errno.ERANGE, os.setxattr, fd, 'a' * 256, b'1')
+fails(errno.E2BIG, os.setxattr, fd, name, bytes(65537))
+fails(errno.EINVAL, os.setxattr, fd, name, b'1', 4)
+fails(errno.EINVAL, os.setxattr, fd, 'user.', b'')
+fails(errno.EOPNOTSUPP, os.setxattr, fd, 'unknown.test', b'')
+assert libc.fgetxattr(fd, name.encode(), None, 0) == 3
+assert libc.flistxattr(fd, None, 0) == len(name) + 1
+buf = ctypes.create_string_buffer(b'abc')
+assert libc.fgetxattr(fd, name.encode(), buf, 1) == -1
+assert ctypes.get_errno() == errno.ERANGE and buf.value == b'abc'
+assert libc.flistxattr(fd, buf, 1) == -1
+assert ctypes.get_errno() == errno.ERANGE and buf.value == b'abc'
+assert libc.fgetxattr(fd, name.encode(), None, 3) == -1
+assert ctypes.get_errno() == errno.EFAULT
+os.setxattr('target', name, b'', os.XATTR_REPLACE)
+assert os.getxattr(fd, name) == b''
+os.rename('target', 'renamed')
+os.unlink('renamed')
+os.setxattr(fd, name, b'z')
+assert os.getxattr(fd, name) == b'z'
+os.removexattr(fd, name)
+assert not os.listxattr(fd)
+fails(errno.ENODATA, os.removexattr, fd, name)
+os.close(fd)
+os.close(watch)
+
+directory = os.open('.', os.O_DIRECTORY)
+os.setxattr('other', name, b'val')
+os.mkdir('dir')
+os.setxattr('dir', name, b'123')
+assert os.getxattr('dir', name) == b'123'
+os.removexattr('dir', name)
+# The four Linux arm64 *xattrat syscalls accept a directory fd or AT_EMPTY_PATH.
+value = ctypes.create_string_buffer(b'abc')
+args = struct.pack('QII', ctypes.addressof(value), 3, os.XATTR_CREATE)
+assert libc.syscall(463, directory, b'dir', 0, name.encode(), args, 16) == 0
+buf = ctypes.create_string_buffer(64)
+args = struct.pack('QII', ctypes.addressof(buf), len(buf), 0)
+assert libc.syscall(464, directory, b'dir', 0, name.encode(), args, 16) == 3
+assert buf.value == b'abc'
+subdir = os.open('dir', os.O_DIRECTORY)
+assert libc.syscall(465, subdir, b'', 0x1000, buf, len(buf)) == len(name) + 1
+assert buf.value == name.encode()
+assert libc.syscall(466, subdir, None, 0x1000, name.encode()) == 0
+assert not os.listxattr(subdir)
+os.close(subdir)
+os.close(directory)
+path_fd = os.open('other', os.O_PATH)
+fails(errno.EBADF, os.listxattr, path_fd)
+os.close(path_fd)
+os.chmod('other', 0o600)
+os.setuid(65534)
+fails(errno.EACCES, os.getxattr, 'other', name)
+fails(errno.EACCES, os.setxattr, 'other', name, b'bad')
+fails(errno.EPERM, os.setxattr, '.', name, b'bad')
+print('xattr ok')
+"#;
+    let output = run(
+        Path::new(&image),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"xattr ok\n");
     assert!(output.stderr.is_empty());
     Ok(())
 }
@@ -1026,6 +1439,143 @@ fn guest_background_job_runs_while_shell_waits_on_piped_input() -> anyhow::Resul
 
 #[test]
 #[ignore = "requires a linux/arm64 Python image tar"]
+fn guest_statfs_agrees_with_mounts_and_tracks_open_files() -> anyhow::Result<()> {
+    let script = r#"
+import ctypes, errno, os
+
+with open('/proc/self/mountinfo') as f:
+    entries = {row[4]: row for row in map(str.split, f)}
+with open('/proc/mounts') as f:
+    mounts = {row[1]: row for row in map(str.split, f)}
+for path in ('/', '/tmp', '/dev/shm', '/proc'):
+    row = entries[path]
+    dev = os.stat(path).st_dev
+    assert row[2] == f'{os.major(dev)}:{os.minor(dev)}'
+    kind, source = row[row.index('-')+1:][:2]
+    assert (kind, source) == (mounts[path][2], mounts[path][0])
+    fs = os.statvfs(path)
+    readonly = path == '/proc'
+    assert bool(fs.f_flag & os.ST_RDONLY) == readonly
+    for flags in (row[5], mounts[path][3]):
+        assert ('ro' if readonly else 'rw') in flags.split(',')
+    fd = os.open(path, os.O_PATH)
+    assert os.fstatvfs(fd).f_fsid == fs.f_fsid
+    os.close(fd)
+
+def error(expected, fn, *args):
+    try:
+        fn(*args)
+    except OSError as exc:
+        assert exc.errno == expected, exc
+    else:
+        raise AssertionError((fn, args))
+
+os.symlink('/dev/shm', '/tmp/link')
+assert os.statvfs('/tmp/link').f_fsid == os.statvfs('/dev/shm').f_fsid
+assert os.statvfs('/tmp/link').f_fsid != os.statvfs('/tmp').f_fsid
+os.unlink('/tmp/link')
+os.symlink('loop', '/tmp/loop')
+error(errno.ELOOP, os.statvfs, '/tmp/loop')
+os.unlink('/tmp/loop')
+error(errno.ENOENT, os.statvfs, '/tmp/link')
+error(errno.ENOTDIR, os.statvfs, '/dev/null/child')
+libc = ctypes.CDLL(None, use_errno=True)
+assert libc.statfs(b'/', None) == -1 and ctypes.get_errno() == errno.EFAULT
+
+before = os.statvfs('/tmp')
+assert 0 < before.f_bavail <= before.f_bfree <= before.f_blocks
+fd = os.open('/tmp/file', os.O_CREAT | os.O_RDWR, 0o600)
+os.ftruncate(fd, 2 * before.f_frsize)
+os.unlink('/tmp/file')
+used = os.fstatvfs(fd)
+assert used.f_fsid == before.f_fsid
+assert used.f_bfree == before.f_bfree - 2
+assert used.f_ffree == before.f_ffree - 1
+assert os.statvfs('/dev/shm').f_bfree == used.f_bfree
+assert libc.fstatfs(fd, None) == -1 and ctypes.get_errno() == errno.EFAULT
+other = os.dup(fd)
+os.close(fd)
+error(errno.EBADF, os.fstatvfs, fd)
+os.ftruncate(other, before.f_frsize)
+assert os.statvfs('/tmp').f_bfree == before.f_bfree - 1
+os.close(other)
+assert os.statvfs('/tmp') == before
+print('statfs ok')
+"#;
+    let output = runner()
+        .arg(image()?)
+        .args(["--", "python3", "-S", "-c", script])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"statfs ok\n");
+    assert!(output.stderr.is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn guest_exit_releases_only_the_exiting_process_file_handles() -> anyhow::Result<()> {
+    let script = r#"
+import os, sys
+
+def open_unlinked():
+    fd = os.open('/tmp/held', os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    os.unlink('/tmp/held')
+    os.write(fd, b'x' * 8192)
+    return fd
+
+def wait(pid):
+    assert os.waitpid(pid, 0) == (pid, 0)
+
+before = os.statvfs('/tmp')
+pid = os.fork()
+if pid == 0:
+    open_unlinked()
+    os._exit(0)
+wait(pid)
+assert os.statvfs('/tmp') == before
+
+fd = open_unlinked()
+held = os.statvfs('/tmp')
+assert held.f_bfree < before.f_bfree and held.f_ffree < before.f_ffree
+pid = os.fork()
+if pid == 0:
+    os._exit(0)
+wait(pid)
+assert os.statvfs('/tmp') == held
+assert os.pread(fd, 1, 0) == b'x'
+os.close(fd)
+assert os.statvfs('/tmp') == before
+
+fd = open_unlinked()
+os.set_inheritable(fd, True)
+code = f"import os; assert os.pread({fd}, 1, 0) == b'x'"
+wait(os.posix_spawn(sys.executable, [sys.executable, '-S', '-c', code], os.environ))
+assert os.pread(fd, 1, 0) == b'x'
+os.close(fd)
+assert os.statvfs('/tmp') == before
+print('file lifetime ok')
+"#;
+    let output = runner()
+        .arg(image()?)
+        .args(["--", "python3", "-S", "-c", script])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"file lifetime ok\n");
+    assert!(output.stderr.is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_tmpfs_supports_sqlite_and_open_file_lifetimes() -> anyhow::Result<()> {
     let image = image()?;
     let script = r#"
@@ -1039,7 +1589,7 @@ import time
 
 directory = '/tmp/kakuji-tests'
 assert os.access('/tmp', os.R_OK | os.W_OK | os.X_OK)
-assert not os.access('/etc', os.W_OK)
+assert os.access('/etc', os.W_OK)
 try:
     os.mkdir('/')
 except FileExistsError:
@@ -1110,11 +1660,11 @@ os.close(dir_fd)
 os.rmdir(directory)
 assert not os.path.exists(directory)
 try:
-    open('/etc/kakuji-test', 'wb')
+    open('/etc/passwd', 'r+b')
 except OSError as error:
     assert error.errno == errno.EROFS
 else:
-    raise AssertionError('the image was writable')
+    raise AssertionError('an existing image file was writable')
 try:
     open(directory + '/missing', 'wb')
 except OSError as error:
@@ -1287,6 +1837,79 @@ print('guest memory budget ok')
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(output.stdout, b"guest memory budget ok\n");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn guest_tmpfs_rejects_final_dot_entries_without_changing_the_tree() -> anyhow::Result<()> {
+    let image = image()?;
+    let script = r#"
+import ctypes, errno, os
+
+def fails(code, fn, *args, **kwargs):
+    try:
+        fn(*args, **kwargs)
+    except OSError as error:
+        assert error.errno == code, (fn, args, error)
+    else:
+        raise AssertionError((fn, args))
+
+os.chdir('/tmp')
+os.makedirs('a/b')
+os.mkdir('d')
+os.symlink('a/b', 'link')
+open('file', 'w').close()
+fd = os.open('a', os.O_DIRECTORY)
+original = {path: os.stat(path).st_ino for path in ('a', 'a/b', 'd')}
+libc = ctypes.CDLL(None, use_errno=True)
+for leaf, code in (('.', errno.EINVAL), ('..', errno.ENOTEMPTY)):
+    path = 'a/b/' + leaf
+    fails(errno.EBUSY, os.rename, path, 'c')
+    fails(errno.EBUSY, os.rename, 'd', path)
+    fails(code, os.rmdir, path)
+    fails(code, os.rmdir, 'link/' + leaf + '//')
+    fails(errno.EISDIR, os.unlink, path)
+    fails(errno.ENOENT, os.rmdir, 'missing/' + leaf)
+    fails(errno.ENOTDIR, os.rmdir, 'file/' + leaf)
+    fails(errno.ENOENT, os.rename, path, 'missing/c')
+    fails(errno.ENOTDIR, os.rename, 'file/' + leaf, 'c')
+    fails(errno.EBUSY, os.rename, 'b/' + leaf, 'c', src_dir_fd=fd)
+    fails(errno.EBUSY, os.rename, 'd', 'b/' + leaf, dst_dir_fd=fd)
+    fails(code, os.rmdir, 'b/' + leaf, dir_fd=fd)
+    # AArch64 renameat2 checks the old component before RENAME_NOREPLACE.
+    for flags, expected in ((1, errno.EEXIST), (2, errno.EBUSY)):
+        assert libc.syscall(276, -100, b'd', -100, path.encode(), flags) == -1
+        assert ctypes.get_errno() == expected
+        assert libc.syscall(276, -100, path.encode(), -100, b'd', flags) == -1
+        assert ctypes.get_errno() == errno.EBUSY
+    assert not os.path.exists('c')
+    assert all(os.stat(path).st_ino == ino for path, ino in original.items())
+
+# Ordinary lookups and intermediate dot components still walk directories.
+assert os.stat('a/b/..').st_ino == original['a']
+os.rename('./b/../b/', '../d/.../', src_dir_fd=fd, dst_dir_fd=fd)
+assert os.stat('d/...').st_ino == original['a/b']
+os.rmdir('d/./.../')
+os.close(fd)
+os.chmod('d', 0)
+os.setuid(65534)
+fails(errno.EACCES, os.rmdir, 'd/.')
+fails(errno.EACCES, os.rename, 'd/..', 'c')
+print('final components ok')
+"#;
+    let output = run(
+        Path::new(&image),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"final components ok\n");
+    assert!(output.stderr.is_empty());
     Ok(())
 }
 
@@ -1485,6 +2108,60 @@ print('guest display transport primitives')
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(output.stdout, b"guest display transport primitives\n");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn unix_datagram_socketpair_preserves_messages_and_peer_shutdown_semantics() -> anyhow::Result<()> {
+    let image = image()?;
+    let script = r#"
+import errno, select, socket
+
+def expect_errno(code, call, *args):
+    try:
+        call(*args)
+    except OSError as error:
+        assert error.errno == code, error
+    else:
+        raise AssertionError(f'expected errno {code}')
+
+left, right = socket.socketpair(type=socket.SOCK_DGRAM)
+with left, right, socket.socket() as listener:
+    assert left.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) == socket.SOCK_DGRAM
+    listener.bind(('127.0.0.1', 0))
+    listener.listen()
+    expect_errno(errno.EAGAIN, left.recvfrom, 32, socket.MSG_DONTWAIT)
+    assert right.send(b'first') == 5
+    assert right.send(b'') == 0
+    assert right.send(b'last') == 4
+    assert select.select([listener, left], [], [], 0)[0] == [left]
+    assert left.recvmsg(2, 0, socket.MSG_PEEK) == (b'fi', [], socket.MSG_TRUNC, None)
+    assert left.recv(3) == b'fir'
+    assert left.recv(1) == b''
+    assert left.recv(32) == b'last'
+    right.shutdown(socket.SHUT_WR)
+    assert not select.select([left], [], [], 0)[0]
+    assert left.send(b'ack') == 3 and right.recv(8) == b'ack'
+    right.close()
+    assert not select.select([left], [], [], 0)[0]
+    expect_errno(errno.EAGAIN, left.recv, 8, socket.MSG_DONTWAIT)
+    expect_errno(errno.ECONNREFUSED, left.send, b'x')
+    expect_errno(errno.ENOTCONN, left.send, b'x')
+    expect_errno(errno.ENOTCONN, left.getpeername)
+    left.shutdown(socket.SHUT_RD)
+    expect_errno(errno.EAGAIN, left.recv, 8, socket.MSG_DONTWAIT)
+    assert left.recv(8) == b''
+print('unix datagram socketpair')
+"#;
+    let output = run(Path::new(&image), &["--", "python3", "-c", script], b"")?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"unix datagram socketpair\n");
+    assert!(output.stderr.is_empty());
     Ok(())
 }
 
@@ -2013,6 +2690,43 @@ print('parent death signal ok')
 
 #[test]
 #[ignore = "requires a linux/arm64 Python image tar"]
+fn guest_event_descriptors_share_an_anonymous_inode() -> anyhow::Result<()> {
+    let image = image()?;
+    let script = r#"import ctypes, os, select
+
+libc = ctypes.CDLL(None, use_errno=True)
+mask = (ctypes.c_ulong * 16)()
+with select.epoll() as ep:
+    descriptors = [
+        (ep.fileno(), '[eventpoll]'),
+        (os.eventfd(0), '[eventfd]'),
+        (libc.inotify_init1(0), 'inotify'),
+        (libc.signalfd(-1, mask, 0), '[signalfd]'),
+    ]
+    shared = os.fstat(ep.fileno())
+    assert shared.st_ino != 0
+    assert (shared.st_mode, shared.st_size, shared.st_nlink) == (0o600, 0, 1)
+    for fd, name in descriptors:
+        assert fd >= 0, ctypes.get_errno()
+        path = f'/proc/self/fd/{fd}'
+        assert os.path.samestat(shared, os.fstat(fd))
+        assert os.path.samestat(shared, os.stat(path))
+        assert os.readlink(path) == 'anon_inode:' + name
+print('anonymous inode ok')
+"#;
+    let output = run(Path::new(&image), &["--", "python3", "-c", script], b"")?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"anonymous inode ok\n");
+    assert!(output.stderr.is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_signalfd_reads_queued_process_signals() -> anyhow::Result<()> {
     let image = image()?;
     let script = r#"import ctypes, os, select, signal, struct
@@ -2271,6 +2985,80 @@ print('process-shared semaphore')
     assert_eq!(output.stdout, b"process-shared semaphore\n");
     assert!(output.stderr.is_empty());
     Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn redirected_stdin_preserves_file_type_and_position() -> anyhow::Result<()> {
+    use std::io::{Seek as _, SeekFrom};
+
+    let mut input = tempfile::tempfile()?;
+    input.write_all(b"abc")?;
+    input.write_all(&vec![b'x'; 256 * 1024])?;
+    input.write_all(b"END")?;
+    input.seek(SeekFrom::Start(1))?;
+    let script = r#"import errno, mmap, os, select, stat
+info = os.fstat(0)
+assert stat.S_ISREG(info.st_mode) and info.st_size == 256 * 1024 + 6
+with select.epoll() as epoll:
+    try:
+        epoll.register(0, select.EPOLLIN)
+    except PermissionError as e:
+        assert e.errno == errno.EPERM
+    else:
+        raise AssertionError('epoll accepted a regular file')
+other = os.dup(0)
+assert os.read(other, 2) == b'bc'
+assert os.pread(0, 3, 0) == b'abc'
+assert os.lseek(0, 0, os.SEEK_CUR) == 3
+assert os.read(0, 256 * 1024) == b'x' * (256 * 1024)
+assert os.read(other, 20) == b'END'
+assert os.read(0, 1) == b''
+assert os.lseek(other, -3, os.SEEK_END) == info.st_size - 3
+assert os.read(0, 1) == b'E'
+with mmap.mmap(0, 4096, access=mmap.ACCESS_COPY) as data:
+    assert data[:3] == b'abc'
+try:
+    os.open('/dev/tty', os.O_RDWR)
+except OSError as e:
+    assert e.errno == errno.ENXIO
+else:
+    raise AssertionError('unexpected controlling terminal')
+"#;
+    let output = runner()
+        .arg(image()?)
+        .args(["--", "python3", "-S", "-c", script])
+        .stdin(input.try_clone()?)
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(input.stream_position()?, input.metadata()?.len() - 2);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn tty_uses_the_controlling_terminal_after_stdin_redirection() -> anyhow::Result<()> {
+    let script = r#"import os, select, stat
+assert all(os.isatty(fd) for fd in (0, 1, 2))
+os.dup2(os.open('/dev/null', os.O_RDONLY), 0)
+fd = os.open('/dev/tty', os.O_RDWR)
+assert os.isatty(fd) and stat.S_ISCHR(os.fstat(fd).st_mode)
+assert select.select([fd], [], [], 0)[0] == []
+os.write(fd, b'INPUT> ')
+assert select.select([fd], [], [], 10)[0] == [fd]
+assert os.read(fd, 2) == b'fi'
+assert os.read(2, 4) == b'rst\n'
+os.write(fd, b'input drained\nINPUT> ')
+assert os.read(fd, 10) == b'exit\n'
+"#;
+    tty_session(
+        &["python3", "-S", "-u", "-c", script],
+        "INPUT> ",
+        b"first\n",
+        "input drained\r\n",
+        b"exit\n",
+        0,
+    )
 }
 
 #[test]

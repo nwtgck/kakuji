@@ -106,6 +106,13 @@ pub(in super::super) enum ThreadStop {
 }
 
 impl ThreadStop {
+    pub(super) fn state(&self) -> ThreadState {
+        match self {
+            Self::Retry(..) | Self::Futex(_) => ThreadState::Sleeping,
+            Self::Ready { .. } | Self::Complete(_) => ThreadState::Running,
+        }
+    }
+
     pub(in super::super) fn wait(&self) -> PollWait {
         match self {
             Self::Futex(wait) => PollWait {
@@ -137,11 +144,39 @@ struct SuspendedThread {
     cpu_time: Duration,
 }
 
+pub(super) const TASK_COMM_LEN: usize = 16;
+
 #[derive(Clone, Copy, Default)]
 pub(in super::super) struct ThreadControls {
+    pub(super) name: [u8; TASK_COMM_LEN],
+    pub(in super::super) started: Duration,
     pub(in super::super) no_new_privileges: bool,
     pub(in super::super) keep_capabilities: bool,
     pub(in super::super) parent_death_signal: u8,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ThreadState {
+    Running,
+    Sleeping,
+    Stopped,
+    Zombie,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ThreadInfo {
+    pub(super) tid: u64,
+    pub(super) controls: ThreadControls,
+    pub(super) state: ThreadState,
+    pub(super) cpu_time: Duration,
+}
+
+impl ThreadControls {
+    pub(in super::super) fn set_name(&mut self, name: &[u8]) {
+        let len = name.len().min(TASK_COMM_LEN - 1);
+        self.name[..len].copy_from_slice(&name[..len]);
+        self.name[len..].fill(0);
+    }
 }
 
 pub(in super::super) struct Threads {
@@ -149,6 +184,7 @@ pub(in super::super) struct Threads {
     token: u64,
     starting: Option<ThreadStart>,
     suspended: VecDeque<SuspendedThread>,
+    exited_leader: Option<Box<ThreadInfo>>,
     waiting: Option<FutexWait>,
     pub(in super::super) controls: ThreadControls,
     pub(in super::super) cpu_time: Duration,
@@ -162,6 +198,7 @@ impl Threads {
             token,
             starting: None,
             suspended: VecDeque::new(),
+            exited_leader: None,
             waiting: None,
             controls: ThreadControls::default(),
             cpu_time: Duration::ZERO,
@@ -169,8 +206,18 @@ impl Threads {
         }
     }
 
-    pub(super) fn tid(&self) -> u64 {
+    pub(in super::super) fn tid(&self) -> u64 {
         self.tid
+    }
+
+    pub(super) fn recipient(&self, owner: u64, blocked: u64, bit: u64) -> Option<u64> {
+        if (owner == 0 || owner == self.tid) && blocked & bit == 0 {
+            return Some(self.tid);
+        }
+        self.suspended
+            .iter()
+            .find(|t| (owner == 0 || owner == t.tid) && t.attributes.blocked & bit == 0)
+            .map(|t| t.tid)
     }
 
     pub(super) fn pending_token(&self, token: u64) -> bool {
@@ -192,8 +239,41 @@ impl Threads {
         self.suspended.len() + 1
     }
 
+    pub(in super::super) fn running_siblings(&self) -> usize {
+        self.suspended
+            .iter()
+            .filter(|thread| matches!(thread.stop.state(), ThreadState::Running))
+            .count()
+    }
+
     pub(super) fn ids(&self) -> impl Iterator<Item = u64> + '_ {
         std::iter::once(self.tid).chain(self.suspended.iter().map(|thread| thread.tid))
+    }
+
+    pub(super) fn info(&self, tid: u64) -> Option<ThreadInfo> {
+        if tid == self.tid {
+            return Some(ThreadInfo {
+                tid,
+                controls: self.controls,
+                state: ThreadState::Running,
+                cpu_time: self.cpu_time,
+            });
+        }
+        self.suspended
+            .iter()
+            .find(|thread| thread.tid == tid)
+            .map(|thread| ThreadInfo {
+                tid,
+                controls: thread.controls,
+                state: thread.stop.state(),
+                cpu_time: thread.cpu_time,
+            })
+            .or_else(|| {
+                self.exited_leader
+                    .as_deref()
+                    .filter(|leader| leader.tid == tid)
+                    .copied()
+            })
     }
 
     pub(in super::super) fn parent_death_signals(&self) -> impl Iterator<Item = u8> + '_ {
@@ -344,6 +424,7 @@ impl SyscallContext<'_, '_> {
             stop: ThreadStop::Ready { preempted: false },
             controls: ThreadControls {
                 parent_death_signal: 0,
+                started: self.clocks.elapsed(),
                 ..self.threads.controls
             },
             cpu_time: Duration::ZERO,
@@ -363,13 +444,62 @@ impl SyscallContext<'_, '_> {
             .iter()
             .position(|thread| !matches!(thread.stop, ThreadStop::Futex(_)));
         let next = if exiting { next.or(Some(0)) } else { next };
-        let Some(thread) = next.and_then(|index| self.threads.suspended.remove(index)) else {
-            return Ok(false);
-        };
+        let Some(index) = next else { return Ok(false) };
+        self.activate_thread(memory, stop, index, exiting)?;
+        Ok(true)
+    }
+
+    // A signal can interrupt a futex wait. Preserve the original stop until
+    // enter_signal constructs the interrupted thread's return context.
+    pub(super) fn activate_recipient(
+        &mut self,
+        memory: &mut [u8],
+        stop: &mut ThreadStop,
+        tid: u64,
+    ) -> anyhow::Result<()> {
+        if self.threads.tid != tid {
+            let index = self
+                .threads
+                .suspended
+                .iter()
+                .position(|t| t.tid == tid)
+                .context("Missing signal recipient")?;
+            self.activate_thread(memory, stop, index, false)?;
+        }
+        Ok(())
+    }
+
+    fn activate_thread(
+        &mut self,
+        memory: &mut [u8],
+        stop: &mut ThreadStop,
+        index: usize,
+        exiting: bool,
+    ) -> anyhow::Result<()> {
+        let thread = self
+            .threads
+            .suspended
+            .remove(index)
+            .context("Missing suspended guest thread")?;
+        if exiting {
+            self.task
+                .rootfs
+                .jobs
+                .borrow_mut()
+                .drop_thread_signals(self.task.pid, self.threads.tid);
+        }
         let task = self.task.current_task;
         let previous = std::mem::replace(stop, thread.stop);
         let attributes = ThreadAttributes::read(memory, task)?;
-        if !exiting {
+        if exiting && self.threads.tid == self.task.pid {
+            // The group is still alive even though its leader is no longer scheduled.
+            self.threads.exited_leader = Some(Box::new(ThreadInfo {
+                tid: self.task.pid,
+                controls: self.threads.controls,
+                state: ThreadState::Zombie,
+                cpu_time: self.threads.cpu_time,
+            }));
+        } else if !exiting {
             self.threads.suspended.push_back(SuspendedThread {
                 tid: self.threads.tid,
                 registers: self.cpu.save_registers()?,
@@ -387,7 +517,7 @@ impl SyscallContext<'_, '_> {
             &thread.registers,
             !matches!(*stop, ThreadStop::Ready { .. }),
         )?;
-        Ok(true)
+        Ok(())
     }
 
     pub(in super::super) fn clear_thread_tid(&mut self, memory: &[u8]) -> anyhow::Result<()> {

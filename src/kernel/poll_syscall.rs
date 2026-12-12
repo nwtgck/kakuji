@@ -7,7 +7,7 @@ use crate::guest::memory::{read_u32, read_u64};
 use anyhow::{bail, ensure};
 use rustix::event::{PollFlags, Timespec};
 
-use super::{EventFile, FILE_TABLE_SIZE, POLL_GUEST_STREAM, SyscallContext, entry, poll};
+use super::{FILE_TABLE_SIZE, POLL_GUEST_STREAM, Stream, SyscallContext, entry, poll};
 
 const POLLOUT: u64 = 0x0004;
 const POLLWRNORM: u64 = 0x0100;
@@ -21,6 +21,9 @@ const SELECT_EVENTS: [u64; 3] = [
 #[derive(Clone, Copy)]
 pub(in super::super) struct PollWait {
     pub deadline: Option<Instant>,
+    // A descriptor wakeup can change on each scan. It must not replace the
+    // caller's timeout when another reader drains or rearms a timer.
+    pub timer: Option<Instant>,
     pub stdin: PollFlags,
     pub restore_signal_mask: Option<u64>,
 }
@@ -29,6 +32,7 @@ impl Default for PollWait {
     fn default() -> Self {
         Self {
             deadline: None,
+            timer: None,
             stdin: PollFlags::empty(),
             restore_signal_mask: None,
         }
@@ -36,8 +40,17 @@ impl Default for PollWait {
 }
 
 impl PollWait {
+    pub(super) fn watch_timer(&mut self, deadline: Option<Instant>) {
+        self.timer = self.timer.into_iter().chain(deadline).min();
+    }
+
     pub(in super::super) fn include(&mut self, other: Self) {
-        self.deadline = self.deadline.into_iter().chain(other.deadline).min();
+        self.deadline = self
+            .deadline
+            .into_iter()
+            .chain(other.deadline)
+            .chain(other.timer)
+            .min();
         self.stdin |= other.stdin;
     }
 }
@@ -172,17 +185,22 @@ impl SyscallContext<'_, '_> {
                     ready += 1;
                 } else {
                     set[byte] &= !bit;
-                    let waits_for_input = if self.stdio_index(file) == Some(0) && index != 1 {
-                        if index == 0 {
-                            PollFlags::IN
+                    let waits_for_input =
+                        if matches!(self.stream(file), Some(Stream::Input | Stream::Terminal))
+                            && index != 1
+                        {
+                            if index == 0 {
+                                PollFlags::IN
+                            } else {
+                                PollFlags::PRI
+                            }
                         } else {
-                            PollFlags::PRI
-                        }
-                    } else {
-                        self.event_files
-                            .get(&file)
-                            .map_or(PollFlags::empty(), EventFile::input_interest)
-                    };
+                            self.event_files
+                                .get(&file)
+                                .map_or(PollFlags::empty(), |event| {
+                                    event.input_interest(&mut self.poll_wait)
+                                })
+                        };
                     interest |= waits_for_input;
                 }
             }
@@ -230,13 +248,23 @@ impl SyscallContext<'_, '_> {
         } else if let Some(socket) = self.sockets.get(&file) {
             socket.poll_events()
         } else if let Some(event) = self.event_files.get(&file) {
-            u64::from(event.poll(&self.task.rootfs.jobs.borrow(), self.task.pid, stdin as u32))
-        } else if self.stdio_index(file) == Some(0) {
-            stdin
-        } else if matches!(self.stdio_index(file), Some(1 | 2)) {
-            POLLOUT | POLLWRNORM
+            u64::from(
+                event.poll(
+                    self.task
+                        .rootfs
+                        .jobs
+                        .borrow()
+                        .signals(self.task.pid, self.threads.tid()),
+                    stdin as u32,
+                ),
+            )
         } else {
-            POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM
+            match self.stream(file) {
+                Some(Stream::Input) => stdin,
+                Some(Stream::Terminal) => stdin | POLLOUT | POLLWRNORM,
+                Some(Stream::Output | Stream::Error) => POLLOUT | POLLWRNORM,
+                None => POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM,
+            }
         }
     }
 
@@ -287,7 +315,7 @@ impl SyscallContext<'_, '_> {
             "The poll probe expects immediate polling of a guest stream"
         );
         let handle = self.task.file(file)?;
-        if matches!(handle.data, crate::image::FileData::Device(_)) {
+        if matches!(handle.data, crate::image::FileData::Device(_)) && self.stream(file).is_none() {
             return Ok(POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM);
         }
         if let Some(pipe) = self.pipes.get(&file) {
@@ -297,23 +325,28 @@ impl SyscallContext<'_, '_> {
             return Ok(socket.poll_events());
         }
         if let Some(event) = self.event_files.get(&file) {
-            let interest = event.input_interest();
+            let interest = event.input_interest(&mut self.poll_wait);
             self.poll_wait.stdin |= interest;
             let input_ready = self.stdin_ready(interest)?;
-            return Ok(u64::from(event.poll(
-                &self.task.rootfs.jobs.borrow(),
-                self.task.pid,
-                input_ready as u32,
-            )));
+            return Ok(u64::from(
+                event.poll(
+                    self.task
+                        .rootfs
+                        .jobs
+                        .borrow()
+                        .signals(self.task.pid, self.threads.tid()),
+                    input_ready as u32,
+                ),
+            ));
         }
-        if self.stdio_index(file) == Some(0) {
+        if matches!(self.stream(file), Some(Stream::Input | Stream::Terminal)) {
             let key = read_u64(memory, table + poll::POLL_TABLE_STRUCT_FIELD_1 as u64)?;
             let interest = stdin_poll_flags(key);
             self.poll_wait.stdin |= interest;
-            return self.stdin_ready(interest);
+            return Ok(self.descriptor_events(file, self.stdin_ready(interest)?));
         }
         ensure!(
-            matches!(self.stdio_index(file), Some(1 | 2)),
+            matches!(self.stream(file), Some(Stream::Output | Stream::Error)),
             "Guest poll referenced an unknown stream"
         );
         Ok(POLLOUT | POLLWRNORM)

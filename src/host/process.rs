@@ -3,6 +3,7 @@ use std::fs::File;
 use std::io::{self, IoSlice, IoSliceMut, IsTerminal as _, Read as _, Seek as _};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
@@ -26,7 +27,6 @@ use super::terminal::Terminal;
 
 pub(crate) const RUN_WORKER_COMMAND: &str = "__run-worker";
 pub(crate) const PREPARE_WORKER_COMMAND: &str = "__prepare-worker";
-const DEFAULT_PROCESS_LIMIT: u8 = 8;
 pub(crate) const MAX_PROCESS_LIMIT: u8 = 24;
 const WORKER_FD_COUNT: usize = if cfg!(kakuji_kwemu) {
     4 + 2 * MAX_PROCESS_LIMIT as usize
@@ -36,14 +36,6 @@ const WORKER_FD_COUNT: usize = if cfg!(kakuji_kwemu) {
 #[cfg(kakuji_kwemu)]
 const WORKER_SHA2: u8 = 0x80;
 
-pub(crate) fn default_process_limit(gui: bool) -> u8 {
-    if gui {
-        MAX_PROCESS_LIMIT
-    } else {
-        DEFAULT_PROCESS_LIMIT
-    }
-}
-
 pub(crate) enum Cpu {
     Rust {
         memory: Option<u64>,
@@ -52,11 +44,26 @@ pub(crate) enum Cpu {
     Kwemu,
 }
 
+impl Cpu {
+    pub(crate) fn default_process_limit(&self, gui: bool) -> u8 {
+        // Rust CPU slots are initialized on demand. Each kwemu slot
+        // requires a separate host helper at launch.
+        match (self, gui) {
+            #[cfg(kakuji_kwemu)]
+            (Self::Kwemu, false) => 8,
+            _ => MAX_PROCESS_LIMIT,
+        }
+    }
+}
+
 pub(crate) struct RunOptions {
+    pub(crate) mounts: super::mount::Sources,
     pub(crate) tty: bool,
     pub(crate) stdin: bool,
     pub(crate) cpu: Cpu,
     pub(crate) gui: Option<GuiAddress>,
+    pub(crate) event_log: Option<PathBuf>,
+    pub(crate) profile: Option<PathBuf>,
     pub(crate) network: NetworkPolicy,
     pub(crate) process_limit: u8,
 }
@@ -68,12 +75,16 @@ pub(crate) struct CpuPipes {
 }
 
 pub(crate) struct WorkerFiles {
+    pub(crate) signals: Option<File>,
+    pub(crate) mounts: Vec<std::rc::Rc<super::mount::Mount>>,
     pub(crate) image: File,
     pub(crate) spool: File,
     pub(crate) stdin: File,
     pub(crate) tty: bool,
     pub(crate) cpu: WorkerCpu,
     pub(crate) gui: Option<GuiChannel>,
+    pub(crate) event_log: Option<File>,
+    pub(crate) profile: Option<File>,
     pub(crate) egress: Option<(Channel, NetworkPolicy)>,
 }
 
@@ -186,16 +197,25 @@ pub(crate) fn run_worker(
     options: RunOptions,
 ) -> anyhow::Result<u8> {
     let RunOptions {
+        mounts,
         tty,
         stdin: attach_input,
         cpu,
         gui,
+        event_log,
+        profile,
         network,
         process_limit,
     } = options;
     network.validate_forwards()?;
     let gui = gui.map(GuiListener::bind).transpose()?;
     let image = open_image(image)?;
+    ensure!(
+        event_log.is_none() || event_log != profile,
+        "Use separate paths for --event-log and --profile"
+    );
+    let event_log = diagnostic_file(event_log, "event log")?;
+    let profile = diagnostic_file(profile, "profile")?;
     let spool = tempfile::tempfile().context("Creating rootfs spool")?;
     #[cfg(kakuji_kwemu)]
     let mut helpers = Vec::new();
@@ -249,6 +269,12 @@ pub(crate) fn run_worker(
     if gui.is_some() {
         worker.arg("--gui");
     }
+    if event_log.is_some() {
+        worker.arg("--event-log");
+    }
+    if profile.is_some() {
+        worker.arg("--profile");
+    }
     if network.all {
         worker.arg("--allow-net-all");
     }
@@ -257,6 +283,9 @@ pub(crate) fn run_worker(
     }
     for rule in &network.forwards {
         worker.arg("--port").arg(rule.to_string());
+    }
+    if mounts.enabled() {
+        worker.arg("--mounts");
     }
     if !argv.is_empty() {
         worker.arg("--").args(argv);
@@ -296,6 +325,12 @@ pub(crate) fn run_worker(
         marker
     };
     send_files(&control, marker, &fds)?;
+    if let Some(file) = event_log {
+        send_files(&control, b'E', &[file.as_fd()])?;
+    }
+    if let Some(file) = profile {
+        send_files(&control, b'S', &[file.as_fd()])?;
+    }
     let _gui_server = if let Some((listener, launcher, guest)) = gui {
         send_files(&control, b'G', &[guest.as_fd()])?;
         Some(listener.serve(launcher)?)
@@ -305,6 +340,16 @@ pub(crate) fn run_worker(
     if network.enabled() {
         let worker = egress::open(network).context("Starting the network broker")?;
         send_files(&control, b'N', &[worker.as_fd()])?;
+    }
+    // The mount broker uses the original control socket for SCM_RIGHTS.
+    // Keep terminal signals off that stream while files can be opened.
+    if mounts.enabled() {
+        let (launcher, worker) = UnixStream::pair()?;
+        if tty {
+            send_files(&control, b'I', &[worker.as_fd()])?;
+        }
+        super::mount::serve(control, mounts)?;
+        control = launcher;
     }
     drop((image, spool, cpu));
     if let Some(terminal) = terminal {
@@ -392,6 +437,20 @@ fn image_from_stdin() -> anyhow::Result<File> {
     Ok(file)
 }
 
+// Only the launcher resolves host paths. Never overwrite an image, follow
+// an existing symlink or open an existing FIFO for diagnostics.
+fn diagnostic_file(path: Option<PathBuf>, kind: &str) -> anyhow::Result<Option<File>> {
+    path.map(|path| {
+        File::options()
+            .append(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .with_context(|| format!("Creating guest {kind} {}", path.display()))
+    })
+    .transpose()
+}
+
 fn open_image(path: &Path) -> anyhow::Result<File> {
     rustix::fs::open(
         path,
@@ -410,7 +469,7 @@ fn worker_status(child: &mut RunProcess) -> anyhow::Result<u8> {
     Ok(u8::try_from(code.context("Missing worker exit status")?)?)
 }
 
-fn send_files(
+pub(super) fn send_files(
     control: &UnixStream,
     kind: u8,
     fds: &[std::os::fd::BorrowedFd<'_>],
@@ -459,7 +518,7 @@ fn readiness_byte(reader: &mut (impl io::Read + AsFd)) -> anyhow::Result<u8> {
     Ok(byte[0])
 }
 
-fn receive_files<const N: usize>(kind: u8) -> anyhow::Result<[File; N]> {
+pub(super) fn receive_files<const N: usize>(kind: u8) -> anyhow::Result<[File; N]> {
     let (marker, files) = receive_file_list(N)?;
     ensure!(marker == kind, "Invalid worker descriptor message");
     files
@@ -529,43 +588,58 @@ pub(crate) fn receive_prepare_files<const N: usize>() -> anyhow::Result<[File; N
 pub(crate) fn receive_worker_files(
     cpu: Cpu,
     gui: bool,
+    event_log: bool,
+    profile: bool,
     process_limit: u8,
     network: NetworkPolicy,
+    mounts: bool,
 ) -> anyhow::Result<WorkerFiles> {
     let tty = environment::worker_mode().context("Start a guest with kakuji run")?;
     #[cfg(target_os = "macos")]
     announce_worker_ready()?;
     let marker = if tty { b'T' } else { b'F' };
-    match cpu {
+    let (image, spool, stdin, cpu) = match cpu {
         Cpu::Rust { memory } => {
             let memory = memory.context("Missing memory limit from the launcher")?;
             let [image, spool, stdin] = receive_files(marker)?;
-            Ok(WorkerFiles {
-                image,
-                spool,
-                stdin,
-                tty,
-                cpu: WorkerCpu::Rust {
-                    process_limit: usize::from(process_limit),
-                    memory,
-                },
-                gui: receive_gui_channel(gui)?,
-                egress: receive_egress(network)?,
-            })
+            let cpu = WorkerCpu::Rust {
+                process_limit: usize::from(process_limit),
+                memory,
+            };
+            (image, spool, stdin, cpu)
         }
         #[cfg(kakuji_kwemu)]
-        Cpu::Kwemu => receive_kwemu_files(marker, tty, gui, process_limit, network),
-    }
+        Cpu::Kwemu => receive_kwemu_files(marker, process_limit)?,
+    };
+    Ok(WorkerFiles {
+        image,
+        spool,
+        stdin,
+        tty,
+        cpu,
+        event_log: receive_diagnostic(event_log, b'E')?,
+        profile: receive_diagnostic(profile, b'S')?,
+        gui: receive_gui_channel(gui)?,
+        egress: receive_egress(network)?,
+        signals: if tty && mounts {
+            let [fd] = receive_files(b'I')?;
+            Some(fd)
+        } else {
+            None
+        },
+        mounts: if mounts {
+            super::mount::receive()?
+        } else {
+            Vec::new()
+        },
+    })
 }
 
 #[cfg(kakuji_kwemu)]
 fn receive_kwemu_files(
     marker: u8,
-    tty: bool,
-    gui: bool,
     process_limit: u8,
-    network: NetworkPolicy,
-) -> anyhow::Result<WorkerFiles> {
+) -> anyhow::Result<(File, File, File, WorkerCpu)> {
     let count = usize::from(process_limit);
     let (received, files) = receive_file_list(4 + count * 2)?;
     ensure!(
@@ -586,19 +660,24 @@ fn receive_kwemu_files(
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    Ok(WorkerFiles {
+    Ok((
         image,
         spool,
         stdin,
-        tty,
-        cpu: WorkerCpu::Kwemu {
+        WorkerCpu::Kwemu {
             shared_memory,
             pipes,
             sha2,
         },
-        gui: receive_gui_channel(gui)?,
-        egress: receive_egress(network)?,
-    })
+    ))
+}
+
+fn receive_diagnostic(enabled: bool, marker: u8) -> anyhow::Result<Option<File>> {
+    if !enabled {
+        return Ok(None);
+    }
+    let [file] = receive_files(marker).context("Receiving the guest diagnostic file")?;
+    Ok(Some(file))
 }
 
 fn receive_egress(policy: NetworkPolicy) -> anyhow::Result<Option<(Channel, NetworkPolicy)>> {

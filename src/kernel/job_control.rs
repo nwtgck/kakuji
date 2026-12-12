@@ -1,15 +1,20 @@
-use std::collections::BTreeMap;
+use std::cell::Cell;
+use std::collections::{BTreeMap, VecDeque};
+use std::rc::{Rc, Weak};
 
 use anyhow::{Context as _, ensure};
 
 const EPERM: i32 = 1;
 const ESRCH: i32 = 3;
+const EAGAIN: i32 = 11;
 const EACCES: i32 = 13;
 const ENOTTY: i32 = 25;
 
 pub(super) const SIGINT: u8 = 2;
 pub(super) const SIGQUIT: u8 = 3;
+pub(super) const SIGILL: u8 = 4;
 pub(super) const SIGKILL: u8 = 9;
+pub(super) const SIGSEGV: u8 = 11;
 pub(super) const SIGALRM: u8 = 14;
 pub(super) const SIGCHLD: u8 = 17;
 pub(super) const SIGCONT: u8 = 18;
@@ -53,28 +58,103 @@ pub(super) struct SignalInfo {
     pub(super) status: u32,
 }
 
+// Linux reserves the first 31 signal numbers for standard signals. libc
+// may reserve some additional real-time signals for its own thread runtime.
+const SIGRTMIN: u8 = 32;
+pub(super) const MAX_QUEUED_SIGNALS: u64 = 1024;
+
+struct PendingSignal {
+    first: SignalInfo,
+    more: VecDeque<SignalInfo>,
+}
+
 struct ProcessGroup {
+    real_uid: u32,
+    pending_limit: u64,
     group: u64,
     session: u64,
     parent: u64,
     execed: bool,
-    pending: BTreeMap<u8, SignalInfo>,
+    exit_signal: u8,
+    // Open process descriptors observe exit through a weak reference.
+    // Dropping the process at reap disconnects all of them permanently.
+    exited: Rc<Cell<bool>>,
+    // TID zero denotes a process-directed signal. A single number may be
+    // pending independently for the process and for each of its threads.
+    pending: BTreeMap<(u64, u8), PendingSignal>,
     signal_revision: u64,
 }
 
 impl ProcessGroup {
     fn queue(&mut self, signal: SignalInfo) {
+        self.queue_for(0, signal, false);
+    }
+
+    fn queue_for(&mut self, tid: u64, signal: SignalInfo, repeat: bool) {
         if signal.number == SIGCONT {
             self.pending
-                .retain(|&number, _| signal_bit(number) & STOP_SIGNALS == 0);
+                .retain(|&(_, number), _| signal_bit(number) & STOP_SIGNALS == 0);
         } else if signal_bit(signal.number) & STOP_SIGNALS != 0 {
-            self.pending.remove(&SIGCONT);
+            self.pending.retain(|&(_, number), _| number != SIGCONT);
         }
-        if let std::collections::btree_map::Entry::Vacant(entry) = self.pending.entry(signal.number)
-        {
-            entry.insert(signal);
-            self.signal_revision = self.signal_revision.wrapping_add(1);
+        use std::collections::btree_map::Entry;
+        match self.pending.entry((tid, signal.number)) {
+            Entry::Vacant(entry) => {
+                entry.insert(PendingSignal {
+                    first: signal,
+                    more: VecDeque::new(),
+                });
+            }
+            Entry::Occupied(mut entry) if repeat => entry.get_mut().more.push_back(signal),
+            Entry::Occupied(_) => return,
         }
+        self.signal_revision = self.signal_revision.wrapping_add(1);
+    }
+
+    fn dequeue(&mut self, key: (u64, u8)) -> Option<SignalInfo> {
+        let pending = self.pending.get_mut(&key)?;
+        if let Some(next) = pending.more.pop_front() {
+            return Some(std::mem::replace(&mut pending.first, next));
+        }
+        Some(self.pending.remove(&key)?.first)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PendingSignals<'a> {
+    process: Option<&'a ProcessGroup>,
+    tid: u64,
+}
+
+impl PendingSignals<'_> {
+    fn first(&self, mask: u64) -> Option<(u64, u8)> {
+        let pending = &self.process?.pending;
+        // Linux checks the caller's private queue before shared_pending.
+        [self.tid, 0].into_iter().find_map(|owner| {
+            pending
+                .keys()
+                .copied()
+                .find(|&(tid, number)| tid == owner && signal_bit(number) & mask != 0)
+        })
+    }
+
+    pub(super) fn has(self, mask: u64) -> bool {
+        self.first(mask).is_some()
+    }
+
+    pub(super) fn mask(self) -> u64 {
+        let Some(process) = self.process else {
+            return 0;
+        };
+        process
+            .pending
+            .keys()
+            .filter(|&&(tid, _)| tid == 0 || tid == self.tid)
+            .fold(0, |bits, &(_, number)| bits | signal_bit(number))
+    }
+
+    pub(super) fn revision(self) -> u64 {
+        self.process.map_or(0, |process| process.signal_revision)
     }
 }
 
@@ -90,14 +170,18 @@ pub(super) struct JobControl {
 }
 
 impl JobControl {
-    pub(super) fn start(&mut self, pid: u64, tty: bool) {
+    pub(super) fn start(&mut self, pid: u64, real_uid: u32, tty: bool) {
         self.processes.insert(
             pid,
             ProcessGroup {
+                real_uid,
+                pending_limit: MAX_QUEUED_SIGNALS,
                 group: pid,
                 session: pid,
                 parent: 0,
                 execed: true,
+                exit_signal: SIGCHLD,
+                exited: Rc::default(),
                 pending: BTreeMap::new(),
                 signal_revision: 0,
             },
@@ -110,16 +194,20 @@ impl JobControl {
         }
     }
 
-    pub(super) fn fork(&mut self, parent: u64, child: u64) -> anyhow::Result<()> {
+    pub(super) fn fork(&mut self, parent: u64, child: u64, exit_signal: u8) -> anyhow::Result<()> {
         let process = self
             .processes
             .get(&parent)
             .context("Missing parent process group")?;
         let process = ProcessGroup {
+            real_uid: process.real_uid,
+            pending_limit: process.pending_limit,
             group: process.group,
             session: process.session,
             parent,
             execed: false,
+            exit_signal,
+            exited: Rc::default(),
             pending: BTreeMap::new(),
             signal_revision: 0,
         };
@@ -130,16 +218,65 @@ impl JobControl {
         Ok(())
     }
 
-    pub(super) fn exec(&mut self, pid: u64) -> anyhow::Result<()> {
-        self.processes
+    pub(super) fn exec(&mut self, pid: u64, tid: u64) -> anyhow::Result<()> {
+        let process = self
+            .processes
             .get_mut(&pid)
-            .context("Missing process group for exec")?
-            .execed = true;
+            .context("Missing process group for exec")?;
+        process.execed = true;
+        process.exit_signal = SIGCHLD;
+        // Only the calling thread survives exec and it becomes the leader.
+        if !process.pending.is_empty() {
+            process.pending = std::mem::take(&mut process.pending)
+                .into_iter()
+                .filter_map(|((owner, number), info)| match owner {
+                    0 => Some(((0, number), info)),
+                    id if id == tid => Some(((pid, number), info)),
+                    _ => None,
+                })
+                .collect();
+        }
         Ok(())
     }
 
     pub(super) fn reap(&mut self, pid: u64) {
         self.processes.remove(&pid);
+    }
+
+    // The process group survives until wait, but the CPU slot is reusable
+    // immediately on exit. Only live processes have a readable address space.
+    pub(super) fn mark_exited(&mut self, pid: u64) -> anyhow::Result<()> {
+        let process = self
+            .processes
+            .get_mut(&pid)
+            .context("Missing exiting guest process")?;
+        process.exited.set(true);
+        process.pending.clear();
+        Ok(())
+    }
+
+    pub(super) fn live_pids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.processes
+            .iter()
+            .filter_map(|(&pid, process)| (!process.exited.get()).then_some(pid))
+    }
+
+    pub(super) fn exit_state(&self, pid: u64) -> Option<Weak<Cell<bool>>> {
+        self.processes.get(&pid).map(|p| Rc::downgrade(&p.exited))
+    }
+
+    pub(super) fn exit_signal(&self, pid: u64) -> Option<u8> {
+        self.processes.get(&pid).map(|p| p.exit_signal)
+    }
+
+    pub(super) fn real_uid(&self, pid: u64) -> Option<u32> {
+        self.processes.get(&pid).map(|p| p.real_uid)
+    }
+
+    pub(super) fn is_live(&self, pid: u64) -> bool {
+        self.processes
+            .get(&pid)
+            .is_some_and(|process| !process.exited.get())
     }
 
     pub(super) fn parent(&self, pid: u64) -> u64 {
@@ -250,28 +387,44 @@ impl JobControl {
         signal: u8,
     ) -> Result<(), i32> {
         let caller_group = self.group(caller)?;
-        let mut found = false;
-        for (&pid, process) in &mut self.processes {
-            let matches = match target {
-                -1 => pid != caller && pid != 1,
-                0 => process.group == caller_group,
-                target if target < -1 => process.group == u64::from(target.unsigned_abs()),
-                target => pid == target as u64,
-            };
-            if matches {
-                found = true;
-                if signal != 0 {
-                    process.queue(SignalInfo {
-                        number: signal,
-                        code: 0, // SI_USER
-                        sender_pid: caller as u32,
-                        sender_uid: uid,
-                        status: 0,
-                    });
-                }
+        let info = SignalInfo {
+            number: signal,
+            code: 0, // SI_USER
+            sender_pid: caller as u32,
+            sender_uid: uid,
+            status: 0,
+        };
+        if target > 0 {
+            let pid = target as u64;
+            if !self.processes.contains_key(&pid) {
+                return Err(ESRCH);
+            }
+            if signal != 0 {
+                self.queue_process_signal(pid, info);
+            }
+            return Ok(());
+        }
+        let targets = self
+            .processes
+            .iter()
+            .filter_map(|(&pid, process)| {
+                let matches = match target {
+                    -1 => pid != caller && pid != 1,
+                    0 => process.group == caller_group,
+                    target => process.group == u64::from(target.unsigned_abs()),
+                };
+                matches.then_some(pid)
+            })
+            .collect::<Vec<_>>();
+        if targets.is_empty() {
+            return Err(ESRCH);
+        }
+        if signal != 0 {
+            for pid in targets {
+                self.queue_process_signal(pid, info);
             }
         }
-        if found { Ok(()) } else { Err(ESRCH) }
+        Ok(())
     }
 
     pub(super) fn signal_foreground(&mut self, signal: u8) {
@@ -292,51 +445,110 @@ impl JobControl {
         }
     }
 
-    pub(super) fn queue_process_signal(&mut self, pid: u64, info: SignalInfo) {
+    pub(super) fn update_signal_limits(&mut self, pid: u64, real_uid: u32, limit: u64) {
         if let Some(process) = self.processes.get_mut(&pid) {
-            process.queue(info);
+            process.real_uid = real_uid;
+            process.pending_limit = limit.min(MAX_QUEUED_SIGNALS);
+        }
+    }
+
+    // Only real-time sends need to count queued entries. Count the receiving
+    // user's pending signals across this guest, never across host processes.
+    fn queue_full(&self, pid: u64) -> bool {
+        let Some(target) = self.processes.get(&pid) else {
+            return true;
+        };
+        let used: u64 = self
+            .processes
+            .values()
+            .filter(|p| p.real_uid == target.real_uid)
+            .flat_map(|p| p.pending.values())
+            .map(|q| 1 + q.more.len() as u64)
+            .sum();
+        used >= target.pending_limit
+    }
+
+    pub(super) fn queue_process_signal(&mut self, pid: u64, info: SignalInfo) {
+        // kill() can coalesce real-time signals when the queue is full.
+        let repeat = info.number >= SIGRTMIN && !self.queue_full(pid);
+        if let Some(process) = self.processes.get_mut(&pid)
+            && !process.exited.get()
+        {
+            process.queue_for(0, info, repeat);
+        }
+    }
+
+    pub(super) fn queue_thread_signal(
+        &mut self,
+        pid: u64,
+        tid: u64,
+        info: SignalInfo,
+    ) -> Result<(), i32> {
+        let repeat = info.number >= SIGRTMIN;
+        if repeat && self.queue_full(pid) {
+            return Err(EAGAIN);
+        }
+        self.processes
+            .get_mut(&pid)
+            .ok_or(ESRCH)?
+            .queue_for(tid, info, repeat);
+        Ok(())
+    }
+
+    pub(super) fn drop_thread_signals(&mut self, pid: u64, tid: u64) {
+        if let Some(process) = self.processes.get_mut(&pid) {
+            process.pending.retain(|&(owner, _), _| owner != tid);
+        }
+    }
+
+    pub(super) fn discard_signals(&mut self, pid: u64, mask: u64) {
+        if let Some(process) = self.processes.get_mut(&pid) {
+            process
+                .pending
+                .retain(|&(_, number), _| signal_bit(number) & mask == 0);
         }
     }
 
     pub(super) fn take_signal(
         &mut self,
         pid: u64,
-        blocked: u64,
         stopped: bool,
-    ) -> Option<SignalInfo> {
+        mut recipient: impl FnMut(u64, u8) -> Option<u64>,
+    ) -> Option<(u64, SignalInfo)> {
         let process = self.processes.get_mut(&pid)?;
-        let unmaskable = signal_bit(SIGKILL) | signal_bit(SIGSTOP);
-        let selected = if process.pending.contains_key(&SIGKILL) {
-            SIGKILL
+        if process.pending.is_empty() {
+            return None;
+        }
+        let keys = process.pending.keys().copied();
+        let (key, tid) = if let Some(key) = keys.clone().find(|&(_, number)| number == SIGKILL) {
+            (key, pid)
         } else if stopped {
-            SIGCONT
+            (keys.clone().find(|&(_, number)| number == SIGCONT)?, pid)
         } else {
-            let available = !blocked | unmaskable;
-            *process
-                .pending
-                .keys()
-                .find(|&&number| signal_bit(number) & available != 0)?
+            // A thread-directed signal cannot be consumed by another thread,
+            // even if that thread has the same signal unblocked.
+            keys.clone()
+                .filter(|&(owner, _)| owner != 0)
+                .chain(keys.take_while(|&(owner, _)| owner == 0))
+                .find_map(|key| recipient(key.0, key.1).map(|tid| (key, tid)))?
         };
-        process.pending.remove(&selected)
+        Some((tid, process.dequeue(key)?))
     }
 
-    pub(super) fn pending_signal(&self, pid: u64, mask: u64) -> Option<SignalInfo> {
-        let process = self.processes.get(&pid)?;
-        process
-            .pending
-            .values()
-            .find(|info| signal_bit(info.number) & mask != 0)
-            .copied()
+    pub(super) fn signals(&self, pid: u64, tid: u64) -> PendingSignals<'_> {
+        PendingSignals {
+            process: self.processes.get(&pid),
+            tid,
+        }
     }
 
-    pub(super) fn signal_revision(&self, pid: u64) -> u64 {
-        self.processes
-            .get(&pid)
-            .map_or(0, |process| process.signal_revision)
-    }
-
-    pub(super) fn take_pending_signal(&mut self, pid: u64, mask: u64) -> Option<SignalInfo> {
-        let number = self.pending_signal(pid, mask)?.number;
-        self.processes.get_mut(&pid)?.pending.remove(&number)
+    pub(super) fn take_pending_signal(
+        &mut self,
+        pid: u64,
+        tid: u64,
+        mask: u64,
+    ) -> Option<SignalInfo> {
+        let key = self.signals(pid, tid).first(mask)?;
+        self.processes.get_mut(&pid)?.dequeue(key)
     }
 }

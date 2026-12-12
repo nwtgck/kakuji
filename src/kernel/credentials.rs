@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use crate::guest::memory::{read_u64, write_u32};
 use anyhow::{Context as _, ensure};
 
@@ -30,6 +32,9 @@ impl Ids {
 
 #[derive(Clone, Default)]
 pub(super) struct TaskCredentials {
+    // Linux compares the open-time credentials by identity for linkat with
+    // AT_EMPTY_PATH. Fork shares this identity until credentials are replaced.
+    pub(super) instance: Rc<()>,
     pub(super) user: Ids,
     pub(super) group: Ids,
     pub(super) supplementary: Vec<u32>,
@@ -90,6 +95,7 @@ impl TaskCredentials {
             user: Ids::all(uid),
             group: Ids::all(gid),
             supplementary,
+            instance: Rc::default(),
         })
     }
 

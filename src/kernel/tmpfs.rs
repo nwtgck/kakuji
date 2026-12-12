@@ -1,3 +1,4 @@
+mod mounted;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -10,7 +11,7 @@ use rustix::fs::Timespec;
 use crate::guest::shared_memory::{PAGE_SIZE, SharedMemory, SharedPage};
 
 use super::credentials::{EXECUTE, FileIdentity, WRITE};
-use super::initramfs::{DirectoryEntry, FileMetadata};
+use super::initramfs::{DirectoryEntry, FileMetadata, Filesystem};
 use super::inotify;
 use super::run::{FileState, Pipe};
 
@@ -21,8 +22,17 @@ const SOCKET: u16 = 0o140000;
 const SYMLINK: u16 = 0o120000;
 const TYPE_MASK: u16 = 0o170000;
 const FIRST_INODE: u64 = 1 << 61;
-const MAX_NODES: usize = 8192;
+// Metadata also consumes memory for empty files. Bound the number of
+// names independently even when the guest has a very large page budget.
+const MAX_NODES: usize = 256 * 1024;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
+// Keep metadata bounded even when the guest's sparse file budget is large.
+const MAX_XATTR_BYTES: usize = 4 * 1024 * 1024;
+const XATTR_ENTRY_COST: usize = 128;
+const MAX_INODE_XATTRS: usize = 128;
+const MAX_INODE_XATTR_VALUES: usize = 128 * 1024;
+pub(super) const XATTR_CREATE: u64 = 1;
+pub(super) const XATTR_REPLACE: u64 = 2;
 const TEMPORARY_MOUNT: &[u8] = b"tmp";
 const SHARED_MOUNT: &[u8] = b"dev/shm";
 
@@ -37,11 +47,14 @@ const EISDIR: i32 = 21;
 const ENOSPC: i32 = 28;
 const ENOTEMPTY: i32 = 39;
 const EFAULT: i32 = 14;
+const ENODATA: i32 = 61;
 
 struct Allocation {
     notifications: inotify::Notifications,
     bytes: Cell<usize>,
+    xattr_bytes: Cell<usize>,
     nodes: Cell<usize>,
+    names: Cell<usize>,
     limit: Cell<usize>,
 }
 
@@ -61,17 +74,40 @@ pub(super) struct FileLock {
 // Only the direct parent and basename change on rename. A watch on an
 // ancestor does not receive events for its grandchildren.
 struct Location {
-    parent: u64,
+    parent: Weak<TempNode>,
+    parent_inode: u64,
     name: Box<[u8]>,
+    deleted: bool,
 }
 
+// A descriptor keeps the particular name it opened, even after unlink.
+// Hard links have separate locations and share all inode state.
 pub(super) struct TempNode {
     location: RefCell<Option<Location>>,
+    shared: Rc<TempInode>,
+}
+
+impl std::ops::Deref for TempNode {
+    type Target = TempInode;
+
+    fn deref(&self) -> &Self::Target {
+        &self.shared
+    }
+}
+
+pub(super) struct TempInode {
+    mounted: Option<Box<mounted::Mounted>>,
+    filesystem: Filesystem,
+    ever_named: Cell<bool>,
+    linkable: Cell<bool>,
     inode: u64,
     mode: Cell<u16>,
     owner: Cell<(u32, u32)>,
     links: Cell<u32>,
+    accessed: Cell<Timespec>,
     modified: Cell<Timespec>,
+    changed: Cell<Timespec>,
+    xattrs: RefCell<BTreeMap<Box<[u8]>, Box<[u8]>>>,
     bytes: Option<RefCell<FileContents>>,
     link: Option<Vec<u8>>,
     pipe: RefCell<Weak<RefCell<Pipe>>>,
@@ -228,6 +264,7 @@ impl SharedFile {
 
 impl TempNode {
     fn new(
+        filesystem: Filesystem,
         inode: u64,
         mode: u16,
         owner: (u32, u32),
@@ -235,13 +272,20 @@ impl TempNode {
         allocation: Rc<Allocation>,
     ) -> Self {
         allocation.nodes.set(allocation.nodes.get() + 1);
-        Self {
+        let now = wall_time();
+        let shared = Rc::new(TempInode {
+            mounted: None,
+            filesystem,
             inode,
-            location: RefCell::default(),
+            ever_named: Cell::new(false),
+            linkable: Cell::new(false),
             mode: Cell::new(kind as u16 | mode),
             owner: Cell::new(owner),
             links: Cell::new(if kind == NodeKind::Directory { 2 } else { 1 }),
-            modified: Cell::new(wall_time()),
+            accessed: Cell::new(now),
+            modified: Cell::new(now),
+            changed: Cell::new(now),
+            xattrs: RefCell::default(),
             bytes: (kind == NodeKind::File).then(|| RefCell::new(FileContents::Inline(Vec::new()))),
             link: None,
             pipe: RefCell::default(),
@@ -249,14 +293,26 @@ impl TempNode {
             locks: RefCell::default(),
             flocks: RefCell::default(),
             memfd: None,
+        });
+        Self::entry(shared)
+    }
+
+    fn entry(shared: Rc<TempInode>) -> Self {
+        let names = &shared.allocation.names;
+        names.set(names.get() + 1);
+        Self {
+            location: RefCell::default(),
+            shared,
         }
     }
 
-    fn set_location(&self, parent: u64, path: &[u8]) {
-        let name = path.rsplit(|&ch| ch == b'/').next().unwrap_or_default();
+    fn set_location(&self, parent: &Rc<TempNode>, path: &[u8]) {
+        self.ever_named.set(true);
         self.location.replace(Some(Location {
-            parent,
-            name: name.into(),
+            parent: Rc::downgrade(parent),
+            parent_inode: parent.inode,
+            name: basename(path).into(),
+            deleted: false,
         }));
     }
 
@@ -271,11 +327,11 @@ impl TempNode {
     fn notify_parent(&self, event: u32, cookie: u32) {
         if let Some(location) = self.location.borrow().as_ref() {
             self.allocation.notifications.send(
-                location.parent,
+                location.parent_inode,
                 self.event_mask(event),
                 cookie,
                 &location.name,
-                self.links.get() == 0,
+                location.deleted,
             );
         }
     }
@@ -289,14 +345,23 @@ impl TempNode {
         notifications.send(self.inode, self.event_mask(event), 0, &[], false);
     }
 
-    fn unlink(&self) {
-        self.links.set(0);
+    fn unlink(&self, now: Timespec) {
+        if let Some(location) = self.location.borrow_mut().as_mut() {
+            location.deleted = true;
+        }
+        self.links.set(if self.is_directory() {
+            0
+        } else {
+            self.links.get() - 1
+        });
+        self.changed.set(now);
         self.allocation
             .notifications
             .send(self.inode, inotify::ATTRIB, 0, &[], false);
     }
 
-    fn moved(&self, parent: u64, path: &[u8]) {
+    fn moved(&self, parent: &Rc<TempNode>, path: &[u8], now: Timespec) {
+        self.changed.set(now);
         let notifications = &self.allocation.notifications;
         let cookie = notifications.cookie();
         self.notify_parent(inotify::MOVED_FROM, cookie);
@@ -316,7 +381,7 @@ impl TempNode {
     }
 
     pub(super) fn is_file(&self) -> bool {
-        self.bytes.is_some()
+        self.mode.get() & TYPE_MASK == REGULAR
     }
 
     pub(super) fn link(&self) -> Option<&[u8]> {
@@ -399,16 +464,23 @@ impl TempNode {
     pub(super) fn metadata(&self) -> FileMetadata {
         let data = self.bytes.as_ref().map(RefCell::borrow);
         FileMetadata {
+            filesystem: self.filesystem,
             inode: self.inode,
             mode: self.mode.get(),
             owner: self.owner.get(),
             links: self.links.get(),
             device: 0,
+            accessed: self.accessed.get(),
             modified: self.modified.get(),
-            size: data.as_deref().map_or_else(
-                || self.link.as_ref().map_or(0, |link| link.len() as u64),
-                |data| data.len() as u64,
-            ),
+            changed: self.changed.get(),
+            size: if let Some(mount) = &self.mounted {
+                mount.size()
+            } else {
+                data.as_deref().map_or_else(
+                    || self.link.as_ref().map_or(0, |link| link.len() as u64),
+                    |data| data.len() as u64,
+                )
+            },
             allocated_blocks: match data.as_deref() {
                 Some(FileContents::Shared(file)) => {
                     Some(file.pages.len() as u64 * (PAGE_SIZE / 512) as u64)
@@ -419,6 +491,10 @@ impl TempNode {
     }
 
     pub(super) fn seek_extent(&self, offset: u64, seek_data: bool) -> Option<u64> {
+        if let Some(mount) = &self.mounted {
+            let size = mount.size();
+            return (offset < size).then_some(if seek_data { offset } else { size });
+        }
         let data = self.bytes.as_ref()?.borrow();
         let size = data.len() as u64;
         if offset >= size {
@@ -447,16 +523,105 @@ impl TempNode {
         identity.permits(self.mode.get(), self.owner.get(), access)
     }
 
+    fn record_modification(&self, now: Timespec) {
+        self.modified.set(now);
+        self.changed.set(now);
+    }
+
+    pub(super) fn set_times(&self, access: Option<Timespec>, modification: Option<Timespec>) {
+        // Linux fsnotify_change selects the event from the requested attributes,
+        // even when the explicit timestamps already match the inode.
+        let event = match (access, modification) {
+            (None, None) => return,
+            (Some(_), None) => inotify::ACCESS,
+            (None, Some(_)) => inotify::MODIFY,
+            (Some(_), Some(_)) => inotify::ATTRIB,
+        };
+        if let Some(time) = access {
+            self.accessed.set(time);
+        }
+        if let Some(time) = modification {
+            self.modified.set(time);
+        }
+        self.changed.set(wall_time());
+        self.notify(event);
+    }
+
+    pub(super) fn list_xattrs(&self) -> Vec<u8> {
+        let mut list = Vec::new();
+        for name in self.xattrs.borrow().keys() {
+            list.extend_from_slice(name);
+            list.push(0);
+        }
+        list
+    }
+
+    pub(super) fn get_xattr(&self, name: &[u8]) -> Result<Vec<u8>, i32> {
+        self.xattrs
+            .borrow()
+            .get(name)
+            .map(|value| value.to_vec())
+            .ok_or(ENODATA)
+    }
+
+    pub(super) fn change_xattr(
+        &self,
+        name: Vec<u8>,
+        value: Option<Vec<u8>>,
+        flags: u64,
+    ) -> Result<(), i32> {
+        self.check_metadata_change()?;
+        let mut attrs = self.xattrs.borrow_mut();
+        let existing = attrs.get(name.as_slice());
+        if existing.is_some() && flags & XATTR_CREATE != 0 {
+            return Err(EEXIST);
+        }
+        if existing.is_none() && (value.is_none() || flags & XATTR_REPLACE != 0) {
+            return Err(ENODATA);
+        }
+        let overhead = XATTR_ENTRY_COST + name.len();
+        let old = existing.map_or(0, |bytes| overhead + bytes.len());
+        let new = value.as_ref().map_or(0, |bytes| overhead + bytes.len());
+        let total = self.allocation.xattr_bytes.get() - old + new;
+        if total > MAX_XATTR_BYTES {
+            return Err(ENOSPC);
+        }
+        self.check_growth(old, new)?;
+        if let Some(bytes) = value {
+            // Bound per-inode count and value bytes as in Linux simple_xattr_limits.
+            // With 255-byte names the entire name list also fits in 64 KiB.
+            let used = attrs.values().map(|v| v.len()).sum::<usize>();
+            let retained = used - existing.map_or(0, |v| v.len());
+            if (existing.is_none() && attrs.len() >= MAX_INODE_XATTRS)
+                || retained + bytes.len() > MAX_INODE_XATTR_VALUES
+            {
+                return Err(ENOSPC);
+            }
+            attrs.insert(name.into_boxed_slice(), bytes.into_boxed_slice());
+        } else {
+            attrs.remove(name.as_slice());
+        }
+        self.allocation.xattr_bytes.set(total);
+        self.account_resize(old, new);
+        self.changed.set(wall_time());
+        self.notify(inotify::ATTRIB);
+        Ok(())
+    }
+
     pub(super) fn change_mode(&self, identity: FileIdentity<'_>, mode: u16) -> Result<(), i32> {
         if identity.uid != 0 && identity.uid != self.owner.get().0 {
             return Err(EPERM);
         }
-        let mode = if identity.uid != 0 && !identity.in_group(self.owner.get().1) {
+        let mode = if let Some(mount) = &self.mounted {
+            mount.entry.chmod(mount.opened.get(), mode)?;
+            mode & 0o777
+        } else if identity.uid != 0 && !identity.in_group(self.owner.get().1) {
             mode & !0o2000
         } else {
             mode
         };
         self.mode.set((self.mode.get() & !0o7777) | (mode & 0o7777));
+        self.changed.set(wall_time());
         self.notify(inotify::ATTRIB);
         Ok(())
     }
@@ -470,6 +635,15 @@ impl TempNode {
         let old = self.owner.get();
         let uid = if uid == u32::MAX { old.0 } else { uid };
         let gid = if gid == u32::MAX { old.1 } else { gid };
+        if let Some(mount) = &self.mounted {
+            mount.entry.check_write()?;
+            // Ownership is virtual. Never change the host user or group.
+            return if (uid, gid) == old && (identity.uid == 0 || identity.uid == old.0) {
+                Ok(())
+            } else {
+                Err(EPERM)
+            };
+        }
         if identity.uid != 0
             && (identity.uid != old.0 || uid != old.0 || gid != old.1 && !identity.in_group(gid))
         {
@@ -479,11 +653,15 @@ impl TempNode {
             self.mode.set(self.mode.get() & !0o6000);
         }
         self.owner.set((uid, gid));
+        self.changed.set(wall_time());
         self.notify(inotify::ATTRIB);
         Ok(())
     }
 
     pub(super) fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<usize, i32> {
+        if let Some(mount) = &self.mounted {
+            return mount.opened.get().ok_or(9)?.read(offset, output);
+        }
         let data = self.bytes.as_ref().ok_or(EISDIR)?.borrow();
         let start = offset.min(data.len() as u64) as usize;
         let count = (data.len() - start).min(output.len());
@@ -497,6 +675,10 @@ impl TempNode {
     }
 
     pub(super) fn write_room(&self, offset: u64) -> Result<u64, i32> {
+        if let Some(mount) = &self.mounted {
+            mount.entry.check_write()?;
+            return Ok((i64::MAX as u64).saturating_sub(offset));
+        }
         let size = self.metadata().size;
         if self.write_sealed() {
             return Err(EPERM);
@@ -512,6 +694,9 @@ impl TempNode {
     }
 
     pub(super) fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<(), i32> {
+        if let Some(mount) = &self.mounted {
+            return mount.opened.get().ok_or(9)?.write(offset, bytes);
+        }
         let offset = usize::try_from(offset).map_err(|_| ENOSPC)?;
         let end = offset.checked_add(bytes.len()).ok_or(ENOSPC)?;
         let mut data = self.bytes.as_ref().ok_or(EISDIR)?.borrow_mut();
@@ -530,13 +715,26 @@ impl TempNode {
         }
         self.account_resize(old, size);
         if !bytes.is_empty() {
-            self.modified.set(wall_time());
+            self.record_modification(wall_time());
             self.notify(inotify::MODIFY);
         }
         Ok(())
     }
 
     pub(super) fn truncate(&self, size: u64) -> Result<(), i32> {
+        self.truncate_inner(size, true)
+    }
+
+    pub(super) fn truncate_by_path(&self, size: u64) -> Result<(), i32> {
+        // Unlike ftruncate and O_TRUNC, vfs_truncate does not explicitly
+        // request mtime and ctime updates when the size stays the same.
+        self.truncate_inner(size, false)
+    }
+
+    fn truncate_inner(&self, size: u64, touch_unchanged: bool) -> Result<(), i32> {
+        if let Some(mount) = &self.mounted {
+            return mount.truncate(size);
+        }
         let size = usize::try_from(size).map_err(|_| ENOSPC)?;
         let mut data = self.bytes.as_ref().ok_or(EISDIR)?.borrow_mut();
         let old = data.len();
@@ -550,7 +748,9 @@ impl TempNode {
             FileContents::Shared(data) => data.truncate(size)?,
         }
         self.account_resize(old, size);
-        self.modified.set(wall_time());
+        if size != old || touch_unchanged {
+            self.record_modification(wall_time());
+        }
         self.notify(inotify::MODIFY);
         Ok(())
     }
@@ -574,13 +774,10 @@ impl TempNode {
         Ok(())
     }
 
-    fn account_resize(&self, old: usize, size: usize) {
-        self.allocation
-            .bytes
-            .set(self.allocation.bytes.get() - old + size);
-    }
-
     pub(super) fn share(&self, memory: &Rc<SharedMemory>) -> Result<(), i32> {
+        if self.mounted.is_some() {
+            return Err(95); // No coherent MAP_SHARED writeback to host files yet.
+        }
         let mut data = self.bytes.as_ref().ok_or(EISDIR)?.borrow_mut();
         if let FileContents::Inline(bytes) = &*data {
             *data = FileContents::Shared(SharedFile::from_bytes(memory, bytes)?);
@@ -677,7 +874,7 @@ impl TempNode {
     }
 }
 
-fn wall_time() -> Timespec {
+pub(super) fn wall_time() -> Timespec {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
@@ -687,18 +884,46 @@ fn wall_time() -> Timespec {
 
 impl Drop for TempNode {
     fn drop(&mut self) {
-        if self.links.get() == 0 && self.location.get_mut().is_some() {
+        let names = &self.allocation.names;
+        names.set(names.get() - 1);
+    }
+}
+
+impl TempInode {
+    fn account_resize(&self, old: usize, size: usize) {
+        self.allocation
+            .bytes
+            .set(self.allocation.bytes.get() - old + size);
+    }
+}
+
+impl Drop for TempInode {
+    fn drop(&mut self) {
+        if self.links.get() == 0 && self.ever_named.get() {
             self.allocation
                 .notifications
                 .send(self.inode, inotify::DELETE_SELF, 0, &[], false);
         }
         self.allocation.nodes.set(self.allocation.nodes.get() - 1);
+        let xattrs = self.xattrs.get_mut();
+        if !xattrs.is_empty() {
+            let bytes = xattrs
+                .iter()
+                .map(|(name, value)| XATTR_ENTRY_COST + name.len() + value.len())
+                .sum();
+            self.account_resize(bytes, 0);
+            self.allocation
+                .xattr_bytes
+                .set(self.allocation.xattr_bytes.get() - bytes);
+        }
         if let Some(data) = &mut self.bytes {
             self.allocation
                 .bytes
                 .set(self.allocation.bytes.get() - data.get_mut().len());
         }
-        if let Some(link) = &self.link {
+        if self.mounted.is_none()
+            && let Some(link) = &self.link
+        {
             self.allocation
                 .bytes
                 .set(self.allocation.bytes.get() - link.len());
@@ -707,10 +932,15 @@ impl Drop for TempNode {
 }
 
 pub(super) struct TempPath {
+    pub(super) binding: super::guest_bind::Binding,
     pub(super) path: Vec<u8>,
     pub(super) mount: &'static [u8],
     pub(super) trailing_slash: bool,
     pub(super) node: Option<Rc<TempNode>>,
+    // Only a missing name directly below an immutable image directory needs
+    // its parent's metadata. Reading the image never creates a writable node.
+    pub(super) image_parent: Option<FileMetadata>,
+    pub(super) host: Option<crate::host::mount::Entry>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -731,7 +961,12 @@ impl TempPath {
 }
 
 pub(super) struct TmpFs {
-    entries: BTreeMap<Vec<u8>, Rc<TempNode>>,
+    roots: [(&'static [u8], Rc<TempNode>); 2],
+    // Keep the original directory inode so watches and ".." refer to it.
+    // Children created by this guest live in the usual per-inode index.
+    image_dirs: BTreeMap<Box<[u8]>, Rc<TempNode>>,
+    // Index only basenames, so moving a subtree never copies descendant paths.
+    entries: BTreeMap<u64, BTreeMap<Box<[u8]>, Rc<TempNode>>>,
     allocation: Rc<Allocation>,
     next_inode: u64,
     memory: Option<Rc<SharedMemory>>,
@@ -742,25 +977,31 @@ impl Default for TmpFs {
         let allocation = Rc::new(Allocation {
             notifications: inotify::Notifications::default(),
             bytes: Cell::new(0),
+            xattr_bytes: Cell::new(0),
             nodes: Cell::new(0),
+            names: Cell::new(0),
             limit: Cell::new(MAX_BYTES),
         });
-        let entries = [TEMPORARY_MOUNT, SHARED_MOUNT]
-            .into_iter()
-            .enumerate()
-            .map(|(index, mount)| {
-                let root = Rc::new(TempNode::new(
-                    FIRST_INODE + index as u64,
-                    0o1777,
-                    (0, 0),
-                    NodeKind::Directory,
-                    allocation.clone(),
-                ));
-                (mount.to_vec(), root)
-            })
-            .collect();
+        let roots = std::array::from_fn(|index| {
+            let mount = [TEMPORARY_MOUNT, SHARED_MOUNT][index];
+            let root = Rc::new(TempNode::new(
+                if mount == SHARED_MOUNT {
+                    Filesystem::Shared
+                } else {
+                    Filesystem::Temporary
+                },
+                FIRST_INODE + index as u64,
+                0o1777,
+                (0, 0),
+                NodeKind::Directory,
+                allocation.clone(),
+            ));
+            (mount, root)
+        });
         Self {
-            entries,
+            roots,
+            image_dirs: BTreeMap::new(),
+            entries: BTreeMap::new(),
             allocation,
             next_inode: FIRST_INODE + 2,
             memory: None,
@@ -769,6 +1010,26 @@ impl Default for TmpFs {
 }
 
 impl TmpFs {
+    // Linux shmem_default_max_inodes uses half the guest's RAM pages on
+    // arm64. The quota is a limit, no inode storage is preallocated.
+    fn node_limit(&self) -> usize {
+        (self.allocation.limit.get() / PAGE_SIZE / 2).clamp(self.roots.len(), MAX_NODES)
+    }
+
+    pub(super) fn space(&self) -> (u64, u64, u64, u64) {
+        // All writable mounts share the same logical byte and inode quotas.
+        // The resident page budget is charged separately as pages materialize.
+        let limit = self.allocation.limit.get();
+        let available = limit - self.allocation.bytes.get();
+        (
+            (limit / PAGE_SIZE) as u64,
+            (available / PAGE_SIZE) as u64,
+            self.node_limit() as u64,
+            self.node_limit()
+                .saturating_sub(self.allocation.nodes.get()) as u64,
+        )
+    }
+
     pub(super) fn notifications(&self) -> &inotify::Notifications {
         &self.allocation.notifications
     }
@@ -787,7 +1048,7 @@ impl TmpFs {
         sealing: bool,
     ) -> Result<Rc<TempNode>, i32> {
         let mut node = self.anonymous_file(owner)?;
-        node.memfd = Some(Memfd {
+        Rc::get_mut(&mut node.shared).ok_or(EIO)?.memfd = Some(Memfd {
             name,
             seals: Cell::new(if sealing { 0 } else { SEAL_SEAL }),
             writable_mappings: Cell::default(),
@@ -808,10 +1069,11 @@ impl TmpFs {
     }
 
     fn anonymous_file(&mut self, owner: (u32, u32)) -> Result<TempNode, i32> {
-        if self.allocation.nodes.get() >= MAX_NODES {
+        if self.allocation.names.get() >= self.node_limit() {
             return Err(ENOSPC);
         }
         let node = TempNode::new(
+            Filesystem::Shared,
             self.next_inode,
             0o777,
             owner,
@@ -826,18 +1088,217 @@ impl TmpFs {
         Ok(node)
     }
 
-    pub(super) fn path_of(&self, node: &TempNode) -> Option<&[u8]> {
-        self.entries
+    // Walk upward only when a caller needs a textual path. A detached name
+    // must never start resolving to another link to the same file.
+    pub(super) fn absolute_path(&self, node: &Rc<TempNode>, proc_link: bool) -> Option<Vec<u8>> {
+        if let Some(mount) = &node.mounted {
+            return Some(mount.entry.guest_path());
+        }
+        let mut reversed = Vec::new();
+        let mut current = node.clone();
+        let mut deleted = false;
+        loop {
+            let next = {
+                let location = current.location.borrow();
+                let Some(location) = location.as_ref() else {
+                    break;
+                };
+                if location.deleted {
+                    if !proc_link {
+                        return None;
+                    }
+                    deleted = true;
+                }
+                reversed.extend(location.name.iter().rev());
+                reversed.push(b'/');
+                location.parent.upgrade()?
+            };
+            current = next;
+        }
+        let mount = self
+            .roots
             .iter()
-            .find(|(_, entry)| entry.inode == node.inode)
-            .map(|(path, _)| path.as_slice())
+            .find(|(_, root)| Rc::ptr_eq(root, &current))
+            .map(|(mount, _)| *mount)
+            .or_else(|| {
+                self.image_dirs
+                    .iter()
+                    .find_map(|(name, root)| Rc::ptr_eq(root, &current).then_some(name.as_ref()))
+            })?;
+        if !mount.is_empty() {
+            reversed.extend(mount.iter().rev());
+            reversed.push(b'/');
+        }
+        reversed.reverse();
+        if deleted {
+            reversed.extend_from_slice(b" (deleted)");
+        }
+        Some(reversed)
+    }
+
+    pub(super) fn child(&self, directory: &TempNode, name: &[u8]) -> Option<&Rc<TempNode>> {
+        self.entries.get(&directory.inode)?.get(name)
+    }
+
+    pub(super) fn image_dir(&self, path: &[u8]) -> Option<&Rc<TempNode>> {
+        self.image_dirs.get(path)
+    }
+
+    // Ordinary lookups visit one component at a time. Only ".." and a second
+    // lookup of a mutation's parent need to find a changed ancestor again.
+    pub(super) fn image_child(&self, path: &[u8], ancestors: bool) -> Option<&Rc<TempNode>> {
+        if self.image_dirs.is_empty() || path.is_empty() {
+            return None;
+        }
+        let mut prefix = parent(path);
+        loop {
+            if let Some(mut node) = self.image_dir(prefix) {
+                let start = prefix.len() + usize::from(!prefix.is_empty());
+                for part in path[start..].split(|&b| b == b'/') {
+                    node = self.child(node, part)?;
+                }
+                return Some(node);
+            }
+            if !ancestors || prefix.is_empty() {
+                return None;
+            }
+            prefix = parent(prefix);
+        }
     }
 
     pub(super) fn at(&self, path: &[u8]) -> Option<(&'static [u8], Option<&Rc<TempNode>>)> {
-        let mount = [TEMPORARY_MOUNT, SHARED_MOUNT]
-            .into_iter()
-            .find(|mount| path == *mount || descendant(path, mount))?;
-        Some((mount, self.entries.get(path)))
+        let &(mount, ref root) = self
+            .roots
+            .iter()
+            .find(|(mount, _)| path == *mount || descendant(path, mount))?;
+        let mut node = Some(root);
+        if path.len() > mount.len() {
+            for part in path[mount.len() + 1..].split(|&ch| ch == b'/') {
+                node = node.and_then(|parent| self.child(parent, part));
+            }
+        }
+        Some((mount, node))
+    }
+
+    fn attach(&mut self, parent: &TempNode, path: &[u8], node: Rc<TempNode>) {
+        self.entries
+            .entry(parent.inode)
+            .or_default()
+            .insert(basename(path).into(), node);
+    }
+
+    fn detach(&mut self, parent: &TempNode, path: &[u8]) -> Option<Rc<TempNode>> {
+        let children = self.entries.get_mut(&parent.inode)?;
+        let entry = children.remove(basename(path))?;
+        // The two mount roots live for the whole guest. Reuse their small
+        // child maps across repeated create/unlink cycles in /tmp and /dev/shm.
+        if children.is_empty() && parent.location.borrow().is_some() {
+            self.entries.remove(&parent.inode);
+        }
+        Some(entry)
+    }
+
+    pub(super) fn unnamed(
+        &mut self,
+        directory: &TempPath,
+        mode: u16,
+        exclusive: bool,
+        identity: FileIdentity<'_>,
+    ) -> Result<Rc<TempNode>, i32> {
+        if let Some(host) = &directory.host {
+            host.check_write()?;
+            return Err(95);
+        }
+        let parent = directory.node.as_ref().ok_or(ENOENT)?;
+        if !parent.is_directory() {
+            return Err(ENOTDIR);
+        }
+        if !parent.allows(identity, WRITE | EXECUTE) {
+            return Err(EACCES);
+        }
+        if self.allocation.names.get() >= self.node_limit() {
+            return Err(ENOSPC);
+        }
+        let gid = if parent.mode.get() & 0o2000 != 0 {
+            parent.owner.get().1
+        } else {
+            identity.gid
+        };
+        let node = TempNode::new(
+            parent.filesystem,
+            self.next_inode,
+            mode,
+            (identity.uid, gid),
+            NodeKind::File,
+            self.allocation.clone(),
+        );
+        self.next_inode += 1;
+        if let Some(memory) = &self.memory {
+            node.share(memory)?;
+        }
+        node.links.set(0);
+        node.linkable.set(!exclusive);
+        // Like an unlinked file, this description keeps its original name in
+        // /proc even if a different name is subsequently published.
+        node.set_location(parent, format!("#{}", node.inode).as_bytes());
+        if let Some(location) = node.location.borrow_mut().as_mut() {
+            location.deleted = true;
+        }
+        Ok(Rc::new(node))
+    }
+
+    pub(super) fn hard_link(
+        &mut self,
+        source: &TempNode,
+        path: &TempPath,
+        identity: FileIdentity<'_>,
+    ) -> Result<(), i32> {
+        if path.node.is_some() {
+            return Err(EEXIST);
+        }
+        if path.trailing_slash {
+            return Err(ENOENT);
+        }
+        if source.mounted.is_some() || path.host.is_some() {
+            return Err(18);
+        }
+        let parent = self.writable_parent(path, identity, false)?;
+        if source.filesystem as u32 != parent.filesystem as u32 {
+            return Err(18); // EXDEV
+        }
+        if source.is_directory() {
+            return Err(EPERM);
+        }
+        // A non-owner may only link a regular file they can read and write,
+        // without executable setgid or setuid bits.
+        let mode = source.mode.get();
+        if identity.uid != 0
+            && identity.uid != source.owner.get().0
+            && (!source.is_file()
+                || mode & 0o4000 != 0
+                || mode & 0o2010 == 0o2010
+                || !source.allows(identity, super::credentials::READ | WRITE))
+        {
+            return Err(EPERM);
+        }
+        if source.links.get() == 0 && !source.linkable.get() {
+            return Err(ENOENT);
+        }
+        if self.allocation.names.get() >= self.node_limit() {
+            return Err(ENOSPC);
+        }
+        let entry = Rc::new(TempNode::entry(source.shared.clone()));
+        entry.set_location(&parent, &path.path);
+        self.attach(&parent, &path.path, entry.clone());
+        let now = wall_time();
+        source.links.set(source.links.get() + 1);
+        source.linkable.set(false);
+        source.changed.set(now);
+        parent.record_modification(now);
+        self.notifications()
+            .send(source.inode, inotify::ATTRIB, 0, &[], false);
+        entry.notify_parent(inotify::CREATE, 0);
+        Ok(())
     }
 
     pub(super) fn symlink(
@@ -848,6 +1309,12 @@ impl TmpFs {
     ) -> Result<(), i32> {
         if path.trailing_slash && path.node.is_none() {
             return Err(ENOENT);
+        }
+        if let Some(host) = &path.host {
+            if path.node.is_some() {
+                return Err(EEXIST);
+            }
+            return host.symlink(&target);
         }
         let Some(bytes) = self.allocation.bytes.get().checked_add(target.len()) else {
             return Err(ENOSPC);
@@ -867,6 +1334,17 @@ impl TmpFs {
         kind: NodeKind,
         identity: FileIdentity<'_>,
     ) -> Result<Rc<TempNode>, i32> {
+        if let Some(host) = &path.host {
+            if path.node.is_some() {
+                return Err(EEXIST);
+            }
+            host.check_write()?;
+            if kind != NodeKind::Directory {
+                return Err(95);
+            }
+            host.mkdir(mode)?;
+            return self.mounted_node(host.clone(), host.metadata()?, None);
+        }
         self.create_node(path, mode, kind, None, identity)
     }
 
@@ -878,10 +1356,10 @@ impl TmpFs {
         target: Option<Vec<u8>>,
         identity: FileIdentity<'_>,
     ) -> Result<Rc<TempNode>, i32> {
-        if self.entries.contains_key(&path.path) {
+        if path.node.is_some() {
             return Err(EEXIST);
         }
-        if self.allocation.nodes.get() >= MAX_NODES {
+        if self.allocation.names.get() >= self.node_limit() {
             return Err(ENOSPC);
         }
         let directory_parent = self.writable_parent(path, identity, false)?;
@@ -894,6 +1372,7 @@ impl TmpFs {
             identity.gid
         };
         let mut node = TempNode::new(
+            directory_parent.filesystem,
             self.next_inode,
             mode,
             (identity.uid, gid),
@@ -905,16 +1384,16 @@ impl TmpFs {
         {
             node.share(memory)?;
         }
-        node.link = target;
-        node.set_location(directory_parent.inode, &path.path);
+        Rc::get_mut(&mut node.shared).ok_or(EIO)?.link = target;
+        node.set_location(&directory_parent, &path.path);
+        directory_parent.record_modification(node.modified.get());
+        if kind == NodeKind::Directory {
+            directory_parent.links.set(directory_parent.links.get() + 1);
+        }
         let node = Rc::new(node);
         self.next_inode += 1;
-        self.entries.insert(path.path.clone(), node.clone());
+        self.attach(&directory_parent, &path.path, node.clone());
         node.notify_parent(inotify::CREATE, 0);
-        if kind == NodeKind::Directory {
-            let parent = &self.entries[parent(&path.path)];
-            parent.links.set(parent.links.get() + 1);
-        }
         Ok(node)
     }
 
@@ -925,25 +1404,32 @@ impl TmpFs {
         identity: FileIdentity<'_>,
     ) -> Result<(), i32> {
         let node = path.node.as_ref().ok_or(ENOENT)?;
+        if let Some(host) = &path.host {
+            if host.path.is_empty() {
+                return Err(16);
+            }
+            return host.remove(directory);
+        }
         if path.path == path.mount {
             return Err(16); // EBUSY
         }
-        self.writable_parent(path, identity, true)?;
+        let directory_parent = self.writable_parent(path, identity, true)?;
         match (directory, node.is_directory()) {
             (true, false) => return Err(ENOTDIR),
             (false, true) => return Err(EISDIR),
             _ => {}
         }
-        if directory && self.children(&path.path).next().is_some() {
+        if directory && self.entries.contains_key(&node.inode) {
             return Err(ENOTEMPTY);
         }
-        self.entries.remove(&path.path);
-        node.notify_parent(inotify::DELETE, 0);
-        node.unlink();
+        let now = wall_time();
+        directory_parent.record_modification(now);
         if directory {
-            let parent = &self.entries[parent(&path.path)];
-            parent.links.set(parent.links.get() - 1);
+            directory_parent.links.set(directory_parent.links.get() - 1);
         }
+        self.detach(&directory_parent, &path.path).ok_or(ENOENT)?;
+        node.notify_parent(inotify::DELETE, 0);
+        node.unlink(now);
         Ok(())
     }
 
@@ -955,18 +1441,36 @@ impl TmpFs {
         identity: FileIdentity<'_>,
     ) -> Result<(), i32> {
         let source = from.node.as_ref().ok_or(ENOENT)?;
+        match (&from.host, &to.host) {
+            (Some(a), Some(b)) => {
+                if a.path.is_empty() || b.path.is_empty() {
+                    return Err(16);
+                }
+                a.check_write()?;
+                if mode != RenameMode::Replace {
+                    return Err(95);
+                }
+                return a.rename(b);
+            }
+            (None, None) => {}
+            _ => return Err(18),
+        }
         if from.mount != to.mount {
             return Err(18); // EXDEV
         }
         if from.path == from.mount || to.path == to.mount {
             return Err(16); // EBUSY
         }
-        self.writable_parent(from, identity, true)?;
-        self.writable_parent(to, identity, true)?;
+        let old_parent = self.writable_parent(from, identity, true)?;
+        let new_parent = self.writable_parent(to, identity, true)?;
         if mode == RenameMode::NoReplace && to.node.is_some() {
             return Err(EEXIST);
         }
-        if from.path == to.path {
+        if to
+            .node
+            .as_ref()
+            .is_some_and(|node| source.inode == node.inode)
+        {
             return Ok(());
         }
         if descendant(&from.path, &to.path) || descendant(&to.path, &from.path) {
@@ -985,24 +1489,31 @@ impl TmpFs {
             if to.node.is_some() && source_dir && !target_dir {
                 return Err(ENOTDIR);
             }
-            if target_dir && self.children(&to.path).next().is_some() {
+            if target_dir
+                && to
+                    .node
+                    .as_ref()
+                    .is_some_and(|node| self.entries.contains_key(&node.inode))
+            {
                 return Err(ENOTEMPTY);
             }
         }
 
-        let old_parent = self.entries[parent(&from.path)].clone();
-        let new_parent = self.entries[parent(&to.path)].clone();
-        let moved = self.detach_subtree(&from.path);
-        if exchange {
-            let replaced = self.detach_subtree(&to.path);
-            self.attach_subtree(&from.path, replaced);
-        } else if let Some(replaced) = self.entries.remove(&to.path) {
-            replaced.unlink();
+        let now = wall_time();
+        let moved = self.detach(&old_parent, &from.path).ok_or(ENOENT)?;
+        if let Some(replaced) = self.detach(&new_parent, &to.path) {
+            if exchange {
+                self.attach(&old_parent, &from.path, replaced);
+            } else {
+                replaced.unlink(now);
+            }
         }
-        self.attach_subtree(&to.path, moved);
-        source.moved(new_parent.inode, &to.path);
+        self.attach(&new_parent, &to.path, moved);
+        old_parent.record_modification(now);
+        new_parent.record_modification(now);
+        source.moved(&new_parent, &to.path, now);
         if exchange && let Some(target) = &to.node {
-            target.moved(old_parent.inode, &from.path);
+            target.moved(&old_parent, &from.path, now);
         }
         old_parent.links.set(
             old_parent.links.get() - u32::from(source_dir) + u32::from(exchange && target_dir),
@@ -1014,14 +1525,51 @@ impl TmpFs {
     }
 
     fn writable_parent(
-        &self,
+        &mut self,
         path: &TempPath,
         identity: FileIdentity<'_>,
         replace: bool,
-    ) -> Result<&TempNode, i32> {
-        let parent = &self.entries[parent(&path.path)];
+    ) -> Result<Rc<TempNode>, i32> {
+        let name = parent(&path.path);
+        if let Some(metadata) = path.image_parent
+            && !self.image_dirs.contains_key(name)
+        {
+            if !identity.permits(metadata.mode, metadata.owner, WRITE | EXECUTE) {
+                return Err(EACCES);
+            }
+            // Reserve space for both the directory metadata and the new name.
+            if self.allocation.names.get() + 1 >= self.node_limit() {
+                return Err(ENOSPC);
+            }
+            let directory = TempNode::new(
+                Filesystem::Image,
+                metadata.inode,
+                metadata.mode,
+                metadata.owner,
+                NodeKind::Directory,
+                self.allocation.clone(),
+            );
+            directory.links.set(metadata.links);
+            directory.modified.set(metadata.modified);
+            directory.accessed.set(metadata.accessed);
+            directory.changed.set(metadata.changed);
+            self.image_dirs.insert(name.into(), Rc::new(directory));
+        }
+        let parent = if path.mount.is_empty() {
+            self.image_dir(name)
+                .or_else(|| self.image_child(name, true))
+        } else {
+            self.at(name).and_then(|(_, node)| node)
+        }
+        .ok_or(ENOENT)?;
+        if !parent.is_directory() {
+            return Err(ENOTDIR);
+        }
         if !parent.allows(identity, WRITE | EXECUTE) {
             return Err(EACCES);
+        }
+        if !replace && self.child(parent, basename(&path.path)).is_some() {
+            return Err(EEXIST);
         }
         if replace
             && parent.mode.get() & 0o1000 != 0
@@ -1034,48 +1582,7 @@ impl TmpFs {
         {
             return Err(EPERM);
         }
-        Ok(parent)
-    }
-
-    fn detach_subtree(&mut self, path: &[u8]) -> Vec<(Vec<u8>, Rc<TempNode>)> {
-        let root = self.entries.remove(path).expect("validated temporary path");
-        let mut nodes = vec![(Vec::new(), root)];
-        if nodes[0].1.is_directory() {
-            let prefix = [path, b"/"].concat();
-            let descendants: Vec<_> = self
-                .entries
-                .range(prefix.clone()..)
-                .map(|(path, _)| path)
-                .take_while(|path| path.starts_with(&prefix))
-                .cloned()
-                .collect();
-            for child in descendants {
-                let node = self
-                    .entries
-                    .remove(&child)
-                    .expect("enumerated temporary child");
-                nodes.push((child[path.len()..].to_vec(), node));
-            }
-        }
-        nodes
-    }
-
-    fn attach_subtree(&mut self, path: &[u8], nodes: Vec<(Vec<u8>, Rc<TempNode>)>) {
-        for (suffix, node) in nodes {
-            self.entries
-                .insert([path, suffix.as_slice()].concat(), node);
-        }
-    }
-
-    fn children<'a>(&'a self, path: &[u8]) -> impl Iterator<Item = (&'a [u8], &'a TempNode)> + 'a {
-        let prefix = [path, b"/"].concat();
-        self.entries
-            .range(prefix.clone()..)
-            .map_while(move |(path, node)| {
-                path.strip_prefix(prefix.as_slice())
-                    .map(|name| (name, node.as_ref()))
-            })
-            .filter(|(name, _)| !name.contains(&b'/'))
+        Ok(parent.clone())
     }
 
     pub(super) fn directory(
@@ -1087,10 +1594,11 @@ impl TmpFs {
         if !node.is_directory() {
             return Err(ENOTDIR);
         }
-        let parent_inode = self
-            .entries
-            .get(parent(&path.path))
-            .map_or(root_inode, |node| node.inode);
+        let parent_inode = node
+            .location
+            .borrow()
+            .as_ref()
+            .map_or(root_inode, |location| location.parent_inode);
         let mut entries = vec![
             DirectoryEntry {
                 name: Cow::Borrowed(b"."),
@@ -1103,16 +1611,28 @@ impl TmpFs {
                 kind: u64::from(DIRECTORY >> 12),
             },
         ];
-        entries.extend(
-            self.children(&path.path)
-                .map(|(name, child)| DirectoryEntry {
-                    name: Cow::Owned(name.to_vec()),
-                    inode: child.inode,
-                    kind: u64::from(child.mode.get() >> 12),
-                }),
-        );
+        entries.extend(self.children(node));
         Ok(entries)
     }
+
+    pub(super) fn children<'name>(
+        &self,
+        node: &TempNode,
+    ) -> impl Iterator<Item = DirectoryEntry<'name>> {
+        self.entries
+            .get(&node.inode)
+            .into_iter()
+            .flatten()
+            .map(|(name, child)| DirectoryEntry {
+                name: Cow::Owned(name.to_vec()),
+                inode: child.inode,
+                kind: u64::from(child.mode.get() >> 12),
+            })
+    }
+}
+
+fn basename(path: &[u8]) -> &[u8] {
+    path.rsplit(|&byte| byte == b'/').next().unwrap_or_default()
 }
 
 fn parent(path: &[u8]) -> &[u8] {
@@ -1124,6 +1644,137 @@ fn parent(path: &[u8]) -> &[u8] {
 fn descendant(path: &[u8], ancestor: &[u8]) -> bool {
     path.strip_prefix(ancestor)
         .is_some_and(|rest| rest.starts_with(b"/"))
+}
+
+#[test]
+fn xattr_charges_are_atomic_and_released_with_the_inode() -> Result<(), i32> {
+    let mut fs = TmpFs::default();
+    let file = fs.anonymous_file((0, 0))?;
+    let name = b"user.key".to_vec();
+    let limit = XATTR_ENTRY_COST + name.len() + 3;
+    fs.allocation.limit.set(limit);
+    file.change_xattr(name.clone(), Some(b"abc".to_vec()), 0)?;
+    assert_eq!(file.write_at(0, b"a"), Err(ENOSPC));
+    let before = file.metadata().changed;
+    assert_eq!(
+        file.change_xattr(name.clone(), Some(vec![0; 4]), 0),
+        Err(ENOSPC)
+    );
+    assert_eq!(file.metadata().changed, before);
+    assert_eq!(file.get_xattr(&name)?, b"abc");
+    file.change_xattr(name.clone(), Some(vec![]), XATTR_REPLACE)?;
+    assert_eq!(fs.allocation.bytes.get(), limit - 3);
+    file.change_xattr(name.clone(), None, 0)?;
+    assert_eq!(fs.allocation.bytes.get(), 0);
+    assert_eq!(fs.allocation.xattr_bytes.get(), 0);
+
+    fs.allocation.limit.set(MAX_BYTES);
+    for index in 0..MAX_INODE_XATTRS {
+        let key = format!("user.{index}").into_bytes();
+        file.change_xattr(key, Some(vec![]), 0)?;
+    }
+    assert_eq!(file.change_xattr(name, Some(vec![]), 0), Err(ENOSPC));
+    drop(file);
+    assert_eq!(fs.allocation.bytes.get(), 0);
+    assert_eq!(fs.allocation.xattr_bytes.get(), 0);
+    Ok(())
+}
+
+#[test]
+fn explicit_times_preserve_omitted_fields_and_select_inotify_events() -> Result<(), i32> {
+    let mut fs = TmpFs::default();
+    let file = fs.anonymous_file((0, 0))?;
+    let watch = fs.notifications().create(true)?;
+    watch.add(
+        file.inode,
+        inotify::ACCESS | inotify::MODIFY | inotify::ATTRIB,
+    )?;
+    let access = Timespec {
+        tv_sec: -1,
+        tv_nsec: 123,
+    };
+    let modification = Timespec {
+        tv_sec: 2,
+        tv_nsec: 456,
+    };
+    let initial = file.metadata();
+    assert_eq!(initial.accessed, initial.modified);
+    assert_eq!(initial.modified, initial.changed);
+
+    file.set_times(Some(access), None);
+    assert_eq!(file.metadata().accessed, access);
+    assert_eq!(file.metadata().modified, initial.modified);
+    assert_eq!(watch.read(16)?[4..8], inotify::ACCESS.to_le_bytes());
+
+    file.set_times(None, Some(modification));
+    assert_eq!(file.metadata().accessed, access);
+    assert_eq!(file.metadata().modified, modification);
+    assert_eq!(watch.read(16)?[4..8], inotify::MODIFY.to_le_bytes());
+
+    // Use a sentinel so the test does not depend on the clock's resolution.
+    file.changed.set(access);
+    file.set_times(None, None);
+    assert_eq!(file.metadata().changed, access);
+    assert_eq!(watch.bytes(), 0);
+    file.set_times(Some(access), Some(modification));
+    assert_ne!(file.metadata().changed, access);
+    assert_eq!(watch.read(16)?[4..8], inotify::ATTRIB.to_le_bytes());
+    assert_eq!(watch.bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn tmpfs_tracks_content_and_directory_changes_separately() -> Result<(), i32> {
+    let mut fs = TmpFs::default();
+    let root = fs
+        .at(TEMPORARY_MOUNT)
+        .and_then(|(_, root)| root.cloned())
+        .ok_or(ENOENT)?;
+    let identity = FileIdentity::ROOT;
+    let mut path = TempPath {
+        binding: Default::default(),
+        host: None,
+        image_parent: None,
+        path: b"tmp/file".to_vec(),
+        mount: TEMPORARY_MOUNT,
+        trailing_slash: false,
+        node: None,
+    };
+    let old = Timespec {
+        tv_sec: -1,
+        tv_nsec: 0,
+    };
+    root.record_modification(old);
+    let file = fs.create(&path, 0o600, NodeKind::File, identity)?;
+    path.node = Some(file.clone());
+    assert_eq!(root.metadata().modified, file.metadata().changed);
+    root.record_modification(old);
+    file.set_times(Some(old), Some(old));
+    file.changed.set(old);
+    file.truncate_by_path(0)?;
+    assert_eq!(file.metadata().modified, old);
+    assert_eq!(file.metadata().changed, old);
+    file.truncate(0)?;
+    assert_ne!(file.metadata().modified, old);
+    assert_eq!(file.metadata().modified, file.metadata().changed);
+    file.record_modification(old);
+    file.write_at(0, b"a")?;
+    assert_ne!(file.metadata().modified, old);
+    assert_eq!(file.metadata().modified, file.metadata().changed);
+    assert_eq!(root.metadata().modified, old);
+
+    file.record_modification(old);
+    file.change_mode(identity, 0o644)?;
+    assert_ne!(file.metadata().changed, old);
+    assert_eq!(file.metadata().modified, old);
+    file.changed.set(old);
+    fs.remove(&path, false, identity)?;
+    assert_ne!(file.metadata().changed, old);
+    assert_eq!(file.metadata().accessed, old);
+    assert_eq!(file.metadata().modified, old);
+    assert_eq!(root.metadata().modified, file.metadata().changed);
+    assert_eq!(root.metadata().changed, root.metadata().modified);
+    Ok(())
 }
 
 #[test]
@@ -1160,5 +1811,71 @@ fn sparse_extents_follow_allocations_and_truncation() -> Result<(), i32> {
     file.truncate(0)?;
     assert_eq!(file.metadata().allocated_blocks, Some(0));
     assert_eq!(budget.used(), 0);
+    Ok(())
+}
+
+#[test]
+fn hard_links_share_one_quota_charge_until_the_last_descriptor_closes() -> Result<(), i32> {
+    let mut fs = TmpFs::default();
+    let identity = FileIdentity::ROOT;
+    let before = fs.space();
+    let mut source = TempPath {
+        binding: Default::default(),
+        host: None,
+        image_parent: None,
+        path: b"tmp/source".to_vec(),
+        mount: TEMPORARY_MOUNT,
+        trailing_slash: false,
+        node: None,
+    };
+    let mut alias = TempPath {
+        binding: Default::default(),
+        host: None,
+        image_parent: None,
+        path: b"tmp/alias".to_vec(),
+        mount: TEMPORARY_MOUNT,
+        trailing_slash: false,
+        node: None,
+    };
+    let file = fs.create(&source, 0o600, NodeKind::File, identity)?;
+    file.write_at(0, &[1; PAGE_SIZE])?;
+    let charged = fs.space();
+    assert_eq!(charged.1 + 1, before.1);
+    assert_eq!(charged.3 + 1, before.3);
+    fs.hard_link(&file, &alias, identity)?;
+    assert_eq!(fs.space(), charged);
+    // A stale lookup must never replace an existing directory entry.
+    assert_eq!(fs.hard_link(&file, &alias, identity), Err(EEXIST));
+    assert!(matches!(
+        fs.create(&alias, 0o600, NodeKind::File, identity),
+        Err(EEXIST)
+    ));
+    source.node = Some(file.clone());
+    alias.node = fs.at(&alias.path).and_then(|(_, node)| node.cloned());
+    fs.remove(&source, false, identity)?;
+    fs.remove(&alias, false, identity)?;
+    drop((source, alias));
+    assert_eq!(fs.space(), charged);
+    drop(file);
+    assert_eq!(fs.space(), before);
+    Ok(())
+}
+
+#[test]
+fn inode_quota_tracks_guest_memory_and_releases_open_nodes() -> Result<(), i32> {
+    let mut fs = TmpFs::default();
+    fs.allocation.limit.set(8 * PAGE_SIZE);
+    let free = fs.space().3;
+    assert_eq!((fs.node_limit(), free), (4, 2));
+    let first = fs.anonymous_file((0, 0))?;
+    let second = fs.anonymous_file((0, 0))?;
+    assert!(matches!(fs.anonymous_file((0, 0)), Err(ENOSPC)));
+    drop(first);
+    let third = fs.anonymous_file((0, 0))?;
+    assert_eq!(fs.space().3, 0);
+    drop((second, third));
+    assert_eq!(fs.space().3, free);
+    fs.allocation.limit.set(usize::MAX);
+    assert_eq!(fs.node_limit(), MAX_NODES);
     Ok(())
 }

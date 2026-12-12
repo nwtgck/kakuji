@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use anyhow::{Context as _, ensure};
-use compact::Instructions;
+use compact::{Cursor, Instructions};
 use pages::{Contents, Page, Pages};
 
 use crate::guest::memory_budget::Page as ManagedPage;
@@ -275,11 +275,10 @@ impl Interpreter {
     fn run_mutable_line(
         &mut self,
         line: &Instructions,
-        pc: &mut u64,
-        retired: &mut u64,
-        remaining: &mut u64,
-    ) -> Result<(), Stop> {
-        self.run_compact::<true>(line, pc, retired, remaining)
+        origin: u64,
+        cursor: &mut Cursor,
+    ) -> Result<u64, Stop> {
+        self.dispatch::<true>(line, origin, cursor)
     }
 
     fn value(&self, reg: Reg, width: Width) -> u64 {
@@ -1099,24 +1098,42 @@ impl Engine for Interpreter {
         let mut retired = self.retired;
         let mut remaining = budget;
         while remaining > 0 {
-            let (line, may_change) = match self.fetch_line(pc) {
-                Ok(line) => line,
-                Err(stop) => return Ok(self.event(stop, pc, retired)),
-            };
-            // Private read-only code stays unchanged until a syscall changes its mapping.
-            let result = if may_change {
-                self.run_mutable_line(&line, &mut pc, &mut retired, &mut remaining)
-            } else {
-                self.run_compact::<false>(&line, &mut pc, &mut retired, &mut remaining)
-            };
-            if let Err(stop) = result {
-                if stop == Stop::Syscall {
-                    pc = pc.wrapping_add(4);
-                    retired += 1;
-                    self.awaiting_result = true;
+            let batch = remaining.min(Cursor::LIMIT);
+            // Bias the tick count so the same bit marks a full or partial
+            // batch. Restore the guest-visible count modulo 2^64.
+            let mut count = Cursor::LIMIT - batch;
+            let origin = retired.wrapping_sub(count);
+            loop {
+                let (line, may_change) = match self.fetch_line(pc) {
+                    Ok(line) => line,
+                    Err(stop) => return Ok(self.event(stop, pc, origin.wrapping_add(count))),
+                };
+                let mut ip = Cursor::new(pc, count);
+                let result = if may_change {
+                    self.run_mutable_line(&line, origin, &mut ip)
+                } else {
+                    self.dispatch::<false>(&line, origin, &mut ip)
+                };
+                count = ip.count();
+                match result {
+                    Ok(target) => pc = target,
+                    Err(stop) => {
+                        pc = ip.pc();
+                        retired = origin.wrapping_add(count);
+                        if stop == Stop::Syscall {
+                            pc = pc.wrapping_add(4);
+                            retired += 1;
+                            self.awaiting_result = true;
+                        }
+                        return Ok(self.event(stop, pc, retired));
+                    }
                 }
-                return Ok(self.event(stop, pc, retired));
+                if count == Cursor::LIMIT {
+                    break;
+                }
             }
+            remaining -= batch;
+            retired += batch;
         }
         Ok(self.event(Stop::Budget, pc, retired))
     }

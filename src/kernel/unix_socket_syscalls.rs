@@ -7,12 +7,9 @@ use super::generated::numbers::{
     SYS_SHUTDOWN,
 };
 use super::socket_syscalls::{
-    EFAULT, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_PEEK, SOCK_FLAGS, SOCK_STREAM, errno,
+    EFAULT, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_PEEK, SOCK_DGRAM, SOCK_FLAGS, SOCK_STREAM, errno,
 };
-use super::{
-    AT_FDCWD, FILE_TABLE_SIZE, O_NONBLOCK, OpenFile, Socket, SyscallContext, entry, read_u32,
-    read_u64,
-};
+use super::{AT_FDCWD, O_NONBLOCK, OpenFile, Socket, SyscallContext, entry, read_u32, read_u64};
 use crate::kernel::credentials::WRITE;
 use crate::kernel::initramfs::GuestPath;
 use crate::kernel::tmpfs::NodeKind;
@@ -20,6 +17,7 @@ use crate::kernel::tmpfs::NodeKind;
 pub(super) const AF_UNIX: u16 = 1;
 const SOCK_SEQPACKET: u32 = 5;
 const SOL_SOCKET: u64 = 1;
+const SO_REUSEADDR: u64 = 2;
 const SO_TYPE: u64 = 3;
 const SO_ERROR: u64 = 4;
 const SO_PASSCRED: u64 = 16;
@@ -71,7 +69,7 @@ impl<'image> SyscallContext<'_, 'image> {
             SOCK_SEQPACKET => SocketKind::SeqPacket,
             _ => return Ok(errno(94)),
         };
-        let Some(fd) = self.free_socket_fd() else {
+        let Some(fd) = self.free_fd(memory)? else {
             return Ok(errno(24));
         };
         let (uid, gid) = self.task.credentials.effective();
@@ -97,11 +95,11 @@ impl<'image> SyscallContext<'_, 'image> {
         }
         let kind = match flags & !SOCK_FLAGS {
             SOCK_STREAM => SocketKind::Stream,
+            SOCK_DGRAM => SocketKind::Datagram,
             SOCK_SEQPACKET => SocketKind::SeqPacket,
             _ => return Ok(errno(94)), // ESOCKTNOSUPPORT
         };
-        let mut available = (0..FILE_TABLE_SIZE).filter(|fd| !self.files.contains_key(fd));
-        let (Some(first), Some(second)) = (available.next(), available.next()) else {
+        let Some([first, second]) = self.free_fd_pair(memory)? else {
             return Ok(errno(24)); // EMFILE
         };
         let mut pair = [0; 8];
@@ -133,6 +131,13 @@ impl<'image> SyscallContext<'_, 'image> {
         let second = read_u64(memory, regs + 8)?;
         let third = read_u64(memory, regs + 16)?;
         match call {
+            // Datagram socketpairs have a fixed peer. Named datagram sockets
+            // require destination lookup and per-message sender addresses.
+            SYS_BIND | SYS_CONNECT | SYS_LISTEN | SYS_ACCEPT | SYS_ACCEPT4
+                if socket.kind() == SOCK_DGRAM =>
+            {
+                Ok(errno(95))
+            }
             SYS_BIND | SYS_CONNECT => {
                 let name = match self.unix_path(second, third)? {
                     Ok(name) => name,
@@ -199,7 +204,7 @@ impl<'image> SyscallContext<'_, 'image> {
                 if flags & !SOCK_FLAGS != 0 {
                     return Ok(errno(22));
                 }
-                let Some(fd) = self.free_socket_fd() else {
+                let Some(fd) = self.free_fd(memory)? else {
                     return Ok(errno(24));
                 };
                 let peer = match socket.accept(flags & O_NONBLOCK != 0) {
@@ -228,8 +233,13 @@ impl<'image> SyscallContext<'_, 'image> {
             }
             SYS_SENDTO => {
                 let flags = read_u64(memory, regs + 24)?;
-                if socket.kind() == SOCK_STREAM && read_u64(memory, regs + 32)? != 0 {
-                    return Ok(errno(106)); // EISCONN
+                if read_u64(memory, regs + 32)? != 0 {
+                    if socket.kind() == SOCK_STREAM {
+                        return Ok(errno(106)); // EISCONN
+                    }
+                    if socket.kind() == SOCK_DGRAM && read_u32(memory, regs + 40)? != 0 {
+                        return Ok(errno(95));
+                    }
                 }
                 self.unix_send(socket, second, third, flags)
             }
@@ -257,6 +267,7 @@ impl<'image> SyscallContext<'_, 'image> {
                 let address = read_u64(memory, regs + 24)?;
                 let length = read_u64(memory, regs + 32)?;
                 let value = match third {
+                    SO_REUSEADDR => u32::from(socket.reuse_address.get()),
                     SO_TYPE => socket.kind(),
                     SO_PASSCRED => u32::from(socket.pass_credentials()),
                     SO_DOMAIN => u32::from(AF_UNIX),
@@ -272,7 +283,7 @@ impl<'image> SyscallContext<'_, 'image> {
                 self.store_socket_value(address, length, &value.to_le_bytes(), false)
             }
             SYS_SETSOCKOPT => {
-                if second != SOL_SOCKET || third != SO_PASSCRED {
+                if second != SOL_SOCKET || !matches!(third, SO_PASSCRED | SO_REUSEADDR) {
                     return Ok(errno(92)); // ENOPROTOOPT
                 }
                 if (read_u32(memory, regs + 32)? as i32) < 4 {
@@ -282,7 +293,12 @@ impl<'image> SyscallContext<'_, 'image> {
                 let Some(value) = self.cpu.user_read(&self.task.user, address, 4)? else {
                     return Ok(errno(EFAULT));
                 };
-                socket.set_pass_credentials(read_u32(&value, 0)? != 0);
+                let enabled = read_u32(&value, 0)? != 0;
+                if third == SO_REUSEADDR {
+                    socket.reuse_address.set(enabled);
+                } else {
+                    socket.set_pass_credentials(enabled);
+                }
                 Ok(0)
             }
             _ => Ok(errno(95)), // EOPNOTSUPP
@@ -358,7 +374,7 @@ impl<'image> SyscallContext<'_, 'image> {
         Ok(self.socket_result(socket.nonblocking.get(), sent, flags))
     }
 
-    fn message_credentials(&self) -> anyhow::Result<Credentials> {
+    pub(super) fn message_credentials(&self) -> anyhow::Result<Credentials> {
         Ok(Credentials {
             pid: self.task.pid.try_into()?,
             uid: self.task.credentials.user.real,
@@ -376,7 +392,9 @@ impl<'image> SyscallContext<'_, 'image> {
         if flags & !RECV_FLAGS != 0 {
             return Ok(errno(95));
         }
-        let received = socket.receive(count as usize, flags & MSG_PEEK != 0, |bytes| {
+        let peek = flags & MSG_PEEK != 0;
+        let dont_wait = flags & MSG_DONTWAIT != 0;
+        let received = socket.receive(count as usize, peek, dont_wait, |bytes| {
             Ok(bytes.len() - self.store_user(address, bytes)?)
         })?;
         if received
@@ -449,8 +467,12 @@ impl<'image> SyscallContext<'_, 'image> {
             Ok(message) => message,
             Err(error) => return Ok(errno(error)),
         };
-        if message.name != 0 && message.name_len != 0 && socket.kind() == SOCK_STREAM {
-            return Ok(errno(106));
+        if message.name != 0 && message.name_len != 0 {
+            match socket.kind() {
+                SOCK_STREAM => return Ok(errno(106)),
+                SOCK_DGRAM => return Ok(errno(95)),
+                _ => {}
+            }
         }
         let files = match self.read_rights(memory, &message)? {
             Ok(files) => files,
@@ -537,7 +559,9 @@ impl<'image> SyscallContext<'_, 'image> {
             Ok(message) => message,
             Err(error) => return Ok(errno(error)),
         };
-        let received = socket.receive(message.len as usize, flags & MSG_PEEK != 0, |bytes| {
+        let peek = flags & MSG_PEEK != 0;
+        let dont_wait = flags & MSG_DONTWAIT != 0;
+        let received = socket.receive(message.len as usize, peek, dont_wait, |bytes| {
             let mut copied = 0;
             for vector in &message.vectors {
                 if copied == bytes.len() {
@@ -581,8 +605,7 @@ impl<'image> SyscallContext<'_, 'image> {
             self.unix_sockets.roots_changed();
             let fit = limit.saturating_sub(control.len() + CMSG_HEADER_SIZE) / 4;
             descriptors.extend(
-                (0..FILE_TABLE_SIZE)
-                    .filter(|fd| !self.files.contains_key(fd))
+                self.available_fds(0, self.fd_limit(memory)?)
                     .take(fit.min(result.files.len())),
             );
             if !descriptors.is_empty() {

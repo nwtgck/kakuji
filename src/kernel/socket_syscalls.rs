@@ -15,9 +15,8 @@ use super::generated::numbers::{
     SYS_SHUTDOWN, SYS_SOCKET, SYS_SOCKETPAIR,
 };
 use super::{
-    Descriptor, FILE_TABLE_SIZE, FMODE_CAN_READ, FMODE_CAN_WRITE, FMODE_READ, FMODE_STREAM,
-    FMODE_WRITE, O_CLOEXEC, O_NONBLOCK, SyscallContext, TcpSocket, entry, io, read_u64, write_u16,
-    write_u32, write_u64,
+    Descriptor, FMODE_CAN_READ, FMODE_CAN_WRITE, FMODE_READ, FMODE_STREAM, FMODE_WRITE, O_CLOEXEC,
+    O_NONBLOCK, SyscallContext, TcpSocket, entry, io, read_u64, write_u16, write_u32, write_u64,
 };
 
 #[path = "udp_syscalls.rs"]
@@ -26,7 +25,7 @@ mod udp_syscalls;
 const AF_INET: u16 = 2;
 pub(super) const SOCK_STREAM: u32 = 1;
 const IPPROTO_TCP: u64 = 6;
-const SOCK_DGRAM: u32 = 2;
+pub(super) const SOCK_DGRAM: u32 = 2;
 const IPPROTO_UDP: u64 = 17;
 pub(super) const SOCK_FLAGS: u32 = O_CLOEXEC as u32 | O_NONBLOCK;
 const SOCKADDR_IN_SIZE: usize = 16;
@@ -95,7 +94,7 @@ impl<'image> SyscallContext<'_, 'image> {
             let Some(network) = self.network.clone() else {
                 return Ok(errno(38)); // ENOSYS
             };
-            let Some(fd) = self.free_socket_fd() else {
+            let Some(fd) = self.free_fd(memory)? else {
                 return Ok(errno(24)); // EMFILE
             };
             let nonblocking = kind & O_NONBLOCK != 0;
@@ -113,13 +112,43 @@ impl<'image> SyscallContext<'_, 'image> {
         let Some(socket) = self.sockets.get(&file).cloned() else {
             return Ok(errno(88)); // ENOTSOCK
         };
-        let socket = match &*socket {
-            Socket::Tcp(socket) => socket,
-            Socket::Udp(socket) => return self.udp_call(memory, call, regs, socket, second, third),
-            Socket::Unix(endpoint) => {
-                return self.unix_socket_call(memory, endpoint, &socket, call, regs);
-            }
-        };
+        let result = match &*socket {
+            Socket::Tcp(tcp) => self.tcp_call(memory, call, regs, tcp, second, third),
+            Socket::Udp(udp) => self.udp_call(memory, call, regs, udp, second, third),
+            Socket::Unix(unix) => self.unix_socket_call(memory, unix, &socket, call, regs),
+        }?;
+        if result == errno(92)
+            && matches!(call, SYS_GETSOCKOPT | SYS_SETSOCKOPT)
+            && self.task.rootfs.event_log.is_some()
+        {
+            let protocol = match &*socket {
+                Socket::Tcp(_) => "tcp",
+                Socket::Udp(_) => "udp",
+                Socket::Unix(_) => "unix",
+            };
+            self.events().unsupported_socket_option(
+                if call == SYS_GETSOCKOPT {
+                    "getsockopt"
+                } else {
+                    "setsockopt"
+                },
+                protocol,
+                second as i32,
+                third as i32,
+            );
+        }
+        Ok(result)
+    }
+
+    fn tcp_call(
+        &mut self,
+        memory: &mut [u8],
+        call: u64,
+        regs: u64,
+        socket: &TcpSocket,
+        second: u64,
+        third: u64,
+    ) -> anyhow::Result<u64> {
         let result = match call {
             SYS_BIND | SYS_CONNECT => {
                 let address = match self.read_socket_address(second, third as u32)? {
@@ -129,7 +158,7 @@ impl<'image> SyscallContext<'_, 'image> {
                 if call == SYS_BIND {
                     socket.bind(address)
                 } else {
-                    socket.connect(address)
+                    socket.connect(address, self.events())
                 }
             }
             SYS_LISTEN => socket.listen(second as i32),
@@ -208,7 +237,7 @@ impl<'image> SyscallContext<'_, 'image> {
                 if flags & !SOCK_FLAGS != 0 {
                     return Ok(errno(22)); // EINVAL
                 }
-                let Some(fd) = self.free_socket_fd() else {
+                let Some(fd) = self.free_fd(memory)? else {
                     return Ok(errno(24));
                 };
                 let accepted = match socket.accept(flags & O_NONBLOCK != 0) {
@@ -250,10 +279,6 @@ impl<'image> SyscallContext<'_, 'image> {
         Ok(self.socket_result(socket.nonblocking.get(), result.map(|()| 0), 0))
     }
 
-    pub(super) fn free_socket_fd(&self) -> Option<u32> {
-        (0..FILE_TABLE_SIZE).find(|fd| !self.files.contains_key(fd))
-    }
-
     pub(super) fn install_socket(
         &mut self,
         memory: &mut [u8],
@@ -277,6 +302,7 @@ impl<'image> SyscallContext<'_, 'image> {
             links: 1,
             size: 0,
             device: 0,
+            filesystem: crate::kernel::initramfs::Filesystem::Socket,
             ..FileMetadata::default()
         });
         let fmode = FMODE_STREAM | FMODE_READ | FMODE_WRITE | FMODE_CAN_READ | FMODE_CAN_WRITE;

@@ -35,6 +35,9 @@ pub(super) struct RunArgs {
     /// Publish a guest port using Docker's [IP:]HOST_PORT:CONTAINER_PORT format.
     #[arg(short = 'p', long, value_name = "[IP:]HOST_PORT:CONTAINER_PORT[/PROTOCOL]", value_parser = parse_publish)]
     publish: Vec<Forward>,
+    /// Bind a host path into the guest. Defaults to read-write.
+    #[arg(short = 'v', long, value_name = "HOST_PATH:GUEST_PATH[:ro|rw]")]
+    volume: Vec<OsString>,
     /// Image name with an optional tag or digest.
     #[arg(value_name = "IMAGE")]
     image: ImageReference,
@@ -49,6 +52,12 @@ pub(super) fn run(args: RunArgs) -> anyhow::Result<u8> {
         !args.tty || !args.interactive || io::stdin().is_terminal(),
         "The input device is not a TTY"
     );
+    let bindings = args
+        .volume
+        .into_iter()
+        .map(super::super::mount::volume)
+        .collect::<anyhow::Result<_>>()?;
+    let mounts = crate::host::mount::Sources::prepare(bindings)?;
     let executable = process::current_executable()?;
     let fetch = match args.pull {
         PullPolicy::Missing => Fetch::IfMissing,
@@ -56,20 +65,25 @@ pub(super) fn run(args: RunArgs) -> anyhow::Result<u8> {
         PullPolicy::Never => Fetch::LocalOnly,
     };
     let path = fetch.resolve(&executable, &args.image)?;
+    let cpu = process::Cpu::Rust { memory: None };
+    let process_limit = cpu.default_process_limit(false);
     process::run_worker(
         &executable,
         &path,
         &args.command,
         RunOptions {
+            mounts,
             tty: args.tty,
             stdin: args.interactive,
-            cpu: process::Cpu::Rust { memory: None },
+            cpu,
             gui: None,
+            event_log: None,
+            profile: None,
             network: NetworkPolicy {
                 forwards: args.publish,
                 ..NetworkPolicy::default()
             },
-            process_limit: process::default_process_limit(false),
+            process_limit,
         },
     )
 }

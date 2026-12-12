@@ -1,11 +1,13 @@
 use std::io;
+use std::rc::Rc;
 
 use anyhow::{Context as _, ensure};
 use rustix::termios::{self, OptionalActions, SpecialCodeIndex};
 
 use super::{
-    GuestInput, O_NONBLOCK, S_IFCHR, SyscallContext, entry, io as kernel_io, read_u32, read_u64,
-    write_u16, write_u32,
+    FMODE_ATOMIC_POS, FMODE_CAN_READ, FMODE_CAN_WRITE, FMODE_LSEEK, FMODE_PREAD, FMODE_READ,
+    FMODE_STREAM, FMODE_WRITE, FileData, GuestInput, O_NONBLOCK, S_IFCHR, S_IFREG, Stream,
+    SyscallContext, entry, io as kernel_io, read_u32, read_u64, write_u16, write_u32, write_u64,
 };
 
 #[cfg(any(target_os = "macos", test))]
@@ -29,20 +31,64 @@ impl SyscallContext<'_, '_> {
         memory: &mut [u8],
         stdin: GuestInput,
     ) -> anyhow::Result<()> {
-        if stdin.tty {
-            for file in self.stream_files.keys().copied() {
+        if stdin.tty || stdin.character_device() {
+            for (&file, stream) in &mut self.stream_files {
+                if stdin.tty {
+                    // All three descriptors refer to the same isolated PTY slave.
+                    *stream = Rc::new(Stream::Terminal);
+                    write_u32(
+                        memory,
+                        file + kernel_io::FILE_FIELD_1 as u64,
+                        FMODE_STREAM | FMODE_READ | FMODE_CAN_READ | FMODE_WRITE | FMODE_CAN_WRITE,
+                    )?;
+                    write_u32(memory, file + kernel_io::FILE_FIELD_6 as u64, 2)?; // O_RDWR
+                } else if **stream != Stream::Input {
+                    continue;
+                }
                 let handle = self
                     .task
                     .files
                     .get_mut(&file)
-                    .context("Missing guest terminal file")?;
+                    .context("Missing guest character device")?;
                 let metadata = handle
                     .metadata
                     .as_mut()
-                    .context("Missing guest terminal metadata")?;
+                    .context("Missing guest character device metadata")?;
+                metadata.filesystem = crate::kernel::initramfs::Filesystem::DevPts;
                 metadata.mode = S_IFCHR | 0o600;
                 write_u16(memory, handle.inode, metadata.mode)?;
             }
+        } else if let Some((input, position)) = stdin.regular_file() {
+            // Adopt the existing open file description, including a nonzero
+            // starting position. Pipes and PTYs retain their buffered reads.
+            let file = self.descriptor_file(0).context("Missing guest stdin")?;
+            self.stream_files.remove(&file);
+            let handle = self
+                .task
+                .files
+                .get_mut(&file)
+                .context("Missing guest input file")?;
+            let metadata = handle
+                .metadata
+                .as_mut()
+                .context("Missing guest input metadata")?;
+            handle.data = FileData::Input(input);
+            metadata.filesystem = crate::kernel::initramfs::Filesystem::Image;
+            metadata.mode = S_IFREG | 0o400;
+            metadata.size = handle.data.len();
+            write_u16(memory, handle.inode, metadata.mode)?;
+            write_u32(
+                memory,
+                file + kernel_io::FILE_FIELD_1 as u64,
+                FMODE_READ | FMODE_CAN_READ | FMODE_PREAD | FMODE_LSEEK | FMODE_ATOMIC_POS,
+            )?;
+            write_u64(
+                memory,
+                file + kernel_io::FILE_FIELD_2 as u64,
+                self.task.file_ops,
+            )?;
+            write_u64(memory, file + kernel_io::FILE_FIELD_12 as u64, position)?;
+            self.file_state(memory, file)?.sync_input.set(true);
         }
         self.stdin = Some(stdin);
         Ok(())

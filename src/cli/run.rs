@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::path::PathBuf;
 
 use clap::Args;
 
@@ -70,14 +71,26 @@ pub(super) struct RunArgs {
     no_tty: bool,
     #[command(flatten)]
     cpu: CpuArgs,
-    /// Maximum number of guest processes, including init. Defaults to 8, or 24 with a GUI.
+    /// Maximum number of guest processes, including init. Defaults to 24.
+    #[cfg_attr(
+        kakuji_kwemu,
+        doc = "With kwemu, the default is 8 unless a GUI is requested."
+    )]
     #[arg(long, value_name = "COUNT", value_parser = clap::value_parser!(u8).range(2..=i64::from(process::MAX_PROCESS_LIMIT)))]
     process_limit: Option<u8>,
     /// Serve the guest GUI over HTTP. Anyone who can connect can control it.
     #[arg(long, value_name = "PORT_OR_ADDRESS")]
     gui: Option<GuiAddress>,
+    /// Write guest compatibility and network denial events to a new JSON Lines file.
+    #[arg(long, value_name = "PATH")]
+    event_log: Option<PathBuf>,
+    /// Write guest timing and syscall statistics to a new JSON Lines file.
+    #[arg(long, value_name = "PATH")]
+    profile: Option<PathBuf>,
     #[command(flatten)]
     network: NetworkArgs,
+    #[command(flatten)]
+    mounts: super::mount::MountArgs,
     /// Path to a local tar or prepared image, or an image name with --image.
     #[arg(value_name = "SOURCE")]
     source: OsString,
@@ -92,6 +105,12 @@ pub(super) struct WorkerArgs {
     cpu: CpuArgs,
     #[arg(long)]
     gui: bool,
+    #[arg(long)]
+    event_log: bool,
+    #[arg(long)]
+    profile: bool,
+    #[arg(long)]
+    mounts: bool,
     #[command(flatten)]
     network: NetworkArgs,
     #[arg(long, value_parser = clap::value_parser!(u8).range(2..=i64::from(process::MAX_PROCESS_LIMIT)))]
@@ -101,11 +120,13 @@ pub(super) struct WorkerArgs {
 }
 
 pub(super) fn run(args: RunArgs) -> anyhow::Result<u8> {
+    let mounts = crate::host::mount::Sources::prepare(args.mounts.bindings()?)?;
     let executable = process::current_executable()?;
     let tty = args.tty || (!args.no_tty && process::stdio_shares_terminal());
+    let cpu = process::Cpu::from(args.cpu);
     let process_limit = args
         .process_limit
-        .unwrap_or_else(|| process::default_process_limit(args.gui.is_some()));
+        .unwrap_or_else(|| cpu.default_process_limit(args.gui.is_some()));
     let path = if args.image {
         args.pull.resolve_name(&executable, &args.source)?
     } else {
@@ -116,10 +137,13 @@ pub(super) fn run(args: RunArgs) -> anyhow::Result<u8> {
         &path,
         &args.command,
         process::RunOptions {
+            mounts,
             tty,
             stdin: true,
-            cpu: args.cpu.into(),
+            cpu,
             gui: args.gui,
+            event_log: args.event_log,
+            profile: args.profile,
             network: args.network.into(),
             process_limit,
         },
@@ -132,8 +156,11 @@ pub(super) fn worker(args: WorkerArgs) -> anyhow::Result<u8> {
         process::receive_worker_files(
             args.cpu.into(),
             args.gui,
+            args.event_log,
+            args.profile,
             args.process_limit,
             args.network.into(),
+            args.mounts,
         )?,
         command,
     )

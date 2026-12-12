@@ -6,17 +6,43 @@ use anyhow::{Context as _, ensure};
 use super::generated::POSIX_CLOCKS;
 use super::{ElfLoader, Symbols, SyscallContext, clock, entry, time};
 
-const CLOCK_REALTIME: u64 = 0;
-const CLOCK_MONOTONIC: u64 = 1;
-const CLOCK_BOOTTIME: u64 = 7;
-const TIMER_ABSTIME: u64 = 1;
+pub(super) const CLOCK_REALTIME: u64 = 0;
+pub(super) const CLOCK_MONOTONIC: u64 = 1;
+pub(super) const CLOCK_BOOTTIME: u64 = 7;
+const CLOCK_TAI: u64 = 11;
+pub(super) const TIMER_ABSTIME: u64 = 1;
+
+fn tai_time() -> anyhow::Result<Duration> {
+    #[cfg(target_os = "linux")]
+    if let Ok(now) = rustix::time::clock_gettime_dynamic(rustix::time::DynamicClockId::Tai) {
+        return Ok(Duration::new(
+            now.tv_sec.try_into()?,
+            now.tv_nsec.try_into()?,
+        ));
+    }
+    // Linux starts with a zero TAI offset until timekeeping is configured.
+    // On hosts without a TAI clock the guest keeps that initial offset.
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?)
+}
 
 #[derive(Clone, Copy)]
-pub(in super::super) struct GuestClocks(Instant);
+pub(in super::super) struct GuestClocks {
+    start: Instant,
+    pub(super) boot_seconds: u64,
+}
 
 impl GuestClocks {
-    pub(super) fn elapsed(&self) -> Duration {
-        self.0.elapsed()
+    pub(in super::super) fn elapsed(&self) -> Duration {
+        self.start.elapsed()
+    }
+
+    pub(super) fn time(&self, clock: u64) -> anyhow::Result<Option<Duration>> {
+        Ok(match clock {
+            CLOCK_REALTIME => Some(SystemTime::now().duration_since(UNIX_EPOCH)?),
+            CLOCK_TAI => Some(tai_time()?),
+            CLOCK_MONOTONIC | CLOCK_BOOTTIME => Some(self.elapsed()),
+            _ => None,
+        })
     }
 
     pub(super) fn new(
@@ -48,7 +74,10 @@ impl GuestClocks {
         let timezone = task.arena.allocate(time::TIMEZONE_SIZE)?;
         fill_guest_bytes(memory, timezone, time::TIMEZONE_SIZE as u64, 0)?;
         symbols.0.insert("sys_tz", timezone);
-        Ok(Self(Instant::now()))
+        Ok(Self {
+            start: Instant::now(),
+            boot_seconds: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+        })
     }
 }
 
@@ -86,9 +115,13 @@ impl SyscallContext<'_, '_> {
                 (CLOCK_MONOTONIC, 0, read_u64(memory, first)?)
             };
             let absolute = match (clock, flags) {
-                (CLOCK_REALTIME, TIMER_ABSTIME) => SystemTime::now().duration_since(UNIX_EPOCH)?,
-                (CLOCK_MONOTONIC | CLOCK_BOOTTIME, TIMER_ABSTIME) => self.clocks.elapsed(),
-                (CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_BOOTTIME, 0) => Duration::ZERO,
+                (_, TIMER_ABSTIME) => match self.clocks.time(clock)? {
+                    Some(time) => time,
+                    None => return Ok(-22i64 as u64),
+                },
+                (CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_BOOTTIME | CLOCK_TAI, 0) => {
+                    Duration::ZERO
+                }
                 _ => return Ok(-22i64 as u64),
             };
             let Some(bytes) = self.cpu.user_read(&self.task.user, request, 16)? else {
@@ -147,6 +180,7 @@ impl SyscallContext<'_, '_> {
             | "clock_monotonic_raw"
             | "clock_monotonic_coarse"
             | "clock_boottime" => self.clocks.elapsed(),
+            "clock_tai" => tai_time()?,
             "clock_process" => self.threads.process_cpu_time,
             "clock_thread" => self.threads.cpu_time,
             _ => return Ok(-22i64 as u64),

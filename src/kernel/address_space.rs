@@ -25,6 +25,7 @@ pub(super) const MAP_FIXED_NOREPLACE: u64 = 0x100000;
 pub(super) const VM_ACCESS: u64 = READ | WRITE | EXECUTE;
 pub(super) const VM_MAY_ACCESS: u64 = VM_ACCESS << 4;
 pub(super) const VM_GROWSDOWN: u64 = 1 << 8;
+const VM_LOCKED: u64 = 1 << 13;
 pub(super) const VM_SHARED: u64 = 1 << 3;
 pub(super) const VM_MAYSHARE: u64 = 1 << 7;
 
@@ -78,6 +79,14 @@ enum PrivatePage {
     Managed(Rc<Page>),
 }
 
+#[derive(Default)]
+pub(super) struct VmPages {
+    pub(super) total: u64,
+    pub(super) data: u64,
+    pub(super) stack: u64,
+    pub(super) locked: u64,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct AddressSpace<'a> {
     mappings: BTreeMap<u64, Mapping<'a>>,
@@ -110,6 +119,29 @@ impl<'a> AddressSpace<'a> {
 
     pub(super) fn has_budget(&self) -> bool {
         self.budget.is_some()
+    }
+
+    // Only scan the guest's VMAs when a procfs reader asks for the totals.
+    pub(super) fn page_counts(&self) -> VmPages {
+        let mut counts = VmPages::default();
+        for (&base, mapping) in &self.mappings {
+            let pages = (mapping.end - base) / PAGE_SIZE;
+            counts.total += pages;
+            if mapping.flags & VM_GROWSDOWN != 0 {
+                counts.stack += pages;
+            } else if mapping.flags & (WRITE | VM_SHARED) == WRITE {
+                counts.data += pages;
+            }
+            if mapping.flags & VM_LOCKED != 0 {
+                counts.locked += pages;
+            }
+        }
+        counts
+    }
+
+    pub(super) fn file_backed(&self, address: u64) -> bool {
+        self.mapping_at(address)
+            .is_some_and(|(_, mapping)| mapping.file.is_some())
     }
 
     pub fn range(start: u64, bytes: u64) -> Result<Range<u64>, MapError> {
@@ -364,6 +396,76 @@ impl<'a> AddressSpace<'a> {
     pub fn unmap(&mut self, address: u64, bytes: u64) -> Result<(), MapError> {
         let range = Self::range(address, bytes)?;
         self.remove_mappings(range);
+        Ok(())
+    }
+
+    pub(super) fn extend_mapping(&mut self, end: u64, new_end: u64) -> bool {
+        if new_end > USER_END || new_end <= end || self.last_overlap(&(end..new_end)).is_some() {
+            return false;
+        }
+        let Some((&base, mapping)) = self.mappings.range_mut(..end).next_back() else {
+            return false;
+        };
+        if mapping.end != end
+            || mapping
+                .file
+                .as_ref()
+                .is_some_and(|(_, offset)| offset.checked_add(new_end - base).is_none())
+        {
+            return false;
+        }
+        mapping.end = new_end;
+        true
+    }
+
+    // Linux has checked the VMA boundaries. The target may replace an
+    // unrelated mapping. Validate all offsets before changing either range.
+    pub(super) fn move_mapping(
+        &mut self,
+        source: Range<u64>,
+        target: Range<u64>,
+        keep_source: bool,
+    ) -> Result<(), MapError> {
+        if source.start > source.end
+            || source.end > USER_END
+            || !source.start.is_multiple_of(PAGE_SIZE)
+            || !source.end.is_multiple_of(PAGE_SIZE)
+            || source.start < target.end && target.start < source.end
+        {
+            return Err(MapError::Invalid);
+        }
+        let (base, mapping) = self.mapping_at(source.start).ok_or(MapError::Invalid)?;
+        let flags = mapping.flags;
+        let mut file = mapping.file.clone();
+        if let Some((backing, offset)) = &mut file {
+            *offset = offset
+                .checked_add(source.start - base)
+                .ok_or(MapError::Invalid)?;
+            if let Backing::Shared {
+                attachment: Some(attachment),
+                ..
+            } = backing
+            {
+                let origin = target.start.checked_sub(*offset).ok_or(MapError::Invalid)?;
+                *attachment = attachment.relocated(origin);
+            }
+        }
+        self.install(target.clone(), flags, file)?;
+        let retained = (source.end - source.start).min(target.end - target.start);
+        let pages: Vec<_> = self
+            .private_pages
+            .range(source.start..source.start + retained)
+            .map(|(&base, _)| base)
+            .collect();
+        for base in pages {
+            if let Some(page) = self.private_pages.remove(&base) {
+                self.private_pages
+                    .insert(target.start + (base - source.start), page);
+            }
+        }
+        if !keep_source && !source.is_empty() {
+            self.remove_mappings(source);
+        }
         Ok(())
     }
 

@@ -7,7 +7,11 @@ use std::net::SocketAddrV4;
 pub(super) const ENDPOINT: SocketAddrV4 = SocketAddrV4::new(DNS_ADDRESS, 53);
 pub(super) const MAX_QUERY: usize = 512;
 
-pub(super) fn answer(query: &[u8], egress: &mut Egress) -> Option<Vec<u8>> {
+pub(super) fn answer(
+    query: &[u8],
+    egress: &mut Egress,
+    events: super::Events<'_>,
+) -> Option<Vec<u8>> {
     let (header, question) = query.split_first_chunk::<12>()?;
     if header[2] & 0xf8 != 0 || header[4..10] != [0, 1, 0, 0, 0, 0] {
         return None;
@@ -39,6 +43,7 @@ pub(super) fn answer(query: &[u8], egress: &mut Egress) -> Option<Vec<u8>> {
     let (code, address) = if [c0, c1] != [0, 1] {
         (4, None) // NOTIMP
     } else if !egress.allows_lookup(&name) {
+        events.denied_lookup(&name);
         (5, None) // REFUSED
     } else if [t0, t1] == [0, 1] {
         let address = egress.name_address(name);

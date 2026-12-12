@@ -72,13 +72,14 @@ impl SyscallContext<'_, '_> {
                 return Ok(-13i64 as u64);
             }
             if let Some(node) = &handle.temporary {
-                WorkingDirectory::Temporary(node.clone())
+                WorkingDirectory::Temporary(node.clone(), handle.binding.clone())
             } else {
                 WorkingDirectory::Image(
                     handle
                         .directory_path
                         .clone()
                         .context("Missing directory path")?,
+                    handle.binding.clone(),
                 )
             }
         } else {

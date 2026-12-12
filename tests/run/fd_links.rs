@@ -1,0 +1,185 @@
+use std::io::{Seek as _, SeekFrom, Write as _};
+use std::path::Path;
+
+use super::{image, run, runner};
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn fd_links_reopen_the_same_inode_with_an_independent_offset() -> anyhow::Result<()> {
+    let script = r#"
+import errno, os, stat
+def rejected(name, flags, code):
+    try:
+        os.open(name, flags)
+    except OSError as e:
+        assert e.errno == code, (name, flags, e)
+    else:
+        raise AssertionError((name, flags))
+
+assert os.readlink('/dev/fd') == '/proc/self/fd'
+for i, name in enumerate(['stdin', 'stdout', 'stderr']):
+    assert os.readlink('/dev/' + name) == '/proc/self/fd/' + str(i)
+assert {'fd', 'stdin', 'stdout', 'stderr'} <= set(os.listdir('/dev'))
+
+fd = os.open('/tmp/file', os.O_CREAT | os.O_RDWR, 0o600)
+os.write(fd, b'original')
+assert str(fd) in os.listdir('/dev/fd')
+name = '/dev/fd/' + str(fd)
+assert stat.S_ISLNK(os.lstat(name).st_mode)
+assert os.readlink(name) == '/tmp/file'
+assert os.path.samestat(os.stat(name), os.fstat(fd))
+rejected(name, os.O_RDONLY | os.O_NOFOLLOW, errno.ELOOP)
+rejected(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, errno.EEXIST)
+rejected(name, os.O_RDONLY | os.O_DIRECTORY, errno.ENOTDIR)
+link = os.open(name, os.O_PATH | os.O_NOFOLLOW)
+assert stat.S_ISLNK(os.fstat(link).st_mode)
+assert os.readlink('', dir_fd=link) == '/tmp/file'
+os.close(link)
+os.unlink('/tmp/file')
+with open('/tmp/file', 'wb') as f:
+    f.write(b'replacement')
+other = os.open('/proc/self/fd/' + str(fd), os.O_RDONLY)
+assert os.read(other, 8) == b'original'
+assert os.lseek(fd, 0, os.SEEK_CUR) == 8
+os.close(other)
+other = os.open(name, os.O_WRONLY | os.O_TRUNC)
+assert os.fstat(fd).st_size == 0
+os.write(other, b'changed')
+assert os.pread(fd, 7, 0) == b'changed'
+assert open('/tmp/file', 'rb').read() == b'replacement'
+os.close(other)
+os.close(fd)
+rejected(name, os.O_RDONLY, errno.ENOENT)
+
+fd = os.open('/etc/passwd', os.O_PATH)
+path = '/proc/%s/fd/%s' % (os.getpid(), fd)
+with open(path, 'rb') as f:
+    assert f.read() == open('/etc/passwd', 'rb').read() != b''
+os.close(fd)
+fd = os.memfd_create('anonymous')
+os.write(fd, b'memfd')
+with open('/proc/self/fd/' + str(fd), 'rb') as f:
+    assert f.read() == b'memfd'
+os.close(fd)
+print('files-ok')
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"files-ok\n");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn fd_links_reopen_pipe_ends_with_independent_flags_and_permissions() -> anyhow::Result<()> {
+    let script = r#"
+import errno, os, stat
+def path(fd):
+    return '/proc/self/fd/' + str(fd)
+r, w = os.pipe()
+r2 = os.open(path(r), os.O_NONBLOCK | os.O_RDONLY)
+assert os.get_blocking(r) and not os.get_blocking(r2)
+assert os.path.samestat(os.fstat(r), os.fstat(r2))
+os.set_blocking(r2, True)
+os.write(w, b'data')
+os.close(w)
+r3 = os.open('/dev/fd/' + str(r), os.O_RDONLY)
+os.close(r)
+assert os.read(r2, 2) == b'da'
+assert os.read(r3, 2) == b'ta'
+assert os.read(r3, 1) == b''
+os.close(r2)
+os.close(r3)
+
+r, w = os.pipe()
+w2 = os.open(path(r), os.O_WRONLY)
+os.close(w)
+os.write(w2, b'x')
+os.close(w2)
+assert os.read(r, 2) == b'x'
+assert os.read(r, 1) == b''
+os.close(r)
+r, w = os.pipe()
+os.setuid(65534)
+try:
+    os.open(path(r), os.O_RDONLY)
+except PermissionError as e:
+    assert e.errno == errno.EACCES
+else:
+    raise AssertionError('unexpected access to root-owned pipe')
+os.close(r)
+os.close(w)
+r, w = os.pipe()
+assert os.fstat(r).st_uid == os.geteuid()
+r2 = os.open(path(r), os.O_RDONLY)
+os.close(r)
+os.write(w, b'ok')
+os.close(w)
+assert os.read(r2, 2) == b'ok'
+os.close(r2)
+print('pipes-ok')
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"pipes-ok\n");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar with bash"]
+fn bash_process_substitution_and_stdio_links() -> anyhow::Result<()> {
+    let script = r#"
+set -eu
+cat <(printf "left\n") <(printf "right\n")
+printf "stdin\n" | cat /dev/stdin
+printf "stdout\n" >/dev/stdout
+printf "stderr\n" >/dev/stderr
+printf "tee\n" | tee >(cat) >/dev/null
+wait
+"#;
+    let output = run(Path::new(&image()?), &["--", "bash", "-c", script], b"")?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"left\nright\nstdin\nstdout\ntee\n");
+    assert_eq!(output.stderr, b"stderr\n");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn reopened_stdin_keeps_the_original_redirected_file_position() -> anyhow::Result<()> {
+    let mut input = tempfile::tempfile()?;
+    input.write_all(b"abcdef")?;
+    input.seek(SeekFrom::Start(2))?;
+    let script = r#"
+import os
+assert os.read(0, 1) == b'c'
+fd = os.open('/dev/stdin', os.O_RDONLY)
+assert os.read(fd, 1) == b'a'
+pid = os.fork()
+if pid == 0:
+    os._exit(0 if os.read(fd, 1) == b'b' else 1)
+assert os.waitpid(pid, 0) == (pid, 0)
+assert os.lseek(fd, 0, os.SEEK_CUR) == 2
+assert os.lseek(0, 0, os.SEEK_CUR) == 3
+os.close(fd)
+"#;
+    let output = runner()
+        .arg(image()?)
+        .args(["--", "python3", "-S", "-c", script])
+        .stdin(input.try_clone()?)
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(input.stream_position()?, 3);
+    Ok(())
+}

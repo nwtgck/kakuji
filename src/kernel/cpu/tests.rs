@@ -10,6 +10,52 @@ use super::{Access, EXECUTE, Engine, PAGE, READ, Registers, Stop, WRITE, aarch64
 
 const CODE: u64 = 0x1_0000;
 const DATA: u64 = 0x3_0000;
+
+#[test]
+fn remapping_private_pages_needs_no_spare_memory_and_releases_the_target() -> anyhow::Result<()> {
+    use crate::guest::memory_budget::MemoryBudget;
+    use crate::kernel::address_space::{AddressSpace, MAP_FIXED, MAP_PRIVATE};
+
+    let size = PAGE as u64;
+    let budget = MemoryBudget::new(size * 2);
+    let mut vm = AddressSpace::with_budget(Some(budget.clone()));
+    let mut cpu = super::CpuProbe::rust_with_limit(size * 2);
+    let source = DATA..DATA + 2 * size;
+    let target = CODE..CODE + 3 * size;
+    for range in [source.clone(), target.clone()] {
+        vm.map(
+            range.start,
+            range.end - range.start,
+            READ | WRITE,
+            MAP_FIXED | MAP_PRIVATE,
+            None,
+        )?;
+        assert!(cpu.resolve_page(&vm, range.start, Access::Write)?);
+    }
+    assert_eq!(cpu.user_write(&mut vm, DATA, b"new")?, 0);
+    assert_eq!(cpu.user_write(&mut vm, CODE, b"old")?, 0);
+    assert_eq!(budget.used(), budget.capacity());
+    let original = cpu.engine.managed_page(DATA).expect("resident source page");
+    vm.move_mapping(source.clone(), target.clone(), false)?;
+    cpu.move_pages(&vm, source, target.clone())?;
+    assert_eq!(budget.used(), size);
+    assert!(std::rc::Rc::ptr_eq(
+        &original,
+        &cpu.engine.managed_page(CODE).expect("relocated page"),
+    ));
+    drop(original);
+    assert_eq!(cpu.user_read(&vm, CODE, 3)?.as_deref(), Some(&b"new"[..]));
+    assert!(cpu.user_read(&vm, DATA, 1)?.is_none());
+    assert_eq!(
+        cpu.user_read(&vm, CODE + 2 * size, 1)?.as_deref(),
+        Some(&[0][..])
+    );
+    vm.unmap(CODE, 3 * size)?;
+    cpu.invalidate_pages(target)?;
+    assert_eq!(budget.used(), 0);
+    Ok(())
+}
+
 #[cfg(kakuji_kwemu)]
 const ARITHMETIC: &[u32] = &[
     0x9100_0400, // add x0, x0, #1

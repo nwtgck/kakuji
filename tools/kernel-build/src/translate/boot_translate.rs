@@ -94,9 +94,7 @@ fn read_function(
             .strip_prefix("define ")
             .and_then(|header| header.split_once(&symbol))
         {
-            let (params, _) = rest
-                .split_once(')')
-                .context("Unclosed boot function parameter list")?;
+            let params = super::syntax::arguments(rest)?;
             let mode = FunctionMode::Boot { through_call };
             return Function::parse(&mut reader, params, "void", types, None, mode)
                 .with_context(|| format!("Reading LLVM boot function {name}"));

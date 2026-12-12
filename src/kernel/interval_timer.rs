@@ -7,7 +7,7 @@ use super::{SyscallContext, read_u32, read_u64, socket_syscalls::errno};
 #[derive(Clone, Copy, Default)]
 pub(in super::super) struct IntervalTimer {
     pub(in super::super) deadline: Option<Instant>,
-    interval: Duration,
+    pub(super) interval: Duration,
 }
 
 impl IntervalTimer {
@@ -27,21 +27,29 @@ impl IntervalTimer {
         bytes
     }
 
-    fn expire(&mut self, now: Instant) -> bool {
+    pub(super) fn expire(&mut self, now: Instant) -> u64 {
         let Some(deadline) = self.deadline.filter(|&deadline| deadline <= now) else {
-            return false;
+            return 0;
         };
-        self.deadline = if self.interval.is_zero() {
-            None
-        } else {
-            let elapsed = now.duration_since(deadline).as_nanos() % self.interval.as_nanos();
-            let elapsed = Duration::new(
-                (elapsed / 1_000_000_000) as u64,
-                (elapsed % 1_000_000_000) as u32,
-            );
-            now.checked_add(self.interval - elapsed)
-        };
-        true
+        self.advance(now, now.duration_since(deadline))
+    }
+
+    // Count all elapsed periods without iterating or drifting. An absolute
+    // realtime deadline can predate the host's monotonic clock epoch.
+    pub(super) fn advance(&mut self, now: Instant, overdue: Duration) -> u64 {
+        if self.interval.is_zero() {
+            self.deadline = None;
+            return 1;
+        }
+        let elapsed = overdue.as_nanos();
+        let interval = self.interval.as_nanos();
+        let remainder = elapsed % interval;
+        let remainder = Duration::new(
+            (remainder / 1_000_000_000) as u64,
+            (remainder % 1_000_000_000) as u32,
+        );
+        self.deadline = now.checked_add(self.interval - remainder);
+        (elapsed / interval + 1).min(u64::MAX as u128) as u64
     }
 }
 
@@ -54,7 +62,7 @@ fn timeval(data: &[u8], offset: u64) -> anyhow::Result<Option<Duration>> {
 
 impl SyscallContext<'_, '_> {
     pub(in super::super) fn expire_alarm(&mut self) {
-        if self.alarm.expire(Instant::now()) {
+        if self.alarm.expire(Instant::now()) != 0 {
             self.task.rootfs.jobs.borrow_mut().queue_process_signal(
                 self.task.pid,
                 SignalInfo {

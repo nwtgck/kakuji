@@ -149,6 +149,7 @@ pub enum QuadBinary {
     BitAnd,
     BitOr,
     Min,
+    SignedMin,
     Max,
 }
 
@@ -319,6 +320,14 @@ fn parse_address(raw: &str, layout: Option<&Layout>) -> anyhow::Result<Address> 
             .strip_prefix('(')
             .and_then(|inner| inner.strip_suffix(')'))
             .unwrap_or(array);
+        if array.starts_with('[')
+            && let Some(layout) = layout
+            && array
+                .split_once(", ")
+                .is_some_and(|(ty, _)| ty.contains('%'))
+        {
+            return layout.address(arguments);
+        }
         if array.starts_with('[') {
             let (ty, tail) = array
                 .split_once(", ptr ")
@@ -569,6 +578,7 @@ fn parse_expression(raw: &str, layout: Option<&Layout>, boot: bool) -> anyhow::R
             right,
         ]
         | [op @ "sub", "nsw", kind @ "i32", left, right]
+        | [op @ "lshr", "exact", kind @ "i32", left, right]
         | [op @ "shl", "nuw", "nsw", kind @ "i32", left, right]
         | [op @ "or", "disjoint", kind @ ("i16" | "i32"), left, right] => {
             let op = match *op {
@@ -630,16 +640,16 @@ fn parse_expression(raw: &str, layout: Option<&Layout>, boot: bool) -> anyhow::R
         [
             "call",
             "i64",
-            intrinsic @ ("@llvm.umin.i64(i64" | "@llvm.umax.i64(i64"),
+            intrinsic @ ("@llvm.umin.i64(i64" | "@llvm.umax.i64(i64" | "@llvm.smin.i64(i64"),
             left,
             "i64",
             right,
         ] => {
             let right = right.strip_suffix(')').context("Unclosed intrinsic call")?;
-            let op = if *intrinsic == "@llvm.umin.i64(i64" {
-                QuadBinary::Min
-            } else {
-                QuadBinary::Max
+            let op = match *intrinsic {
+                "@llvm.umin.i64(i64" => QuadBinary::Min,
+                "@llvm.smin.i64(i64" => QuadBinary::SignedMin,
+                _ => QuadBinary::Max,
             };
             Expression::QuadBinary(op, operand_before_comma(left)?, right.parse()?)
         }
@@ -781,57 +791,34 @@ fn parse_call(line: &str, result: Option<Name>, layout: Option<&Layout>) -> anyh
         "Unsupported LLVM call type: {signature}"
     );
     let (target, suffix) = callee.split_once('(').context("Missing call arguments")?;
-    let (arguments, _) = suffix.rsplit_once(')').context("Unclosed call arguments")?;
     let mut values = Vec::new();
-    let mut depth = 0usize;
-    let mut start = 0;
-    for (offset, byte) in arguments
-        .bytes()
-        .enumerate()
-        .chain([(arguments.len(), b',')])
-    {
-        match byte {
-            b'(' => depth += 1,
-            b')' => depth = depth.checked_sub(1).context("Unbalanced call argument")?,
-            b',' if depth == 0 => {
-                let argument = arguments[start..offset].trim();
-                start = offset + 1;
-                if argument.is_empty() && arguments.is_empty() {
-                    continue;
-                }
-                let value = if let Some((_, address)) = argument.split_once("getelementptr ") {
-                    parse_address(&format!("getelementptr {address}"), layout)?
-                } else {
-                    let token = argument
-                        .split_ascii_whitespace()
-                        .last()
-                        .context("Missing call argument")?;
-                    // In this non-NUMA build the source iterators never read the node argument.
-                    let operand = if token == "poison"
-                        && values.len() == 1
-                        && matches!(target, "__next_mem_range" | "__next_mem_range_rev")
-                    {
-                        Operand::Bits(u64::MAX)
-                    } else if token == "poison" && values.is_empty() && target == "rw_verify_area" {
-                        // This kernel's rw_verify_area never reads its read_write parameter.
-                        Operand::Bits(0)
-                    } else if token == "poison"
-                        && values.len() == 2
-                        && target == "do_vmi_align_munmap"
-                    {
-                        // Linux declares this kernel's mm argument readnone.
-                        Operand::Bits(0)
-                    } else {
-                        linked_operand(token, layout)?
-                    };
-                    Address::Direct(operand)
-                };
-                values.push(value);
-            }
-            _ => {}
-        }
+    for argument in super::syntax::arguments(suffix)? {
+        let value = if let Some((_, address)) = argument.split_once("getelementptr ") {
+            parse_address(&format!("getelementptr {address}"), layout)?
+        } else {
+            let token = argument
+                .split_ascii_whitespace()
+                .last()
+                .context("Missing call argument")?;
+            // In this non-NUMA build the source iterators never read the node argument.
+            let operand = if token == "poison"
+                && values.len() == 1
+                && matches!(target, "__next_mem_range" | "__next_mem_range_rev")
+            {
+                Operand::Bits(u64::MAX)
+            } else if token == "poison" && values.is_empty() && target == "rw_verify_area" {
+                // This kernel's rw_verify_area never reads its read_write parameter.
+                Operand::Bits(0)
+            } else if token == "poison" && values.len() == 2 && target == "do_vmi_align_munmap" {
+                // Linux declares this kernel's mm argument readnone.
+                Operand::Bits(0)
+            } else {
+                linked_operand(token, layout)?
+            };
+            Address::Direct(operand)
+        };
+        values.push(value);
     }
-    ensure!(depth == 0, "Unbalanced call arguments");
     Ok(Call {
         target: Name::label(target)?,
         arguments: values,
@@ -1025,13 +1012,26 @@ fn parse_arm64_asm(line: &str, target: Option<Name>) -> anyhow::Result<Instructi
             .context("Missing ARM64 assembly argument")?
             .parse()
     };
-    if line.starts_with("call i32 asm sideeffect \"ldar ${0:w}, $1\", \"=r,*Q,~{memory}\"") {
+    let acquire = [
+        (
+            "call i32 asm sideeffect \"ldar ${0:w}, $1\", \"=r,*Q,~{memory}\"",
+            Width::Word,
+        ),
+        (
+            "call i64 asm sideeffect \"ldar $0, $1\", \"=r,*Q,~{memory}\"",
+            Width::Quad,
+        ),
+    ];
+    if let Some((_, width)) = acquire
+        .into_iter()
+        .find(|(prefix, _)| line.starts_with(prefix))
+    {
         let [address] = parts.as_slice() else {
             bail!("Unsupported ARM64 acquire-load arguments")
         };
         return Ok(Instruction::Assign(
             target.context("Missing ARM64 acquire-load result")?,
-            Expression::Load(Width::Word, Address::Direct(operand(address)?)),
+            Expression::Load(width, Address::Direct(operand(address)?)),
         ));
     }
     if line.starts_with("call ptr asm sideeffect \"\\09bic\\09$0, $1, $2\\0A\", \"=r,r,i\"") {
@@ -1053,7 +1053,12 @@ fn parse_arm64_asm(line: &str, target: Option<Name>) -> anyhow::Result<Instructi
     }
     let fetch = if line
         .starts_with("call i64 asm sideeffect \".arch_extension lse\\0A\\09ldaddal\\09$2, $1, $0\"")
-    {
+        || line.starts_with(
+            "call i64 asm sideeffect \".arch_extension lse\\0A\\09ldadd\\09$2, $1, $0\"",
+        )
+        || line.starts_with(
+            "call { i64, i64, i64 } asm sideeffect \"// atomic64_fetch_add_relaxed\\0A",
+        ) {
         Some(AtomicFetch::AddReturnPrevious)
     } else if line.starts_with("call { i64, i64 } asm sideeffect \"// atomic64_sub_return\\0A") {
         Some(AtomicFetch::SubtractReturnUpdated)
@@ -1127,7 +1132,7 @@ impl OpenBlock {
 impl Function {
     pub fn parse(
         reader: &mut impl BufRead,
-        parameters: &str,
+        parameters: Vec<&str>,
         returns: &str,
         types: &[&str],
         layout: Option<&Layout>,
@@ -1139,10 +1144,6 @@ impl Function {
             FunctionMode::Whole | FunctionMode::Arm64Elf => None,
             FunctionMode::Boot { through_call } => through_call,
         };
-        let parameters: Vec<_> = parameters
-            .split(',')
-            .filter(|part| !part.is_empty())
-            .collect();
         ensure!(
             parameters.len() == types.len(),
             "Unexpected parameter count"
@@ -1208,7 +1209,10 @@ impl Function {
                             .context("Missing array stack alignment")?;
                         block.instructions.push(Instruction::AllocateArray(
                             target,
-                            usize::try_from(scalar_size(kind)?)?,
+                            usize::try_from(match layout {
+                                Some(layout) => layout.size(kind)?,
+                                None => scalar_size(kind)?,
+                            })?,
                             align.parse()?,
                         ));
                     } else if arm64

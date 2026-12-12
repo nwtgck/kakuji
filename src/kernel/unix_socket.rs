@@ -15,6 +15,7 @@ const EMSGSIZE: i32 = 90;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SocketKind {
     Stream,
+    Datagram,
     SeqPacket,
 }
 
@@ -71,7 +72,7 @@ impl<'image> Queue<'image> {
                 bytes: VecDeque::new(),
                 spans: VecDeque::new(),
             },
-            SocketKind::SeqPacket => Self::Packets {
+            SocketKind::Datagram | SocketKind::SeqPacket => Self::Packets {
                 records: VecDeque::new(),
                 queued_bytes: 0,
             },
@@ -247,7 +248,15 @@ fn take_files<'image>(files: &mut Vec<OpenFile<'image>>, peek: bool) -> Vec<Open
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DatagramPeer {
+    Connected,
+    Closed,
+    Disconnected,
+}
+
 struct Endpoint<'image> {
+    datagram_peer: DatagramPeer,
     incoming: Queue<'image>,
     read_revision: u64,
     write_revision: u64,
@@ -264,6 +273,8 @@ pub(super) struct UnixSocket<'image> {
     listener: RefCell<Option<Listener<'image>>>,
     connection: OnceCell<Connection<'image>>,
     pass_credentials: Cell<bool>,
+    // SO_REUSEADDR is per socket. Unix path ownership still lasts until unlink.
+    pub(super) reuse_address: Cell<bool>,
     pub(super) nonblocking: Cell<bool>,
 }
 
@@ -297,6 +308,7 @@ impl<'image> UnixSocket<'image> {
             listener: RefCell::new(None),
             connection: OnceCell::new(),
             pass_credentials: Cell::new(false),
+            reuse_address: Cell::new(false),
             nonblocking: Cell::new(nonblocking),
         }
     }
@@ -311,6 +323,7 @@ impl<'image> UnixSocket<'image> {
     fn pair_with(&self, peer: &Self) {
         let endpoints = Rc::new(RefCell::new([self, peer].map(|socket| Endpoint {
             incoming: Queue::new(self.kind),
+            datagram_peer: DatagramPeer::Connected,
             read_revision: 0,
             write_revision: 0,
             queued_rights: 0,
@@ -348,6 +361,9 @@ impl<'image> UnixSocket<'image> {
     pub(super) fn peer_name(&self) -> Result<&[u8], i32> {
         self.connection
             .get()
+            .filter(|peer| {
+                peer.endpoints.borrow()[peer.index].datagram_peer != DatagramPeer::Disconnected
+            })
             .map(|peer| peer.peer_name.as_slice())
             .ok_or(107)
     }
@@ -427,6 +443,7 @@ impl<'image> UnixSocket<'image> {
     pub(super) fn kind(&self) -> u32 {
         match self.kind {
             SocketKind::Stream => 1,
+            SocketKind::Datagram => 2,
             SocketKind::SeqPacket => 5,
         }
     }
@@ -443,7 +460,17 @@ impl<'image> UnixSocket<'image> {
         };
         let mut endpoints = connection.endpoints.borrow_mut();
         let peer = 1 - connection.index;
-        if endpoints[connection.index].write_closed || endpoints[peer].read_closed {
+        let local = &mut endpoints[connection.index];
+        // Linux reports a closed datagram peer once before disconnecting.
+        match local.datagram_peer {
+            DatagramPeer::Closed => {
+                local.datagram_peer = DatagramPeer::Disconnected;
+                return Ok(Err(111)); // ECONNREFUSED
+            }
+            DatagramPeer::Disconnected => return Ok(Err(107)), // ENOTCONN
+            DatagramPeer::Connected => {}
+        }
+        if local.write_closed || endpoints[peer].read_closed {
             return Ok(Err(EPIPE));
         }
         let attach =
@@ -457,9 +484,15 @@ impl<'image> UnixSocket<'image> {
         let count = match self.kind {
             SocketKind::Stream if count == 0 => return Ok(Ok(0)),
             SocketKind::Stream => count.min(room),
-            SocketKind::SeqPacket if count > MAX_QUEUED_BYTES as u64 => return Ok(Err(EMSGSIZE)),
-            SocketKind::SeqPacket if count > room => return Ok(Err(EAGAIN)),
-            SocketKind::SeqPacket => count,
+            SocketKind::SeqPacket | SocketKind::Datagram => {
+                if count > MAX_QUEUED_BYTES as u64 {
+                    return Ok(Err(EMSGSIZE));
+                }
+                if count > room {
+                    return Ok(Err(EAGAIN));
+                }
+                count
+            }
         };
         if room == 0 {
             return Ok(Err(EAGAIN));
@@ -477,6 +510,7 @@ impl<'image> UnixSocket<'image> {
         &self,
         count: usize,
         peek: bool,
+        dont_wait: bool,
         store: impl FnOnce(&[u8]) -> anyhow::Result<usize>,
     ) -> anyhow::Result<Result<Received<'image>, i32>> {
         if matches!(self.kind, SocketKind::Stream) && count == 0 {
@@ -486,8 +520,13 @@ impl<'image> UnixSocket<'image> {
             return Ok(Err(107));
         };
         let mut endpoints = connection.endpoints.borrow_mut();
-        let read_closed =
-            endpoints[connection.index].read_closed || endpoints[1 - connection.index].write_closed;
+        let local = &endpoints[connection.index];
+        let read_closed = match self.kind {
+            // A datagram socket can only observe its own read shutdown.
+            // Linux still reports EAGAIN for a nonblocking empty receive.
+            SocketKind::Datagram => local.read_closed && !dont_wait && !self.nonblocking.get(),
+            _ => local.read_closed || endpoints[1 - connection.index].write_closed,
+        };
         let endpoint = &mut endpoints[connection.index];
         let queue = &mut endpoint.incoming;
         if queue.is_empty() {
@@ -536,8 +575,10 @@ impl<'image> UnixSocket<'image> {
         let endpoints = connection.endpoints.borrow();
         let local = &endpoints[connection.index];
         let peer = &endpoints[1 - connection.index];
-        let read_closed = local.read_closed || peer.write_closed;
-        let write_closed = local.write_closed || peer.read_closed;
+        // Datagram peers do not signal EOF or hangup on shutdown.
+        let peer_shutdown = self.kind != SocketKind::Datagram;
+        let read_closed = local.read_closed || (peer_shutdown && peer.write_closed);
+        let write_closed = local.write_closed || (peer_shutdown && peer.read_closed);
         let mut events = 0;
         if read_closed || !local.incoming.is_empty() {
             events |= READABLE;
@@ -600,6 +641,12 @@ impl<'image> UnixSocket<'image> {
 
 impl Drop for UnixSocket<'_> {
     fn drop(&mut self) {
+        if self.kind == SocketKind::Datagram
+            && let Some(connection) = self.connection.get()
+        {
+            connection.endpoints.borrow_mut()[1 - connection.index].datagram_peer =
+                DatagramPeer::Closed;
+        }
         self.shutdown(true, true);
         self.discard_incoming();
     }

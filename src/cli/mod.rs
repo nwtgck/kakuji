@@ -1,4 +1,5 @@
 mod container;
+mod mount;
 mod named_image;
 mod prepare;
 mod pull;

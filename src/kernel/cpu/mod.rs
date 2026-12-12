@@ -18,6 +18,7 @@ use crate::guest::shared_memory::SharedPage;
 #[cfg(kakuji_kwemu)]
 use crate::host::process::CpuPipes;
 
+use super::Observer;
 use super::address_space::{AddressSpace, EXECUTE, PAGE, READ, WRITE};
 use super::tmpfs::TempNode;
 
@@ -66,6 +67,17 @@ impl Access {
             Self::Execute => EXECUTE,
         }
     }
+}
+
+// Exceptions that could not be resolved by the guest memory manager.
+#[derive(Clone, Copy)]
+pub(super) enum CpuFault {
+    Illegal(u32),
+    Memory {
+        address: u64,
+        access: Access,
+        mapped: bool,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -138,6 +150,7 @@ impl CpuEvent {
 pub(super) struct CpuProbe {
     engine: Box<dyn Engine>,
     resident: BTreeMap<u64, ResidentPage>,
+    pub(super) peak_resident_pages: usize,
     shared_pages: BTreeMap<u64, ResidentSharedPage>,
     shared_revision: u64,
     pub(super) retired: u64,
@@ -167,6 +180,17 @@ impl CpuProbe {
         self.resident.len()
     }
 
+    pub(super) fn shareable_pages(&self, vm: &AddressSpace<'_>) -> usize {
+        self.resident
+            .iter()
+            .filter(|&(&base, &kind)| match kind {
+                ResidentPage::Shared => true,
+                ResidentPage::Reproducible => vm.file_backed(base),
+                ResidentPage::PrivateSnapshot => false,
+            })
+            .count()
+    }
+
     #[cfg(kakuji_kwemu)]
     pub(super) fn new(pipes: CpuPipes) -> Self {
         Self::with_engine(kwemu::Kwemu::new(pipes))
@@ -180,6 +204,7 @@ impl CpuProbe {
         Self {
             engine: Box::new(engine),
             resident: BTreeMap::new(),
+            peak_resident_pages: 0,
             shared_pages: BTreeMap::new(),
             shared_revision: 0,
             retired: 0,
@@ -196,6 +221,7 @@ impl CpuProbe {
     fn reset(&mut self, registers: &Registers) -> anyhow::Result<()> {
         self.engine.reset(registers)?;
         self.resident.clear();
+        self.peak_resident_pages = 0;
         self.shared_pages.clear();
         self.retired = 0;
         Ok(())
@@ -227,9 +253,17 @@ impl CpuProbe {
     }
 
     pub(super) fn snapshot_memory(&mut self, vm: &mut AddressSpace<'_>) -> anyhow::Result<()> {
+        self.snapshot_range(vm, ..)
+    }
+
+    pub(super) fn snapshot_range(
+        &mut self,
+        vm: &mut AddressSpace<'_>,
+        range: impl std::ops::RangeBounds<u64>,
+    ) -> anyhow::Result<()> {
         let mut private_pages = self
             .resident
-            .iter()
+            .range(range)
             .filter_map(|(&base, &kind)| (kind == ResidentPage::PrivateSnapshot).then_some(base));
         if vm.has_budget() {
             for base in private_pages {
@@ -288,20 +322,21 @@ impl CpuProbe {
         Ok(event)
     }
 
-    pub(super) fn resolve_page(
+    // Only guest address and protection failures are synchronous signals.
+    // A host allocation or engine error still propagates to the scheduler.
+    fn resolve_page(
         &mut self,
         vm: &AddressSpace<'_>,
         address: u64,
         access: Access,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let base = address & !(PAGE as u64 - 1);
-        let permissions = vm
-            .permissions(address)
-            .with_context(|| format!("Unmapped guest address {address:#x}"))?;
-        ensure!(
-            permissions & access.permission() != 0,
-            "Guest {access:?} access denied at {address:#x} with page permissions {permissions:#x}"
-        );
+        let Some(permissions) = vm.permissions(address) else {
+            return Ok(false);
+        };
+        if permissions & access.permission() == 0 {
+            return Ok(false);
+        }
         ensure!(
             !self.resident.contains_key(&base),
             "Unexpected fault in resident guest page {base:#x}"
@@ -338,18 +373,26 @@ impl CpuProbe {
             }
         };
         self.resident.insert(base, resident);
-        Ok(())
+        self.peak_resident_pages = self.peak_resident_pages.max(self.resident.len());
+        Ok(true)
     }
 
     #[cfg(test)]
     pub(super) fn until_syscall(&mut self, vm: &AddressSpace<'_>) -> anyhow::Result<CpuEvent> {
-        self.run_to_event(vm, false)
+        let event = self.run_to_event(vm, false, &mut ())?;
+        ensure!(
+            event.stop == Stop::Syscall,
+            "Unexpected CPU stop: {:?}",
+            event.stop
+        );
+        Ok(event)
     }
 
     pub(super) fn run_to_event(
         &mut self,
         vm: &AddressSpace<'_>,
         preempt: bool,
+        observer: &mut impl Observer,
     ) -> anyhow::Result<CpuEvent> {
         loop {
             let event = self.run()?;
@@ -358,10 +401,18 @@ impl CpuProbe {
                 Stop::Budget => continue,
                 Stop::Syscall => return Ok(event),
                 Stop::OutOfMemory => return Err(std::io::Error::from_raw_os_error(12).into()),
-                Stop::Fault { address, access } => self
-                    .resolve_page(vm, address, access)
-                    .with_context(|| format!("Resolving EL0 page fault at PC {:#x}", event.pc))?,
-                Stop::Illegal(word) | Stop::Breakpoint(word) => {
+                Stop::Fault { address, access } => {
+                    if !observer
+                        .page_fault(|| self.resolve_page(vm, address, access))
+                        .with_context(|| {
+                            format!("Resolving EL0 page fault at PC {:#x}", event.pc)
+                        })?
+                    {
+                        return Ok(event);
+                    }
+                }
+                Stop::Illegal(_) => return Ok(event),
+                Stop::Breakpoint(word) => {
                     bail!(
                         "CPU stopped at PC {:#x} on instruction {word:#010x}: {:?}",
                         event.pc,
@@ -479,26 +530,41 @@ impl CpuProbe {
     pub(super) fn user_string(
         &mut self,
         vm: &AddressSpace<'_>,
-        mut address: u64,
+        address: u64,
         limit: usize,
     ) -> anyhow::Result<UserString> {
+        Ok(match self.user_string_prefix(vm, address, limit)? {
+            None => UserString::Fault,
+            Some(bytes) if bytes.len() == limit => UserString::TooLong,
+            Some(bytes) => UserString::Value(bytes),
+        })
+    }
+
+    // Like strncpy_from_user, stop at the first NUL or at the byte limit.
+    // The page after a short string need not be readable.
+    pub(super) fn user_string_prefix(
+        &mut self,
+        vm: &AddressSpace<'_>,
+        mut address: u64,
+        limit: usize,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
         let mut result = Vec::new();
         while result.len() < limit {
             let base = address & !(PAGE as u64 - 1);
             let Some(page) = self.page_for_read(vm, base)? else {
-                return Ok(UserString::Fault);
+                return Ok(None);
             };
             let tail = &page[(address - base) as usize..];
             let count = (limit - result.len()).min(tail.len());
             let bytes = &tail[..count];
             if let Some(end) = bytes.iter().position(|&byte| byte == 0) {
                 result.extend_from_slice(&bytes[..end]);
-                return Ok(UserString::Value(result));
+                break;
             }
             result.extend_from_slice(bytes);
             address += count as u64;
         }
-        Ok(UserString::TooLong)
+        Ok(Some(result))
     }
 
     pub(super) fn user_write(
@@ -539,6 +605,45 @@ impl CpuProbe {
                 self.resident.remove(&address);
                 self.shared_pages.remove(&address);
             }
+        }
+        Ok(())
+    }
+
+    // Keep resident private pages in the CPU without copying their data or
+    // allocating a second page from the guest budget. File and shared pages
+    // can be faulted in again from the relocated mapping.
+    pub(super) fn move_pages(
+        &mut self,
+        vm: &AddressSpace<'_>,
+        source: Range<u64>,
+        target: Range<u64>,
+    ) -> anyhow::Result<()> {
+        self.invalidate_pages(target.clone())?;
+        if source.is_empty() {
+            return Ok(());
+        }
+        if !vm.has_budget() {
+            // This engine saved its dirty pages in the address space.
+            return self.invalidate_pages(source);
+        }
+        let retained = (source.end - source.start).min(target.end - target.start);
+        let permissions = vm
+            .permissions(target.start)
+            .context("Missing relocated mapping")?;
+        let mut pages = Vec::new();
+        for (&base, &kind) in self.resident.range(source.start..source.start + retained) {
+            if kind == ResidentPage::PrivateSnapshot {
+                let page = self
+                    .engine
+                    .managed_page(base)
+                    .context("Missing relocated CPU page")?;
+                pages.push((target.start + (base - source.start), page));
+            }
+        }
+        self.invalidate_pages(source)?;
+        for (base, page) in pages {
+            self.engine.map_managed(base, permissions, page)?;
+            self.resident.insert(base, ResidentPage::PrivateSnapshot);
         }
         Ok(())
     }

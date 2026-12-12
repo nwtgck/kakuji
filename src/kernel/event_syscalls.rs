@@ -3,25 +3,32 @@ use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
+use anyhow::Context as _;
 use rustix::event::PollFlags;
 
 use super::generated::numbers::{SYS_INOTIFY_INIT1, SYS_INOTIFY_RM_WATCH};
+use super::pidfd::PidFd;
+use super::{PollWait, timerfd::TimerFd};
 use crate::guest::io::stdin_poll_flags;
 use crate::image::FileData;
 use crate::kernel::credentials::READ;
-use crate::kernel::initramfs::GuestPath;
+use crate::kernel::initramfs::{FileMetadata, GuestPath};
 use crate::kernel::inotify::{self, Inotify};
-use crate::kernel::job_control::{JobControl, SIGKILL, SIGSTOP, signal_bit};
+use crate::kernel::job_control::{PendingSignals, SIGKILL, SIGSTOP, signal_bit};
 
 use super::generated::numbers::{
     SYS_EPOLL_CREATE1, SYS_EPOLL_CTL, SYS_EPOLL_PWAIT2, SYS_EVENTFD2, SYS_SIGNALFD4,
 };
 use super::{
-    Descriptor, FILE_TABLE_SIZE, FMODE_CAN_READ, FMODE_CAN_WRITE, FMODE_READ, FMODE_STREAM,
-    FMODE_WRITE, O_CLOEXEC, O_NONBLOCK, PipeEnd, Socket, SyscallContext, entry, io, read_u32,
-    read_u64, socket_syscalls::errno, write_u32, write_u64,
+    Descriptor, FMODE_CAN_READ, FMODE_CAN_WRITE, FMODE_READ, FMODE_STREAM, FMODE_WRITE, O_CLOEXEC,
+    O_NONBLOCK, PipeEnd, Socket, Stream, SyscallContext, entry, io, read_u32, read_u64,
+    socket_syscalls::errno, write_u16, write_u32, write_u64,
 };
 
+// Linux shares one anonymous inode across these event descriptors. Its stat
+// mode contains the owner's permission bits and no file type bits.
+const MAX_EPOLL_WATCHES: usize = 1024;
+const ANONYMOUS_INODE: u64 = 1 << 62;
 const EVENTFD_MAX: u64 = u64::MAX - 1;
 const EFD_SEMAPHORE: u32 = 1;
 const EPOLL_READ: u32 = 1;
@@ -52,10 +59,12 @@ impl EventFd {
 
 #[derive(Clone)]
 pub(super) enum EventFile<'image> {
+    Timer(Rc<TimerFd>),
     Counter(Rc<EventFd>),
     Inotify(Rc<Inotify>),
     Poll(Rc<Epoll<'image>>),
     Signals(Rc<SignalFd>),
+    Process(Rc<PidFd>),
 }
 
 pub(super) struct SignalFd {
@@ -64,34 +73,53 @@ pub(super) struct SignalFd {
 }
 
 impl SignalFd {
-    fn poll(&self, jobs: &JobControl, pid: u64) -> u32 {
-        u32::from(jobs.pending_signal(pid, self.mask.get()).is_some()) * EPOLL_READ
+    fn poll(&self, pending: PendingSignals<'_>) -> u32 {
+        u32::from(pending.has(self.mask.get())) * EPOLL_READ
     }
 }
 
 impl EventFile<'_> {
+    pub(super) fn proc_link(&self) -> &'static [u8] {
+        match self {
+            Self::Timer(_) => b"anon_inode:[timerfd]",
+            Self::Counter(_) => b"anon_inode:[eventfd]",
+            Self::Inotify(_) => b"anon_inode:inotify",
+            Self::Poll(_) => b"anon_inode:[eventpoll]",
+            Self::Signals(_) => b"anon_inode:[signalfd]",
+            Self::Process(_) => b"anon_inode:[pidfd]",
+        }
+    }
+
     pub(super) fn nonblocking(&self) -> Option<&Cell<bool>> {
         match self {
+            Self::Timer(timer) => Some(&timer.nonblocking),
             Self::Counter(counter) => Some(&counter.nonblocking),
             Self::Inotify(instance) => Some(&instance.nonblocking),
             Self::Poll(_) => None,
             Self::Signals(signals) => Some(&signals.nonblocking),
+            Self::Process(fd) => Some(&fd.nonblocking),
         }
     }
 
-    pub(super) fn input_interest(&self) -> PollFlags {
+    pub(super) fn input_interest(&self, wait: &mut PollWait) -> PollFlags {
         match self {
-            Self::Poll(epoll) => epoll.input_interest(),
+            Self::Timer(timer) => {
+                wait.watch_timer(timer.deadline());
+                PollFlags::empty()
+            }
+            Self::Poll(epoll) => epoll.input_interest(wait),
             _ => PollFlags::empty(),
         }
     }
 
-    pub(super) fn poll(&self, jobs: &JobControl, pid: u64, input_ready: u32) -> u32 {
+    pub(super) fn poll(&self, pending: PendingSignals<'_>, input_ready: u32) -> u32 {
         match self {
+            Self::Timer(timer) => u32::from(timer.ready()) * EPOLL_READ,
             Self::Counter(counter) => counter.poll(),
             Self::Inotify(instance) => u32::from(instance.bytes() > 0) * EPOLL_READ,
-            Self::Poll(epoll) => u32::from(epoll.has_ready(jobs, input_ready)) * EPOLL_READ,
-            Self::Signals(signals) => signals.poll(jobs, pid),
+            Self::Poll(epoll) => u32::from(epoll.has_ready(pending, input_ready)) * EPOLL_READ,
+            Self::Signals(signals) => signals.poll(pending),
+            Self::Process(fd) => fd.poll(),
         }
     }
 }
@@ -99,10 +127,12 @@ impl EventFile<'_> {
 enum WatchTarget<'image> {
     Pipe(Weak<PipeEnd>),
     Socket(Weak<Socket<'image>>),
+    Timer(Weak<TimerFd>),
     Counter(Weak<EventFd>),
     Inotify(Weak<Inotify>),
-    Signals(Weak<SignalFd>, u64),
-    Stdio(Weak<usize>),
+    Signals(Weak<SignalFd>),
+    Stdio(Weak<Stream>),
+    Process(Weak<PidFd>),
 }
 
 impl WatchTarget<'_> {
@@ -110,10 +140,12 @@ impl WatchTarget<'_> {
         match (self, other) {
             (Self::Pipe(a), Self::Pipe(b)) => a.ptr_eq(b),
             (Self::Socket(a), Self::Socket(b)) => a.ptr_eq(b),
+            (Self::Timer(a), Self::Timer(b)) => a.ptr_eq(b),
             (Self::Counter(a), Self::Counter(b)) => a.ptr_eq(b),
             (Self::Inotify(a), Self::Inotify(b)) => a.ptr_eq(b),
-            (Self::Signals(a, _), Self::Signals(b, _)) => a.ptr_eq(b),
+            (Self::Signals(a), Self::Signals(b)) => a.ptr_eq(b),
             (Self::Stdio(a), Self::Stdio(b)) => a.ptr_eq(b),
+            (Self::Process(a), Self::Process(b)) => a.ptr_eq(b),
             _ => false,
         }
     }
@@ -122,14 +154,16 @@ impl WatchTarget<'_> {
         match self {
             Self::Pipe(pipe) => pipe.strong_count() != 0,
             Self::Socket(socket) => socket.strong_count() != 0,
+            Self::Timer(timer) => timer.strong_count() != 0,
             Self::Counter(counter) => counter.strong_count() != 0,
             Self::Inotify(instance) => instance.strong_count() != 0,
-            Self::Signals(signals, _) => signals.strong_count() != 0,
+            Self::Signals(signals) => signals.strong_count() != 0,
             Self::Stdio(stream) => stream.strong_count() != 0,
+            Self::Process(fd) => fd.strong_count() != 0,
         }
     }
 
-    fn poll(&self, jobs: &JobControl, edge: bool, input_ready: u32) -> (u32, [u64; 2]) {
+    fn poll(&self, pending: PendingSignals<'_>, edge: bool, input_ready: u32) -> (u32, [u64; 2]) {
         match self {
             Self::Pipe(pipe) => pipe.upgrade().map_or((0, [0; 2]), |pipe| {
                 (pipe.poll() as u32, pipe.poll_revisions())
@@ -144,18 +178,26 @@ impl WatchTarget<'_> {
                     [instance.revision(), 0],
                 )
             }),
+            Self::Timer(timer) => timer.upgrade().map_or((0, [0; 2]), |timer| {
+                (u32::from(timer.ready()) * EPOLL_READ, [timer.revision(), 0])
+            }),
             Self::Counter(counter) => counter.upgrade().map_or((0, [0; 2]), |counter| {
                 (
                     counter.poll(),
                     [counter.read_revision.get(), counter.write_revision.get()],
                 )
             }),
-            Self::Signals(signals, pid) => signals.upgrade().map_or((0, [0; 2]), |signals| {
-                (signals.poll(jobs, *pid), [jobs.signal_revision(*pid), 0])
+            Self::Signals(signals) => signals.upgrade().map_or((0, [0; 2]), |signals| {
+                (
+                    signals.poll(pending),
+                    [pending.revision(), signals.mask.get()],
+                )
             }),
+            Self::Process(fd) => (fd.upgrade().map_or(0, |fd| fd.poll()), [0; 2]),
             Self::Stdio(stream) => {
                 let ready = match stream.upgrade().as_deref() {
-                    Some(0) => input_ready,
+                    Some(Stream::Input) => input_ready,
+                    Some(Stream::Terminal) => input_ready | EPOLL_WRITE | EPOLL_WRNORM,
                     Some(_) => EPOLL_WRITE | EPOLL_WRNORM,
                     None => 0,
                 };
@@ -182,17 +224,32 @@ struct Watch<'image> {
 }
 
 impl Watch<'_> {
-    fn ready(&self, jobs: &JobControl, input_ready: u32) -> u32 {
+    fn ready(&self, pending: PendingSignals<'_>, input_ready: u32) -> u32 {
         if !self.enabled {
             return 0;
         }
         let edge = self.events & EPOLL_EDGE != 0;
-        let (events, revisions) = self.target.poll(jobs, edge, input_ready);
+        let (events, revisions) = self.target.poll(pending, edge, input_ready);
         let ready = events & (self.events | EPOLL_ALWAYS) & !EPOLL_OPTIONS;
+        let previous = self.edges.get();
+        if matches!(self.target, WatchTarget::Signals(_)) {
+            // epoll has one ready list even when several threads share it.
+            // A waiter without a matching signal can remove the notification
+            // without consuming the recipient's private pending signal.
+            if previous.events == 0 && previous.revisions == revisions {
+                return 0;
+            }
+            if !edge {
+                self.edges.set(EdgeState {
+                    events: ready,
+                    pending: 0,
+                    revisions,
+                });
+            }
+        }
         if !edge {
             return ready;
         }
-        let previous = self.edges.get();
         let mut raised = ready & !previous.events;
         // A new readiness notification can arrive while a buffer is still
         // readable or writable, without a sampled transition to zero.
@@ -217,11 +274,20 @@ pub(super) struct Epoll<'image> {
 }
 
 impl Epoll<'_> {
-    fn input_interest(&self) -> PollFlags {
+    fn input_interest(&self, wait: &mut PollWait) -> PollFlags {
         let mut interest = PollFlags::empty();
         for watch in self.watches.borrow().iter().filter(|watch| watch.enabled) {
+            if let WatchTarget::Timer(timer) = &watch.target
+                && watch.events & EPOLL_READ != 0
+                && let Some(timer) = timer.upgrade()
+            {
+                wait.watch_timer(timer.deadline());
+            }
             if let WatchTarget::Stdio(stream) = &watch.target
-                && stream.upgrade().as_deref() == Some(&0)
+                && matches!(
+                    stream.upgrade().as_deref(),
+                    Some(Stream::Input | Stream::Terminal)
+                )
             {
                 interest |= PollFlags::HUP | stdin_poll_flags(u64::from(watch.events));
             }
@@ -229,16 +295,16 @@ impl Epoll<'_> {
         interest
     }
 
-    fn has_ready(&self, jobs: &JobControl, input_ready: u32) -> bool {
+    fn has_ready(&self, pending: PendingSignals<'_>, input_ready: u32) -> bool {
         self.watches
             .borrow()
             .iter()
-            .any(|watch| watch.ready(jobs, input_ready) != 0)
+            .any(|watch| watch.ready(pending, input_ready) != 0)
     }
 
     fn scan(
         &self,
-        jobs: &JobControl,
+        pending: PendingSignals<'_>,
         input_ready: u32,
         max_events: usize,
         mut write_event: impl FnMut(usize, &[u8]) -> anyhow::Result<bool>,
@@ -252,7 +318,7 @@ impl Epoll<'_> {
             if !watch.target.is_open() {
                 continue;
             }
-            let ready = watch.ready(jobs, input_ready);
+            let ready = watch.ready(pending, input_ready);
             if ready != 0 {
                 let mut event = [0; EPOLL_EVENT_SIZE];
                 event[..4].copy_from_slice(&ready.to_le_bytes());
@@ -426,16 +492,37 @@ impl<'image> SyscallContext<'_, 'image> {
         Ok(u64::from(fd))
     }
 
-    fn install_event_file(
+    pub(super) fn install_event_file(
         &mut self,
         memory: &mut [u8],
         flags: u32,
         event: EventFile<'image>,
     ) -> anyhow::Result<u64> {
-        let Some(fd) = (0..FILE_TABLE_SIZE).find(|fd| !self.files.contains_key(fd)) else {
+        let Some(fd) = self.free_fd(memory)? else {
             return Ok(errno(24));
         };
         let file = self.task.open(memory, FileData::Bytes(b""))?;
+        let handle = self
+            .task
+            .files
+            .get_mut(&file)
+            .context("Missing event file")?;
+        let metadata = FileMetadata {
+            inode: match &event {
+                EventFile::Process(fd) => ANONYMOUS_INODE + fd.pid,
+                _ => ANONYMOUS_INODE,
+            },
+            mode: if matches!(event, EventFile::Process(_)) {
+                0o700
+            } else {
+                0o600
+            },
+            links: 1,
+            filesystem: crate::kernel::initramfs::Filesystem::Anonymous,
+            ..FileMetadata::default()
+        };
+        write_u16(memory, handle.inode, metadata.mode)?;
+        handle.metadata = Some(metadata);
         let writable = !matches!(event, EventFile::Inotify(_));
         let mode = FMODE_STREAM
             | FMODE_READ
@@ -473,6 +560,9 @@ impl<'image> SyscallContext<'_, 'image> {
         address: u64,
         count: u64,
     ) -> anyhow::Result<u64> {
+        if let EventFile::Timer(timer) = file {
+            return self.read_timerfd(timer, address, count);
+        }
         if let EventFile::Inotify(instance) = file {
             return match instance.read(count) {
                 Ok(bytes) => Ok(if self.store_user(address, &bytes)? == 0 {
@@ -527,11 +617,11 @@ impl<'image> SyscallContext<'_, 'image> {
         let rootfs = self.task.rootfs;
         let mut written = 0;
         for _ in 0..count / SIGNALFD_INFO_SIZE as u64 {
-            let Some(info) = rootfs
-                .jobs
-                .borrow_mut()
-                .take_pending_signal(pid, signals.mask.get())
-            else {
+            let Some(info) = rootfs.jobs.borrow_mut().take_pending_signal(
+                pid,
+                self.threads.tid(),
+                signals.mask.get(),
+            ) else {
                 break;
             };
             let mut record = [0; SIGNALFD_INFO_SIZE];
@@ -616,13 +706,17 @@ impl<'image> SyscallContext<'_, 'image> {
             WatchTarget::Socket(Rc::downgrade(socket))
         } else if let Some(EventFile::Inotify(instance)) = self.event_files.get(&file) {
             WatchTarget::Inotify(Rc::downgrade(instance))
+        } else if let Some(EventFile::Timer(timer)) = self.event_files.get(&file) {
+            WatchTarget::Timer(Rc::downgrade(timer))
         } else if let Some(EventFile::Counter(counter)) = self.event_files.get(&file) {
             WatchTarget::Counter(Rc::downgrade(counter))
         } else if let Some(EventFile::Signals(signals)) = self.event_files.get(&file) {
-            WatchTarget::Signals(Rc::downgrade(signals), self.task.pid)
+            WatchTarget::Signals(Rc::downgrade(signals))
+        } else if let Some(EventFile::Process(pidfd)) = self.event_files.get(&file) {
+            WatchTarget::Process(Rc::downgrade(pidfd))
         } else if let Some(stream) = self.stream_files.get(&file)
             && self.stdin.as_ref().is_some_and(|input| {
-                if **stream == 0 {
+                if **stream == Stream::Input {
                     input.supports_epoll()
                 } else {
                     input.tty
@@ -667,7 +761,7 @@ impl<'image> SyscallContext<'_, 'image> {
         };
         match (op, existing) {
             (1, Some(_)) => return Ok(errno(17)),
-            (1, None) if watches.len() >= FILE_TABLE_SIZE as usize => return Ok(errno(28)),
+            (1, None) if watches.len() >= MAX_EPOLL_WATCHES => return Ok(errno(28)),
             (1, None) => watches.push_back(watch),
             (3, Some(index)) => watches[index] = watch,
             _ => return Ok(errno(2)),
@@ -722,12 +816,15 @@ impl<'image> SyscallContext<'_, 'image> {
             self.poll_wait.deadline =
                 timeout.and_then(|timeout| Instant::now().checked_add(timeout));
         }
-        let interest = epoll.input_interest();
+        let interest = epoll.input_interest(&mut self.poll_wait);
         self.poll_wait.stdin |= interest;
         let input_ready = self.stdin_ready(interest)? as u32;
         let rootfs = self.task.rootfs;
         let result = epoll.scan(
-            &rootfs.jobs.borrow(),
+            rootfs
+                .jobs
+                .borrow()
+                .signals(self.task.pid, self.threads.tid()),
             input_ready,
             max_events as usize,
             |index, event| {

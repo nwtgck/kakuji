@@ -2,8 +2,9 @@ use std::borrow::Cow;
 use std::rc::Rc;
 
 use crate::kernel::credentials::{READ, WRITE};
-use crate::kernel::initramfs::{GuestPath, WorkingDirectory};
+use crate::kernel::initramfs::{GuestPath, LastComponent, WorkingDirectory};
 use anyhow::Context as _;
+use rustix::fs::Timespec;
 
 use super::generated::numbers::{
     SYS_FALLOCATE, SYS_FCHMOD, SYS_FCHMODAT2, SYS_FCHOWN, SYS_FCHOWNAT, SYS_FDATASYNC, SYS_FSYNC,
@@ -11,24 +12,31 @@ use super::generated::numbers::{
 };
 use super::{
     AT_FDCWD, Descriptor, FMODE_ATOMIC_POS, FMODE_CAN_READ, FMODE_CAN_WRITE, FMODE_LSEEK,
-    FMODE_PREAD, FMODE_PWRITE, FMODE_READ, FMODE_STREAM, FMODE_WRITE, FileData, O_CLOEXEC, O_CREAT,
-    O_DIRECTORY, O_EXCL, O_NONBLOCK, PAGE, PipeEnd, S_IFIFO, S_IFMT, SyscallContext, UserString,
-    entry, io, read_u32, read_u64, write_u16, write_u32, write_u64,
+    FMODE_PATH, FMODE_PREAD, FMODE_PWRITE, FMODE_READ, FMODE_STREAM, FMODE_WRITE, FileData,
+    O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NONBLOCK, O_PATH, PAGE, PipeEnd, S_IFIFO, S_IFMT,
+    S_IFREG, SyscallContext, UserString, entry, io, read_u32, read_u64, utimes, write_u16,
+    write_u32, write_u64,
 };
 use crate::kernel::tmpfs::{LockKind, NodeKind, RenameMode, TempNode, TempPath};
 
 const O_TRUNC: u64 = 0x200;
-const O_APPEND: u64 = 0x400;
+pub(super) const O_APPEND: u64 = 0x400;
 const AT_REMOVEDIR: u64 = 0x200;
 const EAGAIN: i32 = 11;
 const EFAULT: i32 = 14;
+const EBUSY: i32 = 16;
+const EEXIST: i32 = 17;
+const EXDEV: i32 = 18;
+const EISDIR: i32 = 21;
 const EINVAL: i32 = 22;
+const ENOTEMPTY: i32 = 39;
 
 fn errno(error: i32) -> u64 {
     (-i64::from(error)) as u64
 }
 
 pub(super) struct FifoOpen {
+    binding: crate::kernel::guest_bind::Binding,
     node: Rc<TempNode>,
     pipe: Rc<PipeEnd>,
     pending_generation: Option<u64>,
@@ -48,7 +56,7 @@ impl SyscallContext<'_, '_> {
             UserString::Fault => return Ok(errno(EFAULT)),
             _ => return Ok(errno(EINVAL)),
         };
-        let Some(fd) = self.free_socket_fd() else {
+        let Some(fd) = self.free_fd(memory)? else {
             return Ok(errno(24));
         };
         let owner = self.task.credentials.effective();
@@ -77,7 +85,7 @@ impl SyscallContext<'_, '_> {
             | FMODE_CAN_READ
             | FMODE_CAN_WRITE;
         write_u32(memory, file + io::FILE_FIELD_1 as u64, mode)?;
-        write_u32(memory, file + io::FILE_FIELD_6 as u64, 2)?;
+        write_u32(memory, file + io::FILE_FIELD_6 as u64, 2 | (1 << 17))?; // O_RDWR | O_LARGEFILE
         self.files.insert(
             fd,
             Descriptor {
@@ -127,6 +135,11 @@ impl SyscallContext<'_, '_> {
         let fd = read_u32(memory, regs + entry::PT_REGS_FIELD_1 as u64)? as i32;
         let direct = matches!(call, SYS_FCHMOD | SYS_FCHOWN);
         let node = if direct {
+            if let Some(file) = self.descriptor_file(fd as u32)
+                && read_u32(memory, file + io::FILE_FIELD_6 as u64)? & O_PATH != 0
+            {
+                return Ok(errno(9));
+            }
             self.node_for_attributes(fd)?
         } else {
             let flags = match call {
@@ -147,6 +160,12 @@ impl SyscallContext<'_, '_> {
                 if flags & AT_EMPTY_PATH == 0 {
                     return Ok(errno(2));
                 }
+                if call == SYS_FCHMODAT2
+                    && let Some(file) = self.descriptor_file(fd as u32)
+                    && self.file_metadata(file)?.mode & S_IFMT == super::S_IFLNK
+                {
+                    return Ok(errno(95)); // EOPNOTSUPP
+                }
                 self.node_for_attributes(fd)?
             } else {
                 let name = match self.path_at(fd, &name)? {
@@ -158,6 +177,11 @@ impl SyscallContext<'_, '_> {
                 let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
                 match rootfs.resolve(&name, follow, identity) {
                     Ok(GuestPath::Temporary(path)) => path.node.ok_or(2),
+                    Ok(GuestPath::Image(image))
+                        if call == SYS_FCHMODAT2 && image.link().is_some() =>
+                    {
+                        Err(95)
+                    }
                     Ok(GuestPath::Image(_)) => Err(30),
                     Err(error) => Err(error),
                 }
@@ -180,10 +204,66 @@ impl SyscallContext<'_, '_> {
         Ok(result.map_or_else(errno, |()| 0))
     }
 
+    pub(super) fn update_file_times(
+        &self,
+        memory: &[u8],
+        node: Option<&TempNode>,
+        times: u64,
+    ) -> anyhow::Result<u64> {
+        const UTIME_NOW: i64 = (1 << 30) - 1;
+        const UTIME_OMIT: i64 = (1 << 30) - 2;
+        let read_time = |address| -> anyhow::Result<Timespec> {
+            Ok(Timespec {
+                tv_sec: read_u64(memory, address)? as i64,
+                tv_nsec: read_u64(memory, address + utimes::TIMESPEC64_FIELD_1 as u64)? as i64,
+            })
+        };
+        let requested = if times == 0 {
+            [Timespec {
+                tv_sec: 0,
+                tv_nsec: UTIME_NOW,
+            }; 2]
+        } else {
+            [
+                read_time(times)?,
+                read_time(times + utimes::TIMESPEC64_SIZE as u64)?,
+            ]
+        };
+        if requested
+            .iter()
+            .any(|t| !matches!(t.tv_nsec, 0..=999_999_999 | UTIME_NOW | UTIME_OMIT))
+        {
+            return Ok(errno(EINVAL));
+        }
+        let Some(node) = node else {
+            return Ok(errno(30));
+        }; // EROFS
+        let identity = self.task.credentials.file_identity(false);
+        if identity.uid != 0 && identity.uid != node.metadata().owner.0 {
+            if !requested.iter().all(|t| t.tv_nsec == UTIME_NOW) {
+                return Ok(errno(1)); // EPERM
+            }
+            if !node.allows(identity, WRITE) {
+                return Ok(errno(13)); // EACCES
+            }
+        }
+        let now = crate::kernel::tmpfs::wall_time();
+        let [access, modification] = requested.map(|t| match t.tv_nsec {
+            UTIME_NOW => Some(now),
+            UTIME_OMIT => None,
+            _ => Some(t),
+        });
+        if let Err(error) = node.sync_times([access, modification]) {
+            return Ok(errno(error));
+        }
+        node.set_times(access, modification);
+        Ok(0)
+    }
+
     fn node_for_attributes(&self, fd: i32) -> anyhow::Result<Result<Rc<TempNode>, i32>> {
         if fd == AT_FDCWD {
             return Ok(match &self.working_directory {
-                WorkingDirectory::Temporary(node) => Ok(node.clone()),
+                WorkingDirectory::Temporary(node, _) => Ok(node.clone()),
                 _ => Err(30),
             });
         }
@@ -222,10 +302,11 @@ impl SyscallContext<'_, '_> {
                     .rootfs
                     .temporary
                     .borrow()
-                    .path_of(node)
-                    .map(|path| Cow::Owned([b"/", path].concat())),
+                    .absolute_path(node, false)
+                    .map(Cow::Owned),
                 None => handle.directory_path.as_deref().map(Cow::Borrowed),
             }
+            .map(|path| handle.binding.visible(path))
         };
         let Some(base) = base else {
             return Ok(Err(2)); // ENOENT
@@ -234,9 +315,8 @@ impl SyscallContext<'_, '_> {
             return Ok(Ok(Cow::Borrowed(name)));
         }
         let path = base.as_ref();
-        if path.len() + 1 + name.len() >= PAGE {
-            return Ok(Err(36)); // ENAMETOOLONG
-        }
+        // PATH_MAX applies to the string supplied by the guest. An already
+        // open directory may be arbitrarily deep in its filesystem.
         Ok(Ok(Cow::Owned([path, b"/", name].concat())))
     }
 
@@ -247,18 +327,40 @@ impl SyscallContext<'_, '_> {
         flags: u64,
         mode: u16,
     ) -> anyhow::Result<u64> {
-        let read = flags & 3 != 1;
+        let path_only = flags & O_PATH != 0;
+        let read = !path_only && flags & 3 != 1;
         let write = flags & 3 == 1 || flags & 3 == 2;
         if flags & 3 == 3 {
             return Ok(errno(EINVAL));
         }
         let rootfs = self.task.rootfs;
         let identity = self.task.credentials.file_identity(false);
-        let node = if let Some(node) = &path.node {
+        const TMPFILE: u64 = 1 << 22;
+        let unnamed = flags & TMPFILE != 0;
+        if let Some(host) = &path.host
+            && (write || flags & O_TRUNC != 0)
+            && !host.mount.writable
+        {
+            return Ok(errno(30));
+        }
+        let node = if unnamed {
+            if !write || flags & O_DIRECTORY == 0 || flags & O_CREAT != 0 {
+                return Ok(errno(EINVAL));
+            }
+            match rootfs.temporary.borrow_mut().unnamed(
+                &path,
+                mode & 0o777 & !self.umask,
+                flags & O_EXCL != 0,
+                identity,
+            ) {
+                Ok(node) => node,
+                Err(error) => return Ok(errno(error)),
+            }
+        } else if let Some(node) = &path.node {
             if flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL) {
                 return Ok(errno(17)); // EEXIST
             }
-            if node.link().is_some() {
+            if node.link().is_some() && !path_only {
                 return Ok(errno(40)); // ELOOP
             }
             let access = if read { READ } else { 0 }
@@ -270,6 +372,12 @@ impl SyscallContext<'_, '_> {
             if !node.allows(identity, access) {
                 return Ok(errno(13));
             }
+            if !path_only
+                && node.is_file()
+                && let Err(e) = node.open_mounted(read, write, flags & O_TRUNC != 0)
+            {
+                return Ok(errno(e));
+            }
             node.clone()
         } else {
             if flags & O_CREAT == 0 {
@@ -278,12 +386,14 @@ impl SyscallContext<'_, '_> {
             if path.trailing_slash || flags & O_DIRECTORY != 0 {
                 return Ok(errno(EINVAL));
             }
-            match rootfs.temporary.borrow_mut().create(
-                &path,
-                mode & 0o777 & !self.umask,
-                NodeKind::File,
-                identity,
-            ) {
+            let mode = mode & 0o777 & !self.umask;
+            let mut fs = rootfs.temporary.borrow_mut();
+            let created = if let Some(host) = &path.host {
+                fs.create_mounted(host, mode, read, write)
+            } else {
+                fs.create(&path, mode, NodeKind::File, identity)
+            };
+            match created {
                 Ok(node) => node,
                 Err(error) => return Ok(errno(error)),
             }
@@ -297,33 +407,17 @@ impl SyscallContext<'_, '_> {
                 Err(error) => return Ok(errno(error)),
             }
         } else {
-            if flags & O_DIRECTORY != 0 {
+            if !unnamed && flags & O_DIRECTORY != 0 {
                 return Ok(errno(20)); // ENOTDIR
             }
-            if node.is_fifo() {
-                let pipe = node.pipe();
-                let nonblocking = flags & u64::from(O_NONBLOCK) != 0;
-                let (peers, generation) = PipeEnd::peer(&pipe, write);
-                if write && !read && nonblocking && peers == 0 {
-                    return Ok(errno(6)); // ENXIO
-                }
-                let pending_generation =
-                    (!nonblocking && read != write && peers == 0).then_some(generation);
-                let pipe = PipeEnd::open(pipe, read, write, nonblocking);
-                return self.finish_fifo_open(
-                    memory,
-                    FifoOpen {
-                        node,
-                        pipe,
-                        pending_generation,
-                    },
-                    flags,
-                );
+            if !path_only && node.is_fifo() {
+                return self.open_fifo(memory, node, path.binding, flags);
             }
-            if !node.is_file() {
+            if !path_only && !node.is_file() {
                 return Ok(errno(6)); // ENXIO
             }
-            if path.node.is_some()
+            if path.host.is_none()
+                && path.node.is_some()
                 && flags & O_TRUNC != 0
                 && let Err(error) = node.truncate(0)
             {
@@ -338,10 +432,17 @@ impl SyscallContext<'_, '_> {
             .get_mut(&file)
             .context("Missing temporary file handle")?;
         write_u16(memory, handle.inode, node.metadata().mode)?;
-        handle.notify_open = Some(crate::kernel::inotify::OpenFile::new(node.clone(), write));
+        if !path_only {
+            handle.notify_open = Some(crate::kernel::inotify::OpenFile::new(node.clone(), write));
+        }
         handle.temporary = Some(node);
+        handle.binding = path.binding;
         handle.directory = entries;
-        let mut mode = FMODE_LSEEK | FMODE_ATOMIC_POS;
+        let mut mode = if path_only {
+            FMODE_PATH
+        } else {
+            FMODE_LSEEK | FMODE_ATOMIC_POS
+        };
         if read {
             mode |= FMODE_READ | FMODE_PREAD | FMODE_CAN_READ;
         }
@@ -355,6 +456,36 @@ impl SyscallContext<'_, '_> {
             (flags & !O_CLOEXEC) as u32,
         )?;
         Ok(file)
+    }
+
+    pub(super) fn open_fifo(
+        &mut self,
+        memory: &mut [u8],
+        node: Rc<TempNode>,
+        binding: crate::kernel::guest_bind::Binding,
+        flags: u64,
+    ) -> anyhow::Result<u64> {
+        let read = flags & 3 != 1;
+        let write = flags & 3 != 0;
+        let pipe = node.pipe();
+        let nonblocking = flags & u64::from(O_NONBLOCK) != 0;
+        let (peers, generation) = PipeEnd::peer(&pipe, write);
+        if write && !read && nonblocking && peers == 0 {
+            return Ok(errno(6)); // ENXIO
+        }
+        let pending_generation =
+            (!nonblocking && read != write && peers == 0).then_some(generation);
+        let pipe = PipeEnd::open(pipe, read, write, nonblocking);
+        self.finish_fifo_open(
+            memory,
+            FifoOpen {
+                binding,
+                node,
+                pipe,
+                pending_generation,
+            },
+            flags,
+        )
     }
 
     pub(super) fn finish_fifo_open(
@@ -379,6 +510,7 @@ impl SyscallContext<'_, '_> {
             .context("Missing FIFO handle")?;
         write_u16(memory, handle.inode, pending.node.metadata().mode)?;
         handle.temporary = Some(pending.node);
+        handle.binding = pending.binding;
         self.pipes.insert(file, pending.pipe);
         let mut mode = FMODE_STREAM;
         if flags & 3 != 1 {
@@ -419,31 +551,137 @@ impl SyscallContext<'_, '_> {
         }
         let rootfs = self.task.rootfs;
         let identity = self.task.credentials.file_identity(false);
-        let path = match rootfs.resolve_entry(&name, identity) {
-            Ok(GuestPath::Temporary(path)) => path,
-            Ok(GuestPath::Image(_)) if call == SYS_MKDIRAT => return Ok(errno(17)), // EEXIST
-            Ok(GuestPath::Image(_)) => return Ok(errno(30)),                        // EROFS
+        let target = match rootfs.entry_target(&name, identity) {
+            Ok(target) => target,
             Err(error) => return Ok(errno(error)),
         };
+        match target.last {
+            LastComponent::Normal => {}
+            _ if call != SYS_UNLINKAT => return Ok(errno(EEXIST)),
+            _ if option & AT_REMOVEDIR == 0 => return Ok(errno(EISDIR)),
+            LastComponent::Dot => return Ok(errno(EINVAL)),
+            LastComponent::DotDot => return Ok(errno(ENOTEMPTY)),
+            LastComponent::Root => return Ok(errno(EBUSY)),
+        }
+        if call == SYS_UNLINKAT && rootfs.binds.borrow().pinned(&target.path) {
+            return Ok(errno(EBUSY));
+        }
+        let path = match target.path {
+            GuestPath::Temporary(path) => path,
+            GuestPath::Image(_) if call == SYS_MKDIRAT => return Ok(errno(EEXIST)),
+            GuestPath::Image(_) => return Ok(errno(30)), // EROFS
+        };
+        if call == SYS_UNLINKAT && rootfs.contains_host_mount(&path.path) {
+            return Ok(errno(EBUSY));
+        }
         let mut temporary = rootfs.temporary.borrow_mut();
         let result = match call {
-            SYS_MKNODAT if option as u16 & S_IFMT != S_IFIFO => Err(1), // EPERM
-            SYS_MKDIRAT | SYS_MKNODAT => temporary
-                .create(
-                    &path,
-                    option as u16 & 0o777 & !self.umask,
-                    if call == SYS_MKDIRAT {
-                        NodeKind::Directory
-                    } else {
-                        NodeKind::Fifo
-                    },
-                    identity,
-                )
-                .map(|_| ()),
+            SYS_MKDIRAT | SYS_MKNODAT => {
+                let kind = if call == SYS_MKDIRAT {
+                    NodeKind::Directory
+                } else {
+                    if path.trailing_slash && path.node.is_none() {
+                        return Ok(errno(2)); // ENOENT
+                    }
+                    match option as u16 & S_IFMT {
+                        // With no type bits mknodat creates a regular file.
+                        0 | S_IFREG => NodeKind::File,
+                        S_IFIFO => NodeKind::Fifo,
+                        _ => return Ok(errno(1)), // EPERM
+                    }
+                };
+                temporary
+                    .create(&path, option as u16 & 0o777 & !self.umask, kind, identity)
+                    .map(|_| ())
+            }
             SYS_UNLINKAT => temporary.remove(&path, option & AT_REMOVEDIR != 0, identity),
             _ => unreachable!("Not a temporary path syscall"),
         };
         Ok(result.map_or_else(errno, |()| 0))
+    }
+
+    pub(super) fn link_at(&mut self, memory: &[u8], regs: u64) -> anyhow::Result<u64> {
+        const AT_SYMLINK_FOLLOW: u32 = 0x400;
+        const AT_EMPTY_PATH: u32 = 0x1000;
+        let flags = read_u32(memory, regs + 32)? as u32;
+        if flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH) != 0 {
+            return Ok(errno(EINVAL));
+        }
+        let from_fd = read_u32(memory, regs + entry::PT_REGS_FIELD_1 as u64)? as i32;
+        let to_fd = read_u32(memory, regs + 16)? as i32;
+        let name = match self
+            .cpu
+            .user_c_string(&self.task.user, read_u64(memory, regs + 8)?)?
+        {
+            UserString::Value(name) => name,
+            UserString::Fault => return Ok(errno(EFAULT)),
+            UserString::TooLong => return Ok(errno(36)),
+        };
+        let to = match self.load_at_path(to_fd, read_u64(memory, regs + 24)?)? {
+            Ok(path) => path,
+            Err(error) => return Ok(errno(error)),
+        };
+        let rootfs = self.task.rootfs;
+        let identity = self.task.credentials.file_identity(false);
+        let follow = flags & AT_SYMLINK_FOLLOW != 0;
+        let from = match self.path_at(from_fd, &name)? {
+            Ok(path) => path,
+            Err(error) => return Ok(errno(error)),
+        };
+        let fd = if from.is_empty() {
+            if flags & AT_EMPTY_PATH == 0 {
+                return Ok(errno(2));
+            }
+            if from_fd == AT_FDCWD {
+                return Ok(errno(1));
+            }
+            Some(from_fd as u32)
+        } else if follow {
+            self.proc_fd(&from, true)
+        } else {
+            None
+        };
+        let (source, binding) = if let Some(fd) = fd {
+            let Some(file) = self.descriptor_file(fd) else {
+                return Ok(errno(if from.is_empty() { 9 } else { 2 }));
+            };
+            let handle = self.task.file(file)?;
+            if from.is_empty()
+                && identity.uid != 0
+                && !Rc::ptr_eq(&self.task.credentials.instance, &handle.opener)
+            {
+                return Ok(errno(2));
+            }
+            (handle.temporary.clone(), handle.binding.clone())
+        } else {
+            match rootfs.resolve(&from, follow, identity) {
+                Ok(GuestPath::Temporary(path)) => match path.node {
+                    Some(node) => (Some(node), path.binding),
+                    None => return Ok(errno(2)),
+                },
+                Ok(GuestPath::Image(image)) => (None, image.binding),
+                Err(error) => return Ok(errno(error)),
+            }
+        };
+        let path = match rootfs.resolve_for_open(&to, false, identity, true) {
+            Ok(GuestPath::Temporary(path)) => path,
+            Ok(GuestPath::Image(_)) => return Ok(errno(EEXIST)),
+            Err(error) => return Ok(errno(error)),
+        };
+        if path.node.is_some() {
+            return Ok(errno(EEXIST));
+        }
+        if !binding.same_mount(&path.binding) {
+            return Ok(errno(EXDEV));
+        }
+        let Some(source) = source else {
+            return Ok(errno(EXDEV));
+        };
+        Ok(rootfs
+            .temporary
+            .borrow_mut()
+            .hard_link(&source, &path, identity)
+            .map_or_else(errno, |()| 0))
     }
 
     pub(super) fn symlink_at(&mut self, memory: &[u8], regs: u64) -> anyhow::Result<u64> {
@@ -522,14 +760,38 @@ impl SyscallContext<'_, '_> {
         let rootfs = self.task.rootfs;
         let identity = self.task.credentials.file_identity(false);
         let (from, to) = match (
-            rootfs.resolve_entry(&from, identity),
-            rootfs.resolve_entry(&to, identity),
+            rootfs.entry_target(&from, identity),
+            rootfs.entry_target(&to, identity),
         ) {
-            (Ok(GuestPath::Temporary(from)), Ok(GuestPath::Temporary(to))) => (from, to),
+            (Ok(from), Ok(to)) => (from, to),
             (Err(error), _) | (_, Err(error)) => return Ok(errno(error)),
-            (Ok(GuestPath::Image(_)), Ok(GuestPath::Image(_))) => return Ok(errno(30)), // EROFS
-            _ => return Ok(errno(18)),                                                  // EXDEV
         };
+        if rootfs.binds.borrow().pinned(&from.path) || rootfs.binds.borrow().pinned(&to.path) {
+            return Ok(errno(EBUSY));
+        }
+        if from.parent_mount() != to.parent_mount()
+            || !from.path.binding().same_mount(to.path.binding())
+        {
+            return Ok(errno(EXDEV));
+        }
+        if from.last != LastComponent::Normal {
+            return Ok(errno(EBUSY));
+        }
+        if to.last != LastComponent::Normal {
+            return Ok(errno(if mode == RenameMode::NoReplace {
+                EEXIST
+            } else {
+                EBUSY
+            }));
+        }
+        let (from, to) = match (from.path, to.path) {
+            (GuestPath::Temporary(from), GuestPath::Temporary(to)) => (from, to),
+            (GuestPath::Image(_), GuestPath::Image(_)) => return Ok(errno(30)), // EROFS
+            _ => return Ok(errno(EBUSY)), // A mount point under the image root.
+        };
+        if rootfs.contains_host_mount(&from.path) || rootfs.contains_host_mount(&to.path) {
+            return Ok(errno(EBUSY));
+        }
         Ok(rootfs
             .temporary
             .borrow_mut()
@@ -548,9 +810,30 @@ impl SyscallContext<'_, '_> {
         }))
     }
 
+    pub(super) fn sync_filesystem(&self, memory: &[u8], regs: u64) -> anyhow::Result<u64> {
+        use crate::kernel::initramfs::Filesystem;
+
+        let fd = read_u32(memory, regs + entry::PT_REGS_FIELD_1 as u64)? as u32;
+        let Some(file) = self.descriptor_file(fd) else {
+            return Ok(errno(9));
+        };
+        if read_u32(memory, file + io::FILE_FIELD_6 as u64)? & O_PATH != 0 {
+            return Ok(errno(9));
+        }
+        // Guest-only filesystems have no pending disk I/O. A host share is
+        // not a whole host filesystem. Only descriptor-level fsync is supported.
+        if let Some(node) = &self.task.file(file)?.temporary
+            && matches!(node.metadata().filesystem, Filesystem::Host)
+        {
+            return Ok(errno(95));
+        }
+        Ok(0)
+    }
+
     pub(super) fn temporary_file_call(
         &mut self,
         memory: &mut [u8],
+        symbols: &super::Symbols,
         call: u64,
         regs: u64,
     ) -> anyhow::Result<u64> {
@@ -558,12 +841,15 @@ impl SyscallContext<'_, '_> {
         let Some(file) = self.descriptor_file(fd) else {
             return Ok(errno(9));
         };
+        if read_u32(memory, file + io::FILE_FIELD_6 as u64)? & O_PATH != 0 {
+            return Ok(errno(9));
+        }
         let handle = self.task.file(file)?;
         let Some(node) = handle.temporary.clone() else {
             return Ok(errno(EINVAL));
         };
         if matches!(call, SYS_FSYNC | SYS_FDATASYNC) {
-            return Ok(0);
+            return Ok(node.sync_file().map_or_else(errno, |()| 0));
         }
         let mode = read_u32(memory, file + io::FILE_FIELD_1 as u64)? as u32;
         if mode & FMODE_WRITE == 0 {
@@ -585,51 +871,92 @@ impl SyscallContext<'_, '_> {
             if !node.is_file() {
                 return Ok(errno(19));
             }
+            let size = node.metadata().size;
+            if !self.may_resize(memory, size, end as u64)? {
+                return Ok(errno(27));
+            }
             return Ok(node
-                .truncate(node.metadata().size.max(end as u64))
+                .truncate(size.max(end as u64))
                 .map_or_else(errno, |()| 0));
         }
         if call == SYS_FTRUNCATE {
-            return Ok(if address as i64 >= 0 {
-                node.truncate(address).map_or_else(errno, |()| 0)
-            } else {
-                errno(EINVAL)
-            });
+            if (address as i64) < 0 {
+                return Ok(errno(EINVAL));
+            }
+            if !self.may_resize(memory, node.metadata().size, address)? {
+                return Ok(errno(27));
+            }
+            return Ok(node.truncate(address).map_or_else(errno, |()| 0));
         }
-        let count = read_u64(memory, regs + 16)?;
-        let position = file + io::FILE_FIELD_12 as u64;
-        let sequential = call == SYS_WRITE;
-        let offset = if sequential {
-            read_u64(memory, position)?
+        let count = read_u64(memory, regs + 16)?.min(0x7ffff000);
+        let offset = if call == SYS_WRITE {
+            None
         } else {
-            read_u64(memory, regs + 24)?
+            Some(read_u64(memory, regs + 24)?)
         };
-        if (offset as i64) < 0 {
+        self.write_regular(memory, symbols, file, offset, &[(address, count)])
+    }
+
+    // Check the aggregate request once. Rechecking each vector could signal
+    // SIGXFSZ after an earlier vector had already filled the allowed range.
+    pub(super) fn write_regular(
+        &mut self,
+        memory: &mut [u8],
+        symbols: &super::Symbols,
+        file: u64,
+        offset: Option<u64>,
+        parts: &[(u64, u64)],
+    ) -> anyhow::Result<u64> {
+        let Some(node) = self.task.file(file)?.temporary.clone() else {
+            return Ok(errno(9));
+        };
+        let position = file + io::FILE_FIELD_12 as u64;
+        let mut start = match offset {
+            Some(start) => start,
+            None => read_u64(memory, position)?,
+        };
+        if (start as i64) < 0 {
             return Ok(errno(EINVAL));
         }
-        let flags = read_u32(memory, file + io::FILE_FIELD_6 as u64)?;
-        let offset = if flags & O_APPEND != 0 {
-            node.metadata().size
-        } else {
-            offset
-        };
-        let written = self.write_tmp_bytes(&node, address, offset, count)?;
-        if sequential && (written as i64) > 0 {
-            write_u64(memory, position, offset + written)?;
+        let count = parts.iter().map(|&(_, len)| len).sum::<u64>();
+        if count == 0 {
+            return Ok(0);
+        }
+        if read_u32(memory, file + io::FILE_FIELD_6 as u64)? & O_APPEND != 0 {
+            start = node.metadata().size;
+        }
+        let allowed = self.regular_write_limit(memory, symbols, file, start, count)?;
+        if (allowed as i64) <= 0 {
+            return Ok(allowed);
+        }
+        let mut written = 0;
+        for &(address, len) in parts {
+            let size = len.min(allowed - written);
+            let n = self.write_tmp_bytes(&node, address, start + written, size)?;
+            if (n as i64) < 0 {
+                if written == 0 {
+                    return Ok(n);
+                }
+                break;
+            }
+            written += n;
+            if n < size || written == allowed {
+                break;
+            }
+        }
+        if offset.is_none() && written != 0 {
+            write_u64(memory, position, start + written)?;
         }
         Ok(written)
     }
 
-    pub(super) fn write_tmp_bytes(
+    fn write_tmp_bytes(
         &mut self,
         node: &TempNode,
         address: u64,
         offset: u64,
         count: u64,
     ) -> anyhow::Result<u64> {
-        if count == 0 {
-            return Ok(0);
-        }
         let limit = match node.write_room(offset) {
             Ok(room) => count.min(room),
             Err(error) => return Ok(errno(error)),

@@ -12,6 +12,7 @@ const SLAB_PAGES: usize = 64;
 pub(crate) struct MemoryBudget {
     pages: u64,
     used: Cell<u64>,
+    released: Cell<u64>,
     next_slab: Cell<u64>,
     available: RefCell<BTreeMap<u64, Weak<Slab>>>,
 }
@@ -33,6 +34,7 @@ impl MemoryBudget {
         Rc::new(Self {
             pages: bytes / PAGE_SIZE as u64,
             used: Cell::new(0),
+            released: Cell::new(0),
             next_slab: Cell::new(0),
             available: RefCell::default(),
         })
@@ -44,6 +46,10 @@ impl MemoryBudget {
 
     pub(crate) fn used(&self) -> u64 {
         self.used.get() * PAGE_SIZE as u64
+    }
+
+    pub(crate) fn released_pages(&self) -> u64 {
+        self.released.get()
     }
 
     pub(crate) fn allocate(self: &Rc<Self>, bytes: &[u8; PAGE_SIZE]) -> io::Result<Rc<Page>> {
@@ -122,6 +128,9 @@ impl Page {
 impl Drop for Page {
     fn drop(&mut self) {
         self.budget.used.set(self.budget.used.get() - 1);
+        self.budget
+            .released
+            .set(self.budget.released.get().wrapping_add(1));
         let mut free = self.slab.free.borrow_mut();
         let was_full = free.is_empty();
         free.push(self.offset / PAGE_SIZE);
