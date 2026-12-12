@@ -87,6 +87,7 @@ impl MemoryBudget {
 }
 
 impl Page {
+    #[inline]
     pub(crate) fn bytes(&self) -> Ref<'_, [u8; PAGE_SIZE]> {
         Ref::map(self.slab.bytes.borrow(), |bytes| {
             bytes[self.offset..self.offset + PAGE_SIZE]
@@ -95,15 +96,22 @@ impl Page {
         })
     }
 
+    #[inline(always)]
     pub(crate) fn copy_for_write(page: &mut Rc<Self>) -> io::Result<()> {
         if Rc::strong_count(page) > 1 {
-            // Copy out before the allocator borrows this slab for another slot.
-            let bytes = *page.bytes();
-            *page = page.budget.allocate(&bytes)?;
+            *page = page.duplicate()?;
         }
         Ok(())
     }
 
+    #[cold]
+    fn duplicate(&self) -> io::Result<Rc<Self>> {
+        // Copy out before the allocator borrows this slab for another slot.
+        let bytes = *self.bytes();
+        self.budget.allocate(&bytes)
+    }
+
+    #[inline(always)]
     pub(crate) fn write(&self, offset: usize, bytes: &[u8]) {
         let mut slab = self.slab.bytes.borrow_mut();
         let page = &mut slab[self.offset..self.offset + PAGE_SIZE];

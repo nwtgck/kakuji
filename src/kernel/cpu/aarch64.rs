@@ -1,9 +1,11 @@
+mod compact;
 mod pages;
 
 use std::ops::Range;
 use std::rc::Rc;
 
 use anyhow::{Context as _, ensure};
+use compact::Instructions;
 use pages::{Contents, Page, Pages};
 
 use crate::guest::memory_budget::Page as ManagedPage;
@@ -16,10 +18,23 @@ use super::decode::{
 };
 use super::{Access, CpuEvent, EXECUTE, Engine, PAGE, READ, Registers, Stop, WRITE};
 
-const INITIAL_BLOCK_CACHE_SIZE: usize = 4096;
-const MAX_BLOCK_CACHE_SIZE: usize = 16_384;
-const BLOCK_CACHE_GROW_AFTER: usize = 262_144;
-const MAX_BLOCK_INSTRUCTIONS: usize = 64;
+const INITIAL_LINE_CACHE_SIZE: usize = 1024;
+const MAX_LINE_CACHE_SIZE: usize = 4096;
+const LINE_CACHE_GROW_AFTER: usize = 65_536;
+// Aligned lines let nearby branch targets share decoded instructions. A
+// line must fit entirely in a page so protection changes can invalidate it.
+const LINE_WORDS: usize = 64;
+const _: () = assert!(LINE_WORDS.is_power_of_two() && LINE_WORDS * 4 <= PAGE);
+const LINE_MASK: u64 = 4 * LINE_WORDS as u64 - 1;
+
+const fn line_start(pc: u64) -> u64 {
+    pc & !LINE_MASK
+}
+
+const fn word_index(pc: u64) -> usize {
+    ((pc & LINE_MASK) >> 2) as usize
+}
+
 const MAX_RESIDENT_PAGES: usize = 64 * 1024 * 1024 / PAGE;
 const PAGE_MASK: u64 = PAGE as u64 - 1;
 const MUTABLE_CODE: u64 = 1;
@@ -29,7 +44,7 @@ const Z: u32 = 1 << 30;
 const C: u32 = 1 << 29;
 const V: u32 = 1 << 28;
 
-pub(super) fn condition_holds(flags: u32, condition: u8) -> bool {
+pub(super) const fn condition_holds(flags: u32, condition: u8) -> bool {
     let negative = flags & N != 0;
     let overflow = flags & V != 0;
     let zero = flags & Z != 0;
@@ -47,23 +62,24 @@ pub(super) fn condition_holds(flags: u32, condition: u8) -> bool {
     result != (condition & 1 != 0)
 }
 
-struct Block {
-    // A decoded block starts at a four-byte-aligned instruction address.
-    pc_and_flags: u64,
-    ops: Rc<[Op]>,
+struct CachedLine {
+    // The low bit of an aligned line address is free to tag writable code.
+    base_and_flags: u64,
+    ops: Rc<Instructions>,
 }
 
-impl Block {
-    fn pc(&self) -> u64 {
-        self.pc_and_flags & !MUTABLE_CODE
+impl CachedLine {
+    fn base(&self) -> u64 {
+        self.base_and_flags & !MUTABLE_CODE
     }
 }
 
-fn block_slot(pc: u64, slots: usize) -> usize {
-    ((pc >> 2) ^ (pc >> 12)) as usize & (slots - 1)
+fn line_slot(pc: u64, slots: usize) -> usize {
+    let index = pc >> (2 + LINE_WORDS.trailing_zeros());
+    (index ^ (index >> 12)) as usize & (slots - 1)
 }
 
-fn empty_blocks(slots: usize) -> Box<[Option<Block>]> {
+fn empty_lines(slots: usize) -> Box<[Option<CachedLine>]> {
     std::iter::repeat_with(|| None).take(slots).collect()
 }
 
@@ -91,9 +107,8 @@ pub(super) struct Interpreter {
     reservation: Option<Reservation>,
     pages: Pages,
     mapping_limit: usize,
-    blocks: Box<[Option<Block>]>,
-    block_evictions: usize,
-    decode_buffer: Vec<Op>,
+    lines: Box<[Option<CachedLine>]>,
+    line_evictions: usize,
     code_generation: u64,
 }
 
@@ -106,9 +121,8 @@ impl Interpreter {
             reservation: None,
             pages: Pages::new(),
             mapping_limit: 2 * MAX_RESIDENT_PAGES,
-            blocks: Box::new([]),
-            block_evictions: 0,
-            decode_buffer: Vec::new(),
+            lines: Box::new([]),
+            line_evictions: 0,
             code_generation: 0,
         }
     }
@@ -160,11 +174,11 @@ impl Interpreter {
     }
 
     fn invalidate_code(&mut self, range: Range<u64>) {
-        // Decoding stops at the page boundary, so unaffected blocks remain valid.
-        for entry in &mut self.blocks {
+        // Memory mappings change in whole pages. No line spans two pages.
+        for entry in &mut self.lines {
             if entry
                 .as_ref()
-                .is_some_and(|block| range.contains(&block.pc()))
+                .is_some_and(|line| range.contains(&line.base()))
             {
                 *entry = None;
             }
@@ -180,55 +194,77 @@ impl Interpreter {
             .ok_or(Stop::Fault { address, access })
     }
 
-    fn block(&mut self, pc: u64) -> Result<(Rc<[Op]>, bool), Stop> {
+    #[inline(always)]
+    fn fetch_line(&mut self, pc: u64) -> Result<(Rc<Instructions>, bool), Stop> {
         if pc & 3 != 0 {
             return Err(Stop::Misaligned(pc));
         }
-        let mut slot = block_slot(pc, self.blocks.len());
-        if let Some(block) = &self.blocks[slot]
-            && block.pc() == pc
+        let slot = line_slot(pc, self.lines.len());
+        if let Some(line) = &self.lines[slot]
+            && line.base() == line_start(pc)
+            && line.ops.ready(pc)
         {
-            return Ok((block.ops.clone(), block.pc_and_flags & MUTABLE_CODE != 0));
+            return Ok((line.ops.clone(), line.base_and_flags & MUTABLE_CODE != 0));
         }
-        let mut decoded = std::mem::take(&mut self.decode_buffer);
-        let block = self.page(pc, Access::Execute).map(|page| {
-            // Another mapping can modify shared code without going through this interpreter.
-            let shared = matches!(page.contents, Contents::Shared(_));
-            let may_change = shared || page.permissions & WRITE != 0;
-            let count = if shared { 1 } else { MAX_BLOCK_INSTRUCTIONS };
-            decoded.clear();
-            page.with_bytes(|data| {
-                for bytes in data[(pc & PAGE_MASK) as usize..]
-                    .chunks_exact(4)
-                    .take(count)
-                {
-                    let op = decode(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
-                    decoded.push(op);
-                    if op.ends_block() {
-                        break;
-                    }
+        self.decode_line(pc, slot)
+    }
+
+    #[inline(never)]
+    fn decode_line(&mut self, pc: u64, mut slot: usize) -> Result<(Rc<Instructions>, bool), Stop> {
+        let start = line_start(pc);
+        if self.lines.len() == INITIAL_LINE_CACHE_SIZE
+            && self.lines[slot].as_ref().is_some_and(|b| b.base() != start)
+        {
+            self.line_evictions += 1;
+            if self.line_evictions == LINE_CACHE_GROW_AFTER {
+                let mut lines = empty_lines(MAX_LINE_CACHE_SIZE);
+                for line in self.lines.iter_mut().filter_map(Option::take) {
+                    let new_slot = line_slot(line.base(), MAX_LINE_CACHE_SIZE);
+                    lines[new_slot] = Some(line);
                 }
-            });
-            (Rc::<[Op]>::from(decoded.as_slice()), shared, may_change)
-        });
-        self.decode_buffer = decoded;
-        let (ops, shared, may_change) = block?;
-        if !shared {
-            if self.blocks.len() == INITIAL_BLOCK_CACHE_SIZE && self.blocks[slot].is_some() {
-                self.block_evictions += 1;
-                if self.block_evictions == BLOCK_CACHE_GROW_AFTER {
-                    // Grow only after sustained replacement, and only for this address space.
-                    let mut blocks = empty_blocks(MAX_BLOCK_CACHE_SIZE);
-                    for block in self.blocks.iter_mut().filter_map(Option::take) {
-                        let new_slot = block_slot(block.pc(), MAX_BLOCK_CACHE_SIZE);
-                        blocks[new_slot] = Some(block);
-                    }
-                    self.blocks = blocks;
-                    slot = block_slot(pc, MAX_BLOCK_CACHE_SIZE);
+                self.lines = lines;
+                slot = line_slot(pc, MAX_LINE_CACHE_SIZE);
+            }
+        }
+        let previous = self.lines[slot].take();
+        let page = self.page(pc, Access::Execute)?;
+        let shared = matches!(page.contents, Contents::Shared(_));
+        let may_change = shared || page.permissions & WRITE != 0;
+        // Execution has released its copy before asking for the next line.
+        // Reuse the allocation on collision and decode only missing words on a hit.
+        let reuse = previous.as_ref().is_some_and(|line| line.base() == start) && !shared;
+        let mut ops = previous.map_or_else(|| Rc::new(Instructions::empty()), |line| line.ops);
+        let decoded = Rc::get_mut(&mut ops).expect("execution released the cache line");
+        if !reuse {
+            decoded.clear();
+        }
+        // A shared alias can change the next instruction without invalidating
+        // this interpreter's cache, so fetch one word and never install it.
+        let count = if shared {
+            1
+        } else {
+            LINE_WORDS - word_index(pc)
+        };
+        page.with_bytes(|data| {
+            for (index, bytes) in data[(pc & PAGE_MASK) as usize..]
+                .chunks_exact(4)
+                .take(count)
+                .enumerate()
+            {
+                let address = pc + (index * 4) as u64;
+                if decoded.ready(address) {
+                    break;
+                }
+                let op = decode(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+                decoded.insert(address, op);
+                if op.ends_block() {
+                    break;
                 }
             }
-            self.blocks[slot] = Some(Block {
-                pc_and_flags: pc | u64::from(may_change),
+        });
+        if !shared {
+            self.lines[slot] = Some(CachedLine {
+                base_and_flags: start | u64::from(may_change),
                 ops: ops.clone(),
             });
         }
@@ -236,39 +272,14 @@ impl Interpreter {
     }
 
     #[inline(never)]
-    fn run_mutable_block(
+    fn run_mutable_line(
         &mut self,
-        block: &[Op],
+        line: &Instructions,
         pc: &mut u64,
         retired: &mut u64,
         remaining: &mut u64,
     ) -> Result<(), Stop> {
-        self.run_block::<true>(block, pc, retired, remaining)
-    }
-
-    #[inline(always)]
-    fn run_block<const TRACK_WRITES: bool>(
-        &mut self,
-        block: &[Op],
-        pc: &mut u64,
-        retired: &mut u64,
-        remaining: &mut u64,
-    ) -> Result<(), Stop> {
-        let start = *pc;
-        let generation = self.code_generation;
-        loop {
-            for op in block.iter().take(*remaining as usize) {
-                *pc = self.step(op, *pc, *retired)?;
-                *remaining -= 1;
-                *retired += 1;
-                if TRACK_WRITES && self.code_generation != generation {
-                    return Ok(());
-                }
-            }
-            if *pc != start || *remaining == 0 {
-                return Ok(());
-            }
-        }
+        self.run_compact::<true>(line, pc, retired, remaining)
     }
 
     fn value(&self, reg: Reg, width: Width) -> u64 {
@@ -369,6 +380,9 @@ impl Interpreter {
     fn transfer_address(&self, address: Address, pc: u64) -> (u64, Option<(Reg, u64)>) {
         match address {
             Address::Literal(offset) => (pc.wrapping_add_signed(offset), None),
+            Address::Offset(base, Operand::Immediate(offset)) => {
+                (self.value(base, Width::Double).wrapping_add(offset), None)
+            }
             Address::Offset(base, operand) => (
                 self.value(base, Width::Double)
                     .wrapping_add(self.operand(operand, Width::Double)),
@@ -411,7 +425,39 @@ impl Interpreter {
         Ok(u64::from_le_bytes(data))
     }
 
+    #[inline(always)]
+    fn load_bytes<const LEN: usize>(&mut self, address: u64) -> Result<[u8; LEN], Stop> {
+        let offset = (address & PAGE_MASK) as usize;
+        if offset <= PAGE - LEN {
+            let page = self.page(address, Access::Read)?;
+            return Ok(
+                page.with_bytes(|page| page[offset..offset + LEN].try_into().expect("page offset"))
+            );
+        }
+        let mut bytes = [0; LEN];
+        self.load(address, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    #[inline(always)]
     fn store(&mut self, address: u64, data: &[u8]) -> Result<(), Stop> {
+        // Reservations, executable pages and split writes require the full
+        // validation path before modifying any guest bytes.
+        let offset = (address & PAGE_MASK) as usize;
+        if data.len() <= PAGE - offset
+            && self.reservation.is_none()
+            && let Some(page) = self.pages.get(address & !PAGE_MASK)
+            && page.permissions & (EXECUTE | WRITE) == WRITE
+        {
+            page.prepare_write().map_err(|_| Stop::OutOfMemory)?;
+            page.write(offset, data);
+            return Ok(());
+        }
+        self.store_slow(address, data)
+    }
+
+    #[inline(never)]
+    fn store_slow(&mut self, address: u64, data: &[u8]) -> Result<(), Stop> {
         let offset = (address & PAGE_MASK) as usize;
         let first = data.len().min(PAGE - offset);
         let base = address & !PAGE_MASK;
@@ -501,7 +547,19 @@ impl Interpreter {
     fn transfer(&mut self, transfer: Transfer, pc: u64) -> Result<(), Stop> {
         let (address, writeback) = self.transfer_address(transfer.address, pc);
         let bytes = usize::from(transfer.bytes);
-        if transfer.second.is_none()
+        if let (DataReg::General(first), Some(DataReg::General(second)), 8) =
+            (transfer.first, transfer.second, bytes)
+        {
+            if transfer.load {
+                let pair = u128::from_le_bytes(self.load_bytes(address)?);
+                self.set(first, Width::Double, pair as u64);
+                self.set(second, Width::Double, (pair >> 64) as u64);
+            } else {
+                let low = self.value(first, Width::Double) as u128;
+                let high = self.value(second, Width::Double) as u128;
+                self.store(address, &(low | (high << 64)).to_le_bytes())?;
+            }
+        } else if transfer.second.is_none()
             && let DataReg::General(reg) = transfer.first
         {
             if transfer.load {
@@ -517,11 +575,22 @@ impl Interpreter {
                     &self.value(reg, Width::Double).to_le_bytes()[..bytes],
                 )?;
             }
-            if let Some((reg, value)) = writeback {
-                self.set(reg, Width::Double, value);
-            }
-            return Ok(());
+        } else {
+            self.transfer_other(transfer, address, bytes)?;
         }
+        if let Some((reg, value)) = writeback {
+            self.set(reg, Width::Double, value);
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn transfer_other(
+        &mut self,
+        transfer: Transfer,
+        address: u64,
+        bytes: usize,
+    ) -> Result<(), Stop> {
         let mut buffer = [0; 32];
         let buffer = &mut buffer[..if transfer.second.is_some() {
             2 * bytes
@@ -540,9 +609,6 @@ impl Interpreter {
                 self.store_register(second, &mut buffer[bytes..]);
             }
             self.store(address, buffer)?;
-        }
-        if let Some((reg, value)) = writeback {
-            self.set(reg, Width::Double, value);
         }
         Ok(())
     }
@@ -715,6 +781,7 @@ impl Interpreter {
         }
     }
 
+    #[inline(never)]
     fn step(&mut self, op: &Op, pc: u64, retired: u64) -> Result<u64, Stop> {
         let mut next = pc.wrapping_add(4);
         match *op {
@@ -1015,9 +1082,8 @@ impl Engine for Interpreter {
         self.awaiting_result = false;
         self.reservation = None;
         self.pages.clear();
-        self.blocks = Box::new([]);
-        self.decode_buffer = Vec::new();
-        self.block_evictions = 0;
+        self.lines = Box::new([]);
+        self.line_evictions = 0;
         Ok(())
     }
 
@@ -1026,22 +1092,22 @@ impl Engine for Interpreter {
             budget > 0 && !self.awaiting_result,
             "Invalid Rust CPU resume"
         );
-        if self.blocks.is_empty() {
-            self.blocks = empty_blocks(INITIAL_BLOCK_CACHE_SIZE);
+        if self.lines.is_empty() {
+            self.lines = empty_lines(INITIAL_LINE_CACHE_SIZE);
         }
         let mut pc = self.regs.pc;
         let mut retired = self.retired;
         let mut remaining = budget;
         while remaining > 0 {
-            let (block, may_change) = match self.block(pc) {
-                Ok(block) => block,
+            let (line, may_change) = match self.fetch_line(pc) {
+                Ok(line) => line,
                 Err(stop) => return Ok(self.event(stop, pc, retired)),
             };
             // Private read-only code stays unchanged until a syscall changes its mapping.
             let result = if may_change {
-                self.run_mutable_block(&block, &mut pc, &mut retired, &mut remaining)
+                self.run_mutable_line(&line, &mut pc, &mut retired, &mut remaining)
             } else {
-                self.run_block::<false>(&block, &mut pc, &mut retired, &mut remaining)
+                self.run_compact::<false>(&line, &mut pc, &mut retired, &mut remaining)
             };
             if let Err(stop) = result {
                 if stop == Stop::Syscall {

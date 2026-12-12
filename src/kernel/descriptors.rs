@@ -562,7 +562,7 @@ impl<'image> SyscallContext<'_, 'image> {
                 links: 1,
                 size: 0,
                 device: 0,
-                modified: Default::default(),
+                ..FileMetadata::default()
             });
             let fmode = [FMODE_READ | FMODE_CAN_READ, FMODE_WRITE | FMODE_CAN_WRITE][access];
             write_u32(memory, file + io::FILE_FIELD_1 as u64, FMODE_STREAM | fmode)?;

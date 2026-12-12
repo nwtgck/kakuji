@@ -374,6 +374,7 @@ impl BootProbe {
         padding: usize,
         boot_command_line: &[u8],
         arch_command_line: &[u8],
+        minimum_ram: u64,
     ) -> anyhow::Result<Self> {
         let mut memory = vec![0; 8 + padding];
         let init_stack = append(&mut memory, &[0; 16 * 1024], 16 * 1024)?;
@@ -411,10 +412,16 @@ impl BootProbe {
             .len()
             .checked_next_multiple_of(PAGE_SIZE as usize)
             .context("Boot RAM alignment overflow")?;
-        let physical_size = 4 * 1024 * 1024;
-        memory.resize(physical_base + physical_size, 0);
+        // A zeroed allocation lets the host back unused process slots lazily.
+        // Extending the boot data vector with resize would touch every page.
+        let physical_size = usize::try_from(minimum_ram)?.max(4 * 1024 * 1024);
+        let total = physical_base
+            .checked_add(physical_size)
+            .context("Boot memory size overflow")?;
+        let mut ram = vec![0; total];
+        ram[..memory.len()].copy_from_slice(&memory);
         Ok(Self {
-            memory,
+            memory: ram,
             symbols: Symbols(symbols),
             stack: BootStack {
                 next: stack_start,
@@ -621,8 +628,8 @@ fn generated_kernel_saves_two_independent_command_lines() -> anyhow::Result<()> 
     let first_arch = b"console=ttyAMA0 ro\0";
     let second_boot = b"console=ttyAMA1";
     let second_arch = b"console=ttyAMA1 rw quiet\0";
-    let mut first = BootProbe::new(0, first_boot, first_arch)?;
-    let mut second = BootProbe::new(16 * 1024, second_boot, second_arch)?;
+    let mut first = BootProbe::new(0, first_boot, first_arch, 0)?;
+    let mut second = BootProbe::new(16 * 1024, second_boot, second_arch, 0)?;
     assert_ne!(first.init_stack, second.init_stack);
     let second_before = second.memory.clone();
     first.run()?;
@@ -665,7 +672,7 @@ fn converted_bootconfig_reader_trims_only_valid_trailers() -> anyhow::Result<()>
         bytes.extend_from_slice(&(config.len() as u32).to_le_bytes());
         bytes.extend_from_slice(&(checksum + u32::from(!valid)).to_le_bytes());
         bytes.extend_from_slice(b"#BOOTCONFIG\n\0\0");
-        let mut guest = BootProbe::new(0, b"quiet", b"quiet\0")?;
+        let mut guest = BootProbe::new(0, b"quiet", b"quiet\0", 0)?;
         let initrd = guest.attach_initrd(bytes.as_slice(), bytes.len() as u64, 0)?;
         guest.run()?;
         assert_eq!(guest.global("initrd_start")?, initrd.start);
@@ -704,7 +711,7 @@ fn gzip_initrd_survives_bootconfig_inspection() -> anyhow::Result<()> {
 #[cfg(test)]
 fn boot_initrd(source: impl Read, length: u64) -> anyhow::Result<(BootProbe, Range<usize>)> {
     ensure!(length >= 2, "Empty or truncated initrd");
-    let mut guest = BootProbe::new(0, b"console=ttyAMA0", b"console=ttyAMA0\0")?;
+    let mut guest = BootProbe::new(0, b"console=ttyAMA0", b"console=ttyAMA0\0", 0)?;
     let initrd = guest.attach_initrd(source, length, 0)?;
     guest.run()?;
     let retained = usize::try_from(initrd.start)?..usize::try_from(initrd.end)?;
@@ -754,17 +761,11 @@ pub(crate) fn boot_with_workspace(work_bytes: usize) -> anyhow::Result<BootMemor
     let size = u64::try_from(work_bytes)?
         .checked_next_multiple_of(PAGE_SIZE)
         .context("Boot workspace size overflow")?;
-    let mut guest = BootProbe::new(0, b"console=ttyAMA0", b"console=ttyAMA0\0")?;
     let required = KERNEL_PREFIX_SIZE
         .checked_add(size)
         .and_then(|size| size.checked_add(PAGE_SIZE * 32))
         .context("Boot memory size overflow")?;
-    if required > guest.platform.physical_size {
-        guest.platform.physical_size = required;
-        guest
-            .memory
-            .resize(usize::try_from(guest.platform.physical_base + required)?, 0);
-    }
+    let mut guest = BootProbe::new(0, b"console=ttyAMA0", b"console=ttyAMA0\0", required)?;
     guest.run()?;
     let ram_end = guest.platform.physical_base + guest.platform.physical_size;
     let start = guest.platform.memblock.allocate(

@@ -51,7 +51,11 @@ use address_space::{
 use initramfs::Rootfs;
 use translated::*;
 
-const KERNEL_MEMORY: usize = 256 * 1024;
+const FILE_TABLE_SIZE: u32 = 1024;
+// Each live descriptor may need its own translated struct file and inode.
+// Leave room for the ELF loader and syscall metadata as well.
+const FILE_SLOT_BYTES: usize = FILE_SIZE.next_multiple_of(16) + INODE_SIZE.next_multiple_of(16);
+const KERNEL_MEMORY: usize = 256 * 1024 + FILE_TABLE_SIZE as usize * FILE_SLOT_BYTES;
 // Guest tasks share one virtual CPU regardless of the host CPU count.
 const GUEST_CPU_ID: u32 = 0;
 const GUEST_CPU_MASK: u64 = 1 << GUEST_CPU_ID;

@@ -3,7 +3,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::rc::{Rc, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rustix::fs::Timespec;
 
 use crate::guest::shared_memory::{PAGE_SIZE, SharedMemory, SharedPage};
 
@@ -59,7 +61,7 @@ pub(super) struct TempNode {
     mode: Cell<u16>,
     owner: Cell<(u32, u32)>,
     links: Cell<u32>,
-    modified: Cell<Duration>,
+    modified: Cell<Timespec>,
     bytes: Option<RefCell<FileContents>>,
     link: Option<Vec<u8>>,
     pipe: RefCell<Weak<RefCell<Pipe>>>,
@@ -325,6 +327,7 @@ impl TempNode {
     }
 
     pub(super) fn metadata(&self) -> FileMetadata {
+        let data = self.bytes.as_ref().map(RefCell::borrow);
         FileMetadata {
             inode: self.inode,
             mode: self.mode.get(),
@@ -332,11 +335,42 @@ impl TempNode {
             links: self.links.get(),
             device: 0,
             modified: self.modified.get(),
-            size: self.bytes.as_ref().map_or_else(
+            size: data.as_deref().map_or_else(
                 || self.link.as_ref().map_or(0, |link| link.len() as u64),
-                |data| data.borrow().len() as u64,
+                |data| data.len() as u64,
             ),
+            allocated_blocks: match data.as_deref() {
+                Some(FileContents::Shared(file)) => {
+                    Some(file.pages.len() as u64 * (PAGE_SIZE / 512) as u64)
+                }
+                _ => None,
+            },
         }
+    }
+
+    pub(super) fn seek_extent(&self, offset: u64, seek_data: bool) -> Option<u64> {
+        let data = self.bytes.as_ref()?.borrow();
+        let size = data.len() as u64;
+        if offset >= size {
+            return None;
+        }
+        let FileContents::Shared(file) = &*data else {
+            return Some(if seek_data { offset } else { size });
+        };
+        // Written zeros are data. A hole has no page, so skip it via the index.
+        let page = offset as usize / PAGE_SIZE;
+        let mut allocated = file.pages.range(page..).map(|(&index, _)| index);
+        if seek_data {
+            return Some(offset.max((allocated.next()? * PAGE_SIZE) as u64));
+        }
+        let mut hole = page;
+        for index in allocated {
+            if index != hole {
+                break;
+            }
+            hole += 1;
+        }
+        Some((hole.saturating_mul(PAGE_SIZE) as u64).clamp(offset, size))
     }
 
     pub(super) fn allows(&self, identity: FileIdentity<'_>, access: u16) -> bool {
@@ -569,9 +603,11 @@ impl TempNode {
     }
 }
 
-fn wall_time() -> Duration {
+fn wall_time() -> Timespec {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| Timespec::try_from(elapsed).ok())
         .unwrap_or_default()
 }
 
@@ -997,4 +1033,41 @@ fn parent(path: &[u8]) -> &[u8] {
 fn descendant(path: &[u8], ancestor: &[u8]) -> bool {
     path.strip_prefix(ancestor)
         .is_some_and(|rest| rest.starts_with(b"/"))
+}
+
+#[test]
+fn sparse_extents_follow_allocations_and_truncation() -> Result<(), i32> {
+    use crate::guest::memory_budget::MemoryBudget;
+
+    let page = PAGE_SIZE as u64;
+    let size = 64 * 1024 * 1024 - 3;
+    let budget = MemoryBudget::new(size + 3);
+    let memory = SharedMemory::with_budget(budget.clone());
+    let mut fs = TmpFs::default();
+    fs.use_budget(memory.clone(), size + 3);
+    let file = fs.shared_anonymous(&memory, (0, 0), size)?;
+    assert_eq!(file.metadata().allocated_blocks, Some(0));
+    assert_eq!(file.seek_extent(13, true), None);
+    assert_eq!(file.seek_extent(13, false), Some(13));
+    assert_eq!(budget.used(), 0);
+
+    file.write_at(3 * page - 1, &[0, 0])?;
+    file.write_at(size - 1, b"x")?;
+    assert_eq!(file.metadata().allocated_blocks, Some(3 * page / 512));
+    assert_eq!(file.seek_extent(0, true), Some(2 * page));
+    assert_eq!(file.seek_extent(2 * page + 1, true), Some(2 * page + 1));
+    assert_eq!(file.seek_extent(2 * page + 1, false), Some(4 * page));
+    assert_eq!(file.seek_extent(4 * page, true), Some(size + 3 - page));
+    assert_eq!(file.seek_extent(size - 1, false), Some(size));
+    assert_eq!(file.seek_extent(size, true), None);
+    assert_eq!(file.seek_extent(size, false), None);
+    assert_eq!(budget.used(), 3 * page);
+
+    file.truncate(2 * page + 5)?;
+    assert_eq!(file.metadata().allocated_blocks, Some(page / 512));
+    assert_eq!(file.seek_extent(2 * page, false), Some(2 * page + 5));
+    file.truncate(0)?;
+    assert_eq!(file.metadata().allocated_blocks, Some(0));
+    assert_eq!(budget.used(), 0);
+    Ok(())
 }

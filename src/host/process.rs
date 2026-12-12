@@ -44,11 +44,18 @@ pub(crate) fn default_process_limit(gui: bool) -> u8 {
     }
 }
 
+pub(crate) enum Cpu {
+    Rust {
+        memory: Option<u64>,
+    },
+    #[cfg(kakuji_kwemu)]
+    Kwemu,
+}
+
 pub(crate) struct RunOptions {
     pub(crate) tty: bool,
     pub(crate) stdin: bool,
-    pub(crate) rust_cpu: bool,
-    pub(crate) memory: Option<u64>,
+    pub(crate) cpu: Cpu,
     pub(crate) gui: Option<GuiAddress>,
     pub(crate) network: NetworkPolicy,
     pub(crate) process_limit: u8,
@@ -79,7 +86,7 @@ pub(crate) enum WorkerCpu {
     },
     Rust {
         process_limit: usize,
-        memory: Option<u64>,
+        memory: u64,
     },
 }
 
@@ -181,8 +188,7 @@ pub(crate) fn run_worker(
     let RunOptions {
         tty,
         stdin: attach_input,
-        rust_cpu,
-        memory,
+        cpu,
         gui,
         network,
         process_limit,
@@ -191,39 +197,37 @@ pub(crate) fn run_worker(
     let gui = gui.map(GuiListener::bind).transpose()?;
     let image = open_image(image)?;
     let spool = tempfile::tempfile().context("Creating rootfs spool")?;
-    let rust_cpu = rust_cpu || !cfg!(kakuji_kwemu);
-    let memory = memory.or_else(|| rust_cpu.then(super::memory::default_guest_memory));
-    let cpu = WorkerCpu::Rust {
-        process_limit: usize::from(process_limit),
-        memory,
-    };
     #[cfg(kakuji_kwemu)]
     let mut helpers = Vec::new();
-    #[cfg(kakuji_kwemu)]
-    let cpu = if !rust_cpu {
-        let shared_memory = new_shared_memory()?;
-        let sibling = executable.with_file_name("kakuji-cpu");
-        let executable = if sibling.is_file() {
-            sibling.as_path()
-        } else {
-            Path::new(crate::artifacts::CPU_HELPER)
-        };
-        let count = usize::from(process_limit);
-        let mut pipes = Vec::with_capacity(count);
-        let mut sha2 = true;
-        for _ in 0..count {
-            let (helper, protocol, supports_sha2) = start_cpu(executable, &shared_memory)?;
-            sha2 &= supports_sha2;
-            helpers.push(helper);
-            pipes.push(protocol);
+    let cpu = match cpu {
+        Cpu::Rust { memory } => WorkerCpu::Rust {
+            process_limit: usize::from(process_limit),
+            memory: memory.unwrap_or_else(super::memory::default_guest_memory),
+        },
+        #[cfg(kakuji_kwemu)]
+        Cpu::Kwemu => {
+            let shared_memory = new_shared_memory()?;
+            let sibling = executable.with_file_name("kakuji-cpu");
+            let executable = if sibling.is_file() {
+                sibling.as_path()
+            } else {
+                Path::new(crate::artifacts::CPU_HELPER)
+            };
+            let count = usize::from(process_limit);
+            let mut pipes = Vec::with_capacity(count);
+            let mut sha2 = true;
+            for _ in 0..count {
+                let (helper, protocol, supports_sha2) = start_cpu(executable, &shared_memory)?;
+                sha2 &= supports_sha2;
+                helpers.push(helper);
+                pipes.push(protocol);
+            }
+            WorkerCpu::Kwemu {
+                shared_memory,
+                pipes,
+                sha2,
+            }
         }
-        WorkerCpu::Kwemu {
-            shared_memory,
-            pipes,
-            sha2,
-        }
-    } else {
-        cpu
     };
     let terminal = tty
         .then(Terminal::open)
@@ -237,12 +241,11 @@ pub(crate) fn run_worker(
         .arg(RUN_WORKER_COMMAND)
         .arg("--process-limit")
         .arg(process_limit.to_string());
-    if rust_cpu {
-        worker.arg("--experimental-rust-cpu");
-    }
-    if let Some(bytes) = memory {
-        worker.arg("--memory").arg(bytes.to_string());
-    }
+    match &cpu {
+        WorkerCpu::Rust { memory, .. } => worker.arg("--memory").arg(memory.to_string()),
+        #[cfg(kakuji_kwemu)]
+        WorkerCpu::Kwemu { .. } => worker.arg("--use-kwemu"),
+    };
     if gui.is_some() {
         worker.arg("--gui");
     }
@@ -312,22 +315,30 @@ pub(crate) fn run_worker(
     worker_status(&mut child)
 }
 
+pub(crate) enum PrepareSource {
+    Stdin,
+    Tar(PathBuf),
+    Stored(PathBuf),
+}
+
 pub(crate) fn prepare_worker(
     executable: &Path,
-    image: Option<&Path>,
+    source: PrepareSource,
     output: Option<&Path>,
 ) -> anyhow::Result<u8> {
-    let image = match image {
-        Some(path) => open_image(path)?,
-        None => image_from_stdin()?,
+    let image = match &source {
+        PrepareSource::Tar(path) | PrepareSource::Stored(path) => open_image(path)?,
+        PrepareSource::Stdin => image_from_stdin()?,
     };
-    let spool = tempfile::tempfile().context("Creating rootfs spool")?;
     let (mut control, endpoint) = UnixStream::pair().context("Creating worker control socket")?;
     let mut worker = command(executable);
     environment::set_worker_mode(&mut worker, false);
     worker
         .stdin(Stdio::from(OwnedFd::from(endpoint)))
         .arg(PREPARE_WORKER_COMMAND);
+    if matches!(source, PrepareSource::Stored(_)) {
+        worker.arg("--stored");
+    }
     let staged = if let Some(path) = output {
         let parent = path
             .parent()
@@ -347,8 +358,14 @@ pub(crate) fn prepare_worker(
     );
     drop(worker);
     ready(&mut control).context("Waiting for the isolated Kakuji worker")?;
-    send_files(&control, b'P', &[image.as_fd(), spool.as_fd()])?;
-    drop((control, image, spool));
+    match source {
+        PrepareSource::Tar(_) | PrepareSource::Stdin => {
+            let spool = tempfile::tempfile().context("Creating rootfs spool")?;
+            send_files(&control, b'P', &[image.as_fd(), spool.as_fd()])?;
+        }
+        PrepareSource::Stored(_) => send_files(&control, b'P', &[image.as_fd()])?,
+    }
+    drop((control, image));
     let code = worker_status(&mut child)?;
     if code == 0
         && let Some((staged, path)) = staged
@@ -499,7 +516,7 @@ fn announce_worker_ready() -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) fn receive_prepare_files() -> anyhow::Result<[File; 2]> {
+pub(crate) fn receive_prepare_files<const N: usize>() -> anyhow::Result<[File; N]> {
     ensure!(
         environment::worker_mode() == Some(false),
         "Prepare an image with kakuji prepare"
@@ -510,35 +527,35 @@ pub(crate) fn receive_prepare_files() -> anyhow::Result<[File; 2]> {
 }
 
 pub(crate) fn receive_worker_files(
-    rust_cpu: bool,
+    cpu: Cpu,
     gui: bool,
     process_limit: u8,
-    memory: Option<u64>,
     network: NetworkPolicy,
 ) -> anyhow::Result<WorkerFiles> {
     let tty = environment::worker_mode().context("Start a guest with kakuji run")?;
     #[cfg(target_os = "macos")]
     announce_worker_ready()?;
     let marker = if tty { b'T' } else { b'F' };
-    if rust_cpu {
-        let [image, spool, stdin] = receive_files(marker)?;
-        return Ok(WorkerFiles {
-            image,
-            spool,
-            stdin,
-            tty,
-            cpu: WorkerCpu::Rust {
-                process_limit: usize::from(process_limit),
-                memory,
-            },
-            gui: receive_gui_channel(gui)?,
-            egress: receive_egress(network)?,
-        });
+    match cpu {
+        Cpu::Rust { memory } => {
+            let memory = memory.context("Missing memory limit from the launcher")?;
+            let [image, spool, stdin] = receive_files(marker)?;
+            Ok(WorkerFiles {
+                image,
+                spool,
+                stdin,
+                tty,
+                cpu: WorkerCpu::Rust {
+                    process_limit: usize::from(process_limit),
+                    memory,
+                },
+                gui: receive_gui_channel(gui)?,
+                egress: receive_egress(network)?,
+            })
+        }
+        #[cfg(kakuji_kwemu)]
+        Cpu::Kwemu => receive_kwemu_files(marker, tty, gui, process_limit, network),
     }
-    #[cfg(not(kakuji_kwemu))]
-    anyhow::bail!("This build requires the Rust CPU worker");
-    #[cfg(kakuji_kwemu)]
-    receive_kwemu_files(marker, tty, gui, process_limit, network)
 }
 
 #[cfg(kakuji_kwemu)]

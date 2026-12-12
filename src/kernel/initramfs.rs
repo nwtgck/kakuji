@@ -18,6 +18,7 @@ use crate::image::{Content, Device, FileData, ImageNode, ImageRootfs};
 #[cfg(test)]
 use anyhow::ensure;
 use anyhow::{Context as _, bail};
+use rustix::fs::Timespec;
 
 use super::FileSource;
 use super::credentials::{EXECUTE, FileIdentity};
@@ -105,6 +106,7 @@ enum Payload {
 struct Node {
     mode: u16,
     owner: (u32, u32),
+    modified: Timespec,
     links: u32,
     payload: Payload,
 }
@@ -125,8 +127,10 @@ pub(crate) struct FileMetadata {
     pub owner: (u32, u32),
     pub links: u32,
     pub size: u64,
+    // Sparse files report allocated 512-byte blocks separately from logical size.
+    pub allocated_blocks: Option<u64>,
     pub device: u32,
-    pub modified: std::time::Duration,
+    pub modified: Timespec,
 }
 
 #[derive(Clone)]
@@ -173,7 +177,8 @@ impl<'a> ImagePath<'a> {
                 Payload::Device(device) => device.number(),
                 _ => 0,
             },
-            modified: Default::default(),
+            modified: self.node.modified,
+            allocated_blocks: None,
         }
     }
 
@@ -268,6 +273,7 @@ impl Rootfs {
                 inode,
                 mode,
                 owner,
+                modified,
                 content,
             },
         ) in image.entries
@@ -282,6 +288,7 @@ impl Rootfs {
                 root.nodes.push(Node {
                     mode,
                     owner,
+                    modified,
                     links: 0,
                     payload,
                 });
@@ -362,6 +369,7 @@ impl Rootfs {
         self.nodes.push(Node {
             mode,
             owner: (0, 0),
+            modified: Timespec::default(),
             links: 0,
             payload,
         });
@@ -1051,6 +1059,63 @@ fn newc_member(output: &mut Vec<u8>, name: &[u8], data: &[u8], ino: u32, mode: u
     output.resize(output.len().next_multiple_of(4), 0);
     output.extend_from_slice(data);
     output.resize(output.len().next_multiple_of(4), 0);
+}
+
+#[test]
+fn image_mtimes_survive_preparation_and_link_resolution() -> anyhow::Result<()> {
+    use tar::{Builder, EntryType, Header};
+
+    fn header(size: usize, mtime: u64) -> Header {
+        let mut header = Header::new_ustar();
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mode(0o644);
+        header.set_size(size as u64);
+        header.set_mtime(mtime);
+        header
+    }
+
+    let mut layer = Builder::new(Vec::new());
+    layer.append_data(&mut header(1, 123), "a", b"x".as_slice())?;
+    layer.append_pax_extensions([("mtime", b"1700000000.123456789".as_slice())])?;
+    layer.append_data(&mut header(0, 1), "b", std::io::empty())?;
+    for (path, kind) in [("hard", EntryType::Link), ("sym", EntryType::Symlink)] {
+        let mut link = header(0, 456);
+        link.set_entry_type(kind);
+        layer.append_link(&mut link, path, "b")?;
+    }
+    let mut archive = Builder::new(tempfile::tempfile()?);
+    let layer = layer.into_inner()?;
+    let manifest = br#"[{"Config":"config","Layers":["layer"]}]"#;
+    let config = br#"{"os":"linux","architecture":"arm64","config":{"Cmd":["/a"]}}"#;
+    for (path, bytes) in [
+        ("manifest.json", manifest.as_slice()),
+        ("config", config.as_slice()),
+        ("layer", layer.as_slice()),
+    ] {
+        archive.append_data(&mut header(bytes.len(), 999), path, bytes)?;
+    }
+    let raw = archive.into_inner()?;
+    let mut prepared = tempfile::tempfile()?;
+    crate::image::prepare(raw.try_clone()?, tempfile::tempfile()?, &mut prepared)?;
+    for file in [raw, prepared] {
+        let (_, image) = crate::image::load(file, tempfile::tempfile()?, None)?;
+        let rootfs = Rootfs::from_image(image);
+        let time = |path, follow| rootfs.file_metadata(path, follow).map(|meta| meta.modified);
+        assert_eq!(time(b"/", true)?, Timespec::default());
+        assert_eq!(time(b"/a", true)?.tv_sec, 123);
+        assert_eq!(time(b"/sym", false)?.tv_sec, 456);
+        for path in [b"/b".as_slice(), b"/hard", b"/sym"] {
+            assert_eq!(
+                time(path, true)?,
+                Timespec {
+                    tv_sec: 1_700_000_000,
+                    tv_nsec: 123_456_789,
+                }
+            );
+        }
+    }
+    Ok(())
 }
 
 #[test]

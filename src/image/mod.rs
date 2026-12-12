@@ -7,7 +7,7 @@ mod rootfs;
 
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{Read as _, Seek as _, Write};
+use std::io::{self, Read as _, Seek as _, Write};
 
 use anyhow::{Context as _, ensure};
 
@@ -26,18 +26,28 @@ fn regular_file_size(file: &File) -> anyhow::Result<u64> {
     Ok(u64::try_from(metadata.st_size)?)
 }
 
+fn has_prepared_signature(file: &mut File) -> anyhow::Result<bool> {
+    let mut prefix = [0; prepared::MAGIC.len()];
+    file.rewind()?;
+    file.read_exact(&mut prefix)
+        .context("Reading image signature")?;
+    if !prefix.starts_with(&prepared::MAGIC[..7]) {
+        return Ok(false);
+    }
+    ensure!(
+        prefix == prepared::MAGIC,
+        "Unsupported Kakuji image format. Prepare or pull the image again with this version of Kakuji."
+    );
+    Ok(true)
+}
+
 pub(crate) fn load(
     mut file: File,
     spool: File,
     command: Option<Vec<OsString>>,
 ) -> anyhow::Result<(Launch, ImageRootfs)> {
     let size = regular_file_size(&file)?;
-    let mut prefix = [0; prepared::MAGIC.len()];
-    file.rewind()?;
-    file.read_exact(&mut prefix)
-        .context("Reading image signature")?;
-    let (config, rootfs) = if prefix.starts_with(&prepared::MAGIC[..7]) {
-        ensure!(prefix == prepared::MAGIC, "Unsupported Kakuji image format");
+    let (config, rootfs) = if has_prepared_signature(&mut file)? {
         prepared::read(file, size).context("Reading the prepared Kakuji image")?
     } else {
         Image::open(file)?
@@ -50,4 +60,20 @@ pub(crate) fn load(
 pub(crate) fn prepare(file: File, spool: File, output: impl Write) -> anyhow::Result<()> {
     let (config, rootfs) = Image::open(file)?.extract(spool)?;
     prepared::write(config, rootfs, output)
+}
+
+pub(crate) fn copy_prepared(mut file: File, mut output: impl Write) -> anyhow::Result<()> {
+    let size = regular_file_size(&file)?;
+    ensure!(
+        has_prepared_signature(&mut file)?,
+        "Expected a stored Kakuji image"
+    );
+    // Validate the metadata and file ranges in the worker before emitting any bytes.
+    let (_, rootfs) = prepared::read(file, size)?;
+    let mut file = rootfs.files;
+    file.rewind()?;
+    let copied = io::copy(&mut file.take(size), &mut output)?;
+    ensure!(copied == size, "Stored image was truncated while copying");
+    output.flush()?;
+    Ok(())
 }

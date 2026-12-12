@@ -1,0 +1,13 @@
+Run Linux environments from container images
+
+Usage: kakuji <COMMAND>
+
+Commands:
+  run        Run a command from a local file or a named image
+  pull       Download and prepare a named image without starting a guest
+  container  Pull and run named container images [alias: cont]
+  prepare    Write a prepared Kakuji image from a local Docker tar or a named image
+
+Options:
+      --version  Print version
+  -h, --help     Print help

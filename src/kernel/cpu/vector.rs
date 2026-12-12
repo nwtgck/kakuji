@@ -176,10 +176,20 @@ pub(super) enum Op {
         dst: usize,
         first: usize,
         second: usize,
+        element: Option<u32>,
         bits: u32,
         upper: bool,
         signed: bool,
         operation: MultiplyResult,
+    },
+    DoublingMultiplyHigh {
+        dst: usize,
+        first: usize,
+        second: usize,
+        element: Option<u32>,
+        bits: u32,
+        elements: u32,
+        round: bool,
     },
     WidenDifference {
         dst: usize,
@@ -214,6 +224,8 @@ pub(super) enum Op {
         upper: bool,
         signed_input: bool,
         signed_output: bool,
+        shift: u32,
+        round: bool,
     },
     ShiftImmediate {
         dst: usize,
@@ -349,6 +361,16 @@ fn modified_immediate(word: u32, dst: usize, full: bool) -> Option<Op> {
         operation,
         full,
     })
+}
+
+fn indexed_multiplier(word: u32, second: usize, bits: u32) -> Option<(usize, u32)> {
+    let high = field(word, 11, 1);
+    let low = field(word, 21, 1);
+    match bits {
+        16 => Some((second & 15, (high << 2) | (low << 1) | field(word, 20, 1))),
+        32 => Some((second, (high << 1) | low)),
+        _ => None,
+    }
 }
 
 pub(super) fn decode(word: u32) -> Option<Op> {
@@ -499,23 +521,68 @@ pub(super) fn decode(word: u32) -> Option<Op> {
             signed: field(word, 29, 1) == 0,
         });
     }
-    if word & 0xbf80_f400 == 0x0f00_8400 {
+    let scalar = word & 0x5000_0000 == 0x5000_0000;
+    let narrow = (word & 0xbf80_f400) & !(u32::from(scalar) << 28);
+    if matches!(
+        narrow,
+        0x0f00_8400 | 0x2f00_8400 | 0x0f00_9400 | 0x2f00_9400
+    ) {
         let immediate = field(word, 16, 127);
         if !(8..64).contains(&immediate) {
             return None;
         }
         let bits = 1 << immediate.ilog2();
+        let shift = bits * 2 - immediate;
+        let round = field(word, 11, 1) != 0;
+        if narrow != 0x0f00_8400 {
+            return Some(Op::SaturatingNarrow {
+                dst,
+                source: first,
+                bits,
+                elements: if scalar { 1 } else { 64 / bits },
+                upper: full && !scalar,
+                signed_input: narrow != 0x2f00_9400,
+                signed_output: narrow == 0x0f00_9400,
+                shift,
+                round,
+            });
+        }
+        if scalar {
+            return None;
+        }
         return Some(Op::Narrow {
             dst,
             first,
             bits,
-            shift: bits * 2 - immediate,
+            shift,
             upper: full,
-            round: field(word, 11, 1) != 0,
+            round,
         });
     }
     let bits = 8 << field(word, 22, 3);
     let elements = (if full { 128 } else { 64 }) / bits;
+    let encoding = word & !(u32::from(scalar) << 28);
+    let indexed_high = encoding & 0xbf00_e400 == 0x0f00_c000;
+    if indexed_high || encoding & 0x9f20_fc00 == 0x0e20_b400 {
+        let (second, element, round) = if indexed_high {
+            let (register, element) = indexed_multiplier(word, second, bits)?;
+            (register, Some(element), field(word, 12, 1) != 0)
+        } else {
+            if !matches!(bits, 16 | 32) {
+                return None;
+            }
+            (second, None, field(word, 29, 1) != 0)
+        };
+        return Some(Op::DoublingMultiplyHigh {
+            dst,
+            first,
+            second,
+            element,
+            bits,
+            elements: if scalar { 1 } else { elements },
+            round,
+        });
+    }
     if bits < 64 && word & 0xbf3f_fc00 == 0x2e21_3800 {
         return Some(Op::Widen {
             dst,
@@ -539,6 +606,7 @@ pub(super) fn decode(word: u32) -> Option<Op> {
             dst,
             first,
             second,
+            element: None,
             bits,
             upper: full,
             signed: field(word, 29, 1) == 0,
@@ -551,14 +619,26 @@ pub(super) fn decode(word: u32) -> Option<Op> {
         0x2f00_4000 => Some(MultiplyResult::Subtract),
         _ => None,
     };
-    if let Some(operation) = indexed_multiply {
-        let high = field(word, 11, 1);
-        let low = field(word, 21, 1);
-        let (register, element) = match bits {
-            16 => (second & 15, (high << 2) | (low << 1) | field(word, 20, 1)),
-            32 => (second, (high << 1) | low),
-            _ => return None,
-        };
+    let indexed_widen = match word & 0x9f00_f400 {
+        0x0f00_2000 => Some(MultiplyResult::Add),
+        0x0f00_6000 => Some(MultiplyResult::Subtract),
+        0x0f00_a000 => Some(MultiplyResult::Product),
+        _ => None,
+    };
+    if let Some(operation) = indexed_multiply.or(indexed_widen) {
+        let (register, element) = indexed_multiplier(word, second, bits)?;
+        if indexed_widen.is_some() {
+            return Some(Op::WidenMultiply {
+                dst,
+                first,
+                second: register,
+                element: Some(element),
+                bits,
+                upper: full,
+                signed: field(word, 29, 1) == 0,
+                operation,
+            });
+        }
         return Some(Op::Lanes {
             dst,
             first,
@@ -680,7 +760,6 @@ pub(super) fn decode(word: u32) -> Option<Op> {
             round: false,
         });
     }
-    let scalar = word & 0x5000_0000 == 0x5000_0000;
     let saturating_narrow = (word & 0xbf3f_fc00) & !(u32::from(scalar) << 28);
     if bits < 64 && matches!(saturating_narrow, 0x2e21_2800 | 0x0e21_4800 | 0x2e21_4800) {
         return Some(Op::SaturatingNarrow {
@@ -691,6 +770,8 @@ pub(super) fn decode(word: u32) -> Option<Op> {
             upper: full && !scalar,
             signed_input: saturating_narrow != 0x2e21_4800,
             signed_output: saturating_narrow == 0x0e21_4800,
+            shift: 0,
+            round: false,
         });
     }
     if bits < 64 && matches!(word & 0x9f20_fc00, 0x0e20_4000 | 0x0e20_6000) {
@@ -1522,10 +1603,37 @@ pub(super) fn step(regs: &mut Registers, op: Op) {
             }
             regs.simd[dst] = result;
         }
+        Op::DoublingMultiplyHigh {
+            dst,
+            first,
+            second,
+            element,
+            bits,
+            elements,
+            round,
+        } => {
+            let first = regs.simd[first];
+            let second = regs.simd[second];
+            let mut result = [0; 2];
+            // Shift by one less to avoid overflowing i64 on MIN * MIN * 2.
+            let rounding = if round { 1i64 << (bits - 2) } else { 0 };
+            for index in 0..elements {
+                let lhs = sign_extend(lane(first, index, bits), bits);
+                let rhs = sign_extend(lane(second, element.unwrap_or(index), bits), bits);
+                let value = (lhs * rhs + rounding) >> (bits - 1);
+                let (value, saturated) = saturate(i128::from(value), bits, true);
+                if saturated {
+                    regs.fpsr |= 1 << 27;
+                }
+                put_lane(&mut result, index, bits, value);
+            }
+            regs.simd[dst] = result;
+        }
         Op::WidenMultiply {
             dst,
             first,
             second,
+            element,
             bits,
             upper,
             signed,
@@ -1537,7 +1645,7 @@ pub(super) fn step(regs: &mut Registers, op: Op) {
             let elements = 64 / bits;
             let offset = if upper { elements } else { 0 };
             let narrow = |vector, index| {
-                let value = lane(vector, index + offset, bits);
+                let value = lane(vector, index, bits);
                 if signed {
                     sign_extend(value, bits) as u64
                 } else {
@@ -1546,7 +1654,9 @@ pub(super) fn step(regs: &mut Registers, op: Op) {
             };
             let mut result = [0; 2];
             for index in 0..elements {
-                let product = narrow(first, index).wrapping_mul(narrow(second, index));
+                let lane_index = index + offset;
+                let product = narrow(first, lane_index)
+                    .wrapping_mul(narrow(second, element.unwrap_or(lane_index)));
                 let accumulator = lane(previous, index, bits * 2);
                 let value = multiply_result(product, accumulator, operation);
                 put_lane(&mut result, index, bits * 2, value);
@@ -1586,9 +1696,13 @@ pub(super) fn step(regs: &mut Registers, op: Op) {
             upper,
             signed_input,
             signed_output,
+            shift,
+            round,
         } => {
             let input = regs.simd[source];
             let mut result = [0; 2];
+            // Rounding a 64-bit lane may produce a carry that affects saturation.
+            let rounding = if round { 1i128 << (shift - 1) } else { 0 };
             for index in 0..elements {
                 let value = lane(input, index, bits * 2);
                 let value = if signed_input {
@@ -1596,7 +1710,8 @@ pub(super) fn step(regs: &mut Registers, op: Op) {
                 } else {
                     i128::from(value)
                 };
-                let (narrowed, saturated) = saturate(value, bits, signed_output);
+                let (narrowed, saturated) =
+                    saturate((value + rounding) >> shift, bits, signed_output);
                 if saturated {
                     regs.fpsr |= 1 << 27;
                 }

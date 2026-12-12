@@ -188,11 +188,6 @@ impl CpuProbe {
 
     #[cfg(test)]
     pub(super) fn start(pc: u64, sp: u64) -> anyhow::Result<Self> {
-        #[cfg(kakuji_kwemu)]
-        let mut cpu = Self::with_engine(kwemu::Kwemu::start(std::path::Path::new(
-            crate::artifacts::CPU_HELPER,
-        ))?);
-        #[cfg(not(kakuji_kwemu))]
         let mut cpu = Self::with_engine(aarch64::Interpreter::new());
         cpu.boot(pc, sp)?;
         Ok(cpu)

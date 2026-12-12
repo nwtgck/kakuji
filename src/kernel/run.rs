@@ -101,8 +101,7 @@ pub(crate) fn run_command(
             pipes.into_iter().map(CpuProbe::new).collect::<Vec<_>>(),
             ELF_HWCAP_BASE | if sha2 { ELF_HWCAP_SHA2 } else { 0 },
         ),
-        WorkerCpu::Rust { memory, .. } => {
-            let bytes = memory.unwrap_or(crate::host::memory::FALLBACK_GUEST_MEMORY);
+        WorkerCpu::Rust { memory: bytes, .. } => {
             let budget = crate::guest::memory_budget::MemoryBudget::new(bytes);
             let shared = SharedMemory::with_budget(budget.clone());
             rootfs.memory_budget = Some(budget);
@@ -286,12 +285,15 @@ impl<'a, 'image> Process<'a, 'image> {
         if self.stopped {
             return Ok(Step::Wait);
         }
+        // switch_thread skips futex sleepers. Count only the threads it can
+        // select so a blocked syscall is retried at most once in this turn.
+        let mut visits = 1;
         if self.kernel.threads.count() > 1 || matches!(self.stop, ThreadStop::Futex(_)) {
             let now = Instant::now();
             self.stop.expire(now);
-            self.kernel.threads.expire(now);
+            visits += self.kernel.threads.expire_and_count_runnable(now);
         }
-        for _ in 0..self.kernel.threads.count() {
+        for _ in 0..visits {
             if !matches!(self.stop, ThreadStop::Futex(_)) {
                 match self.step_thread(memory, peers, service_host_io)? {
                     Step::Wait => {}
@@ -469,7 +471,8 @@ impl<'a, 'image> Process<'a, 'image> {
         kernel.cpu.snapshot_memory(&mut kernel.task.user)?;
         kernel.cpu.fork_cpu(cpu, child.stack)?;
         let mut symbols = Symbols::default();
-        memory[workspace.clone()].fill(0);
+        // Only the allocated prefix of a recycled workspace can be dirty.
+        memory[workspace.start..task.arena.next].fill(0);
         *task = ElfLoader::in_workspace(
             memory,
             &mut symbols,
@@ -531,8 +534,11 @@ impl<'a, 'image> Process<'a, 'image> {
         previous_workspace: &mut [u8],
         memory: &mut [u8],
     ) -> anyhow::Result<Self> {
-        previous_workspace.copy_from_slice(&memory[workspace.clone()]);
-        memory[workspace.clone()].fill(0);
+        // Save just the used prefix, leaving unallocated file slots untouched.
+        let old = workspace.start..self.kernel.task.arena.next;
+        let previous_workspace = &mut previous_workspace[..old.len()];
+        previous_workspace.copy_from_slice(&memory[old.clone()]);
+        memory[old.clone()].fill(0);
         let mut symbols = Symbols::default();
         let mut next_task = ElfLoader::in_workspace(
             memory,
@@ -563,13 +569,16 @@ impl<'a, 'image> Process<'a, 'image> {
                 !next_task.exec_started,
                 "Guest exec failed after replacing the image: {result}"
             );
-            memory[workspace].copy_from_slice(previous_workspace);
+            memory[workspace.start..next_task.arena.next].fill(0);
+            memory[old].copy_from_slice(previous_workspace);
             self.kernel.cpu.syscall_result(result as i64 as u64)?;
             return Ok(self);
         }
 
         // The old workspace still owns the descriptor table and vfork state.
-        memory[workspace.clone()].swap_with_slice(previous_workspace);
+        // Any extra bytes of the new image lie beyond the old task's arena.
+        // Keep them in place while reading the old task's metadata.
+        memory[old.clone()].swap_with_slice(previous_workspace);
         if let Some(parent_process) = parent_process {
             self.finish_vfork(parent_process, memory)?;
         }
@@ -593,7 +602,7 @@ impl<'a, 'image> Process<'a, 'image> {
         let signals = kernel.exec_signals(memory)?;
         let children = std::mem::take(&mut kernel.children);
         let SyscallContext { task, cpu, .. } = kernel;
-        memory[workspace].copy_from_slice(previous_workspace);
+        memory[old].copy_from_slice(previous_workspace);
         *task = next_task;
         task.rootfs.jobs.borrow_mut().exec(task.pid)?;
         boot_cpu(cpu, task, memory)?;

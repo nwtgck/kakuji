@@ -16,7 +16,7 @@ Kakuji means "each individually" in Japanese. Its first part, *kaku*, also sound
 
 ## Usage
 
-Kakuji runs a single local `linux/arm64` image. It runs on Linux AArch64 with Landlock and seccomp. The image is read-only, and each guest has its own writable `/tmp`. TCP is available on `127.0.0.1` within each guest. kwemu executes the guest's CPU instructions by default.
+Kakuji runs a `linux/arm64` image on Linux AArch64 and macOS on Apple silicon. The image is read-only. Each guest has its own writable `/tmp`, which is discarded when the guest exits. TCP is available on `127.0.0.1` within each guest.
 
 The image export below uses [Docker API 1.48 or later](https://docs.docker.com/reference/cli/docker/image/save/#save-a-specific-platform---platform).
 
@@ -29,9 +29,9 @@ kakuji run ./app.tar python3
 kakuji run ./app.tar -- ls -la
 ```
 
-Select the experimental Rust AArch64 interpreter with `kakuji run --experimental-rust-cpu ./app.tar`. Application compatibility varies by interpreter.
+Both `kakuji run` and `kakuji container run` use the Rust AArch64 interpreter by default. Guest instruction support is incomplete. To compare behavior on Linux AArch64, builds with the `kwemu` feature provide `kakuji run --use-kwemu ./app.tar`. This diagnostic option requires the `kakuji-cpu` helper and cannot be combined with `--memory`.
 
-By default the Rust interpreter gives each guest a quarter of the host's RAM, capped at 4 GiB. On Linux this accounts for visible cgroup v2 memory limits. If the host limit cannot be determined, the default is 1 GiB. Use `kakuji run --memory 4G ./app.tar` to select the Rust interpreter and set a specific guest-wide limit. Page memory is allocated on demand. The guest reports the limit through `/proc/meminfo` and `sysinfo()`.
+By default the Rust interpreter gives each guest a quarter of the host's RAM, capped at 4 GiB. On Linux this accounts for visible cgroup v2 memory limits. If the host limit cannot be determined, the default is 1 GiB. Use `kakuji run --memory 4G ./app.tar` to set a specific guest-wide limit. Page memory is allocated on demand. The guest reports the limit through `/proc/meminfo` and `sysinfo()`.
 
 Each guest has one virtual CPU, CPU 0. Linux CPU counts, affinity and topology files report that CPU.
 
@@ -98,9 +98,32 @@ Kakuji serves its embedded viewer and connects it to the wland session relay
 on guest port 8080. The [asset notice](assets/gui/NOTICE) identifies the
 embedded npm package, its licenses, and its corresponding sources.
 
-### Run a named image
+### Use a named image
 
-Use `container` or its alias `cont` to pull and run public `linux/arm64` images from Docker Hub by tag or digest.
+Use `--image` to select a public `linux/arm64` image from Docker Hub by name, tag, or digest. An omitted tag defaults to `latest`. Without `--image`, both `run` and `prepare` treat filenames as local paths.
+
+```sh
+kakuji run --image ubuntu
+kakuji pull --image ubuntu:24.04
+kakuji run --image --pull never --memory 4G ubuntu:24.04 -- ls -la
+kakuji prepare --image ubuntu:24.04 > ubuntu.kakuji
+kakuji prepare --image ubuntu:24.04 -o ubuntu.kakuji
+kakuji run ./ubuntu.kakuji -- ls -la
+```
+
+`pull --image` downloads and prepares the image without running guest code. It prints the resolved name to standard output. `prepare --image` writes the prepared image itself to standard output or to the file specified by `-o`. Both commands send progress to standard error.
+
+`run --image`, `prepare --image`, and `container run` share the same image store and pull policies.
+
+| Policy | Behavior |
+| --- | --- |
+| `--pull missing` (default) | Download the image only when it is absent. |
+| `--pull never` | Use the stored image or fail if it is absent. |
+| `--pull always` | Refresh the stored image before using it. |
+
+Pulling an image uses the host network. Guest network access still requires explicit permission. Each run starts a fresh guest.
+
+Use `container` or its alias `cont` for Docker-style options. Images pulled through either interface are available to both.
 
 ```sh
 kakuji container pull --platform linux/arm64 alpine:3
@@ -108,7 +131,7 @@ kakuji cont run --pull=never alpine:3 ls -la
 kakuji cont run -it alpine:3 sh
 ```
 
-`container run` uses `--pull=missing` by default. `--pull=always` refreshes the stored image and `--pull=never` uses the local copy. `-i` attaches standard input and `-t` allocates a pseudoterminal. A pull prepares the image for direct file-range reads on subsequent runs.
+With `container run`, `-i` attaches standard input and `-t` allocates a pseudoterminal. A pull prepares the image for direct file-range reads on subsequent runs.
 
 Use `-p` or `--publish` with Docker's single-port syntax. A missing host IP publishes on all IPv4 interfaces. A missing host port selects an available port and prints it to standard error.
 
@@ -123,7 +146,7 @@ On Linux, named images are stored under `$XDG_DATA_HOME/kakuji/`, with `~/.local
 
 ## Build
 
-The submodules pin the Linux and unkernel sources. The build was tested with Rust 1.100.1, Clang 18.1.3, Zig 0.16.0, and standard Kbuild host tools including Make, Flex, Bison, and M4.
+The submodules pin Linux and the optional unkernel sources. The build was tested with Rust 1.100.1, Clang 18.1.3, and standard Kbuild host tools including Make, Flex, Bison, and M4. Only the kwemu diagnostic helper requires Zig (tested with 0.16.0).
 
 Kbuild produces the LLVM IR and object files. The artifact builder translates the Linux code Kakuji uses into Rust and builds the helper binaries. Cargo reuses those artifacts when compiling and running Kakuji. By default, Cargo places the executable under `target/<host-target>/release` and uses a build cache for the absolute checkout path.
 
@@ -135,9 +158,8 @@ npm ci --prefix assets/gui --ignore-scripts
 ```
 
 ```sh
-git submodule update --init --depth 1
+git submodule update --init --depth 1 kernel/linux
 linux_src="$PWD/kernel/linux"
-unkernel_src="$PWD/cpu/kwemu/upstream"
 kernel_out="$PWD/target/linux"
 mkdir -p "$kernel_out"
 cp kernel/config/arm64.config "$kernel_out/.config"
@@ -155,11 +177,24 @@ linux_make -j4 \
   fs/readdir.ll fs/select.ll kernel/signal.ll kernel/exit.ll fs/exec.ll fs/binfmt_elf.ll \
   fs/binfmt_script.ll
 
-cargo run --locked --manifest-path tools/kernel-build/Cargo.toml -- "$kernel_out" "$unkernel_src"
+cargo run --locked --manifest-path tools/kernel-build/Cargo.toml -- "$kernel_out"
 cargo run --release -- run ./app.tar
 ```
 
-The build tool writes to `target/kakuji-artifacts` by default. To use a different output directory, pass it as the tool's third argument and set `KAKUJI_ARTIFACTS_DIR` when building Kakuji. The executable accepts `kakuji-cpu` from that artifact directory or beside the `kakuji` binary.
+The build tool writes to `target/kakuji-artifacts` by default. To choose a fresh directory, pass `"$kernel_out" - "$artifact_dir"` and set `KAKUJI_ARTIFACTS_DIR` to that directory when building Kakuji.
+
+### Compare with kwemu on Linux AArch64
+
+New features and regression tests target the Rust interpreter. Keep kwemu for diagnosing differences in guest behavior. To build the optional helper, pass the unkernel source directory as the second argument to the artifact builder.
+
+```sh
+git submodule update --init --depth 1 cpu/kwemu/upstream
+export KAKUJI_ARTIFACTS_DIR="$PWD/target/kakuji-artifacts-kwemu"
+cargo run --locked --manifest-path tools/kernel-build/Cargo.toml -- "$kernel_out" "$PWD/cpu/kwemu/upstream" "$KAKUJI_ARTIFACTS_DIR"
+cargo run --release -- run --use-kwemu ./app.tar
+```
+
+Only `run --use-kwemu` needs `kakuji-cpu`. It looks beside the `kakuji` binary first, then in the artifact directory. Build with `--no-default-features` to omit kwemu support.
 
 ### Build on Apple Silicon
 
@@ -180,7 +215,7 @@ The Apple Silicon build uses the Rust CPU. It reads the Linux guest data from th
 After building the artifacts, run `cargo test --release --locked`. To also run the tests that execute Python, export `app.tar` from the public `python:3.14-slim` image as shown under Usage and run:
 
 ```sh
-KAKUJI_TEST_IMAGE="$PWD/app.tar" cargo test --release --locked -- --include-ignored
+KAKUJI_TEST_IMAGE="$PWD/app.tar" cargo test --release --locked --test run -- --ignored
 ```
 
-Use `KAKUJI_TEST_RUST_CPU=1` to exercise the Rust interpreter in these CLI tests.
+With the optional helper and the `kwemu` feature on Linux AArch64, run `cargo test --release --locked --lib rust_engine_matches_kwemu -- --ignored` to compare CPU state. Set `KAKUJI_TEST_KWEMU=1` to repeat the interpreter-independent CLI tests with `--use-kwemu`. Tests of the default memory budget and explicit memory limits always use the Rust interpreter.

@@ -1,6 +1,6 @@
 const GIB: u64 = 1024 * 1024 * 1024;
 const PAGE_SIZE: u64 = crate::guest::shared_memory::PAGE_SIZE as u64;
-pub(crate) const FALLBACK_GUEST_MEMORY: u64 = GIB;
+const FALLBACK_GUEST_MEMORY: u64 = GIB;
 
 pub(super) fn default_guest_memory() -> u64 {
     guest_limit(host_memory())

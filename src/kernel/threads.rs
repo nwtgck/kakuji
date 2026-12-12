@@ -222,14 +222,17 @@ impl Threads {
         }
     }
 
-    pub(in super::super) fn expire(&mut self, now: Instant) {
+    pub(in super::super) fn expire_and_count_runnable(&mut self, now: Instant) -> usize {
+        let mut count = 0;
         for thread in &mut self.suspended {
             thread.stop.expire(now);
+            count += usize::from(!matches!(thread.stop, ThreadStop::Futex(_)));
         }
+        count
     }
 
     pub(super) fn wake(&mut self, address: u64, bitset: u32, count: usize) -> u64 {
-        self.expire(Instant::now());
+        self.expire_and_count_runnable(Instant::now());
         let mut woken = 0;
         for thread in &mut self.suspended {
             if woken == count {
@@ -469,4 +472,41 @@ impl SyscallContext<'_, '_> {
         let (node, offset) = self.task.user.shared_mapping(address)?;
         Some((node.metadata().inode, offset))
     }
+}
+
+#[test]
+fn a_scheduler_scan_only_counts_ready_threads_and_due_futexes() -> anyhow::Result<()> {
+    use super::CpuProbe;
+
+    let mut cpu = CpuProbe::rust_with_limit(64 * 1024 * 1024);
+    cpu.boot(0, 0)?;
+    let mut threads = Threads::new(1, 0);
+    let now = Instant::now();
+    for (tid, deadline) in [
+        (2, None),
+        (3, Some(now)),
+        (4, Some(now + Duration::from_secs(1))),
+    ] {
+        threads.suspended.push_back(SuspendedThread {
+            tid,
+            registers: cpu.save_registers()?,
+            attributes: ThreadAttributes::default(),
+            stop: ThreadStop::Futex(FutexWait {
+                address: 16,
+                bitset: u32::MAX,
+                deadline,
+                shared: None,
+            }),
+            controls: ThreadControls::default(),
+            cpu_time: Duration::ZERO,
+        });
+    }
+    assert_eq!(threads.expire_and_count_runnable(now), 1);
+    threads.suspended[0].stop = ThreadStop::Ready { preempted: false };
+    assert_eq!(threads.expire_and_count_runnable(now), 2);
+    assert_eq!(
+        threads.expire_and_count_runnable(now + Duration::from_secs(1)),
+        3
+    );
+    Ok(())
 }

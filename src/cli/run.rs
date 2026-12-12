@@ -1,8 +1,8 @@
 use std::ffi::OsString;
-use std::path::PathBuf;
 
 use clap::Args;
 
+use super::named_image::PullPolicy;
 use crate::guest::run_image;
 use crate::host::gui::GuiAddress;
 use crate::host::process;
@@ -32,19 +32,44 @@ impl From<NetworkArgs> for NetworkPolicy {
 }
 
 #[derive(Args)]
+struct CpuArgs {
+    /// Use kwemu for comparison with the default Rust interpreter.
+    #[cfg(kakuji_kwemu)]
+    #[arg(long, conflicts_with = "memory")]
+    use_kwemu: bool,
+    /// Limit guest RAM (bytes, K, M, or G).
+    #[arg(long, value_name = "SIZE", value_parser = parse_memory)]
+    memory: Option<u64>,
+}
+
+impl From<CpuArgs> for process::Cpu {
+    fn from(args: CpuArgs) -> Self {
+        #[cfg(kakuji_kwemu)]
+        if args.use_kwemu {
+            return Self::Kwemu;
+        }
+        Self::Rust {
+            memory: args.memory,
+        }
+    }
+}
+
+#[derive(Args)]
 pub(super) struct RunArgs {
+    /// Interpret SOURCE as a Docker Hub image name. Reuse images from pull and container pull.
+    #[arg(long)]
+    image: bool,
+    /// Control when to pull a named image. Requires --image.
+    #[arg(long, value_enum, requires = "image", default_value = "missing")]
+    pull: PullPolicy,
     /// Force a guest pseudoterminal.
     #[arg(long, conflicts_with = "no_tty")]
     tty: bool,
     /// Keep guest streams separate even when all three use the same terminal.
     #[arg(long)]
     no_tty: bool,
-    /// Use the experimental Rust AArch64 interpreter.
-    #[arg(long)]
-    experimental_rust_cpu: bool,
-    /// Limit guest RAM (bytes, K, M, or G) and use the Rust CPU interpreter.
-    #[arg(long, value_name = "SIZE", value_parser = parse_memory)]
-    memory: Option<u64>,
+    #[command(flatten)]
+    cpu: CpuArgs,
     /// Maximum number of guest processes, including init. Defaults to 8, or 24 with a GUI.
     #[arg(long, value_name = "COUNT", value_parser = clap::value_parser!(u8).range(2..=i64::from(process::MAX_PROCESS_LIMIT)))]
     process_limit: Option<u8>,
@@ -53,9 +78,9 @@ pub(super) struct RunArgs {
     gui: Option<GuiAddress>,
     #[command(flatten)]
     network: NetworkArgs,
-    /// Path to a Docker image tar or a prepared Kakuji image.
-    #[arg(value_name = "IMAGE")]
-    image: PathBuf,
+    /// Path to a local tar or prepared image, or an image name with --image.
+    #[arg(value_name = "SOURCE")]
+    source: OsString,
     /// Replace the image's Cmd.
     #[arg(trailing_var_arg = true, value_name = "COMMAND", num_args = 1..)]
     pub(super) command: Vec<OsString>,
@@ -63,10 +88,8 @@ pub(super) struct RunArgs {
 
 #[derive(Args)]
 pub(super) struct WorkerArgs {
-    #[arg(long)]
-    experimental_rust_cpu: bool,
-    #[arg(long, requires = "experimental_rust_cpu", value_parser = parse_memory)]
-    memory: Option<u64>,
+    #[command(flatten)]
+    cpu: CpuArgs,
     #[arg(long)]
     gui: bool,
     #[command(flatten)]
@@ -83,15 +106,19 @@ pub(super) fn run(args: RunArgs) -> anyhow::Result<u8> {
     let process_limit = args
         .process_limit
         .unwrap_or_else(|| process::default_process_limit(args.gui.is_some()));
+    let path = if args.image {
+        args.pull.resolve_name(&executable, &args.source)?
+    } else {
+        args.source.into()
+    };
     process::run_worker(
         &executable,
-        &args.image,
+        &path,
         &args.command,
         process::RunOptions {
             tty,
             stdin: true,
-            rust_cpu: args.experimental_rust_cpu || args.memory.is_some(),
-            memory: args.memory,
+            cpu: args.cpu.into(),
             gui: args.gui,
             network: args.network.into(),
             process_limit,
@@ -103,10 +130,9 @@ pub(super) fn worker(args: WorkerArgs) -> anyhow::Result<u8> {
     let command = (!args.command.is_empty()).then_some(args.command);
     run_image(
         process::receive_worker_files(
-            args.experimental_rust_cpu,
+            args.cpu.into(),
             args.gui,
             args.process_limit,
-            args.memory,
             args.network.into(),
         )?,
         command,
@@ -126,4 +152,132 @@ fn parse_memory(size: &str) -> Result<u64, &'static str> {
         .and_then(|number| number.checked_mul(multiplier))
         .filter(|&bytes| bytes != 0 && bytes.is_multiple_of(4096))
         .ok_or("Specify a positive 4 KiB multiple in bytes or with a K, M, or G suffix")
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::{Parser as _, error::ErrorKind};
+
+    use super::super::{Cli, Command};
+    use super::*;
+
+    fn parse(arguments: &[&str]) -> Result<RunArgs, clap::Error> {
+        let cli = Cli::try_parse_from(
+            ["kakuji", "run"]
+                .into_iter()
+                .chain(arguments.iter().copied()),
+        )?;
+        let Command::Run(args) = cli.command else {
+            panic!("Expected run");
+        };
+        Ok(args)
+    }
+
+    #[test]
+    fn rust_is_the_default_interpreter() -> anyhow::Result<()> {
+        for argv in [vec!["app.tar"], vec!["--image", "ubuntu"]] {
+            assert!(matches!(
+                process::Cpu::from(parse(&argv)?.cpu),
+                process::Cpu::Rust { memory: None }
+            ));
+        }
+        for flag in ["--experimental-rust-cpu", "--cpu"] {
+            let Err(error) = parse(&[flag, "app.tar"]) else {
+                panic!("Unexpectedly accepted {flag}");
+            };
+            assert_eq!(error.kind(), ErrorKind::UnknownArgument);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn kwemu_is_only_available_for_diagnostics_on_supported_builds() -> anyhow::Result<()> {
+        let choice = parse(&["--use-kwemu", "app.tar"]);
+        #[cfg(kakuji_kwemu)]
+        {
+            assert!(matches!(
+                process::Cpu::from(choice?.cpu),
+                process::Cpu::Kwemu
+            ));
+            let Err(error) = parse(&["--use-kwemu", "--memory", "1G", "--image", "ubuntu"]) else {
+                panic!("kwemu does not implement guest memory limits");
+            };
+            assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+        }
+        #[cfg(not(kakuji_kwemu))]
+        assert_eq!(
+            choice.err().map(|e| e.kind()),
+            Some(ErrorKind::UnknownArgument)
+        );
+        for command in ["container", "cont"] {
+            let Err(error) =
+                Cli::try_parse_from(["kakuji", command, "run", "--use-kwemu", "ubuntu"])
+            else {
+                panic!("Unexpected kwemu option on {command} run");
+            };
+            assert_eq!(error.kind(), ErrorKind::UnknownArgument);
+        }
+        let args = parse(&["app.tar", "echo", "--use-kwemu"])?;
+        assert_eq!(args.command, ["echo", "--use-kwemu"]);
+        Ok(())
+    }
+
+    #[test]
+    fn image_is_an_explicit_source_mode() -> anyhow::Result<()> {
+        for name in ["ubuntu", "ubuntu:latest", "./ubuntu:latest", "images/app"] {
+            let args = parse(&[name, "--tty"])?;
+            assert!(!args.image);
+            assert_eq!(args.source, name);
+            assert!(args.tty);
+        }
+        let args = parse(&["--image", "--memory", "4G", "ubuntu", "ls", "-la"])?;
+        assert!(args.image);
+        assert_eq!(args.source, "ubuntu");
+        assert_eq!(args.pull, PullPolicy::Missing);
+        assert_eq!(args.cpu.memory, Some(4 << 30));
+        assert_eq!(args.command, ["ls", "-la"]);
+        Ok(())
+    }
+
+    #[test]
+    fn named_images_preserve_guest_arguments() -> anyhow::Result<()> {
+        let args = parse(&["--pull", "never", "--image", "ubuntu", "--", "ls", "-la"])?;
+        assert_eq!(args.pull, PullPolicy::Never);
+        assert_eq!(args.command, ["ls", "-la"]);
+        let args = parse(&[
+            "--image",
+            "--pull=always",
+            "ubuntu",
+            "echo",
+            "--image",
+            "--pull",
+            "never",
+        ])?;
+        assert_eq!(args.pull, PullPolicy::Always);
+        assert_eq!(args.command, ["echo", "--image", "--pull", "never"]);
+        let args = parse(&["app.tar", "--", "--image", "--pull=always"])?;
+        assert!(!args.image);
+        assert_eq!(args.command, ["--image", "--pull=always"]);
+        Ok(())
+    }
+
+    #[test]
+    fn pull_requires_image_mode_and_a_valid_policy() {
+        for (argv, expected) in [
+            (
+                vec!["--pull=always", "app.tar"],
+                ErrorKind::MissingRequiredArgument,
+            ),
+            (
+                vec!["--image", "--pull=maybe", "ubuntu"],
+                ErrorKind::InvalidValue,
+            ),
+            (vec!["--image"], ErrorKind::MissingRequiredArgument),
+        ] {
+            let Err(error) = parse(&argv) else {
+                panic!("Unexpected success for {argv:?}")
+            };
+            assert_eq!(error.kind(), expected);
+        }
+    }
 }

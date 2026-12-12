@@ -57,7 +57,7 @@ impl ImageStore {
         let _ = writeln!(progress, "Preparing image {reference}");
         let status = crate::host::process::prepare_worker(
             executable,
-            Some(staged.path()),
+            crate::host::process::PrepareSource::Tar(staged.path().to_owned()),
             Some(&self.path(reference)),
         )?;
         ensure!(status == 0, "Image preparation failed with status {status}");
@@ -85,6 +85,9 @@ mod tests {
         let store = ImageStore {
             directory: directory.clone(),
         };
+        // An explicit pull must replace a stale image without trying to load it.
+        fs::create_dir_all(&directory)?;
+        fs::write(store.path(&reference), b"KAKUJI\0\x01")?;
         let mut progress = Vec::new();
         store.pull_from(&executable, &reference, &registry, &mut progress)?;
         let progress = String::from_utf8(progress)?;
@@ -98,6 +101,74 @@ mod tests {
             crate::host::environment::set_test_data_home(&mut command, data.path());
             command.args(arguments).stdin(input).output()
         };
+        let stored = fs::read(store.path(&reference))?;
+        let output = run(
+            &["prepare", "--image", "alpine:3", "--pull=never"],
+            Stdio::null(),
+        )?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        ensure!(
+            output.stdout == stored,
+            "Redirected image differs from the stored image"
+        );
+
+        let exported = data.path().join("export.kakuji");
+        let filename = exported.to_str().context("Expected a UTF-8 test path")?;
+        let output = run(
+            &[
+                "prepare",
+                "--image",
+                "docker.io/library/alpine:3",
+                "-o",
+                filename,
+            ],
+            Stdio::null(),
+        )?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stdout.is_empty());
+        ensure!(
+            fs::read(&exported)? == stored,
+            "Exported image differs from the stored image"
+        );
+        let output = run(&["run", filename, "--", "echo", "exported"], Stdio::null())?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"exported\n");
+
+        let stale = "alpine:stale".parse::<ImageReference>()?;
+        fs::write(store.path(&stale), b"KAKUJI\0\x01")?;
+        let output = run(
+            &[
+                "prepare",
+                "--image",
+                "alpine:stale",
+                "--pull=never",
+                "-o",
+                filename,
+            ],
+            Stdio::null(),
+        )?;
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("Unsupported Kakuji image format")
+        );
+        ensure!(
+            fs::read(&exported)? == stored,
+            "Failed export replaced the output file"
+        );
+        fs::remove_file(store.path(&stale))?;
+
         let output = run(
             &[
                 "cont",
@@ -116,6 +187,40 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(output.stdout, b"prepared\n");
+
+        // Kakuji's run command reads the same image with its own stdin and CPU settings.
+        let mut input = tempfile::tempfile()?;
+        input.write_all(b"shared\n")?;
+        input.rewind()?;
+        let output = run(
+            &[
+                "run",
+                "--image",
+                "--pull",
+                "never",
+                "--no-tty",
+                "--memory",
+                "256M",
+                "docker.io/library/alpine:3",
+                "--",
+                "cat",
+            ],
+            Stdio::from(input),
+        )?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"shared\n");
+        assert_eq!(fs::read_dir(&directory)?.count(), 1);
+
+        let output = run(
+            &["run", "--image", "--pull=never", "alpine:absent"],
+            Stdio::null(),
+        )?;
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Image is not stored locally"));
 
         for (flags, expected) in [
             (vec!["--pull=never"], &b""[..]),

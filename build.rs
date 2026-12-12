@@ -59,9 +59,6 @@ fn main() -> io::Result<()> {
         let sandbox = require_artifact(&artifact_dir, "worker-sandbox.o")?;
         println!("cargo:rustc-link-arg-bin=kakuji={}", sandbox.display());
     }
-    if kwemu {
-        require_artifact(&artifact_dir, "kakuji-cpu")?;
-    }
 
     println!(
         "cargo:rustc-env={ARTIFACTS_DIR_ENV}={}",

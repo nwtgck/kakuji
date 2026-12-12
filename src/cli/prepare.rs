@@ -3,13 +3,20 @@ use std::path::PathBuf;
 use anyhow::Context as _;
 use clap::Args;
 
-use crate::host::process;
+use super::named_image::PullPolicy;
+use crate::host::process::{self, PrepareSource};
 
 #[derive(Args)]
 pub(super) struct PrepareArgs {
-    /// Path to a local Docker image tar. Omit or use '-' to read standard input.
-    #[arg(value_name = "IMAGE_TAR")]
-    image: Option<PathBuf>,
+    /// Interpret SOURCE as a Docker Hub image name.
+    #[arg(long, requires = "source")]
+    image: bool,
+    /// Control when to pull a named image. Requires --image.
+    #[arg(long, value_enum, requires = "image", default_value = "missing")]
+    pull: PullPolicy,
+    /// Local Docker tar or an image name with --image. Omit or use '-' to read a tar from stdin.
+    #[arg(value_name = "SOURCE")]
+    source: Option<PathBuf>,
     /// Write to this file. The default is standard output.
     #[arg(short, long, value_name = "FILE")]
     output: Option<PathBuf>,
@@ -17,13 +24,66 @@ pub(super) struct PrepareArgs {
 
 pub(super) fn prepare(args: PrepareArgs) -> anyhow::Result<u8> {
     let executable = process::current_executable()?;
-    let image = args.image.as_deref().filter(|path| path.as_os_str() != "-");
-    process::prepare_worker(&executable, image, args.output.as_deref())
+    let source = match args.source {
+        Some(name) if args.image => {
+            PrepareSource::Stored(args.pull.resolve_name(&executable, name.as_os_str())?)
+        }
+        Some(path) if path.as_os_str() != "-" => PrepareSource::Tar(path),
+        _ => PrepareSource::Stdin,
+    };
+    process::prepare_worker(&executable, source, args.output.as_deref())
 }
 
-pub(super) fn worker() -> anyhow::Result<u8> {
-    let [image, spool] = process::receive_prepare_files()?;
-    crate::image::prepare(image, spool, std::io::stdout().lock())
-        .context("Preparing the local Docker image")?;
+pub(super) fn worker(stored: bool) -> anyhow::Result<u8> {
+    if stored {
+        let [image] = process::receive_prepare_files()?;
+        crate::image::copy_prepared(image, std::io::stdout().lock())
+            .context("Writing the stored Kakuji image")?;
+    } else {
+        let [image, spool] = process::receive_prepare_files()?;
+        crate::image::prepare(image, spool, std::io::stdout().lock())
+            .context("Preparing the local Docker image")?;
+    }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser as _;
+
+    use super::super::{Cli, Command};
+    use super::*;
+
+    #[test]
+    fn prepare_selects_a_named_image_explicitly() -> anyhow::Result<()> {
+        for args in [
+            vec!["--image", "ubuntu", "--pull=never", "-o", "app.kakuji"],
+            vec![
+                "--image",
+                "--pull",
+                "never",
+                "ubuntu",
+                "--output",
+                "app.kakuji",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(["kakuji", "prepare"].into_iter().chain(args))?;
+            let Command::Prepare(args) = cli.command else {
+                panic!("Expected prepare");
+            };
+            assert!(args.image);
+            assert_eq!(args.source, Some(PathBuf::from("ubuntu")));
+            assert_eq!(args.pull, PullPolicy::Never);
+            assert_eq!(args.output, Some(PathBuf::from("app.kakuji")));
+        }
+        for args in [
+            vec!["--image"],
+            vec!["--image", "-o", "app.kakuji"],
+            vec!["--image", "ubuntu", "file.tar"],
+            vec!["--pull=always", "file.tar"],
+        ] {
+            assert!(Cli::try_parse_from(["kakuji", "prepare"].into_iter().chain(args)).is_err());
+        }
+        Ok(())
+    }
 }

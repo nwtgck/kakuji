@@ -10,15 +10,15 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
 const KAKUJI_BIN: &str = env!("CARGO_BIN_EXE_kakuji");
 
-fn test_rust_cpu() -> bool {
-    std::env::var("KAKUJI_TEST_RUST_CPU").as_deref() == Ok("1")
+fn test_kwemu() -> bool {
+    std::env::var("KAKUJI_TEST_KWEMU").as_deref() == Ok("1")
 }
 
 fn runner() -> Command {
     let mut command = Command::new(KAKUJI_BIN);
     command.arg("run");
-    if test_rust_cpu() {
-        command.arg("--experimental-rust-cpu");
+    if test_kwemu() {
+        command.arg("--use-kwemu");
     }
     command
 }
@@ -589,6 +589,24 @@ printf 'hello\n' | (wc -c; exit 17)
 }
 
 #[test]
+#[ignore = "requires a linux/arm64 Python image tar with Bash"]
+fn bash_can_wait_for_a_background_job_across_input_lines() -> anyhow::Result<()> {
+    let image = image()?;
+    let output = run(
+        Path::new(&image),
+        &["--", "bash", "-s"],
+        b"(exit 17) &\nwait \"$!\"\nprintf 'status=%s\\n' \"$?\"\n",
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"status=17\n");
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_process_group_waits_report_stop_continue_and_signal_exit() -> anyhow::Result<()> {
     let image = image()?;
@@ -1092,7 +1110,7 @@ with mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS) as data:
     assert data[-4096] == 0
 "#;
     let output = Command::new(KAKUJI_BIN)
-        .args(["run", "--experimental-rust-cpu"])
+        .arg("run")
         .arg(image()?)
         .args(["--", "python3", "-c", script])
         .stdin(Stdio::null())
@@ -2207,7 +2225,7 @@ fn tty_session(
         let mut input = child.stdin.take().context("Missing Kakuji stdin")?;
         let output = child.stdout.as_mut().context("Missing Kakuji stdout")?;
         let timeout = Timespec {
-            tv_sec: if test_rust_cpu() { 45 } else { 15 },
+            tv_sec: if test_kwemu() { 15 } else { 45 },
             tv_nsec: 0,
         };
         let mut prompt = || -> anyhow::Result<String> {

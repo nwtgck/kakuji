@@ -4,6 +4,7 @@ use std::io::{self, BufRead as _, BufReader, BufWriter, Read};
 
 use anyhow::{Context as _, ensure};
 use flate2::bufread::MultiGzDecoder;
+use rustix::fs::Timespec;
 
 pub(super) const REGULAR: u16 = 0o100000;
 pub(super) const DIRECTORY: u16 = 0o040000;
@@ -27,6 +28,7 @@ pub(crate) struct ImageNode {
     pub(crate) inode: u32,
     pub(crate) mode: u16,
     pub(crate) owner: (u32, u32),
+    pub(crate) modified: Timespec,
     pub(crate) content: Content,
 }
 
@@ -123,6 +125,7 @@ impl Rootfs {
                     inode: self.inode()?,
                     mode: kind | mode,
                     owner,
+                    modified: modification_time(&mut entry)?,
                     content,
                 }),
             );
@@ -227,6 +230,7 @@ impl Rootfs {
                     inode,
                     mode: DIRECTORY | 0o755,
                     owner: (0, 0),
+                    modified: Timespec::default(),
                     content: Content::Empty,
                 },
             );
@@ -236,6 +240,70 @@ impl Rootfs {
             entries: self.entries,
         })
     }
+}
+
+fn modification_time(entry: &mut tar::Entry<'_, impl Read>) -> anyhow::Result<Timespec> {
+    if let Some(extensions) = entry.pax_extensions()? {
+        let mut modified = None;
+        for extension in extensions {
+            let extension = extension?;
+            if extension.key_bytes() == b"mtime" {
+                modified = Some(pax_time(extension.value()?).context("Invalid PAX mtime")?);
+            }
+        }
+        if let Some(modified) = modified {
+            return Ok(modified);
+        }
+    }
+    let header = entry.header();
+    if header
+        .as_old()
+        .mtime
+        .iter()
+        .all(|&byte| matches!(byte, 0 | b' '))
+    {
+        return Ok(Timespec::default());
+    }
+    Ok(Timespec {
+        // tar exposes GNU binary timestamps as unsigned bits, even before 1970.
+        tv_sec: header.mtime()? as i64,
+        tv_nsec: 0,
+    })
+}
+
+fn pax_time(value: &str) -> anyhow::Result<Timespec> {
+    // PAX uses decimal seconds. Floating point would lose low nanosecond bits.
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    let mut tv_sec = whole.parse::<i64>()?;
+    ensure!(
+        fraction.bytes().all(|byte| byte.is_ascii_digit()),
+        "Invalid fraction"
+    );
+    let mut tv_nsec = 0;
+    for digit in fraction.bytes().chain(std::iter::repeat(b'0')).take(9) {
+        tv_nsec = tv_nsec * 10 + rustix::fs::Nsecs::from(digit - b'0');
+    }
+    if whole.starts_with('-') && tv_nsec != 0 {
+        tv_sec = tv_sec.checked_sub(1).context("Timestamp out of range")?;
+        tv_nsec = 1_000_000_000 - tv_nsec;
+    }
+    Ok(Timespec { tv_sec, tv_nsec })
+}
+
+#[test]
+fn pax_times_are_normalized_to_linux_timespecs() -> anyhow::Result<()> {
+    for (value, tv_sec, tv_nsec) in [
+        ("123", 123, 0),
+        ("-0.1", -1, 900_000_000),
+        ("-107.000000001", -108, 999_999_999),
+        ("1700000000.98765432199", 1_700_000_000, 987_654_321),
+    ] {
+        assert_eq!(pax_time(value)?, Timespec { tv_sec, tv_nsec });
+    }
+    for invalid in ["", "1.123456789x", "-9223372036854775808.1"] {
+        assert!(pax_time(invalid).is_err());
+    }
+    Ok(())
 }
 
 fn resolve_hard_link<'a>(

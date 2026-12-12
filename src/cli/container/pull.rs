@@ -2,9 +2,9 @@ use std::io::{self, Write};
 
 use clap::Args;
 
-use crate::host::process;
-use crate::image::registry::{ImageReference, ImageStore};
+use crate::image::registry::ImageReference;
 
+use super::super::named_image;
 use super::Platform;
 
 #[derive(Args)]
@@ -22,11 +22,9 @@ pub(super) struct PullArgs {
 
 pub(super) fn pull(args: PullArgs) -> anyhow::Result<u8> {
     let Platform::LinuxArm64 = args.platform;
-    let executable = process::current_executable()?;
-    let store = ImageStore::open()?;
     let (mut stderr, mut sink) = (io::stderr(), io::sink());
     let progress: &mut dyn Write = if args.quiet { &mut sink } else { &mut stderr };
-    let digest = store.pull(&executable, &args.image, progress)?;
+    let digest = named_image::pull(&args.image, progress)?;
     if !args.quiet {
         println!("Digest: {digest}");
     }

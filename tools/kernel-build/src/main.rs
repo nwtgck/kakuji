@@ -37,12 +37,12 @@ const SYSCALL_UNITS: &[(&str, &str)] = &[
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let [kernel, upstream, output @ ..] = args.as_slice() else {
+    let [kernel, rest @ ..] = args.as_slice() else {
         anyhow::bail!(
-            "Usage: kakuji-kernel-build <Linux Kbuild output> <unkernel source> [artifact directory]"
+            "Usage: kakuji-kernel-build <Linux Kbuild output> [<unkernel source> | -] [artifact directory]"
         );
     };
-    ensure!(output.len() <= 1, "Expected at most one artifact directory");
+    ensure!(rest.len() <= 2, "Expected at most one artifact directory");
     ensure!(
         cfg!(all(target_os = "linux", target_arch = "aarch64")),
         "The kernel build tool requires Linux AArch64"
@@ -54,11 +54,15 @@ fn main() -> anyhow::Result<()> {
     let kernel = Path::new(kernel)
         .canonicalize()
         .context("Opening Linux Kbuild output")?;
-    let upstream = Path::new(upstream)
-        .canonicalize()
-        .context("Opening unkernel source")?;
-    let output = output
+    // Supplying the optional upstream source opts into the kwemu diagnostic helper.
+    let upstream = rest
         .first()
+        .filter(|path| *path != "-")
+        .map(std::fs::canonicalize)
+        .transpose()
+        .context("Opening unkernel source")?;
+    let output = rest
+        .get(1)
         .map_or_else(|| repo.join("target/kakuji-artifacts"), PathBuf::from);
     let output = std::path::absolute(output)?;
     ensure!(
@@ -78,12 +82,14 @@ fn main() -> anyhow::Result<()> {
 
     generate_kernel(&kernel, scratch.path(), &artifacts)?;
     command::compile_guest_init(&repo, &artifacts.join("guest-init"))?;
-    command::compile_cpu(
-        &repo,
-        &upstream,
-        &scratch.path().join("kwemu"),
-        &artifacts.join("kakuji-cpu"),
-    )?;
+    if let Some(upstream) = upstream {
+        command::compile_cpu(
+            &repo,
+            &upstream,
+            &scratch.path().join("kwemu"),
+            &artifacts.join("kakuji-cpu"),
+        )?;
+    }
     command::compile_worker_sandbox(&repo, &artifacts.join("worker-sandbox.o"))?;
     fs::write(artifacts.join("format"), "linux-aarch64-v7\n")?;
     fs::rename(&artifacts, &output)

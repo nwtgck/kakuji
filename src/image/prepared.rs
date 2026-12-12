@@ -3,6 +3,7 @@ use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 
 use anyhow::{Context as _, ensure};
+use rustix::fs::Timespec;
 
 use super::archive::MAX_JSON_BYTES;
 use super::launch::ImageConfig;
@@ -11,7 +12,10 @@ use super::rootfs::{
     SYMLINK, TYPE_MASK, guest_path, parent_and_name,
 };
 
-pub(super) const MAGIC: [u8; 8] = *b"KAKUJI\0\x01";
+// Prepared images are tied to the Kakuji build that produced them. Until a
+// compatibility guarantee is explicitly adopted, change the signature with
+// the layout and have users regenerate images from their original sources.
+pub(super) const MAGIC: [u8; 8] = *b"KAKUJI\0\x02";
 
 // The signature is followed by the config length and entry count, then the JSON
 // config, the directory entries, and the concatenated file data. Numeric fields
@@ -37,6 +41,8 @@ pub(super) fn write(
         output.write_all(&node.mode.to_le_bytes())?;
         output.write_all(&node.owner.0.to_le_bytes())?;
         output.write_all(&node.owner.1.to_le_bytes())?;
+        output.write_all(&node.modified.tv_sec.to_le_bytes())?;
+        output.write_all(&u32::try_from(node.modified.tv_nsec)?.to_le_bytes())?;
         output.write_all(&u16::try_from(path.len())?.to_le_bytes())?;
         output.write_all(&path)?;
         match node.content {
@@ -71,6 +77,9 @@ pub(super) fn read(file: File, size: u64) -> anyhow::Result<(ImageConfig, ImageR
         let mode = u16::from_le_bytes(read_array(&mut input)?);
         let uid = u32::from_le_bytes(read_array(&mut input)?);
         let gid = u32::from_le_bytes(read_array(&mut input)?);
+        let seconds = i64::from_le_bytes(read_array(&mut input)?);
+        let nanos = u32::from_le_bytes(read_array(&mut input)?);
+        ensure!(nanos < 1_000_000_000, "Invalid prepared image mtime");
         let path = read_path(&mut input)?;
         ensure!(
             path != b"init" && guest_path(&path)? == path,
@@ -93,6 +102,10 @@ pub(super) fn read(file: File, size: u64) -> anyhow::Result<(ImageConfig, ImageR
             inode,
             mode,
             owner: (uid, gid),
+            modified: Timespec {
+                tv_sec: seconds,
+                tv_nsec: nanos as _,
+            },
             content,
         };
         ensure!(
@@ -183,6 +196,7 @@ mod tests {
                     inode: 1,
                     mode: DIRECTORY | 0o755,
                     owner: (0, 0),
+                    modified: Timespec::default(),
                     content: Content::Empty,
                 },
             ),
@@ -192,6 +206,7 @@ mod tests {
                     inode: 2,
                     mode: REGULAR | 0o755,
                     owner: (0, 0),
+                    modified: Timespec::default(),
                     content: Content::File { offset: 0, len: 9 },
                 },
             ),

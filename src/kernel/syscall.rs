@@ -15,7 +15,8 @@ use super::super::address_space::{
 };
 use super::super::initramfs::{FileMetadata, GuestPath, WorkingDirectory};
 use super::super::{
-    ElfLoader, PT_REGS_PC, PT_REGS_SP, Symbols, USER_STACK_BYTES, destination, translated,
+    ElfLoader, FILE_TABLE_SIZE, PT_REGS_PC, PT_REGS_SP, Symbols, USER_STACK_BYTES, destination,
+    translated,
 };
 use super::tcp_loopback::{SharedNetwork, TcpSocket};
 use super::unix_socket::UnixSocketRegistry;
@@ -247,7 +248,6 @@ const DCACHE_SYMLINK_TYPE: u32 = 3 << 20;
 const LOOKUP_FOLLOW: u64 = 1;
 const LOOKUP_EMPTY: u64 = 1 << 3;
 const MAY_WRITE: u64 = 2;
-const FILE_TABLE_SIZE: u32 = 1024;
 const O_CREAT: u64 = 0x40;
 const O_EXCL: u64 = 0x80;
 const O_DIRECTORY: u64 = 0x4000;
@@ -601,6 +601,9 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
             (2, u64::MAX, u64::MAX), // RLIMIT_DATA
             (3, USER_STACK_BYTES, u64::MAX),
             (4, 0, u64::MAX), // RLIMIT_CORE
+            // The guest process cap applies across users. There is no
+            // additional per-user limit on the number of processes.
+            (6, u64::MAX, u64::MAX), // RLIMIT_NPROC
             (7, u64::from(FILE_TABLE_SIZE), u64::from(FILE_TABLE_SIZE)),
             (8, u64::MAX, u64::MAX), // RLIMIT_MEMLOCK
             (9, u64::MAX, u64::MAX), // RLIMIT_AS
@@ -778,7 +781,7 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
                 links: 1,
                 size: 0,
                 device: 0,
-                modified: Default::default(),
+                ..FileMetadata::default()
             });
             let access = if fd == 0 {
                 FMODE_READ | FMODE_CAN_READ
@@ -1426,7 +1429,7 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
             links: 1,
             size: 0,
             device: 0,
-            modified: Default::default(),
+            ..FileMetadata::default()
         });
         write_u32(
             memory,
@@ -2067,6 +2070,20 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
     ) -> anyhow::Result<u64> {
         ensure!(target == SEEK_GUEST_FILE, "Unexpected guest seek operation");
         let handle = self.task.file(file)?;
+        const SEEK_SET: u64 = 0;
+        const SEEK_DATA: u64 = 3;
+        const SEEK_HOLE: u64 = 4;
+        let (offset, whence) = if matches!(whence, SEEK_DATA | SEEK_HOLE)
+            && let Some(node) = handle.temporary.as_ref().filter(|node| node.is_file())
+        {
+            let Some(position) = node.seek_extent(offset, whence == SEEK_DATA) else {
+                return Ok(-6i64 as u64); // ENXIO
+            };
+            // Let the translated Linux helper update the open file description.
+            (position, SEEK_SET)
+        } else {
+            (offset, whence)
+        };
         let size = handle.directory.as_ref().map_or_else(
             || {
                 handle
@@ -2254,16 +2271,40 @@ fn fill_kstat(memory: &mut [u8], target: u64, metadata: FileMetadata) -> anyhow:
     )?;
     write_u64(memory, target + stat::KSTAT_FIELD_11 as u64, metadata.size)?;
     let modified = target + stat::KSTAT_FIELD_13 as u64;
-    write_u64(memory, modified, metadata.modified.as_secs())?;
-    write_u64(
-        memory,
-        modified + 8,
-        u64::from(metadata.modified.subsec_nanos()),
-    )?;
+    write_u64(memory, modified, metadata.modified.tv_sec as u64)?;
+    write_u64(memory, modified + 8, metadata.modified.tv_nsec as u64)?;
     write_u64(
         memory,
         target + stat::KSTAT_FIELD_16 as u64,
-        metadata.size.div_ceil(512),
+        metadata
+            .allocated_blocks
+            .unwrap_or_else(|| metadata.size.div_ceil(512)),
     )?;
+    Ok(())
+}
+
+#[test]
+fn descriptor_limit_fits_the_kernel_workspace() -> anyhow::Result<()> {
+    use super::super::{KERNEL_MEMORY, Rootfs};
+
+    let rootfs = Rootfs::default();
+    let mut memory = vec![0; KERNEL_MEMORY];
+    let mut symbols = Symbols::default();
+    let mut task = ElfLoader::new(&mut memory, &mut symbols, &rootfs, true)?;
+    task.exec_finalized = true;
+    let mut cpu = CpuProbe::rust_with_limit(64 * 1024 * 1024);
+    let mut context = SyscallContext::new(&mut task, &mut cpu, &mut memory, &mut symbols)?;
+    let mut call = |number, arg| {
+        let mut regs = [0; 31];
+        regs[0] = arg;
+        regs[8] = number;
+        context.dispatch_svc(&mut memory, &symbols, &regs, 0, 0)
+    };
+    for fd in 3..FILE_TABLE_SIZE {
+        assert_eq!(call(SYS_EVENTFD2, 0)?, u64::from(fd));
+    }
+    assert_eq!(call(SYS_EVENTFD2, 0)? as i64, -24); // EMFILE
+    assert_eq!(call(SYS_CLOSE, 3)?, 0);
+    assert_eq!(call(SYS_EVENTFD2, 0)?, 3);
     Ok(())
 }

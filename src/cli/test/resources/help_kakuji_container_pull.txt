@@ -1,0 +1,11 @@
+Download a public Docker Hub image
+
+Usage: kakuji container pull [OPTIONS] <IMAGE>
+
+Arguments:
+  <IMAGE>  Image name with an optional tag or digest
+
+Options:
+      --platform <PLATFORM>  Select the platform when the registry offers multiple variants [default: linux/arm64] [possible values: linux/arm64]
+  -q, --quiet                Suppress verbose output
+  -h, --help                 Print help

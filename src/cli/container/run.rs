@@ -5,9 +5,10 @@ use anyhow::ensure;
 use clap::{Args, ValueEnum};
 
 use crate::host::process::{self, RunOptions};
-use crate::image::registry::{ImageReference, ImageStore};
+use crate::image::registry::ImageReference;
 use crate::network::{Forward, NetworkPolicy, parse_publish};
 
+use super::super::named_image::Fetch;
 use super::Platform;
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -49,23 +50,12 @@ pub(super) fn run(args: RunArgs) -> anyhow::Result<u8> {
         "The input device is not a TTY"
     );
     let executable = process::current_executable()?;
-    let store = ImageStore::open()?;
-    let path = store.path(&args.image);
-    let pull = match args.pull {
-        PullPolicy::Always => true,
-        PullPolicy::Missing => !path.try_exists()?,
-        PullPolicy::Never => {
-            ensure!(
-                path.try_exists()?,
-                "Image is not stored locally: {}",
-                args.image
-            );
-            false
-        }
+    let fetch = match args.pull {
+        PullPolicy::Missing => Fetch::IfMissing,
+        PullPolicy::Always => Fetch::Refresh,
+        PullPolicy::Never => Fetch::LocalOnly,
     };
-    if pull {
-        store.pull(&executable, &args.image, &mut io::stderr())?;
-    }
+    let path = fetch.resolve(&executable, &args.image)?;
     process::run_worker(
         &executable,
         &path,
@@ -73,8 +63,7 @@ pub(super) fn run(args: RunArgs) -> anyhow::Result<u8> {
         RunOptions {
             tty: args.tty,
             stdin: args.interactive,
-            rust_cpu: false,
-            memory: None,
+            cpu: process::Cpu::Rust { memory: None },
             gui: None,
             network: NetworkPolicy {
                 forwards: args.publish,
