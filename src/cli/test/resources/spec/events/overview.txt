@@ -1,0 +1,22 @@
+Kakuji control events
+
+Event subscriptions observe the whole guest, including additional commands, independently of --event-log. A successful subscribe or unsubscribe reply confirms that the guest has applied the change. Wait for the reply before triggering the action you want to observe. There is no replay. A slow subscriber can lose observations without affecting guest execution.
+
+Event names
+  syscall.unsupported
+  socket.unsupported_option
+  network.denied
+  cpu.unsupported_instruction
+  cpu.memory_fault
+
+Methods
+  events.subscribe    Create or replace this connection's subscription.
+  events.unsubscribe  Stop the subscription on this connection.
+  events.record       Deliver one matching guest event.
+  events.dropped      Report missing events for a slow reader.
+
+Explore
+  kakuji control spec events subscribe
+  kakuji control spec --all
+
+Add --json for machine-readable output.

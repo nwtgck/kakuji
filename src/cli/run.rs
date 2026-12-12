@@ -83,6 +83,10 @@ pub(super) struct RunArgs {
     )]
     #[arg(long, value_name = "COUNT", value_parser = clap::value_parser!(u8).range(2..=i64::from(process::MAX_PROCESS_LIMIT)))]
     process_limit: Option<u8>,
+    /// Accept guest commands at a Unix path, loopback PORT or IP:PORT, stdio:, http://IP:PORT or http+unix:PATH.
+    /// Anyone who can connect can run commands and access shared files.
+    #[arg(long, value_name = "ENDPOINT")]
+    control: Option<crate::control::Endpoint>,
     /// Serve the guest GUI over HTTP. Anyone who can connect can control it.
     #[arg(long, value_name = "PORT_OR_ADDRESS")]
     gui: Option<GuiAddress>,
@@ -106,6 +110,10 @@ pub(super) struct RunArgs {
 
 #[derive(Args)]
 pub(super) struct WorkerArgs {
+    #[arg(long)]
+    control: bool,
+    #[arg(long, requires = "control")]
+    control_stdio: bool,
     #[command(flatten)]
     cpu: CpuArgs,
     #[arg(long)]
@@ -125,10 +133,23 @@ pub(super) struct WorkerArgs {
 }
 
 pub(super) fn run(args: RunArgs) -> anyhow::Result<u8> {
+    let stdio = matches!(args.control, Some(crate::control::Endpoint::Stdio));
+    anyhow::ensure!(
+        !stdio || !args.tty,
+        "Use a separate control socket with --tty"
+    );
+    let control = match args.control {
+        Some(crate::control::Endpoint::Stdio) => Some(crate::control::Config::Stdio {
+            output: super::output::reserve_stdout()?,
+            input: super::output::reserve_stdin()?,
+        }),
+        Some(endpoint) => Some(crate::control::Config::Socket(endpoint)),
+        None => None,
+    };
     let env = crate::host::environment::GuestEnv::default().arguments(args.env)?;
     let mounts = crate::host::mount::Sources::prepare(args.mounts.bindings()?)?;
     let executable = process::current_executable()?;
-    let tty = args.tty || (!args.no_tty && process::stdio_shares_terminal());
+    let tty = !stdio && (args.tty || (!args.no_tty && process::stdio_shares_terminal()));
     let cpu = process::Cpu::from(args.cpu);
     let process_limit = args
         .process_limit
@@ -146,7 +167,8 @@ pub(super) fn run(args: RunArgs) -> anyhow::Result<u8> {
             env,
             mounts,
             tty,
-            stdin: true,
+            stdin: !stdio,
+            control,
             cpu,
             gui: args.gui,
             event_log: args.event_log,
@@ -168,6 +190,8 @@ pub(super) fn worker(args: WorkerArgs) -> anyhow::Result<u8> {
             args.process_limit,
             args.network.into(),
             args.mounts,
+            args.control,
+            args.control_stdio,
         )?,
         command,
     )

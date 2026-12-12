@@ -287,6 +287,33 @@ pub(super) enum ProcEntry {
     Fd(u32),
 }
 
+impl super::super::Process<'_, '_> {
+    fn process_leader(&self) -> anyhow::Result<ThreadInfo> {
+        let pid = self.kernel.task.pid;
+        let mut thread = self
+            .kernel
+            .threads
+            .info(pid)
+            .context("Missing process leader")?;
+        if self.stopped {
+            thread.state = ThreadState::Stopped;
+        } else if self.vfork_result.is_some() {
+            thread.state = ThreadState::Sleeping;
+        } else if self.kernel.threads.tid() == pid {
+            thread.state = self.stop.state();
+        }
+        Ok(thread)
+    }
+
+    pub(in super::super) fn command_and_state(&self) -> anyhow::Result<(String, String)> {
+        let leader = self.process_leader()?;
+        Ok((
+            String::from_utf8_lossy(leader.comm()).into_owned(),
+            char::from(leader.state.code()).to_string(),
+        ))
+    }
+}
+
 impl SyscallContext<'_, '_> {
     fn cpu_ticks(&self) -> (u128, u128, u128) {
         // The guest has one logical CPU. AArch64 reports 100 ticks per second.
@@ -346,18 +373,7 @@ impl SyscallContext<'_, '_> {
                     .flatten()
                     .find(|p| p.kernel.task.pid == pid)
                     .context("Missing live guest process for procfs")?;
-                let mut thread = peer
-                    .kernel
-                    .threads
-                    .info(pid)
-                    .context("Missing process leader")?;
-                if peer.stopped {
-                    thread.state = ThreadState::Stopped;
-                } else if peer.vfork_result.is_some() {
-                    thread.state = ThreadState::Sleeping;
-                } else if peer.kernel.threads.tid() == pid {
-                    thread.state = peer.stop.state();
-                }
+                let thread = peer.process_leader()?;
                 peer.kernel
                     .task_data(memory, &thread, kind, TaskView::Peer)?
             }

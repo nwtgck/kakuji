@@ -58,6 +58,57 @@ kakuji run ./app.tar bash
 
 `--tty` forces a pseudoterminal and combines the guest's standard output and standard error. `--no-tty` keeps the streams separate. In an interactive shell, Ctrl+C and Ctrl+Z are sent to the foreground guest job.
 
+### Run another command in a guest
+
+Start a guest with a control socket in a private directory. Keep the shell open.
+
+```sh
+kakuji run --control ./dev.sock ./app.tar bash
+```
+
+From another terminal in that directory, use the same guest and its files.
+
+```sh
+printf 'hello\n' | kakuji exec ./dev.sock -- wc -c
+kakuji exec ./dev.sock -- python3
+```
+
+Each additional command starts with the guest's initial user, working directory and environment. A later `cd` or `export` in the first shell applies only to that shell and its children. The usual terminal detection, `--tty` and `--no-tty` work with `exec`. Closing the connection stops the additional execution and its descendants. Exiting the original command ends the guest.
+
+You can also use a loopback port such as `--control 8080` and `kakuji exec 8080 -- ls`. Anyone who can connect can execute guest commands and access files shared with the guest. TCP and HTTP control endpoints have no authentication or encryption. Use them only if you trust other users and processes on the host.
+
+For HTTP clients, select `--control http://127.0.0.1:8080` or `--control http+unix:./dev.sock` explicitly. The GUI listener is independent.
+
+#### Control a guest over standard input and output
+
+When a program or an AI agent launches Kakuji as a subprocess, use `--control stdio:` with dedicated pipes. The parent can start additional commands, inspect guest processes and subscribe to events without opening a control port or creating a socket file. Keep the pipe handles private to the controller.
+
+Kakuji reserves stdin and stdout for the protocol. The main command uses stream 0. This example sends a line to `cat` and closes its input.
+
+```sh
+kakuji run --control stdio: ./app.tar -- cat <<'EOF'
+{"jsonrpc":"2.0","method":"data","params":{"stream":0,"fd":"stdin","data":"hello\n"}}
+{"jsonrpc":"2.0","method":"eof","params":{"stream":0,"fd":"stdin"}}
+EOF
+```
+
+The first message enables output. The controller reads JSON lines containing guest output, end-of-stream notifications and the exit status. Kakuji writes its own diagnostics to stderr.
+
+#### Explore the protocol
+
+Explore the protocol offline with the same Kakuji binary. Add `--json` to any of these commands for machine-readable output. The protocol and prepared image format can change independently.
+
+```sh
+kakuji control spec
+kakuji control spec exec
+kakuji control spec inspect
+kakuji control spec events subscribe
+kakuji control spec http
+kakuji control spec --all
+```
+
+You can also [browse the protocol by topic](src/cli/test/resources/spec/) or [read the full specification](src/cli/test/resources/spec/all.txt) on GitHub. The CLI tests compare these files with the output of `kakuji control spec`.
+
 ### Guest environment variables
 
 ```sh

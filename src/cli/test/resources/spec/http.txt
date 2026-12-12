@@ -1,0 +1,15 @@
+HTTP control
+
+Start with run --control http://127.0.0.1:8080 or http+unix:./dev.sock. A bare port uses direct TCP. The exec CLI uses direct endpoints. HTTP is local, unencrypted and unauthenticated. Anyone who can connect can run guest commands and access shared files.
+
+Send one HTTP/1.1 POST per connection. Use the listener address in Host or localhost for a Unix socket. No protocol upgrade or hello is needed. Use Content-Type application/json or application/cbor for a single parameter object without a JSON-RPC wrapper.
+
+POST /exec takes the parameters of exec plus an optional boolean stdin (default false). The response starts with result.stream and continues with output, EOFs and exit or failed. Read the response while uploading input.
+
+  curl -N -H 'Content-Type: application/json' -d '{"argv":["echo","hello"]}' http://127.0.0.1:8080/exec
+
+POST /exec/{stream}/stdin sends one application/octet-stream body when stdin was requested. Content-Length and chunked transfer are supported. A successful upload ends input. POST /exec/{stream}/cancel takes an empty body. Both return 204 on acceptance. Read completion on the original response.
+
+POST /inspect takes {} and returns one snapshot. POST /events/subscribe takes {} or a list of event names in the events field and streams the subscription result and event notifications. Close the response to unsubscribe or cancel a running command.
+
+Responses use the direct protocol messages with request ID 1. Use Accept application/x-ndjson (default) or application/cbor-seq for streams, application/json (default) or application/cbor for inspect. A rejected command returns 422 with one error. Unsupported request and response formats return 415 and 406 before execution.

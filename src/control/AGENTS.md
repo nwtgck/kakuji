@@ -1,0 +1,4 @@
+- Coding agents developing Kakuji itself may extend the control protocol with guest features they find useful.
+- Get the user's explicit approval before implementing any feature that collects or exposes information about the host environment.
+- Keep all guest observation features off by default. They must not slow down guest execution unless a client explicitly requests them through the control protocol. Passing `--control` or opening a connection alone does not count.
+- Gather data for a one-time request only when it arrives. For ongoing observation, collect only the requested data and stop collecting it when the last request ends.

@@ -30,7 +30,7 @@ const PIDTYPE_PID: u64 = 0;
 const PIDTYPE_PGID: u64 = 2;
 const PIDTYPE_MAX: u64 = 4;
 // Exclusive upper bound for the guest's shared PID and TID namespace.
-pub(super) const PID_MAX: u64 = 1 << 22;
+pub(in crate::kernel::run) const PID_MAX: u64 = 1 << 22;
 const MAX_ARG_STRLEN: usize = 32 * PAGE;
 
 #[derive(Clone, Copy)]

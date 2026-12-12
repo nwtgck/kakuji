@@ -1,0 +1,19 @@
+exit (server notification)
+  Report completion once both output streams have ended.
+  params.stream  Stream number on this connection.
+  params.code (optional)  Exit status from 0 to 255. Supply exactly one of code and signal.
+  params.signal (optional)  Linux signal number from 1 to 64.
+  Server
+    {"jsonrpc":"2.0","method":"exit","params":{"code":0,"stream":7}}
+    {"jsonrpc":"2.0","method":"exit","params":{"signal":2,"stream":7}}
+
+Read stdout and stderr concurrently. Each preserves its own byte order. A terminal merges both into stdout. After both output EOFs expect exit. A failed notification ends the execution abnormally. A disconnect before completion leaves the result unknown.
+
+Closing a connection cancels its additional executions. The guest ends when its main command exits. The protocol and the prepared image format may change independently.
+
+Limits
+  327680 bytes per message including any LF
+  16384 decoded bytes per data notification
+  256 arguments, 49152 bytes total counting 4 extra bytes per argument
+  9007199254740991 maximum ID or stream number
+  32 active executions and pending inspections per connection

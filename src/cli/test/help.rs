@@ -82,3 +82,24 @@ fn kakuji_cont_pull() {
     assert_eq!(help(&["kakuji", "cont", "pull", "--help"]), expected);
     assert_eq!(help(&["kakuji", "cont", "pull", "-h"]), expected);
 }
+
+#[test]
+fn kakuji_exec() {
+    let expected = include_str!("resources/help_kakuji_exec.txt");
+    assert_eq!(help(&["kakuji", "exec", "--help"]), expected);
+    assert_eq!(help(&["kakuji", "exec", "-h"]), expected);
+}
+
+#[test]
+fn kakuji_control() {
+    let expected = include_str!("resources/help_kakuji_control.txt");
+    assert_eq!(help(&["kakuji", "control", "--help"]), expected);
+    assert_eq!(help(&["kakuji", "control", "-h"]), expected);
+}
+
+#[test]
+fn kakuji_control_spec() {
+    let expected = include_str!("resources/help_kakuji_control_spec.txt");
+    assert_eq!(help(&["kakuji", "control", "spec", "--help"]), expected);
+    assert_eq!(help(&["kakuji", "control", "spec", "-h"]), expected);
+}

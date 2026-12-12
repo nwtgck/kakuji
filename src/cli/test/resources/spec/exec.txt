@@ -1,0 +1,39 @@
+exec (client request)
+  Start a command in the running guest.
+  params.argv  Array of arguments. The first identifies the program. No shell expansion.
+  params.tty (optional)  Allocate a terminal. Defaults to false.
+  params.rows (optional)  Initial terminal height in rows, 1 to 65535. Defaults to 24.
+  params.cols (optional)  Initial terminal width in columns, 1 to 65535. Defaults to 80.
+  result.stream  Positive stream number assigned to this execution.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"exec","params":{"argv":["cat"],"tty":false}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"stream":7}}
+  Client
+    {"jsonrpc":"2.0","method":"data","params":{"data":"hello\n","fd":"stdin","stream":7}}
+    {"jsonrpc":"2.0","method":"eof","params":{"fd":"stdin","stream":7}}
+  Server
+    {"jsonrpc":"2.0","method":"data","params":{"data":"hello\n","fd":"stdout","stream":7}}
+    {"jsonrpc":"2.0","method":"eof","params":{"fd":"stdout","stream":7}}
+    {"jsonrpc":"2.0","method":"eof","params":{"fd":"stderr","stream":7}}
+    {"jsonrpc":"2.0","method":"exit","params":{"code":0,"stream":7}}
+
+The command starts with the initial guest user, working directory and environment. Default TERM=xterm applies only to terminal commands. Explicit settings take precedence. Arguments use text strings. For non-UTF-8 arguments use a JSON object with a single base64 key or a CBOR byte string. Arguments must contain no NUL bytes. The program name must be nonempty.
+
+Wait for the exec result before sending input. Use data and eof for stdin. Send base64 with the standard alphabet and padding. The server can send output before stdin closes.
+
+Read stdout and stderr concurrently. Each preserves its own byte order. A terminal merges both into stdout. After both output EOFs expect exit. A failed notification ends the execution abnormally. A disconnect before completion leaves the result unknown.
+
+Closing a connection cancels its additional executions. The guest ends when its main command exits. The protocol and the prepared image format may change independently.
+
+Limits
+  327680 bytes per message including any LF
+  16384 decoded bytes per data notification
+  256 arguments, 49152 bytes total counting 4 extra bytes per argument
+  9007199254740991 maximum ID or stream number
+  32 active executions and pending inspections per connection
+
+Errors
+  error.code  Signed integer error code.
+  error.message  Description of the error.
+  {"error":{"code":-32602,"message":"Invalid arguments"},"id":1,"jsonrpc":"2.0"}

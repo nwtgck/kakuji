@@ -34,7 +34,7 @@ pub(crate) struct FramedChannel<const CAPACITY: usize> {
 }
 
 impl<const CAPACITY: usize> FramedChannel<CAPACITY> {
-    pub(super) fn pair() -> io::Result<(Self, Self)> {
+    pub(crate) fn pair() -> io::Result<(Self, Self)> {
         let (launcher, worker) = UnixStream::pair()?;
         for stream in [&launcher, &worker] {
             stream.set_nonblocking(true)?;
@@ -66,7 +66,7 @@ impl<const CAPACITY: usize> FramedChannel<CAPACITY> {
         Ok(true)
     }
 
-    pub(super) fn try_send(&mut self, [header, first, second]: [&[u8]; 3]) -> io::Result<bool> {
+    pub(crate) fn try_send(&mut self, [header, first, second]: [&[u8]; 3]) -> io::Result<bool> {
         if !self.flush_pending()? {
             return Ok(false);
         }
@@ -113,7 +113,7 @@ impl<const CAPACITY: usize> FramedChannel<CAPACITY> {
         Ok(true)
     }
 
-    pub(super) fn try_receive<'a>(
+    pub(crate) fn try_receive<'a>(
         &mut self,
         buffer: &'a mut [u8; CAPACITY],
     ) -> io::Result<Option<&'a [u8]>> {

@@ -86,6 +86,7 @@ pub(super) fn run(args: RunArgs) -> anyhow::Result<u8> {
             stdin: args.interactive,
             cpu,
             gui: None,
+            control: None,
             event_log: None,
             profile: None,
             network: NetworkPolicy {

@@ -1,0 +1,566 @@
+// Public stream numbers are local to a connection. The worker only sees
+// launcher-assigned tokens and never interprets a client request ID.
+use std::collections::{BTreeMap, VecDeque};
+use std::fs::File;
+use std::io::{self, Read as _, Write as _};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+use super::bridge::{self, Command, Event, WINDOW};
+use super::observe;
+use super::wire::{self, Fd, Format, Message};
+use anyhow::{Context as _, ensure};
+
+use super::wire::MAX_ACTIVE;
+const MAX_QUEUED: usize = 256 * 1024;
+const MAX_RECORD_BYTES: usize = 32 * 1024;
+const MAX_RECORDS: usize = 64;
+
+// Bound read-ahead per connection, independently of the worker window.
+// A blocked stdin must leave room for control messages and other streams.
+const MAX_BUFFERED_INPUT: usize = 512 * 1024;
+
+#[derive(Default)]
+struct Execution {
+    number: u64,
+    request: Option<u64>,
+    input: usize,
+    buffered: VecDeque<u8>,
+    eof: bool,
+    end_sent: bool,
+    terminal: bool,
+}
+
+struct Frame {
+    bytes: Vec<u8>,
+    offset: usize,
+    credit: Option<(u64, u32)>,
+    observation: bool,
+}
+
+pub(super) struct Client {
+    pub reader: File,
+    pub writer: File,
+    pub primary: bool,
+    pub first: bool,
+    pub read_done: bool,
+    pub closing: bool,
+    pub disconnected: bool,
+    pub pending: VecDeque<Command>,
+    pub filter: u8,
+    pub generation: u64,
+    pub changed: bool,
+    subscription_request: Option<u64>,
+    http_cancel: Option<Arc<AtomicBool>>,
+    format: Format,
+    next: u64,
+    input: Vec<u8>,
+    output: VecDeque<Frame>,
+    queued: usize,
+    records: usize,
+    lost: u64,
+    requests: BTreeMap<u64, u64>,
+    sessions: BTreeMap<u64, Execution>,
+}
+
+impl Client {
+    pub fn new(reader: File, writer: File, primary: bool) -> Self {
+        let mut sessions = BTreeMap::new();
+        if primary {
+            sessions.insert(0, Execution::default());
+        }
+        Self {
+            reader,
+            writer,
+            primary,
+            first: true,
+            read_done: false,
+            closing: false,
+            disconnected: false,
+            pending: VecDeque::new(),
+            filter: 0,
+            generation: 0,
+            changed: false,
+            subscription_request: None,
+            http_cancel: None,
+            format: Format::Json,
+            next: 1,
+            input: Vec::new(),
+            output: VecDeque::new(),
+            queued: 0,
+            records: 0,
+            lost: 0,
+            requests: BTreeMap::new(),
+            sessions,
+        }
+    }
+
+    // Private HTTP adapters issue a single request on each connection. A
+    // cancellation wakes the poll loop independently of a blocked upload.
+    pub fn http(socket: File, stream: u64, cancel: Arc<AtomicBool>) -> io::Result<Self> {
+        let mut client = Self::new(socket.try_clone()?, socket, false);
+        client.next = stream;
+        client.format = Format::Cbor;
+        client.http_cancel = Some(cancel);
+        Ok(client)
+    }
+
+    pub fn tokens(&self) -> impl Iterator<Item = u64> + '_ {
+        self.sessions.keys().copied().filter(|&key| key != 0)
+    }
+
+    pub fn owns(&self, token: u64) -> bool {
+        self.sessions.contains_key(&token) || self.requests.contains_key(&token)
+    }
+
+    fn can_process(&self) -> bool {
+        !self.closing
+            && self.subscription_request.is_none()
+            && self.pending.len() < 32
+            && self.queued < MAX_QUEUED
+            && self.output.len() < 512
+            && self
+                .sessions
+                .values()
+                .map(|s| s.buffered.len())
+                .sum::<usize>()
+                < MAX_BUFFERED_INPUT
+    }
+
+    pub fn readable(&self) -> bool {
+        !self.read_done && self.input.len() < wire::MAX_FRAME && self.can_process()
+    }
+
+    pub fn pump_input(&mut self) {
+        for (&stream, session) in &mut self.sessions {
+            while session.input < WINDOW && !session.buffered.is_empty() {
+                let n = (WINDOW - session.input)
+                    .min(bridge::CHUNK)
+                    .min(session.buffered.len());
+                let bytes = session.buffered.drain(..n).collect();
+                session.input += n;
+                self.pending.push_back(Command::Data { stream, bytes });
+            }
+            if session.buffered.is_empty() {
+                if session.buffered.capacity() > bridge::CHUNK * 2 {
+                    session.buffered = VecDeque::new();
+                }
+                if session.eof && !session.end_sent {
+                    session.end_sent = true;
+                    self.pending.push_back(Command::Eof { stream });
+                }
+            }
+        }
+    }
+
+    pub fn writable(&self) -> bool {
+        !self.output.is_empty()
+    }
+
+    fn queue(&mut self, message: Message) -> anyhow::Result<()> {
+        let observation = matches!(message, Message::Event { .. } | Message::Dropped { .. });
+        let bytes = wire::encode(self.format, message)?;
+        self.queued += bytes.len();
+        self.records += usize::from(observation);
+        self.output.push_back(Frame {
+            bytes,
+            offset: 0,
+            credit: None,
+            observation,
+        });
+        Ok(())
+    }
+
+    fn error(&mut self, id: Option<u64>, code: i32, message: &str) -> anyhow::Result<()> {
+        self.queue(Message::Error {
+            id,
+            code,
+            message: message.into(),
+        })
+    }
+
+    pub fn read(&mut self) -> io::Result<()> {
+        let mut buf = [0; bridge::CHUNK];
+        let limit = buf.len().min(wire::MAX_FRAME - self.input.len());
+        match self.reader.read(&mut buf[..limit]) {
+            Ok(0) if self.primary && !self.first => {
+                // A finite request pipe can close before the command emits
+                // any output. The opposite direction stays open for results.
+                self.read_done = true;
+            }
+            Ok(0) => {
+                self.disconnected = true;
+            }
+            Ok(n) => self.input.extend_from_slice(&buf[..n]),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) => {}
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    }
+
+    pub fn write(&mut self) -> anyhow::Result<()> {
+        if let Some(front) = self.output.front_mut() {
+            // stdio may be a blocking pipe owned by the caller. Only write
+            // after poll and keep the write within the POSIX atomic minimum.
+            let data = &front.bytes[front.offset..];
+            let len = if self.primary {
+                data.len().min(512)
+            } else {
+                data.len()
+            };
+            match self.writer.write(&data[..len]) {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
+                Ok(n) => {
+                    front.offset += n;
+                    self.queued -= n;
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    return Ok(());
+                }
+                Err(e) => return Err(e.into()),
+            }
+            if front.offset == front.bytes.len() {
+                if let Some((stream, bytes)) = front.credit
+                    && self.sessions.contains_key(&stream)
+                {
+                    self.pending.push_back(Command::Credit { stream, bytes });
+                }
+                self.records -= usize::from(front.observation);
+                self.output.pop_front();
+            }
+        }
+        self.report_loss()
+    }
+
+    // A bounded number of requests per pass keeps other clients responsive.
+    pub fn process(&mut self, next_token: &mut u64) -> anyhow::Result<bool> {
+        if self
+            .http_cancel
+            .as_ref()
+            .is_some_and(|c| c.swap(false, Ordering::AcqRel))
+            && let Some(session) = self.sessions.values().next()
+        {
+            self.request(
+                Message::Cancel {
+                    stream: session.number,
+                },
+                next_token,
+            )?;
+        }
+        for _ in 0..16 {
+            if self.input.is_empty() {
+                if self.read_done {
+                    for session in self.sessions.values_mut() {
+                        session.eof = true;
+                    }
+                }
+                return Ok(false);
+            }
+            if !self.can_process() {
+                return Ok(false);
+            }
+            let (message, n) = match wire::decode(self.format, &self.input) {
+                Ok(Some(value)) => value,
+                Ok(None) if !self.read_done && self.input.len() < wire::MAX_FRAME => {
+                    return Ok(false);
+                }
+                result => {
+                    if let Err(error) = result
+                        && let Some(err) = error.downcast_ref::<wire::RequestError>()
+                    {
+                        // Never interpret the body of an HTTP request sent
+                        // to a direct control socket as a new first request.
+                        let first = std::mem::take(&mut self.first);
+                        if err.reply {
+                            self.error(err.id, err.code, &err.message)?;
+                        }
+                        if !(first && err.code == -32700)
+                            && let Some(n) = err.consumed
+                        {
+                            self.input.drain(..n);
+                            continue;
+                        }
+                    } else {
+                        self.error(None, -32700, "Invalid or oversized control message")?;
+                    }
+                    self.closing = true;
+                    return Ok(false);
+                }
+            };
+            self.input.drain(..n);
+            self.request(message, next_token)?;
+        }
+        Ok(true)
+    }
+
+    fn request(&mut self, message: Message, next_token: &mut u64) -> anyhow::Result<()> {
+        let first = std::mem::take(&mut self.first);
+        if let Message::Exec { id, .. }
+        | Message::Inspect { id }
+        | Message::Subscribe { id, .. }
+        | Message::Unsubscribe { id }
+        | Message::Hello { id, .. } = &message
+            && (self.sessions.values().any(|s| s.request == Some(*id))
+                || self.requests.values().any(|i| i == id))
+        {
+            return self.error(Some(*id), -32600, "Request ID still in use");
+        }
+        match message {
+            Message::Hello { id, accept } => {
+                if !first {
+                    return self.error(Some(id), -32600, "hello must be the first request");
+                }
+                let format = accept.iter().find_map(|s| match s.as_str() {
+                    "ndjson" => Some(Format::Json),
+                    "cbor-seq" => Some(Format::Cbor),
+                    _ => None,
+                });
+                if let Some(format) = format {
+                    self.queue(Message::Selected { id, format })?;
+                    self.format = format;
+                } else {
+                    self.error(Some(id), -32602, "No supported control format")?;
+                    self.closing = true;
+                }
+            }
+            Message::Exec { id, .. } | Message::Inspect { id } => {
+                if self.sessions.len() + self.requests.len() >= MAX_ACTIVE {
+                    return self.error(Some(id), -32000, "Too many active requests");
+                }
+                let stream = *next_token;
+                *next_token = next_token
+                    .checked_add(1)
+                    .context("Control token space exhausted")?;
+                if let Message::Exec { argv, tty, .. } = message {
+                    if !bridge::valid_args(&argv) {
+                        return self.error(Some(id), -32602, "Invalid command arguments");
+                    }
+                    let number = self.next;
+                    self.next += 1;
+                    self.sessions.insert(
+                        stream,
+                        Execution {
+                            number,
+                            request: Some(id),
+                            terminal: tty.is_some(),
+                            ..Execution::default()
+                        },
+                    );
+                    self.pending.push_back(Command::Exec { stream, argv, tty });
+                } else {
+                    self.requests.insert(stream, id);
+                    self.pending.push_back(Command::Inspect { stream });
+                }
+            }
+            Message::Subscribe { id, events } => {
+                let mut filter = if events.is_empty() { u8::MAX } else { 0 };
+                for name in events {
+                    let Some(bit) = observe::bit(&name) else {
+                        return self.error(Some(id), -32602, "Unknown event name");
+                    };
+                    filter |= bit;
+                }
+                self.filter = filter;
+                self.changed = true;
+                self.subscription_request = Some(id);
+            }
+            Message::Unsubscribe { id } => {
+                self.filter = 0;
+                self.changed = true;
+                self.subscription_request = Some(id);
+            }
+            Message::Data {
+                stream,
+                fd: Fd::Stdin,
+                ..
+            }
+            | Message::Eof {
+                stream,
+                fd: Fd::Stdin,
+            }
+            | Message::Cancel { stream }
+            | Message::Resize { stream, .. } => {
+                let Some((&key, exec)) = self
+                    .sessions
+                    .iter_mut()
+                    .find(|(_, s)| s.number == stream && s.request.is_none())
+                else {
+                    // Input or EOF can arrive after a command exits.
+                    return Ok(());
+                };
+                let command = match message {
+                    Message::Data { bytes, .. } if !exec.eof && !bytes.is_empty() => {
+                        exec.buffered.extend(bytes);
+                        return Ok(());
+                    }
+                    Message::Eof { .. } if !exec.eof => {
+                        exec.eof = true;
+                        return Ok(());
+                    }
+                    Message::Cancel { .. } if key != 0 => {
+                        exec.buffered.clear();
+                        exec.eof = true;
+                        exec.end_sent = true;
+                        Command::Cancel { stream: key }
+                    }
+                    Message::Resize { size, .. } if exec.terminal => {
+                        Command::Resize { stream: key, size }
+                    }
+                    _ => return Ok(()),
+                };
+                self.pending.push_back(command);
+            }
+            _ => {
+                self.error(None, -32600, "Expected a client request or notification")?;
+                self.closing = true;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn event(&mut self, token: u64, event: Event) -> anyhow::Result<()> {
+        if let Event::Snapshot { snapshot, .. } = event {
+            let id = self
+                .requests
+                .remove(&token)
+                .context("Unexpected inspection result")?;
+            return self.queue(Message::Snapshot { id, snapshot });
+        }
+        let session = self
+            .sessions
+            .get_mut(&token)
+            .context("Unknown control token")?;
+        let stream = session.number;
+        let fd = |stderr| if stderr { Fd::Stderr } else { Fd::Stdout };
+        match event {
+            Event::Started { .. } => {
+                let id = session.request.take().context("Unexpected start")?;
+                self.queue(Message::Started { id, stream })
+            }
+            Event::Rejected { message, .. } => {
+                let id = session.request.take().context("Unexpected rejection")?;
+                self.sessions.remove(&token);
+                self.error(Some(id), -32001, &message)
+            }
+            Event::Data { stderr, bytes, .. } => {
+                let len = bytes.len() as u32;
+                self.queue(Message::Data {
+                    stream,
+                    fd: fd(stderr),
+                    bytes,
+                })?;
+                self.output
+                    .back_mut()
+                    .context("Missing output frame")?
+                    .credit = Some((token, len));
+                Ok(())
+            }
+            Event::Eof { stderr, .. } => self.queue(Message::Eof {
+                stream,
+                fd: fd(stderr),
+            }),
+            Event::Exit { code, signal, .. } => {
+                self.sessions.remove(&token);
+                self.queue(Message::Exit {
+                    stream,
+                    code,
+                    signal,
+                })
+            }
+            Event::Consumed { bytes, .. } => {
+                ensure!(session.input >= bytes as usize, "Unexpected input credit");
+                session.input -= bytes as usize;
+                Ok(())
+            }
+            Event::Snapshot { .. } => unreachable!(),
+        }
+    }
+
+    pub fn filter_applied(&mut self, generation: u64) -> anyhow::Result<()> {
+        // The launcher can combine several clients' changes into one filter.
+        if generation >= self.generation
+            && let Some(id) = self.subscription_request.take()
+        {
+            self.queue(Message::Subscription {
+                id,
+                subscribed: self.filter != 0,
+            })?;
+        }
+        Ok(())
+    }
+
+    pub fn observe(
+        &mut self,
+        generation: u64,
+        bit: u8,
+        record: &serde_json::Value,
+    ) -> anyhow::Result<()> {
+        if self.filter & bit == 0 || generation < self.generation {
+            return Ok(());
+        }
+        if self.queued >= MAX_RECORD_BYTES || self.records >= MAX_RECORDS {
+            self.lost = self.lost.saturating_add(1);
+            return Ok(());
+        }
+        self.report_loss()?;
+        self.queue(Message::Event {
+            record: record.clone(),
+        })
+    }
+
+    pub fn missed(&mut self, generation: u64, count: u64) -> anyhow::Result<()> {
+        if self.filter != 0 && generation >= self.generation {
+            self.lost = self.lost.saturating_add(count);
+        }
+        self.report_loss()
+    }
+    fn report_loss(&mut self) -> anyhow::Result<()> {
+        if self.lost > 0 && self.queued < MAX_RECORD_BYTES && self.records < MAX_RECORDS {
+            let count = std::mem::take(&mut self.lost);
+            self.queue(Message::Dropped { count })?;
+        }
+        Ok(())
+    }
+
+    pub fn finish(&mut self, code: u8) -> anyhow::Result<()> {
+        if let Some(id) = self.subscription_request.take() {
+            self.error(Some(id), -32002, "Guest exited before subscription change")?;
+        }
+        for (key, session) in std::mem::take(&mut self.sessions) {
+            if let Some(id) = session.request {
+                self.error(Some(id), -32002, "Guest exited before execution started")?;
+            } else if key != 0 {
+                self.queue(Message::Failed {
+                    stream: session.number,
+                    message: "Guest exited".into(),
+                })?;
+            }
+        }
+        for id in std::mem::take(&mut self.requests).into_values() {
+            self.error(Some(id), -32002, "Guest exited")?;
+        }
+        if self.primary && !self.first && !self.closing {
+            self.queue(Message::Exit {
+                stream: 0,
+                code,
+                signal: None,
+            })?;
+        }
+        self.closing = true;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod test;

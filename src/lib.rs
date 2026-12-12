@@ -2,6 +2,7 @@
 
 mod artifacts;
 mod cli;
+mod control;
 mod guest;
 mod host;
 mod image;

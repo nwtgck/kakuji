@@ -1,0 +1,21 @@
+events.record (server notification)
+  Deliver one matching guest event.
+  params.record  One --event-log object, including event, elapsed_us, pid and tid.
+  Server
+    {"jsonrpc":"2.0","method":"events.record","params":{"record":{"elapsed_us":1234,"errno":"ENOSYS","event":"syscall.unsupported","name":null,"number":999,"pid":2,"tid":2}}}
+
+Event subscriptions observe the whole guest, including additional commands, independently of --event-log. A successful subscribe or unsubscribe reply confirms that the guest has applied the change. Wait for the reply before triggering the action you want to observe. There is no replay. A slow subscriber can lose observations without affecting guest execution.
+
+Limits
+  327680 bytes per message including any LF
+  16384 decoded bytes per data notification
+  256 arguments, 49152 bytes total counting 4 extra bytes per argument
+  9007199254740991 maximum ID or stream number
+  32 active executions and pending inspections per connection
+
+Event names
+  syscall.unsupported
+  socket.unsupported_option
+  network.denied
+  cpu.unsupported_instruction
+  cpu.memory_fault

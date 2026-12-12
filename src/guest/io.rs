@@ -45,7 +45,7 @@ fn guest_stdin_events(host_events: PollFlags) -> u64 {
 
 #[derive(Debug, thiserror::Error)]
 #[error("The launcher closed its connection to the worker")]
-pub(super) struct LauncherClosed;
+pub(crate) struct LauncherClosed;
 
 #[derive(Clone)]
 pub(crate) struct GuestInput {
@@ -165,6 +165,7 @@ impl GuestInput {
         idle_listener: bool,
         timeout: Option<&Timespec>,
         extra: [Option<(BorrowedFd<'_>, PollFlags)>; 2],
+        execution: Option<PollFd<'_>>,
     ) -> anyhow::Result<Option<bool>> {
         let stdin = std::io::stdin();
         let control = self
@@ -175,7 +176,7 @@ impl GuestInput {
         if interest.intersects(PollFlags::IN | PollFlags::RDNORM) && !input.buffer().is_empty() {
             return Ok(Some(true));
         }
-        let mut fds = std::array::from_fn::<_, 4, _>(|_| PollFd::new(&control, PollFlags::empty()));
+        let mut fds = std::array::from_fn::<_, 5, _>(|_| PollFd::new(&control, PollFlags::empty()));
         let mut count = 0;
         if self.control_open.get() {
             fds[count] = PollFd::new(&control, PollFlags::IN);
@@ -187,6 +188,10 @@ impl GuestInput {
         }
         for (fd, flags) in extra.into_iter().flatten() {
             fds[count] = PollFd::from_borrowed_fd(fd, flags);
+            count += 1;
+        }
+        if let Some(fd) = execution {
+            fds[count] = fd;
             count += 1;
         }
         // A standalone server can legitimately wait with no guest clients
@@ -244,6 +249,7 @@ mod tests {
                 listener,
                 Some(&Timespec::default()),
                 [None, None],
+                None,
             )
         };
         // A profiling tick is a timeout, not a guest wakeup.
@@ -270,6 +276,7 @@ mod tests {
                 true,
                 Some(&Timespec::default()),
                 [None, None],
+                None,
             )
             .unwrap_err();
         assert!(error.to_string().contains("Unexpected launcher data"));

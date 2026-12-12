@@ -38,7 +38,22 @@ impl ExecLayout {
     }
 }
 
+impl ThreadInfo {
+    // Linux exposes raw bytes, which may end in a partial UTF-8 character.
+    pub(super) fn comm(&self) -> &[u8] {
+        self.controls
+            .name
+            .split(|&b| b == 0)
+            .next()
+            .unwrap_or_default()
+    }
+}
+
 impl ThreadState {
+    pub(super) fn code(self) -> u8 {
+        self.description().as_bytes()[0]
+    }
+
     fn description(self) -> &'static str {
         match self {
             Self::Running => "R (running)",
@@ -57,13 +72,7 @@ impl SyscallContext<'_, '_> {
         kind: TaskFile,
         view: TaskView,
     ) -> anyhow::Result<FileData<'static>> {
-        // Linux exposes raw bytes, which may be truncated mid-codepoint.
-        let name = thread
-            .controls
-            .name
-            .split(|&b| b == 0)
-            .next()
-            .unwrap_or_default();
+        let name = thread.comm();
         let bytes = match kind {
             TaskFile::Cmdline => self.proc_cmdline()?,
             TaskFile::Comm => [name, b"\n"].concat(),
@@ -113,7 +122,7 @@ impl SyscallContext<'_, '_> {
         let mut bytes = format!("{} (", thread.tid).into_bytes();
         bytes.extend_from_slice(name);
         bytes.extend_from_slice(b") ");
-        bytes.push(thread.state.description().as_bytes()[0]);
+        bytes.push(thread.state.code());
         let pid = self.task.pid;
         let jobs = self.task.rootfs.jobs.borrow();
         let (cpu, system) = match view {

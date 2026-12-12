@@ -18,6 +18,10 @@ use super::{
 };
 use crate::kernel::tmpfs::TempNode;
 
+#[path = "descriptors/control_io.rs"]
+mod control_io;
+pub(in crate::kernel::run) use control_io::ControlIo;
+
 #[path = "descriptors/reopen.rs"]
 mod reopen;
 

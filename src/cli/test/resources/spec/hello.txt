@@ -1,0 +1,26 @@
+hello (client request)
+  Select a format in the first JSON request.
+  params.accept  Ordered array of format names. Choose from ndjson and cbor-seq.
+  result.format  The selected format, ndjson or cbor-seq.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"hello","params":{"accept":["cbor-seq","ndjson"]}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"format":"cbor-seq"}}
+
+Start with one UTF-8 JSON-RPC 2.0 object per LF-terminated line. Batch arrays are unsupported.
+
+The optional hello must be first. Wait for its JSON reply before switching both directions. Without hello, keep using ndjson. With cbor-seq, send a sequence of individual CBOR maps with the same keys, including jsonrpc, without line delimiters.
+
+Requests carry a nonnegative integer id. Keep it unique until the result or error arrives. Notifications omit id and expect no reply. Stream numbers belong to one connection. Multiple executions can overlap.
+
+Limits
+  327680 bytes per message including any LF
+  16384 decoded bytes per data notification
+  256 arguments, 49152 bytes total counting 4 extra bytes per argument
+  9007199254740991 maximum ID or stream number
+  32 active executions and pending inspections per connection
+
+Errors
+  error.code  Signed integer error code.
+  error.message  Description of the error.
+  {"error":{"code":-32602,"message":"Invalid arguments"},"id":1,"jsonrpc":"2.0"}

@@ -110,6 +110,19 @@ impl Pty {
         self.line.borrow().attrs
     }
 
+    pub(super) fn eof_input(&self) -> (u8, usize) {
+        let line = self.line.borrow();
+        let eof = line.cc(4); // VEOF
+        // With an unfinished canonical line the first VEOF flushes that line.
+        // Only VEOF on an empty line produces a zero-length read.
+        let count = match eof {
+            0 => 0,
+            _ if line.canonical() && !line.editing.is_empty() => 2,
+            _ => 1,
+        };
+        (eof, count)
+    }
+
     pub(super) fn set_attrs(&self, bytes: [u8; TERMIOS_SIZE], flush: bool) {
         let mut line = self.line.borrow_mut();
         let before = line.canonical();

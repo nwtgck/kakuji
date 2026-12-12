@@ -1,0 +1,179 @@
+Kakuji control
+
+Start a guest with kakuji run --control ENDPOINT IMAGE COMMAND. Use kakuji exec ENDPOINT -- COMMAND to start another process in that guest.
+
+For direct control use a Unix socket path, unix:PATH, a loopback IP and port, or tcp:IP:PORT. A port alone selects 127.0.0.1. Anyone able to connect can run guest commands and access shared files.
+
+With run --control stdio: the caller speaks the protocol on stdin and stdout. Stream 0 carries the main command. Send a JSON request or notification first to enable its output. Other endpoints keep the main command on the original terminal.
+
+Start with one UTF-8 JSON-RPC 2.0 object per LF-terminated line. Batch arrays are unsupported.
+
+The optional hello must be first. Wait for its JSON reply before switching both directions. Without hello, keep using ndjson. With cbor-seq, send a sequence of individual CBOR maps with the same keys, including jsonrpc, without line delimiters.
+
+Requests carry a nonnegative integer id. Keep it unique until the result or error arrives. Notifications omit id and expect no reply. Stream numbers belong to one connection. Multiple executions can overlap.
+
+The command starts with the initial guest user, working directory and environment. Default TERM=xterm applies only to terminal commands. Explicit settings take precedence. Arguments use text strings. For non-UTF-8 arguments use a JSON object with a single base64 key or a CBOR byte string. Arguments must contain no NUL bytes. The program name must be nonempty.
+
+Wait for the exec result before sending input. Use data and eof for stdin. Send base64 with the standard alphabet and padding. The server can send output before stdin closes.
+
+Read stdout and stderr concurrently. Each preserves its own byte order. A terminal merges both into stdout. After both output EOFs expect exit. A failed notification ends the execution abnormally. A disconnect before completion leaves the result unknown.
+
+Omit params or send an empty object for inspect, events.subscribe (all events) and events.unsubscribe.
+
+Event subscriptions observe the whole guest, including additional commands, independently of --event-log. A successful subscribe or unsubscribe reply confirms that the guest has applied the change. Wait for the reply before triggering the action you want to observe. There is no replay. A slow subscriber can lose observations without affecting guest execution.
+
+Closing a connection cancels its additional executions. The guest ends when its main command exits. The protocol and the prepared image format may change independently.
+
+HTTP control
+
+Start with run --control http://127.0.0.1:8080 or http+unix:./dev.sock. A bare port uses direct TCP. The exec CLI uses direct endpoints. HTTP is local, unencrypted and unauthenticated. Anyone who can connect can run guest commands and access shared files.
+
+Send one HTTP/1.1 POST per connection. Use the listener address in Host or localhost for a Unix socket. No protocol upgrade or hello is needed. Use Content-Type application/json or application/cbor for a single parameter object without a JSON-RPC wrapper.
+
+POST /exec takes the parameters of exec plus an optional boolean stdin (default false). The response starts with result.stream and continues with output, EOFs and exit or failed. Read the response while uploading input.
+
+  curl -N -H 'Content-Type: application/json' -d '{"argv":["echo","hello"]}' http://127.0.0.1:8080/exec
+
+POST /exec/{stream}/stdin sends one application/octet-stream body when stdin was requested. Content-Length and chunked transfer are supported. A successful upload ends input. POST /exec/{stream}/cancel takes an empty body. Both return 204 on acceptance. Read completion on the original response.
+
+POST /inspect takes {} and returns one snapshot. POST /events/subscribe takes {} or a list of event names in the events field and streams the subscription result and event notifications. Close the response to unsubscribe or cancel a running command.
+
+Responses use the direct protocol messages with request ID 1. Use Accept application/x-ndjson (default) or application/cbor-seq for streams, application/json (default) or application/cbor for inspect. A rejected command returns 422 with one error. Unsupported request and response formats return 415 and 406 before execution.
+
+Limits
+  327680 bytes per message including any LF
+  16384 decoded bytes per data notification
+  256 arguments, 49152 bytes total counting 4 extra bytes per argument
+  9007199254740991 maximum ID or stream number
+  32 active executions and pending inspections per connection
+
+Event names
+  syscall.unsupported
+  socket.unsupported_option
+  network.denied
+  cpu.unsupported_instruction
+  cpu.memory_fault
+
+Errors
+  error.code  Signed integer error code.
+  error.message  Description of the error.
+  {"error":{"code":-32602,"message":"Invalid arguments"},"id":1,"jsonrpc":"2.0"}
+
+hello (client request)
+  Select a format in the first JSON request.
+  params.accept  Ordered array of format names. Choose from ndjson and cbor-seq.
+  result.format  The selected format, ndjson or cbor-seq.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"hello","params":{"accept":["cbor-seq","ndjson"]}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"format":"cbor-seq"}}
+
+exec (client request)
+  Start a command in the running guest.
+  params.argv  Array of arguments. The first identifies the program. No shell expansion.
+  params.tty (optional)  Allocate a terminal. Defaults to false.
+  params.rows (optional)  Initial terminal height in rows, 1 to 65535. Defaults to 24.
+  params.cols (optional)  Initial terminal width in columns, 1 to 65535. Defaults to 80.
+  result.stream  Positive stream number assigned to this execution.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"exec","params":{"argv":["cat"],"tty":false}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"stream":7}}
+  Client
+    {"jsonrpc":"2.0","method":"data","params":{"data":"hello\n","fd":"stdin","stream":7}}
+    {"jsonrpc":"2.0","method":"eof","params":{"fd":"stdin","stream":7}}
+  Server
+    {"jsonrpc":"2.0","method":"data","params":{"data":"hello\n","fd":"stdout","stream":7}}
+    {"jsonrpc":"2.0","method":"eof","params":{"fd":"stdout","stream":7}}
+    {"jsonrpc":"2.0","method":"eof","params":{"fd":"stderr","stream":7}}
+    {"jsonrpc":"2.0","method":"exit","params":{"code":0,"stream":7}}
+
+data (client or server notification)
+  Send a chunk of input or output.
+  params.stream  Stream number on this connection.
+  params.fd  stdin from the client, stdout or stderr from the server.
+  params.data  JSON string or CBOR byte string. Each chunk is independently decodable.
+  params.encoding (optional)  JSON only. Use base64 for binary data. Omit for UTF-8 text.
+  Client
+    {"jsonrpc":"2.0","method":"data","params":{"data":"hello\n","fd":"stdin","stream":7}}
+  Server
+    {"jsonrpc":"2.0","method":"data","params":{"data":"AP8=","encoding":"base64","fd":"stdout","stream":7}}
+
+eof (client or server notification)
+  End one input or output stream.
+  params.stream  Stream number on this connection.
+  params.fd  stdin from the client, stdout or stderr from the server.
+  Client
+    {"jsonrpc":"2.0","method":"eof","params":{"fd":"stdin","stream":7}}
+  Server
+    {"jsonrpc":"2.0","method":"eof","params":{"fd":"stdout","stream":7}}
+    {"jsonrpc":"2.0","method":"eof","params":{"fd":"stderr","stream":7}}
+
+resize (client notification)
+  Change the dimensions of one terminal.
+  params.stream  Stream number on this connection.
+  params.rows  Terminal height in rows, 1 to 65535.
+  params.cols  Terminal width in columns, 1 to 65535.
+  Client
+    {"jsonrpc":"2.0","method":"resize","params":{"cols":80,"rows":24,"stream":7}}
+
+cancel (client notification)
+  Stop an additional execution and its descendants.
+  params.stream  Stream number on this connection.
+  Client
+    {"jsonrpc":"2.0","method":"cancel","params":{"stream":7}}
+
+exit (server notification)
+  Report completion once both output streams have ended.
+  params.stream  Stream number on this connection.
+  params.code (optional)  Exit status from 0 to 255. Supply exactly one of code and signal.
+  params.signal (optional)  Linux signal number from 1 to 64.
+  Server
+    {"jsonrpc":"2.0","method":"exit","params":{"code":0,"stream":7}}
+    {"jsonrpc":"2.0","method":"exit","params":{"signal":2,"stream":7}}
+
+failed (server notification)
+  Report a failure after an execution was accepted.
+  params.stream  Stream number on this connection.
+  params.message  Reason the server could not complete the execution.
+  Server
+    {"jsonrpc":"2.0","method":"failed","params":{"message":"Guest exited","stream":7}}
+
+inspect (client request)
+  Read guest memory usage and list live processes.
+  result.memory_limit  Guest memory budget in bytes, or null with kwemu.
+  result.memory_used  Bytes charged to the guest budget, or null with kwemu.
+  result.processes  Array of live guest processes. Each has pid (guest integer PID), name (comm) and state (one character).
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"inspect","params":{}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"memory_limit":1073741824,"memory_used":2097152,"processes":[{"name":"init","pid":1,"state":"S"},{"name":"bash","pid":2,"state":"S"}]}}
+
+events.subscribe (client request)
+  Create or replace this connection's subscription.
+  params.events (optional)  Array of event names. An omitted or empty array selects every event.
+  result.subscribed  Whether this connection has an active subscription.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"events.subscribe","params":{"events":["network.denied"]}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"subscribed":true}}
+
+events.unsubscribe (client request)
+  Stop the subscription on this connection.
+  result.subscribed  Whether this connection has an active subscription.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"events.unsubscribe","params":{}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"subscribed":false}}
+
+events.record (server notification)
+  Deliver one matching guest event.
+  params.record  One --event-log object, including event, elapsed_us, pid and tid.
+  Server
+    {"jsonrpc":"2.0","method":"events.record","params":{"record":{"elapsed_us":1234,"errno":"ENOSYS","event":"syscall.unsupported","name":null,"number":999,"pid":2,"tid":2}}}
+
+events.dropped (server notification)
+  Report missing events for a slow reader.
+  params.count  Number of diagnostic records omitted because of backpressure.
+  Server
+    {"jsonrpc":"2.0","method":"events.dropped","params":{"count":3}}

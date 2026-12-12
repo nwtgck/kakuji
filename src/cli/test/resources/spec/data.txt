@@ -1,0 +1,21 @@
+data (client or server notification)
+  Send a chunk of input or output.
+  params.stream  Stream number on this connection.
+  params.fd  stdin from the client, stdout or stderr from the server.
+  params.data  JSON string or CBOR byte string. Each chunk is independently decodable.
+  params.encoding (optional)  JSON only. Use base64 for binary data. Omit for UTF-8 text.
+  Client
+    {"jsonrpc":"2.0","method":"data","params":{"data":"hello\n","fd":"stdin","stream":7}}
+  Server
+    {"jsonrpc":"2.0","method":"data","params":{"data":"AP8=","encoding":"base64","fd":"stdout","stream":7}}
+
+Wait for the exec result before sending input. Use data and eof for stdin. Send base64 with the standard alphabet and padding. The server can send output before stdin closes.
+
+Read stdout and stderr concurrently. Each preserves its own byte order. A terminal merges both into stdout. After both output EOFs expect exit. A failed notification ends the execution abnormally. A disconnect before completion leaves the result unknown.
+
+Limits
+  327680 bytes per message including any LF
+  16384 decoded bytes per data notification
+  256 arguments, 49152 bytes total counting 4 extra bytes per argument
+  9007199254740991 maximum ID or stream number
+  32 active executions and pending inspections per connection

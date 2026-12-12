@@ -1,4 +1,6 @@
 mod container;
+mod control;
+mod exec;
 mod mount;
 mod named_image;
 mod output;
@@ -41,6 +43,10 @@ struct GlobalArgs {
 enum Command {
     /// Run a command from a local file or a named image.
     Run(RunArgs),
+    /// Run another command inside a running guest.
+    Exec(exec::ExecArgs),
+    /// Inspect the protocol for controlling a running guest.
+    Control(control::ControlArgs),
     /// Download and prepare a named image without starting a guest.
     Pull(pull::PullArgs),
     /// Pull and run named container images.
@@ -64,6 +70,8 @@ pub fn run_cli() -> anyhow::Result<u8> {
     } = Cli::parse();
     match command {
         Command::Run(args) => run::run(args),
+        Command::Exec(args) => exec::exec(args),
+        Command::Control(args) => control::dispatch(args),
         Command::Pull(args) => pull::pull(args),
         Command::Container(args) => container::dispatch(args),
         Command::Prepare(args) => prepare::prepare(args),

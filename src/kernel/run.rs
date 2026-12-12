@@ -36,6 +36,9 @@ use super::{
 #[cfg(test)]
 use super::{USER_STACK_BYTES, load_elf_binary};
 
+#[path = "control.rs"]
+mod control;
+use control::Controller;
 #[path = "dns.rs"]
 mod dns;
 #[path = "egress.rs"]
@@ -79,7 +82,7 @@ pub(crate) fn run_command(
     image: ImageRootfs,
     cpu: WorkerCpu,
     argv: &[&[u8]],
-    env: &[&[u8]],
+    env: &crate::guest::Environments<'_>,
     working_dir: &[u8],
     user: &str,
     stdin: GuestInput,
@@ -87,6 +90,7 @@ pub(crate) fn run_command(
     gui: Option<GuiChannel>,
     outbound: Option<(Channel, NetworkPolicy)>,
     event_log: Option<crate::guest::diagnostic::JsonLines>,
+    control: Option<crate::control::bridge::Worker>,
     observer: &mut impl Observer,
 ) -> anyhow::Result<u8> {
     let count = match &cpu {
@@ -163,7 +167,7 @@ pub(crate) fn run_command(
         init_task,
         b"/init",
         argv,
-        env,
+        &env.primary,
         ExecEntry::Init,
     )?;
     ensure!(
@@ -194,8 +198,25 @@ pub(crate) fn run_command(
             .jobs
             .borrow_mut()
             .start(init.task.pid, &init.task.credentials, stdin.tty);
-        init.attach_input(&mut memory, stdin)?;
         let unix_sockets = init.unix_sockets.clone();
+        let stdio = control.as_ref().is_some_and(|worker| worker.stdio());
+        let mut control = control.map(|worker| {
+            Controller::new(
+                worker,
+                env,
+                working_dir,
+                init.task.credentials.clone(),
+                spare.len(),
+            )
+        });
+        if stdio && let Some(control) = &mut control {
+            // The worker's own descriptors never carry guest output over
+            // the launcher's stdio protocol.
+            init.stdin = Some(stdin);
+            control.attach_primary(&mut init, &mut memory)?;
+        } else {
+            init.attach_input(&mut memory, stdin)?;
+        }
         active[0] = Some(Process::new(init, symbols, None));
         let mut ports = PortBridge::default();
         if let Some(profile) = observer.profile() {
@@ -209,6 +230,7 @@ pub(crate) fn run_command(
             &unix_sockets,
             gui.map(|channel| GuiBridge::new(channel, network.clone())),
             &mut ports,
+            control,
             observer,
         )?;
         drop(active);
@@ -887,10 +909,12 @@ fn schedule<'a, 'image>(
     unix_sockets: &UnixSocketRegistry<'image>,
     mut gui: Option<GuiBridge>,
     ports: &mut PortBridge,
+    mut control: Option<Controller<'_>>,
     observer: &mut impl Observer,
 ) -> anyhow::Result<u8> {
     let mut previous_workspace = vec![0; KERNEL_MEMORY];
     let mut last_sample = Instant::now();
+    let mut next_control_check = last_sample;
     let terminal_input = active[0]
         .as_ref()
         .and_then(|init| init.kernel.stdin.as_ref())
@@ -899,7 +923,8 @@ fn schedule<'a, 'image>(
     loop {
         // Sample before waking blocked threads. A guest that slept through
         // multiple intervals contributes no runnable tasks for that time.
-        let elapsed = last_sample.elapsed();
+        let now = Instant::now();
+        let elapsed = now.duration_since(last_sample);
         if elapsed >= super::load::INTERVAL {
             let intervals = elapsed.as_secs() / super::load::INTERVAL.as_secs();
             let init = active[0].as_ref().context("Missing guest init")?;
@@ -932,7 +957,19 @@ fn schedule<'a, 'image>(
             Some(bridge) => bridge.pump().context("Forwarding the guest GUI")?,
             None => false,
         };
-        let mut service_host_io = gui.is_some() || observer.profile().is_some();
+        if let Some(control) = &mut control
+            && now >= next_control_check
+        {
+            let serviced = control.pump(active, spare, workspaces, memory)?;
+            progressed |= serviced;
+            // Avoid an empty host read on every syscall of a busy guest.
+            // Active streams and subscriptions still run on every pass.
+            if !serviced && control.idle() {
+                next_control_check = now + Duration::from_micros(50);
+            }
+        }
+        let mut service_host_io =
+            gui.is_some() || control.is_some() || observer.profile().is_some();
         if let Some(network) = active[0]
             .as_ref()
             .and_then(|init| init.kernel.network.as_ref())
@@ -955,7 +992,16 @@ fn schedule<'a, 'image>(
             process
                 .kernel
                 .set_child_task(child_slot.map(|slot| workspaces[slot].start as u64));
-            match process.step(memory, active, service_host_io, observer)? {
+            // Finish vfork children first so the parent can reclaim its
+            // address space before retiring its process slot.
+            let step = if process.vfork_result.is_none()
+                && control.as_ref().is_some_and(|c| c.stopping(index))
+            {
+                Step::Exit(ExitStatus::Signaled(SIGKILL))
+            } else {
+                process.step(memory, active, service_host_io, observer)?
+            };
+            match step {
                 Step::Wait => {
                     active[index] = Some(process);
                     continue;
@@ -980,6 +1026,11 @@ fn schedule<'a, 'image>(
                         &mut spare[slot],
                         memory,
                     )?;
+                    if active[slot].is_some()
+                        && let Some(control) = &mut control
+                    {
+                        control.fork(index, slot);
+                    }
                 }
                 Step::Exec(request) => {
                     ensure!(index != 0, "The initial task cannot replace its image");
@@ -1004,7 +1055,13 @@ fn schedule<'a, 'image>(
                 }
                 Step::Exit(status) => {
                     if index == 0 {
+                        if let Some(control) = control.take() {
+                            control.finish(status, &process.kernel.task.rootfs.jobs)?;
+                        }
                         return Ok(status.shell_status());
+                    }
+                    if let Some(control) = &mut control {
+                        control.exited(index, process.kernel.task.pid, status);
                     }
                     for file in process.kernel.task.files.values() {
                         process
@@ -1085,7 +1142,15 @@ fn schedule<'a, 'image>(
                 .flat_map(|proc| proc.kernel.socket_roots()),
         );
         if !progressed {
-            wait_for_guest(active, gui.as_ref(), ports, observer.profile())?;
+            wait_for_guest(
+                active,
+                gui.as_ref(),
+                ports,
+                control.as_ref(),
+                observer.profile(),
+            )?;
+            // The control descriptor can be the reason we woke up.
+            next_control_check = now;
         }
     }
 }
@@ -1094,6 +1159,7 @@ fn wait_for_guest(
     active: &[Option<Process<'_, '_>>],
     gui: Option<&GuiBridge>,
     ports: &PortBridge,
+    control: Option<&Controller<'_>>,
     mut profile: Option<&mut Profile>,
 ) -> anyhow::Result<()> {
     let network = active[0]
@@ -1152,6 +1218,7 @@ fn wait_for_guest(
                     wait.tcp_listener && wait.deadline.is_none(),
                     timeout.as_ref(),
                     [gui.map(GuiBridge::poll_fd), outbound],
+                    control.map(Controller::poll_fd),
                 )?
             }
             None => None,

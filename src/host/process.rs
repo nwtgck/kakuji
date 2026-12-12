@@ -57,6 +57,7 @@ impl Cpu {
 }
 
 pub(crate) struct RunOptions {
+    pub(crate) control: Option<crate::control::Config>,
     pub(crate) env: environment::GuestEnv,
     pub(crate) mounts: super::mount::Sources,
     pub(crate) tty: bool,
@@ -76,6 +77,7 @@ pub(crate) struct CpuPipes {
 }
 
 pub(crate) struct WorkerFiles {
+    pub(crate) control: Option<crate::control::bridge::Worker>,
     pub(crate) env: environment::GuestEnv,
     pub(crate) signals: Option<File>,
     pub(crate) mounts: Vec<std::rc::Rc<super::mount::Mount>>,
@@ -199,6 +201,7 @@ pub(crate) fn run_worker(
     options: RunOptions,
 ) -> anyhow::Result<u8> {
     let RunOptions {
+        control: external,
         env,
         mounts,
         tty,
@@ -212,6 +215,7 @@ pub(crate) fn run_worker(
     } = options;
     network.validate_forwards()?;
     let gui = gui.map(GuiListener::bind).transpose()?;
+    let external = external.map(crate::control::Config::bind).transpose()?;
     let image = open_image(image)?;
     ensure!(
         event_log.is_none() || event_log != profile,
@@ -269,6 +273,12 @@ pub(crate) fn run_worker(
         #[cfg(kakuji_kwemu)]
         WorkerCpu::Kwemu { .. } => worker.arg("--use-kwemu"),
     };
+    if let Some(setup) = &external {
+        worker.arg("--control");
+        if setup.stdio() {
+            worker.arg("--control-stdio");
+        }
+    }
     if gui.is_some() {
         worker.arg("--gui");
     }
@@ -330,6 +340,12 @@ pub(crate) fn run_worker(
     send_files(&control, marker, &fds)?;
     env.send(&mut control)
         .context("Sending guest environment")?;
+    let server = if let Some(setup) = external {
+        send_files(&control, b'C', &[setup.worker.as_fd()])?;
+        Some(setup.start()?)
+    } else {
+        None
+    };
     if let Some(file) = event_log {
         send_files(&control, b'E', &[file.as_fd()])?;
     }
@@ -362,7 +378,11 @@ pub(crate) fn run_worker(
             .relay(&mut control, attach_input)
             .context("Relaying the guest PTY")?;
     }
-    worker_status(&mut child)
+    let status = worker_status(&mut child)?;
+    if let Some(server) = server {
+        server.finish(status)?;
+    }
+    Ok(status)
 }
 
 pub(crate) enum PrepareSource {
@@ -608,6 +628,8 @@ pub(crate) fn receive_worker_files(
     process_limit: u8,
     network: NetworkPolicy,
     mounts: bool,
+    control: bool,
+    control_stdio: bool,
 ) -> anyhow::Result<WorkerFiles> {
     let tty = environment::worker_mode().context("Start a guest with kakuji run")?;
     #[cfg(target_os = "macos")]
@@ -629,6 +651,15 @@ pub(crate) fn receive_worker_files(
     Ok(WorkerFiles {
         env: environment::GuestEnv::receive(super::channel::Control)
             .context("Receiving guest environment")?,
+        control: if control {
+            let [socket] = receive_files(b'C')?;
+            Some(crate::control::bridge::Worker::from_file(
+                socket,
+                control_stdio,
+            ))
+        } else {
+            None
+        },
         image,
         spool,
         stdin,

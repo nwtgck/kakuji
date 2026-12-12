@@ -23,6 +23,8 @@ Options:
           Limit guest RAM (bytes, K, M, or G)
       --process-limit <COUNT>
           Maximum number of guest processes, including init. Defaults to 24. With kwemu, the default is 8 unless a GUI is requested
+      --control <ENDPOINT>
+          Accept guest commands at a Unix path, loopback PORT or IP:PORT, stdio:, http://IP:PORT or http+unix:PATH. Anyone who can connect can run commands and access shared files
       --gui <PORT_OR_ADDRESS>
           Serve the guest GUI over HTTP. Anyone who can connect can control it
       --event-log <PATH>

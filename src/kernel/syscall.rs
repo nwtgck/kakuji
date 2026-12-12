@@ -43,10 +43,11 @@ mod interval_timer;
 #[path = "timerfd.rs"]
 mod timerfd;
 use crate::kernel::timer::IntervalTimer;
-pub(super) use descriptors::OpenFile;
 use descriptors::PipeEnd;
+pub(super) use descriptors::{ControlIo, OpenFile};
 pub(in crate::kernel) use descriptors::{FileState, Pipe};
 use event_syscalls::EventFile;
+pub(super) use process_syscalls::PID_MAX;
 #[path = "pidfd.rs"]
 mod pidfd;
 #[path = "poll_syscall.rs"]
@@ -522,7 +523,12 @@ pub(super) struct SyscallContext<'a, 'image> {
 impl<'a, 'image> SyscallContext<'a, 'image> {
     pub(super) fn events(&self) -> super::Events<'image> {
         super::Events {
-            log: self.task.rootfs.event_log.as_ref(),
+            log: self
+                .task
+                .rootfs
+                .event_log
+                .as_ref()
+                .filter(|log| log.enabled()),
             pid: self.task.pid,
             tid: self.threads.tid(),
         }

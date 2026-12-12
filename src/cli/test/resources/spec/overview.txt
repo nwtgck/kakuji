@@ -1,0 +1,26 @@
+Kakuji control
+
+Control a running guest over a Unix socket, loopback TCP or stdio. Send one JSON-RPC 2.0 object per line. Use hello to select CBOR. HTTP requires an explicit HTTP endpoint.
+
+Methods
+  hello               Select a format in the first JSON request.
+  exec                Start a command in the running guest.
+  data                Send a chunk of input or output.
+  eof                 End one input or output stream.
+  resize              Change the dimensions of one terminal.
+  cancel              Stop an additional execution and its descendants.
+  exit                Report completion once both output streams have ended.
+  failed              Report a failure after an execution was accepted.
+  inspect             Read guest memory usage and list live processes.
+  events.subscribe    Create or replace this connection's subscription.
+  events.unsubscribe  Stop the subscription on this connection.
+  events.record       Deliver one matching guest event.
+  events.dropped      Report missing events for a slow reader.
+
+Explore
+  kakuji control spec exec
+  kakuji control spec events
+  kakuji control spec http
+  kakuji control spec --all
+
+Add --json for machine-readable output.

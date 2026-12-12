@@ -1,4 +1,5 @@
 mod help;
+mod spec;
 
 use clap::{Parser as _, error::ErrorKind};
 

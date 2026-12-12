@@ -19,3 +19,10 @@ pub(super) fn reserve_stdout() -> io::Result<File> {
     dup2_stdout(io::stderr())?;
     Ok(output)
 }
+
+/// Keep the caller's input private to the protocol reader as well.
+pub(super) fn reserve_stdin() -> io::Result<File> {
+    let input = File::from(fcntl_dupfd_cloexec(io::stdin(), 3)?);
+    rustix::stdio::dup2_stdin(File::open("/dev/null")?)?;
+    Ok(input)
+}

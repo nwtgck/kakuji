@@ -1,0 +1,25 @@
+inspect (client request)
+  Read guest memory usage and list live processes.
+  result.memory_limit  Guest memory budget in bytes, or null with kwemu.
+  result.memory_used  Bytes charged to the guest budget, or null with kwemu.
+  result.processes  Array of live guest processes. Each has pid (guest integer PID), name (comm) and state (one character).
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"inspect","params":{}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"memory_limit":1073741824,"memory_used":2097152,"processes":[{"name":"init","pid":1,"state":"S"},{"name":"bash","pid":2,"state":"S"}]}}
+
+Start with one UTF-8 JSON-RPC 2.0 object per LF-terminated line. Batch arrays are unsupported.
+
+Omit params or send an empty object for inspect, events.subscribe (all events) and events.unsubscribe.
+
+Limits
+  327680 bytes per message including any LF
+  16384 decoded bytes per data notification
+  256 arguments, 49152 bytes total counting 4 extra bytes per argument
+  9007199254740991 maximum ID or stream number
+  32 active executions and pending inspections per connection
+
+Errors
+  error.code  Signed integer error code.
+  error.message  Description of the error.
+  {"error":{"code":-32602,"message":"Invalid arguments"},"id":1,"jsonrpc":"2.0"}

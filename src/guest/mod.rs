@@ -14,6 +14,25 @@ use crate::host::process::WorkerFiles;
 use crate::image::{self, Launch};
 use io::GuestInput;
 
+// The image and explicit overrides are identical for every command. Only
+// the default TERM depends on whether this particular command has a PTY.
+pub(crate) struct Environments<'a> {
+    pub primary: Vec<&'a [u8]>,
+    pub primary_tty: bool,
+    alternate: Option<Vec<&'a [u8]>>,
+}
+
+impl<'a> Environments<'a> {
+    pub(crate) fn for_tty(&self, tty: bool) -> &[&'a [u8]] {
+        if tty != self.primary_tty
+            && let Some(env) = &self.alternate
+        {
+            return env;
+        }
+        &self.primary
+    }
+}
+
 fn guest_environment<'a>(
     configured: &'a [String],
     tty: bool,
@@ -57,10 +76,13 @@ pub(crate) fn run_image(
 ) -> anyhow::Result<u8> {
     let clock = std::cell::OnceCell::new();
     let start = || *clock.get_or_init(std::time::Instant::now);
-    let events = files
-        .event_log
-        .take()
-        .map(|file| diagnostic::JsonLines::new(file, "event log", start()));
+    let events = (files.event_log.is_some() || files.control.is_some()).then(|| {
+        diagnostic::JsonLines::events(
+            files.event_log.take(),
+            files.control.as_ref().map(|c| c.observer()),
+            start(),
+        )
+    });
     let result = if let Some(file) = files.profile.take() {
         let log = diagnostic::JsonLines::new(file, "profile", start());
         let mut profile = crate::kernel::Profile::new(log, files.tty);
@@ -100,12 +122,19 @@ fn launch(
         .iter()
         .map(|arg| arg.as_encoded_bytes())
         .collect::<Vec<_>>();
-    let env = guest_environment(&env, files.tty, files.env.entries());
+    let environments = Environments {
+        primary: guest_environment(&env, files.tty, files.env.entries()),
+        primary_tty: files.tty,
+        alternate: files
+            .control
+            .as_ref()
+            .map(|_| guest_environment(&env, !files.tty, files.env.entries())),
+    };
     crate::kernel::run_command(
         rootfs,
         files.cpu,
         &argv,
-        &env,
+        &environments,
         working_dir.as_bytes(),
         &user,
         GuestInput::new(files.stdin, files.tty, files.signals),
@@ -113,6 +142,7 @@ fn launch(
         files.gui,
         files.egress,
         events,
+        files.control,
         observer,
     )
 }

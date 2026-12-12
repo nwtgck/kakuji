@@ -1,0 +1,33 @@
+events.subscribe (client request)
+  Create or replace this connection's subscription.
+  params.events (optional)  Array of event names. An omitted or empty array selects every event.
+  result.subscribed  Whether this connection has an active subscription.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"events.subscribe","params":{"events":["network.denied"]}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"subscribed":true}}
+
+Start with one UTF-8 JSON-RPC 2.0 object per LF-terminated line. Batch arrays are unsupported.
+
+Omit params or send an empty object for inspect, events.subscribe (all events) and events.unsubscribe.
+
+Event subscriptions observe the whole guest, including additional commands, independently of --event-log. A successful subscribe or unsubscribe reply confirms that the guest has applied the change. Wait for the reply before triggering the action you want to observe. There is no replay. A slow subscriber can lose observations without affecting guest execution.
+
+Limits
+  327680 bytes per message including any LF
+  16384 decoded bytes per data notification
+  256 arguments, 49152 bytes total counting 4 extra bytes per argument
+  9007199254740991 maximum ID or stream number
+  32 active executions and pending inspections per connection
+
+Event names
+  syscall.unsupported
+  socket.unsupported_option
+  network.denied
+  cpu.unsupported_instruction
+  cpu.memory_fault
+
+Errors
+  error.code  Signed integer error code.
+  error.message  Description of the error.
+  {"error":{"code":-32602,"message":"Invalid arguments"},"id":1,"jsonrpc":"2.0"}

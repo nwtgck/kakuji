@@ -171,7 +171,7 @@ impl Terminal {
     }
 }
 
-fn window_size() -> Option<PtySize> {
+pub(crate) fn window_size() -> Option<PtySize> {
     let size = termios::tcgetwinsize(io::stdout())
         .or_else(|_| termios::tcgetwinsize(io::stdin()))
         .ok()?;
@@ -186,10 +186,10 @@ fn window_size() -> Option<PtySize> {
     })
 }
 
-struct RawInput(Option<Termios>);
+pub(crate) struct RawInput(Option<Termios>);
 
 impl RawInput {
-    fn start() -> io::Result<Self> {
+    pub(crate) fn start() -> io::Result<Self> {
         let stdin = io::stdin();
         let original = match termios::tcgetattr(&stdin) {
             Ok(termios) => termios,

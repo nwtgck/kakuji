@@ -8,6 +8,8 @@ use std::time::Duration;
 use anyhow::Context as _;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
+#[path = "run/control.rs"]
+mod control;
 #[path = "run/environment.rs"]
 mod environment;
 #[path = "run/epoll.rs"]
