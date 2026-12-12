@@ -92,6 +92,212 @@ assert resource.getrlimit(R) == (32, 64)
 
 #[test]
 #[ignore = "requires a linux/arm64 Python image tar"]
+fn prlimit_targets_guest_threads_and_retains_zombie_limits_until_wait() -> anyhow::Result<()> {
+    let script = r#"
+import ctypes as c, errno, os, resource, threading, time
+R = resource.RLIMIT_NOFILE
+S = resource.RLIMIT_SIGPENDING
+prlimit = resource.prlimit
+libc = c.CDLL(None, use_errno=True)
+original = prlimit(0, R)
+signals = prlimit(0, S)
+a,b = os.pipe()
+r,w = os.pipe()
+pid = os.fork()
+if not pid:
+    os.close(b)
+    os.close(r)
+    def publish():
+        os.write(w, str(threading.get_native_id()).encode())
+        assert os.read(a, 1) == b'G'
+    t = threading.Thread(target=publish)
+    t.start()
+    t.join()
+    assert prlimit(0, R) == (3, original[1])
+    try:
+        os.dup(1)
+        raise AssertionError('dup above the new limit')
+    except OSError as e:
+        assert e.errno == errno.EMFILE
+    timer = c.c_void_p()
+    assert libc.timer_create(time.CLOCK_MONOTONIC, None, c.byref(timer)) == -1
+    assert c.get_errno() == errno.EAGAIN
+    resource.setrlimit(R, (31, original[1]))
+    os._exit(27)
+
+os.close(a)
+os.close(w)
+tid = int(os.read(r, 32))
+os.close(r)
+assert tid != pid
+assert prlimit(tid, R, (37, original[1])) == original
+assert prlimit(pid, R) == (37, original[1])
+# The new limit takes effect even if copying the old one fails.
+new = (c.c_uint64 * 2)(3, original[1])
+assert libc.syscall(261, pid, R, new, c.c_void_p(1)) == -1
+assert c.get_errno() == errno.EFAULT
+assert prlimit(pid, S, (0, signals[1])) == signals
+assert prlimit(0, R) == original and prlimit(0, S) == signals
+os.write(b, b'G')
+os.close(b)
+event = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+assert (event.si_pid, event.si_status) == (pid, 27)
+
+# A new child can reuse the CPU slot before the first child's PID is reaped.
+r,w = os.pipe()
+other = os.fork()
+if not other:
+    os.close(w)
+    assert os.read(r, 1) == b'G'
+    assert prlimit(0, R) == original
+    os._exit(9)
+os.close(r)
+assert prlimit(pid, R, (17, original[1])) == (31, original[1])
+assert prlimit(pid, R) == (17, original[1])
+assert os.waitpid(pid, 0) == (pid, 27 << 8)
+for missing in (pid, tid, 2147483647):
+    for args in ((), ((33, original[1]),)):
+        try:
+            prlimit(missing, R, *args)
+        except ProcessLookupError:
+            pass
+        else:
+            raise AssertionError(missing)
+assert prlimit(other, R) == prlimit(0, R) == original
+os.write(w, b'G')
+os.close(w)
+assert os.waitpid(other, 0) == (other, 9 << 8)
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn prlimit_checks_real_effective_and_saved_ids_and_hard_limit() -> anyhow::Result<()> {
+    let script = r#"
+import ctypes as c, errno, os, resource
+R = resource.RLIMIT_NOFILE
+prlimit = resource.prlimit
+pair = c.c_uint64 * 2
+libc = c.CDLL(None, use_errno=True)
+def forbidden(pid, new, old):
+    assert libc.syscall(261, pid, R, new, old) == -1
+    assert c.get_errno() == errno.EPERM
+
+original = prlimit(0, R)
+for changed in range(7):
+    ids = [1001] * 3 + [2002] * 3
+    if changed:
+        ids[changed - 1] += 1
+    r,w = os.pipe()
+    a,b = os.pipe()
+    target = os.fork()
+    if not target:
+        os.close(r)
+        os.close(b)
+        resource.setrlimit(R, (28, 32))
+        os.setresgid(*ids[3:])
+        os.setresuid(*ids[:3])
+        os.write(w, b'R')
+        assert os.read(a, 1) == b'G'
+        assert prlimit(0, R) == (19, 33)
+        os._exit(0)
+    os.close(w)
+    os.close(a)
+    assert os.read(r, 1) == b'R'
+    os.close(r)
+    caller = os.fork()
+    if not caller:
+        os.setgid(2002)
+        os.setuid(1001)
+        if changed:
+            forbidden(target, None, pair())
+            forbidden(target, pair(7, 32), None)
+        else:
+            assert prlimit(target, R, (21, 32)) == (28, 32)
+            assert prlimit(target, R) == (21, 32)
+            forbidden(target, pair(21, 33), None)
+        assert prlimit(0, R) == original
+        os._exit(0)
+    assert os.waitpid(caller, 0) == (caller, 0), changed
+    # Guest root also has CAP_SYS_RESOURCE for a target with different IDs.
+    assert prlimit(target, R, (19, 33)) == (28 if changed else 21, 32)
+    os.write(b, b'G')
+    os.close(b)
+    assert os.waitpid(target, 0) == (target, 0)
+    assert prlimit(0, R) == original
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn prlimit_arms_the_target_process_cpu_limit() -> anyhow::Result<()> {
+    let script = r#"
+import os, resource, signal, time
+R = resource.RLIMIT_CPU
+start = resource.getrlimit(R)
+r,w = os.pipe()
+a,b = os.pipe()
+pid = os.fork()
+if not pid:
+    os.close(r)
+    os.close(b)
+    def soft(number, frame):
+        assert number == signal.SIGXCPU
+        assert resource.getrlimit(R) == (2, 2)
+        os.write(w, b'S')
+    signal.signal(signal.SIGXCPU, soft)
+    os.write(w, b'R')
+    assert os.read(a, 1) == b'G'
+    # Bound the guest workload even if CPU signal delivery breaks.
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        for _ in range(2000):
+            pass
+    os._exit(91)
+os.close(w)
+os.close(a)
+assert os.read(r, 1) == b'R'
+assert resource.prlimit(pid, R, (1, 2)) == start
+assert resource.prlimit(pid, R) == (1, 2)
+os.write(b, b'G')
+os.close(b)
+assert os.read(r, 1) == b'S'
+assert os.waitpid(pid, 0) == (pid, signal.SIGKILL)
+assert os.read(r, 1) == b''
+os.close(r)
+assert resource.getrlimit(R) == start
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
 fn file_size_limits_clip_writes_and_signal_failed_extensions() -> anyhow::Result<()> {
     let script = r#"
 import errno, os, resource, signal
@@ -297,5 +503,62 @@ for _ in range(2):
         assert!(output.status.success(), "{output:?}");
         assert!(output.stderr.is_empty(), "{output:?}");
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn dumpable_is_shared_by_threads_and_reset_on_exec_and_id_changes() -> anyhow::Result<()> {
+    let script = r#"
+import ctypes, errno, os, sys, threading
+libc = ctypes.CDLL(None, use_errno=True)
+def get():
+    return libc.prctl(3, 0, 0, 0, 0)
+def set_flag(value):
+    return libc.prctl(4, value, 0, 0, 0)
+assert get() == 1
+assert set_flag(2) == -1 and ctypes.get_errno() == errno.EINVAL and get() == 1
+assert set_flag(0) == 0
+pid = os.fork()
+if pid == 0:
+    assert get() == 0
+    assert set_flag(1) == 0 and get() == 1
+    assert set_flag(0) == 0
+    os.execv(sys.executable,[sys.executable, '-S','-c',
+        'import ctypes; assert ctypes.CDLL(None).prctl(3,0,0,0,0) == 1'])
+assert os.waitpid(pid, 0) == (pid, 0)
+assert get() == 0
+assert set_flag(1) == 0 and get() == 1
+values = []
+def thread():
+    values.extend((set_flag(0), get()))
+t = threading.Thread(target=thread)
+t.start()
+t.join()
+assert values == [0, 0] and get() == 0, values
+def allow():
+    assert set_flag(1) == 0 and get() == 1
+allow()
+os.setegid(123)
+assert get() == 0
+allow()
+os.setegid(123)
+assert get() == 1
+os.setegid(0)
+assert get() == 0
+allow()
+os.seteuid(123)
+assert get() == 0
+allow()
+os.seteuid(0)
+assert get() == 0
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
     Ok(())
 }

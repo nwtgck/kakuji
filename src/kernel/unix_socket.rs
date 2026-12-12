@@ -4,7 +4,7 @@ use std::rc::{Rc, Weak};
 
 use super::syscall::{OpenFile, Socket};
 
-const MAX_QUEUED_BYTES: usize = 64 * 1024;
+const DEFAULT_BUFFER: usize = 64 * 1024;
 const MAX_QUEUED_PACKETS: usize = 256;
 const MAX_QUEUED_RIGHTS: usize = 1024;
 const EAGAIN: i32 = 11;
@@ -40,6 +40,12 @@ impl Credentials {
         bytes[8..].copy_from_slice(&self.gid.to_le_bytes());
         bytes
     }
+}
+
+#[derive(Default)]
+pub(super) struct Ancillary<'image> {
+    pub(super) credentials: Option<Credentials>,
+    pub(super) files: Vec<OpenFile<'image>>,
 }
 
 struct Packet<'image> {
@@ -79,7 +85,7 @@ impl<'image> Queue<'image> {
         }
     }
 
-    fn room(&self) -> usize {
+    fn room(&self, capacity: usize) -> usize {
         let bytes = match self {
             Self::Stream { bytes, .. } => bytes.len(),
             Self::Packets {
@@ -92,7 +98,8 @@ impl<'image> Queue<'image> {
                 *queued_bytes
             }
         };
-        MAX_QUEUED_BYTES - bytes
+        // Lowering SO_SNDBUF must preserve data already in flight.
+        capacity.saturating_sub(bytes)
     }
 
     fn is_empty(&self) -> bool {
@@ -272,6 +279,8 @@ pub(super) struct UnixSocket<'image> {
     bound: OnceCell<Vec<u8>>,
     listener: RefCell<Option<Listener<'image>>>,
     connection: OnceCell<Connection<'image>>,
+    send_buffer: Cell<usize>,
+    receive_buffer: Cell<usize>,
     pass_credentials: Cell<bool>,
     // SO_REUSEADDR is per socket. Unix path ownership still lasts until unlink.
     pub(super) reuse_address: Cell<bool>,
@@ -307,6 +316,8 @@ impl<'image> UnixSocket<'image> {
             bound: OnceCell::new(),
             listener: RefCell::new(None),
             connection: OnceCell::new(),
+            send_buffer: Cell::new(DEFAULT_BUFFER),
+            receive_buffer: Cell::new(DEFAULT_BUFFER),
             pass_credentials: Cell::new(false),
             reuse_address: Cell::new(false),
             nonblocking: Cell::new(nonblocking),
@@ -440,6 +451,27 @@ impl<'image> UnixSocket<'image> {
         }
     }
 
+    pub(super) fn buffer(&self, receive: bool) -> usize {
+        if receive {
+            self.receive_buffer.get()
+        } else {
+            self.send_buffer.get()
+        }
+    }
+
+    pub(super) fn set_buffer(&self, receive: bool, size: usize) {
+        // Linux charges AF_UNIX data to the sender. SO_RCVBUF is readable
+        // but does not impose an additional limit on the incoming queue.
+        if receive {
+            self.receive_buffer.set(size);
+        } else if self.send_buffer.replace(size) < size
+            && let Some(connection) = self.connection.get()
+        {
+            let peer = &mut connection.endpoints.borrow_mut()[1 - connection.index];
+            peer.write_revision = peer.write_revision.wrapping_add(1);
+        }
+    }
+
     pub(super) fn kind(&self) -> u32 {
         match self.kind {
             SocketKind::Stream => 1,
@@ -452,7 +484,7 @@ impl<'image> UnixSocket<'image> {
         &self,
         count: u64,
         sender: Credentials,
-        files: Vec<OpenFile<'image>>,
+        ancillary: Ancillary<'image>,
         load: impl FnOnce(usize) -> anyhow::Result<Option<Vec<u8>>>,
     ) -> anyhow::Result<Result<usize, i32>> {
         let Some(connection) = self.connection.get() else {
@@ -473,19 +505,23 @@ impl<'image> UnixSocket<'image> {
         if local.write_closed || endpoints[peer].read_closed {
             return Ok(Err(EPIPE));
         }
-        let attach =
+        // An explicit SCM_CREDENTIALS travels with the message even if
+        // the receiver enables SO_PASSCRED only after this send.
+        let Ancillary { credentials, files } = ancillary;
+        let automatic =
             endpoints[connection.index].pass_credentials || endpoints[peer].pass_credentials;
         let endpoint = &mut endpoints[peer];
         if endpoint.queued_rights + files.len() > MAX_QUEUED_RIGHTS {
             return Ok(Err(EAGAIN));
         }
         let queue = &mut endpoint.incoming;
-        let room = queue.room() as u64;
+        let capacity = self.send_buffer.get();
+        let room = queue.room(capacity) as u64;
         let count = match self.kind {
             SocketKind::Stream if count == 0 => return Ok(Ok(0)),
             SocketKind::Stream => count.min(room),
             SocketKind::SeqPacket | SocketKind::Datagram => {
-                if count > MAX_QUEUED_BYTES as u64 {
+                if count > capacity as u64 {
                     return Ok(Err(EMSGSIZE));
                 }
                 if count > room {
@@ -501,9 +537,25 @@ impl<'image> UnixSocket<'image> {
             return Ok(Err(EFAULT));
         };
         endpoint.queued_rights += files.len();
-        queue.push(bytes, attach.then_some(sender), files);
+        queue.push(bytes, credentials.or(automatic.then_some(sender)), files);
         endpoint.read_revision = endpoint.read_revision.wrapping_add(1);
         Ok(Ok(count as usize))
+    }
+
+    // A blocking stream read can span several scheduler turns. Linux
+    // preserves the same credential boundary as a single queue scan.
+    pub(super) fn sender_changed(&self, previous: Option<Credentials>) -> bool {
+        let Some(connection) = self.connection.get() else {
+            return false;
+        };
+        let endpoint = &connection.endpoints.borrow()[connection.index];
+        let Queue::Stream { spans, .. } = &endpoint.incoming else {
+            return false;
+        };
+        endpoint.pass_credentials
+            && spans.front().is_some_and(|span| {
+                Some(span.credentials.unwrap_or(Credentials::UNKNOWN)) != previous
+            })
     }
 
     pub(super) fn receive(
@@ -583,7 +635,7 @@ impl<'image> UnixSocket<'image> {
         if read_closed || !local.incoming.is_empty() {
             events |= READABLE;
         }
-        if write_closed || peer.incoming.room() != 0 {
+        if write_closed || peer.incoming.room(self.send_buffer.get()) != 0 {
             events |= WRITABLE;
         }
         if read_closed {

@@ -1,4 +1,4 @@
-use std::net::SocketAddrV4;
+use std::net::SocketAddr;
 
 use crate::network::MAX_DATAGRAM;
 
@@ -9,7 +9,7 @@ use super::super::generated::numbers::{
 };
 use super::super::{SyscallContext, read_u64};
 use super::{
-    AF_INET, EFAULT, IPPROTO_UDP, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_PEEK, SOCK_DGRAM, errno,
+    EFAULT, IPPROTO_UDP, MSG_DONTWAIT, MSG_MORE, MSG_NOSIGNAL, MSG_PEEK, SOCK_DGRAM, errno,
 };
 
 const SOL_IP: u64 = 0;
@@ -28,7 +28,7 @@ impl SyscallContext<'_, '_> {
     ) -> anyhow::Result<u64> {
         match call {
             SYS_BIND | SYS_CONNECT => {
-                let address = match self.read_socket_address(second, third as u32)? {
+                let address = match self.read_socket_address(&socket.inet, second, third as u32)? {
                     Ok(address) => address,
                     Err(error) => return Ok(errno(error)),
                 };
@@ -55,9 +55,9 @@ impl SyscallContext<'_, '_> {
             SYS_GETSOCKOPT if second == 1 && matches!(third, 3 | 4 | 38 | 39) => {
                 let value = match third {
                     3 => SOCK_DGRAM,
-                    4 => 0,
+                    4 => socket.take_error().unwrap_or_default() as u32, // SO_ERROR
                     38 => IPPROTO_UDP as u32,
-                    _ => u32::from(AF_INET),
+                    _ => socket.inet.family as u32,
                 };
                 let address = read_u64(memory, regs + 24)?;
                 let length = read_u64(memory, regs + 32)?;
@@ -96,7 +96,7 @@ impl SyscallContext<'_, '_> {
                     None
                 } else {
                     let length = read_u64(memory, regs + 40)?;
-                    match self.read_socket_address(address, length as u32)? {
+                    match self.read_socket_address(&socket.inet, address, length as u32)? {
                         Ok(peer) => Some(peer),
                         Err(error) => return Ok(errno(error)),
                     }
@@ -150,9 +150,9 @@ impl SyscallContext<'_, '_> {
         address: u64,
         count: u64,
         flags: u64,
-        peer: Option<SocketAddrV4>,
+        peer: Option<SocketAddr>,
     ) -> anyhow::Result<u64> {
-        if flags & !(MSG_DONTWAIT | MSG_NOSIGNAL) != 0 {
+        if flags & !(MSG_DONTWAIT | MSG_NOSIGNAL | MSG_MORE) != 0 {
             return Ok(errno(95));
         }
         if count > MAX_DATAGRAM as u64 {
@@ -166,7 +166,7 @@ impl SyscallContext<'_, '_> {
         };
         Ok(self.socket_result(
             socket.nonblocking.get(),
-            socket.send(&bytes, peer, self.events()),
+            socket.send(&bytes, peer, flags & MSG_MORE != 0, self.events()),
             flags,
         ))
     }
@@ -187,14 +187,14 @@ impl SyscallContext<'_, '_> {
             flags & MSG_PEEK != 0,
             |data| Ok(data.len() - self.store_user(address, data)?),
         )?;
-        if let (Ok((_, _, peer)), Some((address, length))) = (result, source)
+        if let (Ok((_, _, peer, _)), Some((address, length))) = (result, source)
             && let Err(error) = self.write_socket_address(address, length, peer)?
         {
             return Ok(errno(error));
         }
         Ok(self.socket_result(
             socket.nonblocking.get(),
-            result.map(|(count, size, _)| if flags & MSG_TRUNC != 0 { size } else { count }),
+            result.map(|(count, size, _, _)| if flags & MSG_TRUNC != 0 { size } else { count }),
             flags,
         ))
     }
@@ -208,7 +208,7 @@ impl SyscallContext<'_, '_> {
     ) -> anyhow::Result<u64> {
         let allowed = MSG_DONTWAIT
             | if send {
-                MSG_NOSIGNAL
+                MSG_NOSIGNAL | MSG_MORE
             } else {
                 MSG_PEEK | MSG_TRUNC
             };
@@ -229,7 +229,11 @@ impl SyscallContext<'_, '_> {
             let peer = if message.name == 0 {
                 None
             } else {
-                match self.read_socket_address(message.name, message.name_len as u32)? {
+                match self.read_socket_address(
+                    &socket.inet,
+                    message.name,
+                    message.name_len as u32,
+                )? {
                     Ok(peer) => Some(peer),
                     Err(error) => return Ok(errno(error)),
                 }
@@ -244,7 +248,7 @@ impl SyscallContext<'_, '_> {
                 };
                 data.extend_from_slice(&bytes);
             }
-            socket.send(&data, peer, self.events())
+            socket.send(&data, peer, flags & MSG_MORE != 0, self.events())
         } else {
             let count = message.len.min(MAX_DATAGRAM as u64) as usize;
             let result = socket.receive(count, flags & MSG_PEEK != 0, |mut data| {
@@ -263,21 +267,46 @@ impl SyscallContext<'_, '_> {
                 }
                 Ok(received)
             })?;
-            if let Ok((copied, size, peer)) = result {
+            if let Ok((copied, size, peer, ttl)) = result {
                 if message.name != 0
                     && let Err(error) =
                         self.write_socket_address(message.name, address + 8, peer)?
                 {
                     return Ok(errno(error));
                 }
-                let output_flags: u32 = if copied < size { MSG_TRUNC as u32 } else { 0 };
-                if self.store_user(address + 40, &[0; 8])? != 0
+                let mut output_flags: u32 = if copied < size { MSG_TRUNC as u32 } else { 0 };
+                let mut control_len = 0u64;
+                if socket.receive_ttl.get() {
+                    const MSG_CTRUNC: u32 = 8;
+                    // Linux arm64 cmsghdr plus a four-byte TTL, padded to 8.
+                    let room = if message.control == 0 {
+                        0
+                    } else {
+                        message.control_len
+                    };
+                    if room < 20 {
+                        output_flags |= MSG_CTRUNC;
+                    }
+                    if room >= 16 {
+                        let mut control = [0; 24];
+                        control[..8].copy_from_slice(&room.min(20).to_le_bytes());
+                        control[12..16]
+                            .copy_from_slice(&(super::socket_options::IP_TTL as u32).to_le_bytes());
+                        control[16] = ttl;
+                        control_len = room.min(24);
+                        if self.store_user(message.control, &control[..control_len as usize])? != 0
+                        {
+                            return Ok(errno(EFAULT));
+                        }
+                    }
+                }
+                if self.store_user(address + 40, &control_len.to_le_bytes())? != 0
                     || self.store_user(address + 48, &output_flags.to_le_bytes())? != 0
                 {
                     return Ok(errno(EFAULT));
                 }
             }
-            result.map(|(count, size, _)| if flags & MSG_TRUNC != 0 { size } else { count })
+            result.map(|(count, size, _, _)| if flags & MSG_TRUNC != 0 { size } else { count })
         };
         Ok(self.socket_result(socket.nonblocking.get(), result, flags))
     }

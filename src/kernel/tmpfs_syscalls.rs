@@ -175,7 +175,7 @@ impl SyscallContext<'_, '_> {
                 let rootfs = self.task.rootfs;
                 let identity = self.task.credentials.file_identity(false);
                 let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
-                match rootfs.resolve(&name, follow, identity) {
+                match rootfs.resolve_for_open(&name, follow, identity, false) {
                     Ok(GuestPath::Temporary(path)) => path.node.ok_or(2),
                     Ok(GuestPath::Image(image))
                         if call == SYS_FCHMODAT2 && image.link().is_some() =>
@@ -349,7 +349,7 @@ impl SyscallContext<'_, '_> {
             }
             match rootfs.temporary.borrow_mut().unnamed(
                 &path,
-                mode & 0o777 & !self.umask,
+                mode & 0o1777 & !self.umask,
                 flags & O_EXCL != 0,
                 identity,
             ) {
@@ -386,10 +386,10 @@ impl SyscallContext<'_, '_> {
             if path.trailing_slash || flags & O_DIRECTORY != 0 {
                 return Ok(errno(EINVAL));
             }
-            let mode = mode & 0o777 & !self.umask;
+            let mode = mode & 0o1777 & !self.umask;
             let mut fs = rootfs.temporary.borrow_mut();
             let created = if let Some(host) = &path.host {
-                fs.create_mounted(host, mode, read, write)
+                fs.create_mounted(host, mode & 0o777, read, write)
             } else {
                 fs.create(&path, mode, NodeKind::File, identity)
             };
@@ -475,7 +475,7 @@ impl SyscallContext<'_, '_> {
         }
         let pending_generation =
             (!nonblocking && read != write && peers == 0).then_some(generation);
-        let pipe = PipeEnd::open(pipe, read, write, nonblocking);
+        let pipe = PipeEnd::open(pipe, read, write, flags as u32);
         self.finish_fifo_open(
             memory,
             FifoOpen {
@@ -574,6 +574,12 @@ impl SyscallContext<'_, '_> {
         if call == SYS_UNLINKAT && rootfs.contains_host_mount(&path.path) {
             return Ok(errno(EBUSY));
         }
+        if call == SYS_UNLINKAT
+            && option & AT_REMOVEDIR != 0
+            && let Err(error) = rootfs.prepare_directory_change(&path, identity, false)
+        {
+            return Ok(errno(error));
+        }
         let mut temporary = rootfs.temporary.borrow_mut();
         let result = match call {
             SYS_MKDIRAT | SYS_MKNODAT => {
@@ -590,8 +596,9 @@ impl SyscallContext<'_, '_> {
                         _ => return Ok(errno(1)), // EPERM
                     }
                 };
+                // The guest umask only affects the nine permission bits.
                 temporary
-                    .create(&path, option as u16 & 0o777 & !self.umask, kind, identity)
+                    .create(&path, option as u16 & 0o1777 & !self.umask, kind, identity)
                     .map(|_| ())
             }
             SYS_UNLINKAT => temporary.remove(&path, option & AT_REMOVEDIR != 0, identity),
@@ -654,7 +661,7 @@ impl SyscallContext<'_, '_> {
             }
             (handle.temporary.clone(), handle.binding.clone())
         } else {
-            match rootfs.resolve(&from, follow, identity) {
+            match rootfs.resolve_for_open(&from, follow, identity, false) {
                 Ok(GuestPath::Temporary(path)) => match path.node {
                     Some(node) => (Some(node), path.binding),
                     None => return Ok(errno(2)),
@@ -791,6 +798,19 @@ impl SyscallContext<'_, '_> {
         };
         if rootfs.contains_host_mount(&from.path) || rootfs.contains_host_mount(&to.path) {
             return Ok(errno(EBUSY));
+        }
+        if from.path != to.path {
+            if let Err(error) = rootfs.prepare_directory_change(&from, identity, true) {
+                return Ok(errno(error));
+            }
+            if mode != RenameMode::NoReplace
+                && (mode == RenameMode::Exchange
+                    || from.node.as_ref().is_some_and(|node| node.is_directory()))
+                && let Err(error) =
+                    rootfs.prepare_directory_change(&to, identity, mode == RenameMode::Exchange)
+            {
+                return Ok(errno(error));
+            }
         }
         Ok(rootfs
             .temporary
@@ -980,98 +1000,5 @@ impl SyscallContext<'_, '_> {
             copied += count as u64;
         }
         Ok(if copied == 0 { errno(EFAULT) } else { copied })
-    }
-
-    pub(super) fn temporary_lock(
-        &mut self,
-        memory: &[u8],
-        file: u64,
-        command: u64,
-        address: u64,
-    ) -> anyhow::Result<u64> {
-        const F_GETLK: u64 = 5;
-        const F_SETLKW: u64 = 7;
-        const F_RDLCK: i16 = 0;
-        const F_WRLCK: i16 = 1;
-        const F_UNLCK: i16 = 2;
-        const FLOCK_SIZE: usize = 32;
-
-        let handle = self.task.file(file)?;
-        let node = handle
-            .temporary
-            .clone()
-            .context("Missing temporary file lock state")?;
-        let Some(lock) = self.cpu.user_read(&self.task.user, address, FLOCK_SIZE)? else {
-            return Ok(errno(EFAULT));
-        };
-        let kind = match i16::from_le_bytes([lock[0], lock[1]]) {
-            F_RDLCK => Some(LockKind::Read),
-            F_WRLCK => Some(LockKind::Write),
-            F_UNLCK if command != F_GETLK => None,
-            _ => return Ok(errno(EINVAL)),
-        };
-        let mode = read_u32(memory, file + io::FILE_FIELD_1 as u64)? as u32;
-        if command != F_GETLK
-            && match kind {
-                Some(LockKind::Read) => mode & FMODE_READ == 0,
-                Some(LockKind::Write) => mode & FMODE_WRITE == 0,
-                None => false,
-            }
-        {
-            return Ok(errno(9));
-        }
-        let origin = match i16::from_le_bytes([lock[2], lock[3]]) {
-            0 => 0,
-            1 => read_u64(memory, file + io::FILE_FIELD_12 as u64)?,
-            2 => node.metadata().size,
-            _ => return Ok(errno(EINVAL)),
-        };
-        let start = i128::from(origin) + i128::from(read_u64(&lock, 8)? as i64);
-        let length = i128::from(read_u64(&lock, 16)? as i64);
-        let (start, end) = if length < 0 {
-            (start + length, start)
-        } else if length == 0 {
-            (start, i128::from(i64::MAX) + 1)
-        } else {
-            (start, start + length)
-        };
-        if start < 0 || start >= end || end > i128::from(i64::MAX) + 1 {
-            return Ok(errno(EINVAL));
-        }
-        let range = start as u64..end as u64;
-        let owner = self.task.pid;
-        let conflict = kind.and_then(|kind| node.conflict(owner, &range, kind));
-        if command == F_GETLK {
-            let mut output = lock;
-            if let Some(conflict) = conflict {
-                let kind = match conflict.kind {
-                    LockKind::Read => F_RDLCK,
-                    LockKind::Write => F_WRLCK,
-                };
-                output[..2].copy_from_slice(&kind.to_le_bytes());
-                output[2..4].fill(0); // SEEK_SET
-                write_u64(&mut output, 8, conflict.range.start)?;
-                let length = if conflict.range.end == i64::MAX as u64 + 1 {
-                    0
-                } else {
-                    conflict.range.end - conflict.range.start
-                };
-                write_u64(&mut output, 16, length)?;
-                write_u32(&mut output, 24, u32::try_from(conflict.owner)?)?;
-            } else {
-                output[..2].copy_from_slice(&F_UNLCK.to_le_bytes());
-            }
-            return Ok(if self.store_user(address, &output)? == 0 {
-                0
-            } else {
-                errno(EFAULT)
-            });
-        }
-        if conflict.is_some() {
-            self.waiting = command == F_SETLKW;
-            return Ok(errno(EAGAIN));
-        }
-        node.replace_lock(owner, range, kind);
-        Ok(0)
     }
 }

@@ -8,10 +8,20 @@ use std::time::Duration;
 use anyhow::Context as _;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
+#[path = "run/environment.rs"]
+mod environment;
+#[path = "run/epoll.rs"]
+mod epoll;
 #[path = "run/event_log.rs"]
 mod event_log;
 #[path = "run/fd_links.rs"]
 mod fd_links;
+#[path = "run/guest_pty.rs"]
+mod guest_pty;
+#[path = "run/inet_options.rs"]
+mod inet_options;
+#[path = "run/ipv6.rs"]
+mod ipv6;
 #[path = "run/limits.rs"]
 mod limits;
 #[path = "run/links.rs"]
@@ -22,18 +32,28 @@ mod memory;
 mod mounts;
 #[path = "run/pidfd.rs"]
 mod pidfd;
+#[path = "run/pipe.rs"]
+mod pipe;
+#[path = "run/prepare.rs"]
+mod prepare;
 #[path = "run/procfs.rs"]
 mod procfs;
 #[path = "run/profile.rs"]
 mod profile;
+#[path = "run/record_locks.rs"]
+mod record_locks;
 #[path = "run/rootfs.rs"]
 mod rootfs;
 #[path = "run/signals.rs"]
 mod signals;
+#[path = "run/stream_flags.rs"]
+mod stream_flags;
 #[path = "run/timers.rs"]
 mod timers;
 #[path = "run/transfer.rs"]
 mod transfer;
+#[path = "run/udp.rs"]
+mod udp;
 
 const KAKUJI_BIN: &str = env!("CARGO_BIN_EXE_kakuji");
 
@@ -1159,7 +1179,8 @@ fails('missing', 0, errno.ENOENT)
 fails('', 0, errno.ENOENT)
 fails('.', 0, errno.EISDIR)
 fails('/dev/null', 0, errno.EINVAL)
-fails('/etc/passwd', 0, errno.EROFS)
+os.truncate('/etc/passwd', 0)
+assert os.stat('/etc/passwd').st_size == 0
 os.mkfifo('fifo')
 fails('fifo', 0, errno.EINVAL)
 os.symlink('target', 'link')
@@ -1218,8 +1239,10 @@ os.chdir('/tmp')
 name = 'user.test'
 assert os.listxattr('/etc/passwd') == []
 fails(errno.ENODATA, os.getxattr, '/etc/passwd', name)
-fails(errno.EROFS, os.setxattr, '/etc/passwd', name, b'1')
-fails(errno.EROFS, os.removexattr, '/etc/passwd', name)
+os.setxattr('/etc/passwd', name, b'1')
+assert os.getxattr('/etc/passwd', name) == b'1'
+os.removexattr('/etc/passwd', name)
+assert os.listxattr('/etc/passwd') == []
 fails(errno.ENOENT, os.listxattr, 'missing')
 fails(errno.EBADF, os.listxattr, 12345)
 os.mknod('target', 0o600)
@@ -1598,7 +1621,14 @@ else:
     raise AssertionError('mkdir succeeded on the existing root')
 mask = os.umask(0o077)
 os.mkdir(directory, 0o777)
-assert os.stat(directory).st_mode & 0o777 == 0o700
+assert os.stat(directory).st_mode & 0o7777 == 0o700
+os.mkdir(directory + '/sticky', 0o1755)
+assert os.stat(directory + '/sticky').st_mode & 0o7777 == 0o1700
+os.rmdir(directory + '/sticky')
+fd = os.open(directory + '/file', os.O_CREAT | os.O_RDWR, 0o1444)
+assert os.fstat(fd).st_mode & 0o7777 == 0o1400
+os.close(fd)
+os.unlink(directory + '/file')
 os.umask(mask)
 path = directory + '/test.db'
 with sqlite3.connect(path) as db:
@@ -1659,12 +1689,8 @@ os.rmdir('nested', dir_fd=dir_fd)
 os.close(dir_fd)
 os.rmdir(directory)
 assert not os.path.exists(directory)
-try:
-    open('/etc/passwd', 'r+b')
-except OSError as error:
-    assert error.errno == errno.EROFS
-else:
-    raise AssertionError('an existing image file was writable')
+with open('/etc/passwd', 'r+b') as existing:
+    assert existing.read(1)
 try:
     open(directory + '/missing', 'wb')
 except OSError as error:
@@ -2238,6 +2264,112 @@ print('unix socketpair')
     );
     assert_eq!(output.stdout, b"unix socketpair\n");
     assert!(output.stderr.is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn unix_sockets_deliver_explicit_sender_credentials_and_rights() -> anyhow::Result<()> {
+    let script = r#"
+import array, os, socket, struct
+
+def credentials(pid):
+    return (socket.SOL_SOCKET, socket.SCM_CREDENTIALS,
+            struct.pack('=iII', pid, os.getuid(), os.getgid()))
+
+for kind, data in ((socket.SOCK_STREAM, b'a'), (socket.SOCK_DGRAM, b''), (socket.SOCK_SEQPACKET, b'b')):
+    sender, receiver = socket.socketpair(type=kind)
+    with sender, receiver:
+        # The sender's PID can differ from the socketpair creator's PID.
+        pid = os.fork()
+        if pid == 0:
+            assert sender.sendmsg([data], [credentials(os.getpid())]) == len(data)
+            os._exit(0)
+        assert os.waitpid(pid, 0) == (pid, 0)
+        receiver.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        for flags in (socket.MSG_PEEK, socket.MSG_CMSG_CLOEXEC):
+            got, messages, returned, _ = receiver.recvmsg(len(data), socket.CMSG_SPACE(12), flags)
+            assert (got, messages) == (data, [credentials(pid)]), (got, messages)
+            assert returned == flags & socket.MSG_CMSG_CLOEXEC, returned
+
+        receiver.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 0)
+        assert sender.sendmsg([data], [credentials(os.getpid())]) == len(data)
+        assert receiver.recvmsg(len(data), socket.CMSG_SPACE(12))[:3] == (data, [], 0)
+
+sender, receiver = socket.socketpair()
+with sender, receiver:
+    receiver.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+    read, write = os.pipe()
+    rights = socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', [read])
+    ids = credentials(os.getpid())
+    assert sender.sendmsg([b'x'], [rights, ids]) == 1
+    os.close(read)
+    room = socket.CMSG_SPACE(12) + socket.CMSG_SPACE(4)
+    data, messages, flags, _ = receiver.recvmsg(1, room, socket.MSG_CMSG_CLOEXEC)
+    assert data == b'x' and flags == socket.MSG_CMSG_CLOEXEC
+    assert messages[0] == ids and messages[1][:2] == rights[:2]
+    fd, = array.array('i', messages[1][2])
+    assert not os.get_inheritable(fd)
+    assert os.write(write, b'pipe') == 4 and os.read(fd, 4) == b'pipe'
+    os.close(fd)
+    os.close(write)
+print('unix sender credentials')
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"unix sender credentials\n");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn unix_sockets_check_credentials_against_the_sending_task() -> anyhow::Result<()> {
+    let script = r#"
+import errno, os, socket, struct
+
+sender, receiver = socket.socketpair()
+with sender, receiver:
+    receiver.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+    os.setresgid(41, 42, 43)
+    os.setresuid(51, 52, 53)
+    pid = os.getpid()
+    def ids(pid, uid, gid):
+        return struct.pack('=iII', pid, uid, gid)
+    def send(body):
+        return sender.sendmsg([b'x'], [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS, body)])
+
+    for body, code in ((b'short', errno.EINVAL), (bytes(13), errno.EINVAL),
+                       (ids(pid, 0xffffffff, 41), errno.EINVAL),
+                       (ids(pid + 1, 51, 41), errno.EPERM),
+                       (ids(pid, 0, 41), errno.EPERM), (ids(pid, 51, 0), errno.EPERM)):
+        try:
+            send(body)
+        except OSError as error:
+            assert error.errno == code, error
+        else:
+            raise AssertionError('invalid credentials accepted')
+    for uid, gid in ((51, 41), (52, 43), (53, 42)):
+        assert send(ids(pid, uid, gid)) == 1
+    assert sender.send(b'x') == 1
+    for uid, gid in ((51, 41), (52, 43), (53, 42), (51, 41)):
+        data, messages, flags, _ = receiver.recvmsg(8, socket.CMSG_SPACE(12))
+        assert data == b'x' and flags == 0
+        assert messages == [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS, ids(pid, uid, gid))]
+print('unix credential checks')
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"unix credential checks\n");
+    assert!(output.stderr.is_empty(), "{output:?}");
     Ok(())
 }
 
@@ -3202,5 +3334,98 @@ fn tty_session(
     interaction?;
     assert_eq!(output.status.code(), Some(status));
     assert!(output.stderr.is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn standalone_tcp_listener_waits_until_the_launcher_stops() -> anyhow::Result<()> {
+    let script = r#"
+import select, socket
+with socket.socket() as listener:
+    listener.bind(('127.0.0.1', 0))
+    listener.listen()
+    assert select.select([listener], [], [], 0.02) == ([], [], [])
+    print('ready', flush=True)
+    select.select([listener], [], [])
+    raise AssertionError('an idle listener reported a connection')
+"#;
+    let mut child = runner()
+        .arg("--no-tty")
+        .arg(image()?)
+        .args(["--", "python3", "-S", "-c", script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut output = child.stdout.take().context("Missing Kakuji stdout")?;
+    let readable =
+        |output: &std::process::ChildStdout, timeout: Duration| -> anyhow::Result<bool> {
+            let mut fds = [PollFd::new(output, PollFlags::IN)];
+            Ok(poll(&mut fds, Some(&Timespec::try_from(timeout)?))? > 0)
+        };
+    let check = (|| -> anyhow::Result<()> {
+        anyhow::ensure!(readable(&output, Duration::from_secs(30))?, "No listener");
+        let mut marker = [0; 6];
+        output.read_exact(&mut marker)?;
+        anyhow::ensure!(&marker == b"ready\n", "Unexpected listener output");
+        anyhow::ensure!(
+            !readable(&output, Duration::from_millis(200))?,
+            "The guest stopped waiting for a connection"
+        );
+        Ok(())
+    })();
+    let _ = child.kill();
+    child.wait()?;
+    check?;
+    // The worker inherited stdout. Its writer must also close on interruption.
+    anyhow::ensure!(
+        readable(&output, Duration::from_secs(5))?,
+        "Orphaned worker"
+    );
+    assert_eq!(output.read(&mut [0])?, 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn unix_socket_buffers_preserve_queued_bytes_and_update_readiness() -> anyhow::Result<()> {
+    let script = r#"
+import select, socket
+S = socket.SOL_SOCKET
+for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM, socket.SOCK_SEQPACKET):
+    a, b = socket.socketpair(type=kind)
+    with a, b:
+        a.setblocking(False)
+        b.setblocking(False)
+        original = b.getsockopt(S, socket.SO_SNDBUF)
+        a.setsockopt(S, socket.SO_SNDBUF, 65536)
+        assert a.getsockopt(S, socket.SO_SNDBUF) == 131072
+        assert b.getsockopt(S, socket.SO_SNDBUF) == original
+        b.setsockopt(S, socket.SO_RCVBUF, 4096)
+        assert b.getsockopt(S, socket.SO_RCVBUF) == 8192
+        data = b'x' * 16384
+        assert a.send(data) == len(data)
+        a.setsockopt(S, socket.SO_SNDBUF, 4096)
+        assert not select.select([], [a], [], 0)[1]
+        try:
+            a.send(b'y')
+        except BlockingIOError:
+            pass
+        else:
+            raise AssertionError('Shrinking the buffer lost backpressure')
+        assert b.recv(len(data)) == data
+        assert select.select([], [a], [], 0)[1] == [a]
+        assert a.send(b'z') == 1 and b.recv(1) == b'z'
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     Ok(())
 }

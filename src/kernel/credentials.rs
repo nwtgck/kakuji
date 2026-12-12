@@ -173,20 +173,22 @@ impl ElfLoader<'_> {
             memory,
             self.current_task + translated::TASK_STRUCT_FIELD_86 as u64,
         )?;
-        let user = self.credentials.user;
-        let group = self.credentials.group;
-        for (field, id) in [
-            (translated::CRED_FIELD_1, user.real),
-            (translated::CRED_FIELD_2, group.real),
-            (translated::CRED_FIELD_3, user.saved),
-            (translated::CRED_FIELD_4, group.saved),
-            (translated::CRED_FIELD_5, user.effective),
-            (translated::CRED_FIELD_6, group.effective),
-            (translated::CRED_FIELD_7, user.effective),
-            (translated::CRED_FIELD_8, group.effective),
-        ] {
-            write_u32(memory, cred + field as u64, id)?;
-        }
-        Ok(())
+        write_ids(memory, cred, self.credentials.user, self.credentials.group)
     }
+}
+
+pub(super) fn write_ids(memory: &mut [u8], cred: u64, user: Ids, group: Ids) -> anyhow::Result<()> {
+    for (field, id) in [
+        (translated::CRED_FIELD_1, user.real),
+        (translated::CRED_FIELD_2, group.real),
+        (translated::CRED_FIELD_3, user.saved),
+        (translated::CRED_FIELD_4, group.saved),
+        (translated::CRED_FIELD_5, user.effective),
+        (translated::CRED_FIELD_6, group.effective),
+        (translated::CRED_FIELD_7, user.effective),
+        (translated::CRED_FIELD_8, group.effective),
+    ] {
+        write_u32(memory, cred + field as u64, id)?;
+    }
+    Ok(())
 }

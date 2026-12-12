@@ -23,6 +23,7 @@ const TIOCSPGRP: u32 = 0x5410;
 const TIOCGWINSZ: u32 = 0x5413;
 const FIONREAD: u32 = 0x541b;
 const FIONBIO: u32 = 0x5421;
+const FIOASYNC: u32 = 0x5452;
 const TIOCGSID: u32 = 0x5429;
 
 impl SyscallContext<'_, '_> {
@@ -101,17 +102,30 @@ impl SyscallContext<'_, '_> {
             return Ok(-9i64 as u64);
         };
         let address = read_u64(memory, regs + 16)?;
+        if command != FIONBIO
+            && let Some(super::EventFile::Pty(end)) = self.event_files.get(&file).cloned()
+        {
+            return self.pty_ioctl(memory, &end, command, address);
+        }
+        if command == FIONREAD
+            && let Some(pipe) = self.pipes.get(&file)
+        {
+            return self.write_ioctl_result(address, &pipe.available().to_le_bytes());
+        }
         if command == FIONREAD
             && let Some(super::EventFile::Inotify(instance)) = self.event_files.get(&file)
         {
             let bytes = instance.bytes() as u32;
             return self.write_ioctl_result(address, &bytes.to_le_bytes());
         }
-        if command == FIONBIO {
+        if matches!(command, FIONBIO | FIOASYNC) {
             let Some(bytes) = self.cpu.user_read(&self.task.user, address, 4)? else {
                 return Ok(-14i64 as u64);
             };
             let enabled = read_u32(&bytes, 0)? != 0;
+            if command == FIOASYNC {
+                return Ok(self.set_async(file, enabled));
+            }
             if let Some(nonblocking) = self.nonblocking_state(file) {
                 nonblocking.set(enabled);
             } else {
@@ -121,6 +135,12 @@ impl SyscallContext<'_, '_> {
                 write_u32(memory, offset, flags)?;
             }
             return Ok(0);
+        }
+        if matches!(
+            self.event_files.get(&file),
+            Some(super::EventFile::Process(_))
+        ) {
+            return self.pidfd_info(fd, command, address);
         }
         let Some(stdin) = self.stdin.as_ref().filter(|input| input.tty) else {
             return Ok(-25i64 as u64);
@@ -202,7 +222,7 @@ impl SyscallContext<'_, '_> {
         }
     }
 
-    fn write_ioctl_result(&mut self, address: u64, bytes: &[u8]) -> anyhow::Result<u64> {
+    pub(super) fn write_ioctl_result(&mut self, address: u64, bytes: &[u8]) -> anyhow::Result<u64> {
         Ok(if self.store_user(address, bytes)? == 0 {
             0
         } else {

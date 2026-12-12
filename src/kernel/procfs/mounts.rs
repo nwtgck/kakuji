@@ -11,6 +11,7 @@ pub(super) fn table(rootfs: &Rootfs, detail: bool) -> Vec<u8> {
             Filesystem::Temporary => ("tmpfs", "tmpfs"),
             Filesystem::Shared => ("shm", "tmpfs"),
             Filesystem::Proc => ("proc", "proc"),
+            Filesystem::DevPts => ("devpts", "devpts"),
             Filesystem::Host | Filesystem::HostReadOnly => ("kakuji", "kakuji"),
             _ => return,
         };
@@ -33,10 +34,11 @@ pub(super) fn table(rootfs: &Rootfs, detail: bool) -> Vec<u8> {
         (Filesystem::Temporary, b"tmp"),
         (Filesystem::Shared, b"dev/shm"),
         (Filesystem::Proc, b"proc"),
+        (Filesystem::DevPts, b"dev/pts"),
     ] {
         entry(fs as u64, Filesystem::Image, fs, b"", path);
     }
-    for (index, host) in rootfs.mounts.iter().enumerate() {
+    for host in &rootfs.mounts {
         let fs = if host.writable {
             Filesystem::Host
         } else {
@@ -47,8 +49,7 @@ pub(super) fn table(rootfs: &Rootfs, detail: bool) -> Vec<u8> {
         } else {
             Filesystem::Image
         };
-        // Launcher indices are u8. Leave low IDs for built-in filesystems.
-        entry(256 + index as u64, parent, fs, b"", &host.target);
+        entry(host.mount_id(), parent, fs, b"", &host.target);
     }
     for mount in rootfs.binds.borrow().entries() {
         let prefix = match mount.filesystem {

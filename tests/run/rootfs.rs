@@ -227,3 +227,165 @@ assert open('/tmp/data', 'rb').read() == b'persist for this guest'
     assert!(output.stderr.is_empty(), "{output:?}");
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn image_changes_follow_the_inode_and_disappear_with_the_guest() -> anyhow::Result<()> {
+    let script = r#"
+import os, stat
+os.rename('/var/log', '/var/log/')
+assert os.path.isdir('/var/log')
+path = '/etc/passwd'
+assert os.access(path, os.W_OK)
+original = os.stat(path)
+assert original.st_size > 8
+with open(path, 'rb', buffering=0) as opened:
+    data = opened.read()
+    assert data.startswith(b'root:')
+    os.link(path, '/alias')
+    with open('/alias', 'r+b') as writer:
+        assert os.pwrite(writer.fileno(), b'abc', 5) == 3
+    data = data[:5] + b'abc' + data[8:]
+    fd = opened.fileno()
+    assert os.pread(fd, len(data), 0) == data
+    assert os.stat('/alias').st_ino == original.st_ino
+    os.chown(path, 123, 456)
+    os.chmod(path, 0o640)
+    info = os.fstat(fd)
+    assert (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) == (123, 456, 0o640)
+    with open('/etc/replacement', 'wb') as f:
+        f.write(b'new')
+    os.replace('/etc/replacement', path)
+    assert open(path, 'rb').read() == b'new'
+    assert os.readlink('/proc/self/fd/%d' % fd) == path + ' (deleted)'
+    os.unlink('/alias')
+    assert os.fstat(fd).st_nlink == original.st_nlink - 1
+    assert os.pread(fd, len(data), 0) == data
+    os.unlink(path)
+    assert 'passwd' not in os.listdir('/etc') and not os.path.exists(path)
+    with open(path, 'xb') as f:
+        f.write(b'recreated')
+    assert open(path, 'rb').read() == b'recreated'
+os.chown('/root', 123, 456)
+os.chmod('/root', 0o710)
+os.chdir('/root')
+names = sorted(os.listdir('.'))
+os.rename('/root', '/moved')
+assert os.getcwd() == '/moved'
+assert sorted(os.listdir('.')) == names
+info = os.stat('.')
+assert (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) == (123, 456, 0o710)
+assert not os.path.exists('/root')
+os.mkdir('/root')
+assert not os.listdir('/root')
+"#;
+    let image = image()?;
+    for program in [
+        script,
+        "import os; assert open('/etc/passwd', 'rb').read().startswith(b'root:') and not os.path.exists('/moved')",
+    ] {
+        let output = run(
+            Path::new(&image),
+            &["--", "python3", "-S", "-c", program],
+            b"",
+        )?;
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn image_pages_preserve_unwritten_bytes_and_zero_discarded_data() -> anyhow::Result<()> {
+    let script = r#"
+import mmap, os
+path = os.__file__
+with open(path, 'r+b') as f:
+    before = f.read()
+    assert len(before) > 12288
+    fd = f.fileno()
+    assert os.pwrite(fd, b'overlap', 4094) == 7
+    expected = before[:4094] + b'overlap' + before[4101:]
+    assert open(path, 'rb').read() == expected
+    with mmap.mmap(fd, 8192) as pages:
+        assert pages[:] == expected[:8192]
+        pages[45:49] = b'maps'
+        assert os.pread(fd, 4, 45) == b'maps'
+        assert os.pwrite(fd, b'edit', 65) == 4
+        assert pages[65:69] == b'edit'
+    os.truncate(path, 8193)
+    os.ftruncate(fd, 14500)
+    assert os.pread(fd, 14500, 8192) == before[8192:8193] + bytes(14500 - 8193)
+    os.ftruncate(fd, 0)
+    os.ftruncate(fd, 4096)
+    assert open(path, 'rb').read() == bytes(4096)
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn faccessat_override_is_temporary_and_respects_effective_ids() -> anyhow::Result<()> {
+    let script = r#"
+import ctypes, errno, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+def access(number, path, mode=os.R_OK, flags=0, fd=-100, error=0):
+    result = libc.syscall(number, fd, path, mode, flags)
+    actual = ctypes.get_errno() if result else 0
+    assert actual == error, (number, path, flags, fd, actual, error)
+
+# AArch64 faccessat and faccessat2 share Linux's access checks.
+path = b'/tmp/private'
+fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+os.seteuid(123)
+for _ in range(100):
+    access(48, path)
+    access(48, b'/tmp/missing', error=errno.ENOENT)
+access(48, None, error=errno.EFAULT)
+access(439, path)
+access(439, path, flags=512, error=errno.EACCES)  # AT_EACCESS
+access(439, path, flags=0x8000, error=errno.EINVAL)
+access(439, path, mode=8, error=errno.EINVAL)
+access(439, b'', flags=4096, fd=fd)  # AT_EMPTY_PATH
+assert os.getresuid() == (0, 123, 0)
+try:
+    os.open(path, os.O_RDONLY)
+except PermissionError:
+    pass
+else:
+    raise AssertionError('open retained the real IDs')
+pid = os.fork()
+if pid == 0:
+    os.execv(sys.executable, [sys.executable, '-S', '-c', 'import os; assert os.geteuid() == 123'])
+assert os.waitpid(pid, 0) == (pid, 0)
+os.seteuid(0)
+os.close(fd)
+os.symlink('missing', '/tmp/dangling')
+access(439, b'/tmp/dangling', mode=0, flags=256)  # AT_SYMLINK_NOFOLLOW
+access(439, b'/tmp/dangling', mode=0, error=errno.ENOENT)
+
+os.chmod(path, 0o040)
+os.setgroups([])
+os.setegid(123)
+os.setresuid(124, 124, 0)
+access(48, path)
+access(439, path, flags=512, error=errno.EACCES)
+assert os.getresgid() == (0, 123, 0)
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}

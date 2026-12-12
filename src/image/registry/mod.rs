@@ -58,7 +58,7 @@ impl ImageStore {
         let status = crate::host::process::prepare_worker(
             executable,
             crate::host::process::PrepareSource::Tar(staged.path().to_owned()),
-            Some(&self.path(reference)),
+            crate::host::process::PrepareOutput::Path(self.path(reference)),
         )?;
         ensure!(status == 0, "Image preparation failed with status {status}");
         Ok(digest)

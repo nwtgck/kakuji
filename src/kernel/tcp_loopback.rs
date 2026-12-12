@@ -1,6 +1,7 @@
+use super::inet::{Family, Inet, Scope};
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::BTreeMap;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::rc::Rc;
 use std::sync::{
     Arc,
@@ -21,6 +22,10 @@ use super::egress::Egress;
 use super::udp::{ReceiveQueue, incoming_peer};
 use crate::host::egress::INCOMING_ID;
 
+#[path = "tcp_options.rs"]
+mod options;
+use options::{Closing, TransportOptions};
+
 pub(super) type SharedNetwork = Rc<RefCell<Network>>;
 pub(super) const WOULD_BLOCK: i32 = 11;
 pub(super) const BUFFER_SIZE: usize = 16 * 1024;
@@ -35,26 +40,38 @@ pub(super) struct Network {
     interface: Interface,
     device: Loopback,
     sockets: SocketSet<'static>,
-    closing: Vec<SocketHandle>,
-    ports: BTreeMap<u16, Port>,
-    listeners: BTreeMap<u16, Listener>,
+    closing: Vec<Closing>,
+    resets: BTreeSet<SocketHandle>,
+    ports: BTreeMap<(u16, Scope), Port>,
+    listeners: BTreeMap<u64, Listener>,
+    next_listener: u64,
     next_port: u16,
-    udp_ports: BTreeMap<u16, Rc<ReceiveQueue>>,
+    udp_ports: BTreeMap<(u16, Scope), Rc<ReceiveQueue>>,
     next_udp_port: u16,
     start: HostInstant,
 }
 
 struct Port {
-    bound: bool,
+    bound: usize,
     reuse: bool,
+    // Only opt-in sockets created under the same effective UID may share
+    // this local address. Each listener retains its own backlog and options.
+    shared_by: Option<(u32, IpAddr)>,
+    listeners: VecDeque<u64>,
     accepted: usize,
 }
 
 struct Listener {
-    bound: SocketAddrV4,
     backlog: usize,
+    options: TransportOptions,
     sockets: Vec<SocketHandle>,
     revision: u64,
+}
+
+fn vacant<T>(table: &BTreeMap<(u16, Scope), T>, port: u16, scope: Scope) -> bool {
+    !table
+        .range((port, Scope::V4)..=(port, Scope::Dual))
+        .any(|(&(_, existing), _)| scope.conflicts(existing))
 }
 
 impl Network {
@@ -66,6 +83,9 @@ impl Network {
             addresses
                 .push(IpCidr::new(IpAddress::Ipv4(Ipv4Addr::LOCALHOST), 8))
                 .expect("room for the IPv4 loopback address");
+            addresses
+                .push(IpCidr::new(IpAddress::Ipv6(Ipv6Addr::LOCALHOST), 128))
+                .expect("room for the IPv6 loopback address");
         });
         Self {
             egress,
@@ -73,8 +93,10 @@ impl Network {
             device,
             sockets: SocketSet::new(Vec::new()),
             closing: Vec::new(),
+            resets: BTreeSet::new(),
             ports: BTreeMap::new(),
             listeners: BTreeMap::new(),
+            next_listener: 0,
             next_port: FIRST_EPHEMERAL_PORT,
             udp_ports: BTreeMap::new(),
             next_udp_port: FIRST_EPHEMERAL_PORT,
@@ -85,6 +107,7 @@ impl Network {
     pub(super) fn reserve_udp(
         &mut self,
         requested: u16,
+        scope: Scope,
         queue: Rc<ReceiveQueue>,
     ) -> Result<u16, i32> {
         let port = if requested != 0 {
@@ -94,25 +117,40 @@ impl Network {
                 .find_map(|_| {
                     let port = self.next_udp_port;
                     self.next_udp_port = port.checked_add(1).unwrap_or(FIRST_EPHEMERAL_PORT);
-                    (!self.udp_ports.contains_key(&port)).then_some(port)
+                    vacant(&self.udp_ports, port, scope).then_some(port)
                 })
                 .ok_or(98)?
         };
-        let std::collections::btree_map::Entry::Vacant(entry) = self.udp_ports.entry(port) else {
+        if !vacant(&self.udp_ports, port, scope) {
             return Err(98); // EADDRINUSE
-        };
-        entry.insert(queue);
+        }
+        self.udp_ports.insert((port, scope), queue);
         Ok(port)
     }
 
-    pub(super) fn release_udp(&mut self, port: u16) {
-        self.udp_ports.remove(&port);
+    pub(super) fn release_udp(&mut self, port: u16, scope: Scope) {
+        self.udp_ports.remove(&(port, scope));
     }
 
-    pub(super) fn deliver_udp(&self, port: u16, peer: SocketAddrV4, data: Vec<u8>) {
-        if let Some(queue) = self.udp_ports.get(&port) {
-            queue.deliver(Ipv4Addr::LOCALHOST, peer, data);
-        }
+    pub(super) fn deliver_udp(&self, port: u16, peer: SocketAddr, data: Vec<u8>) -> bool {
+        self.udp_ports
+            .get(&(port, Scope::V4))
+            .or_else(|| self.udp_ports.get(&(port, Scope::Dual)))
+            .is_some_and(|queue| queue.deliver(Ipv4Addr::LOCALHOST.into(), peer, data, 64))
+    }
+
+    pub(super) fn deliver_local_udp(
+        &self,
+        destination: SocketAddr,
+        peer: SocketAddr,
+        data: Vec<u8>,
+        ttl: u8,
+    ) -> bool {
+        let port = destination.port();
+        self.udp_ports
+            .get(&(port, Scope::native(destination)))
+            .or_else(|| self.udp_ports.get(&(port, Scope::Dual)))
+            .is_some_and(|queue| queue.deliver(destination.ip(), peer, data, ttl))
     }
 
     pub(super) fn pump_egress(&mut self) -> std::io::Result<Option<bool>> {
@@ -122,9 +160,9 @@ impl Network {
         let progress = egress.pump()?;
         for (id, port, data) in egress.datagrams() {
             if id >= INCOMING_ID {
-                self.deliver_udp(port, incoming_peer(id), data);
+                self.deliver_udp(port, incoming_peer(id).into(), data);
             } else if let Ok(local) = u16::try_from(id) {
-                self.deliver_udp(local, SocketAddrV4::new(Ipv4Addr::LOCALHOST, port), data);
+                self.deliver_udp(local, (Ipv4Addr::LOCALHOST, port).into(), data);
             }
         }
         Ok(Some(progress))
@@ -132,19 +170,32 @@ impl Network {
 
     pub(super) fn next_deadline(&mut self) -> Option<HostInstant> {
         let now = Instant::from_millis(self.start.elapsed().as_millis() as i64);
-        let deadline = self.interface.poll_at(now, &self.sockets)?;
-        self.start
-            .checked_add(Duration::from_millis(deadline.total_millis().max(0) as u64))
+        let transport = self
+            .interface
+            .poll_at(now, &self.sockets)
+            .and_then(|deadline| {
+                self.start
+                    .checked_add(Duration::from_millis(deadline.total_millis().max(0) as u64))
+            });
+        self.closing
+            .iter()
+            .filter_map(|entry| entry.deadline)
+            .chain(transport)
+            .min()
     }
 
     pub(super) fn poll(&mut self) {
+        if !self.closing.is_empty() {
+            self.expire_linger();
+        }
         let now = Instant::from_millis(self.start.elapsed().as_millis() as i64);
         while self
             .interface
             .poll(now, &mut self.device, &mut self.sockets)
             != PollResult::None
         {}
-        self.closing.retain(|&handle| {
+        self.closing.retain(|entry| {
+            let handle = entry.handle;
             let state = self.sockets.get::<tcp::Socket>(handle).state();
             if matches!(state, State::Closed | State::TimeWait) {
                 self.sockets.remove(handle);
@@ -155,63 +206,89 @@ impl Network {
         });
     }
 
-    fn add_socket(&mut self) -> Result<SocketHandle, i32> {
+    fn add_socket(&mut self, options: TransportOptions) -> Result<SocketHandle, i32> {
         self.poll();
         if self.sockets.iter().count() >= MAX_TCP_SOCKETS {
             return Err(105); // ENOBUFS
         }
-        Ok(self.sockets.add(tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0; RECEIVE_QUEUE_BYTES]),
-            tcp::SocketBuffer::new(vec![0; BUFFER_SIZE]),
-        )))
+        let handle = self.sockets.add(options.create());
+        self.resets.remove(&handle);
+        Ok(handle)
     }
 
-    fn reserve(&mut self, mut address: SocketAddrV4, reuse: bool) -> Result<SocketAddrV4, i32> {
+    fn reserve(
+        &mut self,
+        mut address: SocketAddr,
+        scope: Scope,
+        reuse: bool,
+        reuse_uid: Option<u32>,
+    ) -> Result<SocketAddr, i32> {
         if address.port() == 0 {
             let port = (FIRST_EPHEMERAL_PORT..=u16::MAX)
                 .find_map(|_| {
                     let port = self.next_port;
                     self.next_port = port.checked_add(1).unwrap_or(FIRST_EPHEMERAL_PORT);
-                    (!self.ports.contains_key(&port)).then_some(port)
+                    vacant(&self.ports, port, scope).then_some(port)
                 })
                 .ok_or(98)?; // EADDRINUSE
             address.set_port(port);
         }
         use std::collections::btree_map::Entry;
-        match self.ports.entry(address.port()) {
+        let port = address.port();
+        if self
+            .ports
+            .range((port, Scope::V4)..=(port, Scope::Dual))
+            .any(|(&(_, other), _)| scope != other && scope.conflicts(other))
+        {
+            return Err(98);
+        }
+        let shared_by = reuse_uid.map(|uid| (uid, address.ip()));
+        match self.ports.entry((port, scope)) {
             Entry::Vacant(entry) => {
                 entry.insert(Port {
-                    bound: true,
+                    bound: 1,
                     reuse,
+                    shared_by,
+                    listeners: VecDeque::new(),
                     accepted: 0,
                 });
             }
-            Entry::Occupied(mut entry) if reuse && !entry.get().bound && entry.get().reuse => {
-                entry.get_mut().bound = true;
+            Entry::Occupied(mut entry) => {
+                let port = entry.get_mut();
+                if port.bound == 0 && reuse && port.reuse {
+                    port.shared_by = shared_by;
+                } else if shared_by.is_none() || port.shared_by != shared_by {
+                    return Err(98); // EADDRINUSE
+                }
+                port.bound += 1;
             }
-            _ => return Err(98), // EADDRINUSE
         }
         Ok(address)
     }
 
-    fn release(&mut self, number: u16, bound: bool) {
+    fn release(&mut self, number: (u16, Scope), bound: bool) {
         if let Some(port) = self.ports.get_mut(&number) {
             if bound {
-                port.bound = false;
+                port.bound -= 1;
             } else {
                 port.accepted -= 1;
             }
-            if !port.bound && port.accepted == 0 {
+            if port.bound == 0 && port.accepted == 0 {
                 self.ports.remove(&number);
             }
         }
     }
 
-    fn listen_socket(&mut self, address: SocketAddrV4) -> Result<SocketHandle, i32> {
-        let handle = self.add_socket()?;
+    fn listen_socket(
+        &mut self,
+        port: u16,
+        scope: Scope,
+        options: TransportOptions,
+    ) -> Result<SocketHandle, i32> {
+        let handle = self.add_socket(options)?;
         let endpoint = IpListenEndpoint {
-            addr: (!address.ip().is_unspecified()).then_some(IpAddress::Ipv4(*address.ip())),
-            port: address.port(),
+            addr: scope.loopback().map(IpAddress::from),
+            port,
         };
         if self
             .sockets
@@ -225,23 +302,42 @@ impl Network {
         Ok(handle)
     }
 
-    fn prepare_incoming(&mut self, port: u16) -> Result<(), i32> {
+    fn prepare_incoming(&mut self, peer: SocketAddr) -> Result<(), i32> {
         self.poll();
-        let Some(listener) = self.listeners.get(&port) else {
+        let port = peer.port();
+        let native = Scope::native(peer);
+        let scope = if self.ports.contains_key(&(port, native)) {
+            native
+        } else {
+            Scope::Dual
+        };
+        let Some(group) = self.ports.get_mut(&(port, scope)) else {
             return Ok(());
         };
-        if listener.sockets.len() >= listener.backlog
-            || listener
+        // Choose one accept queue per new connection. Existing flows stay
+        // attached to that listener even if group membership later changes.
+        let mut selected = None;
+        for _ in 0..group.listeners.len() {
+            let id = group.listeners[0];
+            group.listeners.rotate_left(1);
+            let listener = self.listeners.get(&id).ok_or(22)?;
+            if listener
                 .sockets
                 .iter()
                 .any(|&handle| self.sockets.get::<tcp::Socket>(handle).state() == State::Listen)
-        {
-            return Ok(());
+            {
+                return Ok(());
+            }
+            if listener.sockets.len() < listener.backlog {
+                selected = Some((id, listener.options));
+                break;
+            }
         }
-        // Add a passive socket only when the next connection needs one.
-        let bound = listener.bound;
-        let handle = self.listen_socket(bound)?;
-        let listener = self.listeners.get_mut(&port).ok_or(22)?;
+        let Some((id, options)) = selected else {
+            return Ok(());
+        };
+        let handle = self.listen_socket(port, scope, options)?;
+        let listener = self.listeners.get_mut(&id).ok_or(22)?;
         listener.sockets.push(handle);
         listener.revision = listener.revision.wrapping_add(1);
         Ok(())
@@ -251,29 +347,34 @@ impl Network {
 #[derive(Clone, Copy)]
 enum Endpoint {
     Unbound,
-    Bound(SocketAddrV4),
-    Listener(SocketAddrV4),
+    Bound(SocketAddr),
+    Listener(SocketAddr, u64),
     Stream {
         handle: SocketHandle,
-        local: SocketAddrV4,
-        peer: SocketAddrV4,
+        local: SocketAddr,
+        peer: SocketAddr,
         connecting: bool,
         owns_port: bool,
     },
     Remote {
         id: u32,
-        local: SocketAddrV4,
+        local: SocketAddr,
         peer: SocketAddrV4,
         connecting: bool,
     },
 }
 
 pub(super) struct TcpSocket {
+    pub(super) inet: Inet,
     network: SharedNetwork,
     endpoint: Cell<Endpoint>,
     pub(super) nonblocking: Cell<bool>,
     no_delay: Cell<bool>,
+    options: Cell<TransportOptions>,
+    pub(super) linger: Cell<(bool, u32)>,
     reuse_address: Cell<bool>,
+    reuse_port: Cell<bool>,
+    owner_uid: u32,
     keepalive: Cell<TcpKeepalive>,
     revisions: OnceCell<[Arc<PollRevision>; 2]>,
 }
@@ -289,18 +390,37 @@ impl Wake for PollRevision {
 
 impl TcpSocket {
     pub(super) fn new(network: SharedNetwork, nonblocking: bool) -> Self {
+        Self::with_inet(network, nonblocking, Inet::new(Family::V4), 0)
+    }
+
+    pub(super) fn with_inet(
+        network: SharedNetwork,
+        nonblocking: bool,
+        inet: Inet,
+        owner_uid: u32,
+    ) -> Self {
         Self {
+            inet,
             network,
             endpoint: Cell::new(Endpoint::Unbound),
             nonblocking: Cell::new(nonblocking),
             no_delay: Cell::new(false),
+            options: Cell::default(),
+            linger: Cell::default(),
             reuse_address: Cell::new(false),
+            reuse_port: Cell::new(false),
+            owner_uid,
             keepalive: Cell::default(),
             revisions: OnceCell::new(),
         }
     }
 
     pub(super) fn socket_error(&self) -> u32 {
+        if let Endpoint::Stream { handle, .. } = self.endpoint.get()
+            && self.network.borrow_mut().resets.remove(&handle)
+        {
+            return 104; // ECONNRESET
+        }
         if let Endpoint::Remote {
             id,
             local,
@@ -315,10 +435,9 @@ impl TcpSocket {
             if connecting {
                 if error != 0 {
                     egress.close(id);
-                    self.endpoint.set(Endpoint::Bound(SocketAddrV4::new(
-                        Ipv4Addr::UNSPECIFIED,
-                        local.port(),
-                    )));
+                    self.endpoint.set(Endpoint::Bound(
+                        (Ipv4Addr::UNSPECIFIED, local.port()).into(),
+                    ));
                 } else if stream.connected().is_ok() {
                     self.endpoint.set(Endpoint::Remote {
                         id,
@@ -418,7 +537,7 @@ impl TcpSocket {
         self.reuse_address.set(value);
         let port = match self.endpoint.get() {
             Endpoint::Bound(local)
-            | Endpoint::Listener(local)
+            | Endpoint::Listener(local, _)
             | Endpoint::Stream {
                 local,
                 owns_port: true,
@@ -427,85 +546,158 @@ impl TcpSocket {
             | Endpoint::Remote { local, .. } => local.port(),
             _ => return,
         };
-        if let Some(port) = self.network.borrow_mut().ports.get_mut(&port) {
+        if let Some(port) = self
+            .network
+            .borrow_mut()
+            .ports
+            .get_mut(&(port, self.inet.scope()))
+        {
             port.reuse = value;
         }
     }
 
-    pub(super) fn bind(&self, address: SocketAddrV4) -> Result<(), i32> {
+    pub(super) fn reuse_port(&self) -> bool {
+        self.reuse_port.get()
+    }
+
+    pub(super) fn set_reuse_port(&self, value: bool) -> Result<(), i32> {
+        if value == self.reuse_port() {
+            return Ok(());
+        }
+        match self.endpoint.get() {
+            Endpoint::Unbound => {}
+            Endpoint::Bound(local) | Endpoint::Listener(local, _) => {
+                let mut network = self.network.borrow_mut();
+                let port = network
+                    .ports
+                    .get_mut(&(local.port(), self.inet.scope()))
+                    .ok_or(22)?;
+                // Never grant one member permission to change another
+                // owner's binding or detach an active group.
+                if port.bound != 1 {
+                    return Err(22);
+                }
+                port.shared_by = value.then_some((self.owner_uid, local.ip()));
+            }
+            _ => return Err(22),
+        }
+        self.reuse_port.set(value);
+        Ok(())
+    }
+
+    pub(super) fn bind(&self, address: SocketAddr) -> Result<(), i32> {
+        self.reserve_address(address, true)
+    }
+
+    fn reserve_address(&self, address: SocketAddr, explicit: bool) -> Result<(), i32> {
         if !matches!(self.endpoint.get(), Endpoint::Unbound) {
             return Err(22); // EINVAL
         }
-        if *address.ip() != Ipv4Addr::LOCALHOST && !address.ip().is_unspecified() {
+        if !address.ip().is_unspecified() && Scope::native(address).loopback() != Some(address.ip())
+        {
             return Err(99); // EADDRNOTAVAIL
         }
-        let address = self
-            .network
-            .borrow_mut()
-            .reserve(address, self.reuse_address())?;
+        let scope = self.inet.bind_scope(address)?;
+        let address = self.network.borrow_mut().reserve(
+            address,
+            scope,
+            self.reuse_address(),
+            self.reuse_port().then_some(self.owner_uid),
+        )?;
+        self.inet.record_bind(scope, explicit);
         self.endpoint.set(Endpoint::Bound(address));
         Ok(())
     }
 
+    pub(super) fn listening(&self) -> bool {
+        matches!(self.endpoint.get(), Endpoint::Listener(..))
+    }
+
     pub(super) fn listen(&self, backlog: i32) -> Result<(), i32> {
         if matches!(self.endpoint.get(), Endpoint::Unbound) {
-            self.bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))?;
+            self.bind(self.inet.family.unspecified())?;
         }
         let backlog = (backlog as u32 as usize).clamp(1, MAX_TCP_SOCKETS);
         let mut network = self.network.borrow_mut();
         let address = match self.endpoint.get() {
             Endpoint::Bound(address) => address,
-            Endpoint::Listener(address) => {
-                network
-                    .listeners
-                    .get_mut(&address.port())
-                    .ok_or(22)?
-                    .backlog = backlog;
+            Endpoint::Listener(_, id) => {
+                network.listeners.get_mut(&id).ok_or(22)?.backlog = backlog;
                 return Ok(());
             }
             _ => return Err(22),
         };
-        let handle = network.listen_socket(address)?;
+        if network.listeners.len() >= MAX_TCP_SOCKETS {
+            return Err(105);
+        }
+        let id = network.next_listener;
+        network.next_listener = id.wrapping_add(1);
+        network
+            .ports
+            .get_mut(&(address.port(), self.inet.scope()))
+            .ok_or(22)?
+            .listeners
+            .push_back(id);
         network.listeners.insert(
-            address.port(),
+            id,
             Listener {
-                bound: address,
                 backlog,
-                sockets: vec![handle],
+                options: self.options.get(),
+                sockets: Vec::new(),
                 revision: 0,
             },
         );
-        self.endpoint.set(Endpoint::Listener(address));
+        self.endpoint.set(Endpoint::Listener(address, id));
         Ok(())
     }
 
-    pub(super) fn connect(&self, peer: SocketAddrV4, events: super::Events<'_>) -> Result<(), i32> {
-        if *peer.ip() != Ipv4Addr::LOCALHOST
-            || self
-                .network
-                .borrow()
-                .egress
-                .as_ref()
-                .is_some_and(|egress| egress.redirects(peer, Transport::Tcp))
+    pub(super) fn connect(&self, peer: SocketAddr, events: super::Events<'_>) -> Result<(), i32> {
+        let peer = self.inet.destination(peer)?;
+        // An IPv6 socket, including a mapped IPv4 destination, has no path
+        // to the host broker or to a guest-to-host port redirect.
+        if self.inet.family == Family::V4
+            && let SocketAddr::V4(v4) = peer
+            && (*v4.ip() != Ipv4Addr::LOCALHOST
+                || self
+                    .network
+                    .borrow()
+                    .egress
+                    .as_ref()
+                    .is_some_and(|egress| egress.redirects(v4, Transport::Tcp)))
         {
-            return self.connect_remote(peer, events);
+            return self.connect_remote(v4, events);
         }
         self.connect_local(peer)
     }
 
-    pub(super) fn connect_local(&self, peer: SocketAddrV4) -> Result<(), i32> {
+    pub(super) fn connect_local(&self, peer: impl Into<SocketAddr>) -> Result<(), i32> {
+        let peer = peer.into();
+        if Some(peer.ip()) != Scope::native(peer).loopback() {
+            return Err(101); // ENETUNREACH
+        }
         if peer.port() == 0 {
             return Err(111); // ECONNREFUSED
         }
         if matches!(self.endpoint.get(), Endpoint::Unbound) {
-            self.bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?;
+            self.reserve_address(SocketAddr::new(peer.ip(), 0), false)?;
         }
         let mut network = self.network.borrow_mut();
         let (handle, local, started) = match self.endpoint.get() {
             Endpoint::Bound(mut local) => {
-                local.set_ip(Ipv4Addr::LOCALHOST);
-                network.prepare_incoming(peer.port())?;
-                let handle = network.add_socket()?;
+                local.set_ip(peer.ip());
+                // A shared local port still cannot identify two active
+                // streams with identical endpoints.
+                if self.reuse_port()
+                    && network.sockets.iter().any(|(_, socket)| {
+                        let smoltcp::socket::Socket::Tcp(socket) = socket;
+                        socket.local_endpoint() == Some(local.into())
+                            && socket.remote_endpoint() == Some(peer.into())
+                    })
+                {
+                    return Err(99); // EADDRNOTAVAIL
+                }
+                network.prepare_incoming(peer)?;
+                let handle = network.add_socket(self.options.get())?;
                 let Network {
                     interface, sockets, ..
                 } = &mut *network;
@@ -589,11 +781,16 @@ impl TcpSocket {
             socket => {
                 let (local, reserved) = match socket {
                     Endpoint::Unbound => (
-                        network.reserve(SocketAddrV4::new(source, 0), self.reuse_address())?,
+                        network.reserve(
+                            (source, 0).into(),
+                            Scope::V4,
+                            self.reuse_address(),
+                            None,
+                        )?,
                         true,
                     ),
                     Endpoint::Bound(address) if address.ip().is_unspecified() => {
-                        (SocketAddrV4::new(source, address.port()), false)
+                        ((source, address.port()).into(), false)
                     }
                     Endpoint::Bound(address)
                         if address.ip().is_loopback() && peer.ip().is_loopback() =>
@@ -624,7 +821,7 @@ impl TcpSocket {
                     }
                     Err(error) => {
                         if reserved {
-                            network.release(local.port(), true);
+                            network.release((local.port(), Scope::V4), true);
                         }
                         Err(error)
                     }
@@ -646,22 +843,21 @@ impl TcpSocket {
             Err(WOULD_BLOCK) => Err(WOULD_BLOCK),
             Err(error) => {
                 egress.close(id);
-                self.endpoint.set(Endpoint::Bound(SocketAddrV4::new(
-                    Ipv4Addr::UNSPECIFIED,
-                    local.port(),
-                )));
+                self.endpoint.set(Endpoint::Bound(
+                    (Ipv4Addr::UNSPECIFIED, local.port()).into(),
+                ));
                 Err(error)
             }
         }
     }
 
     pub(super) fn accept(&self, nonblocking: bool) -> Result<Self, i32> {
-        let Endpoint::Listener(bound) = self.endpoint.get() else {
+        let Endpoint::Listener(bound, id) = self.endpoint.get() else {
             return Err(22); // EINVAL
         };
         let mut network = self.network.borrow_mut();
         network.poll();
-        let listener = network.listeners.get(&bound.port()).ok_or(22)?;
+        let listener = network.listeners.get(&id).ok_or(22)?;
         let (index, handle) = listener
             .sockets
             .iter()
@@ -676,7 +872,7 @@ impl TcpSocket {
             .ok_or(WOULD_BLOCK)?;
         network
             .listeners
-            .get_mut(&bound.port())
+            .get_mut(&id)
             .ok_or(22)?
             .sockets
             .remove(index);
@@ -686,42 +882,52 @@ impl TcpSocket {
             network.sockets.remove(handle);
             return Err(103); // ECONNABORTED
         };
-        let IpAddress::Ipv4(local_ip) = local.addr;
-        let IpAddress::Ipv4(peer_ip) = peer.addr;
         connection.set_nagle_enabled(!self.no_delay());
         connection.set_keep_alive(self.keepalive_interval());
-        network.ports.get_mut(&bound.port()).ok_or(22)?.accepted += 1;
-        let connection = Self::new(self.network.clone(), nonblocking);
+        network
+            .ports
+            .get_mut(&(bound.port(), self.inet.scope()))
+            .ok_or(22)?
+            .accepted += 1;
+        let connection = Self::with_inet(
+            self.network.clone(),
+            nonblocking,
+            self.inet.clone(),
+            self.owner_uid,
+        );
+        connection.options.set(self.options.get());
+        connection.linger.set(self.linger.get());
         connection.no_delay.set(self.no_delay());
         connection.reuse_address.set(self.reuse_address());
+        connection.reuse_port.set(self.reuse_port());
         connection.keepalive.set(self.keepalive());
         connection.endpoint.set(Endpoint::Stream {
             handle,
-            local: SocketAddrV4::new(local_ip, local.port),
-            peer: SocketAddrV4::new(peer_ip, peer.port),
+            local: local.into(),
+            peer: peer.into(),
             connecting: false,
             owns_port: false,
         });
         Ok(connection)
     }
 
-    pub(super) fn local_addr(&self) -> SocketAddrV4 {
-        match self.endpoint.get() {
-            Endpoint::Unbound => SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
+    pub(super) fn local_addr(&self) -> SocketAddr {
+        self.inet.name(match self.endpoint.get() {
+            Endpoint::Unbound => self.inet.family.unspecified(),
             Endpoint::Bound(address)
-            | Endpoint::Listener(address)
+            | Endpoint::Listener(address, _)
             | Endpoint::Stream { local: address, .. }
             | Endpoint::Remote { local: address, .. } => address,
-        }
+        })
     }
 
-    pub(super) fn peer_addr(&self) -> Result<SocketAddrV4, i32> {
+    pub(super) fn peer_addr(&self) -> Result<SocketAddr, i32> {
         match self.endpoint.get() {
             Endpoint::Stream {
                 peer,
                 connecting: false,
                 ..
-            } => Ok(peer),
+            } => Ok(self.inet.name(peer)),
             Endpoint::Remote { id, peer, .. } => self
                 .network
                 .borrow_mut()
@@ -730,7 +936,7 @@ impl TcpSocket {
                 .expect("network broker")
                 .stream(id)
                 .connected()
-                .map(|()| peer)
+                .map(|()| peer.into())
                 .map_err(|_| 107),
             _ => Err(107), // ENOTCONN
         }
@@ -770,6 +976,9 @@ impl TcpSocket {
         };
         let mut network = self.network.borrow_mut();
         network.poll();
+        if network.resets.remove(&handle) {
+            return Err(104);
+        }
         let connection = network.sockets.get_mut::<tcp::Socket>(handle);
         if data.is_empty() {
             return Ok(0);
@@ -783,6 +992,56 @@ impl TcpSocket {
         let count = connection.send_slice(data).map_err(|_| 32)?;
         network.poll();
         Ok(count)
+    }
+
+    pub(super) fn peek_all(
+        &self,
+        count: usize,
+        nonblocking: bool,
+        store: impl FnOnce(&[u8]) -> anyhow::Result<usize>,
+    ) -> anyhow::Result<Result<usize, i32>> {
+        // The broker can only supply its next chunk after consumption.
+        let Endpoint::Stream { handle, .. } = self.endpoint.get() else {
+            return self.receive(count, true, store);
+        };
+        let mut network = self.network.borrow_mut();
+        network.poll();
+        let socket = network.sockets.get_mut::<tcp::Socket>(handle);
+        let target = count.min(socket.recv_capacity());
+        let available = target.min(socket.recv_queue());
+        if available < target
+            && (!nonblocking || available == 0)
+            && matches!(
+                socket.state(),
+                State::Established | State::FinWait1 | State::FinWait2
+            )
+        {
+            return Ok(Err(WOULD_BLOCK));
+        }
+        if available == 0 {
+            return Ok(if network.resets.remove(&handle) {
+                Err(104)
+            } else {
+                Ok(0)
+            });
+        }
+        let Ok(prefix) = socket.peek(available) else {
+            return Ok(Err(104));
+        };
+        let copied = if prefix.len() == available {
+            store(prefix)?
+        } else {
+            // Only a prefix wrapping around the TCP receive ring needs a copy.
+            let mut data = vec![0; available];
+            let Ok(n) = socket.peek_slice(&mut data) else {
+                return Ok(Err(104));
+            };
+            store(&data[..n])?
+        };
+        Ok(match copied {
+            0 => Err(14),
+            copied => Ok(copied),
+        })
     }
 
     pub(super) fn receive(
@@ -813,6 +1072,8 @@ impl TcpSocket {
         if !connection.can_recv() {
             return Ok(if connection.may_recv() {
                 Err(WOULD_BLOCK)
+            } else if network.resets.remove(&handle) {
+                Err(104)
             } else {
                 Ok(0)
             });
@@ -861,11 +1122,11 @@ impl TcpSocket {
         let revisions = edge.then(|| self.revisions.get_or_init(Default::default));
         let handle = match endpoint {
             Endpoint::Unbound | Endpoint::Bound(_) => return (0, [0; 2]),
-            Endpoint::Listener(bound) => {
+            Endpoint::Listener(_, id) => {
                 let Network {
                     listeners, sockets, ..
                 } = &mut *network;
-                let Some(listener) = listeners.get(&bound.port()) else {
+                let Some(listener) = listeners.get(&id) else {
                     return (0, [0; 2]);
                 };
                 let mut ready = false;
@@ -920,7 +1181,12 @@ impl TcpSocket {
             }
             _ => unreachable!("Unbound socket has no poll state"),
         };
-        (flags, revisions)
+        let reset = if network.resets.contains(&handle) {
+            POLLERR
+        } else {
+            0
+        };
+        (flags | reset, revisions)
     }
 }
 
@@ -929,9 +1195,12 @@ impl Drop for TcpSocket {
         let mut network = self.network.borrow_mut();
         match self.endpoint.get() {
             Endpoint::Unbound => {}
-            Endpoint::Bound(address) => network.release(address.port(), true),
-            Endpoint::Listener(address) => {
-                if let Some(listener) = network.listeners.remove(&address.port()) {
+            Endpoint::Bound(address) => network.release((address.port(), self.inet.scope()), true),
+            Endpoint::Listener(address, id) => {
+                if let Some(port) = network.ports.get_mut(&(address.port(), self.inet.scope())) {
+                    port.listeners.retain(|&member| member != id);
+                }
+                if let Some(listener) = network.listeners.remove(&id) {
                     for &handle in &listener.sockets {
                         network.sockets.get_mut::<tcp::Socket>(handle).abort();
                     }
@@ -940,7 +1209,7 @@ impl Drop for TcpSocket {
                         network.sockets.remove(handle);
                     }
                 }
-                network.release(address.port(), true);
+                network.release((address.port(), self.inet.scope()), true);
             }
             Endpoint::Stream {
                 handle,
@@ -948,15 +1217,41 @@ impl Drop for TcpSocket {
                 owns_port,
                 ..
             } => {
-                network.sockets.get_mut::<tcp::Socket>(handle).close();
-                network.closing.push(handle);
+                network.close_local(handle, self.linger.get());
                 network.poll();
-                network.release(local.port(), owns_port);
+                network.release((local.port(), self.inet.scope()), owns_port);
             }
             Endpoint::Remote { id, local, .. } => {
                 network.egress.as_mut().expect("network broker").close(id);
-                network.release(local.port(), true);
+                network.release((local.port(), Scope::V4), true);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sharing_a_tcp_port_requires_the_same_socket_owner() {
+        let network = Rc::new(RefCell::new(Network::new(None)));
+        let open = |uid| TcpSocket::with_inet(network.clone(), false, Inet::new(Family::V4), uid);
+        let listener = open(1000);
+        assert_eq!(listener.set_reuse_port(true), Ok(()));
+        assert_eq!(listener.bind((Ipv4Addr::LOCALHOST, 0).into()), Ok(()));
+        assert_eq!(listener.listen(1), Ok(()));
+        let address = listener.local_addr();
+        let other = open(1001);
+        assert_eq!(other.set_reuse_port(true), Ok(()));
+        assert_eq!(other.bind(address), Err(98));
+        let member = open(1000);
+        assert_eq!(member.set_reuse_port(true), Ok(()));
+        assert_eq!(member.bind(address), Ok(()));
+        assert_eq!(member.listen(1), Ok(()));
+        drop(listener);
+        assert_eq!(other.bind(address), Err(98));
+        drop(member);
+        assert_eq!(other.bind(address), Ok(()));
     }
 }

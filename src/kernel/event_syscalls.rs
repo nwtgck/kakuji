@@ -1,11 +1,16 @@
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use rustix::event::PollFlags;
 
+#[path = "nested_epoll.rs"]
+mod nesting;
+pub(in super::super) use nesting::EpollSet;
+
+use super::async_io::StreamWatch;
 use super::generated::numbers::{SYS_INOTIFY_INIT1, SYS_INOTIFY_RM_WATCH};
 use super::pidfd::PidFd;
 use super::{PollWait, timerfd::TimerFd};
@@ -14,15 +19,16 @@ use crate::image::FileData;
 use crate::kernel::credentials::READ;
 use crate::kernel::initramfs::{FileMetadata, GuestPath};
 use crate::kernel::inotify::{self, Inotify};
-use crate::kernel::job_control::{PendingSignals, SIGKILL, SIGSTOP, signal_bit};
+use crate::kernel::job_control::{PendingSignals, SIGKILL, SIGSTOP, SignalOrigin, signal_bit};
+use crate::kernel::pty::Endpoint;
 
 use super::generated::numbers::{
     SYS_EPOLL_CREATE1, SYS_EPOLL_CTL, SYS_EPOLL_PWAIT2, SYS_EVENTFD2, SYS_SIGNALFD4,
 };
 use super::{
     Descriptor, FMODE_CAN_READ, FMODE_CAN_WRITE, FMODE_READ, FMODE_STREAM, FMODE_WRITE, O_CLOEXEC,
-    O_NONBLOCK, PipeEnd, Socket, Stream, SyscallContext, entry, io, read_u32, read_u64,
-    socket_syscalls::errno, write_u16, write_u32, write_u64,
+    O_NONBLOCK, Stream, SyscallContext, entry, io, read_u32, read_u64, socket_syscalls::errno,
+    write_u16, write_u32, write_u64,
 };
 
 // Linux shares one anonymous inode across these event descriptors. Its stat
@@ -32,6 +38,8 @@ const ANONYMOUS_INODE: u64 = 1 << 62;
 const EVENTFD_MAX: u64 = u64::MAX - 1;
 const EFD_SEMAPHORE: u32 = 1;
 const EPOLL_READ: u32 = 1;
+const EPOLL_INPUT: u32 = EPOLL_READ | 0x40; // EPOLLIN | EPOLLRDNORM
+const EPOLL_EXCLUSIVE: u32 = 1 << 28;
 const EPOLL_WRITE: u32 = 4;
 const EPOLL_WRNORM: u32 = 0x100;
 const EPOLL_ALWAYS: u32 = 0x18; // EPOLLERR and EPOLLHUP
@@ -65,6 +73,7 @@ pub(super) enum EventFile<'image> {
     Poll(Rc<Epoll<'image>>),
     Signals(Rc<SignalFd>),
     Process(Rc<PidFd>),
+    Pty(Rc<Endpoint>),
 }
 
 pub(super) struct SignalFd {
@@ -79,15 +88,17 @@ impl SignalFd {
 }
 
 impl EventFile<'_> {
-    pub(super) fn proc_link(&self) -> &'static [u8] {
-        match self {
+    pub(super) fn proc_link(&self) -> Vec<u8> {
+        let name: &[u8] = match self {
+            Self::Pty(end) => return end.path(),
             Self::Timer(_) => b"anon_inode:[timerfd]",
             Self::Counter(_) => b"anon_inode:[eventfd]",
             Self::Inotify(_) => b"anon_inode:inotify",
             Self::Poll(_) => b"anon_inode:[eventpoll]",
             Self::Signals(_) => b"anon_inode:[signalfd]",
             Self::Process(_) => b"anon_inode:[pidfd]",
-        }
+        };
+        name.to_vec()
     }
 
     pub(super) fn nonblocking(&self) -> Option<&Cell<bool>> {
@@ -98,6 +109,7 @@ impl EventFile<'_> {
             Self::Poll(_) => None,
             Self::Signals(signals) => Some(&signals.nonblocking),
             Self::Process(fd) => Some(&fd.nonblocking),
+            Self::Pty(end) => Some(&end.nonblocking),
         }
     }
 
@@ -117,61 +129,80 @@ impl EventFile<'_> {
             Self::Timer(timer) => u32::from(timer.ready()) * EPOLL_READ,
             Self::Counter(counter) => counter.poll(),
             Self::Inotify(instance) => u32::from(instance.bytes() > 0) * EPOLL_READ,
-            Self::Poll(epoll) => u32::from(epoll.has_ready(pending, input_ready)) * EPOLL_READ,
+            Self::Poll(epoll) => {
+                u32::from(epoll.has_ready(pending, input_ready, &mut Samples::new())) * EPOLL_INPUT
+            }
             Self::Signals(signals) => signals.poll(pending),
             Self::Process(fd) => fd.poll(),
+            Self::Pty(end) => end.poll(),
         }
     }
 }
 
 enum WatchTarget<'image> {
-    Pipe(Weak<PipeEnd>),
-    Socket(Weak<Socket<'image>>),
+    Stream(StreamWatch<'image>),
     Timer(Weak<TimerFd>),
+    Poll(Weak<Epoll<'image>>),
     Counter(Weak<EventFd>),
     Inotify(Weak<Inotify>),
     Signals(Weak<SignalFd>),
     Stdio(Weak<Stream>),
     Process(Weak<PidFd>),
+    Pty(Weak<Endpoint>),
 }
 
 impl WatchTarget<'_> {
     fn same_file(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Pipe(a), Self::Pipe(b)) => a.ptr_eq(b),
-            (Self::Socket(a), Self::Socket(b)) => a.ptr_eq(b),
+            (Self::Stream(a), Self::Stream(b)) => a.same_file(b),
             (Self::Timer(a), Self::Timer(b)) => a.ptr_eq(b),
+            (Self::Poll(a), Self::Poll(b)) => a.ptr_eq(b),
             (Self::Counter(a), Self::Counter(b)) => a.ptr_eq(b),
             (Self::Inotify(a), Self::Inotify(b)) => a.ptr_eq(b),
             (Self::Signals(a), Self::Signals(b)) => a.ptr_eq(b),
             (Self::Stdio(a), Self::Stdio(b)) => a.ptr_eq(b),
             (Self::Process(a), Self::Process(b)) => a.ptr_eq(b),
+            (Self::Pty(a), Self::Pty(b)) => a.ptr_eq(b),
             _ => false,
         }
     }
 
     fn is_open(&self) -> bool {
         match self {
-            Self::Pipe(pipe) => pipe.strong_count() != 0,
-            Self::Socket(socket) => socket.strong_count() != 0,
+            Self::Stream(stream) => stream.is_open(),
             Self::Timer(timer) => timer.strong_count() != 0,
+            Self::Poll(epoll) => epoll.strong_count() != 0,
             Self::Counter(counter) => counter.strong_count() != 0,
             Self::Inotify(instance) => instance.strong_count() != 0,
             Self::Signals(signals) => signals.strong_count() != 0,
             Self::Stdio(stream) => stream.strong_count() != 0,
             Self::Process(fd) => fd.strong_count() != 0,
+            Self::Pty(end) => end.strong_count() != 0,
         }
     }
 
-    fn poll(&self, pending: PendingSignals<'_>, edge: bool, input_ready: u32) -> (u32, [u64; 2]) {
+    fn poll(
+        &self,
+        pending: PendingSignals<'_>,
+        edge: bool,
+        input_ready: u32,
+        samples: &mut Samples,
+    ) -> (u32, [u64; 2]) {
         match self {
-            Self::Pipe(pipe) => pipe.upgrade().map_or((0, [0; 2]), |pipe| {
-                (pipe.poll() as u32, pipe.poll_revisions())
-            }),
-            Self::Socket(socket) => socket.upgrade().map_or((0, [0; 2]), |socket| {
-                let (events, revisions) = socket.poll_state(edge);
-                (events as u32, revisions)
-            }),
+            Self::Poll(epoll) => {
+                let id = epoll.as_ptr().cast();
+                if let Some(sample) = samples.get(&id) {
+                    return *sample;
+                }
+                let Some(epoll) = epoll.upgrade() else {
+                    return (0, [0; 2]);
+                };
+                let ready = epoll.has_ready(pending, input_ready, samples);
+                let sample = (u32::from(ready) * EPOLL_INPUT, [epoll.revision.get(), 0]);
+                samples.insert(id, sample);
+                sample
+            }
+            Self::Stream(stream) => stream.poll(edge),
             Self::Inotify(instance) => instance.upgrade().map_or((0, [0; 2]), |instance| {
                 (
                     u32::from(instance.bytes() > 0) * EPOLL_READ,
@@ -193,6 +224,9 @@ impl WatchTarget<'_> {
                     [pending.revision(), signals.mask.get()],
                 )
             }),
+            Self::Pty(end) => end
+                .upgrade()
+                .map_or((0, [0; 2]), |end| (end.poll(), end.revisions())),
             Self::Process(fd) => (fd.upgrade().map_or(0, |fd| fd.poll()), [0; 2]),
             Self::Stdio(stream) => {
                 let ready = match stream.upgrade().as_deref() {
@@ -224,12 +258,18 @@ struct Watch<'image> {
 }
 
 impl Watch<'_> {
-    fn ready(&self, pending: PendingSignals<'_>, input_ready: u32) -> u32 {
+    fn ready(
+        &self,
+        pending: PendingSignals<'_>,
+        input_ready: u32,
+        owner: &Epoll<'_>,
+        samples: &mut Samples,
+    ) -> u32 {
         if !self.enabled {
             return 0;
         }
         let edge = self.events & EPOLL_EDGE != 0;
-        let (events, revisions) = self.target.poll(pending, edge, input_ready);
+        let (events, revisions) = self.target.poll(pending, edge, input_ready, samples);
         let ready = events & (self.events | EPOLL_ALWAYS) & !EPOLL_OPTIONS;
         let previous = self.edges.get();
         if matches!(self.target, WatchTarget::Signals(_)) {
@@ -247,18 +287,28 @@ impl Watch<'_> {
                 });
             }
         }
-        if !edge {
+        if !edge && !owner.watched.get() {
             return ready;
         }
         let mut raised = ready & !previous.events;
         // A new readiness notification can arrive while a buffer is still
         // readable or writable, without a sampled transition to zero.
-        for (index, mask) in [0x2043, 0x0104].into_iter().enumerate() {
+        // A consumed socket error can recur without an intervening poll.
+        for (index, mask) in [0x2043 | 0x0008, 0x0104].into_iter().enumerate() {
             if revisions[index] != previous.revisions[index] {
                 raised |= ready & mask;
             }
         }
-        let pending = (previous.pending | raised) & ready;
+        // Propagate fresh input to an edge-triggered parent even if a
+        // level-triggered inner descriptor remained readable throughout.
+        if raised != 0 {
+            owner.revision.set(owner.revision.get().wrapping_add(1));
+        }
+        let pending = if edge {
+            (previous.pending | raised) & ready
+        } else {
+            ready
+        };
         self.edges.set(EdgeState {
             events: ready,
             pending,
@@ -268,15 +318,37 @@ impl Watch<'_> {
     }
 }
 
+// One readiness sample per nested epoll during a single poll/scan. Weak
+// references in the watches keep allocation identities distinct until then.
+type Samples = BTreeMap<*const (), (u32, [u64; 2])>;
+
 #[derive(Default)]
 pub(super) struct Epoll<'image> {
+    watched: Cell<bool>,
+    revision: Cell<u64>,
     watches: RefCell<VecDeque<Watch<'image>>>,
 }
 
 impl Epoll<'_> {
     fn input_interest(&self, wait: &mut PollWait) -> PollFlags {
+        self.collect_interest(wait, &mut BTreeSet::new())
+    }
+
+    fn collect_interest(&self, wait: &mut PollWait, seen: &mut BTreeSet<*const ()>) -> PollFlags {
         let mut interest = PollFlags::empty();
         for watch in self.watches.borrow().iter().filter(|watch| watch.enabled) {
+            if let WatchTarget::Poll(child) = &watch.target
+                && watch.events & EPOLL_INPUT != 0
+                && seen.insert(child.as_ptr().cast())
+                && let Some(inner) = child.upgrade()
+            {
+                interest |= inner.collect_interest(wait, seen);
+            }
+            if let WatchTarget::Stream(StreamWatch::Socket(socket)) = &watch.target
+                && let Some(socket) = socket.upgrade()
+            {
+                wait.watch_socket(&socket, u64::from(watch.events));
+            }
             if let WatchTarget::Timer(timer) = &watch.target
                 && watch.events & EPOLL_READ != 0
                 && let Some(timer) = timer.upgrade()
@@ -295,11 +367,22 @@ impl Epoll<'_> {
         interest
     }
 
-    fn has_ready(&self, pending: PendingSignals<'_>, input_ready: u32) -> bool {
-        self.watches
-            .borrow()
-            .iter()
-            .any(|watch| watch.ready(pending, input_ready) != 0)
+    fn has_ready(
+        &self,
+        pending: PendingSignals<'_>,
+        input_ready: u32,
+        samples: &mut Samples,
+    ) -> bool {
+        // Observing a nested epoll never drains its ready list or disables
+        // one-shot entries. Sample all sources to pick up new edge revisions.
+        let mut ready = false;
+        for watch in self.watches.borrow().iter() {
+            ready |= watch.ready(pending, input_ready, self, samples) != 0;
+            if ready && !self.watched.get() {
+                break;
+            }
+        }
+        ready
     }
 
     fn scan(
@@ -309,6 +392,7 @@ impl Epoll<'_> {
         max_events: usize,
         mut write_event: impl FnMut(usize, &[u8]) -> anyhow::Result<bool>,
     ) -> anyhow::Result<u64> {
+        let mut samples = Samples::new();
         let mut watches = self.watches.borrow_mut();
         let mut written = 0;
         for _ in 0..watches.len() {
@@ -318,7 +402,7 @@ impl Epoll<'_> {
             if !watch.target.is_open() {
                 continue;
             }
-            let ready = watch.ready(pending, input_ready);
+            let ready = watch.ready(pending, input_ready, self, &mut samples);
             if ready != 0 {
                 let mut event = [0; EPOLL_EVENT_SIZE];
                 event[..4].copy_from_slice(&ready.to_le_bytes());
@@ -560,6 +644,9 @@ impl<'image> SyscallContext<'_, 'image> {
         address: u64,
         count: u64,
     ) -> anyhow::Result<u64> {
+        if let EventFile::Pty(end) = file {
+            return self.read_pty(end, address, count);
+        }
         if let EventFile::Timer(timer) = file {
             return self.read_timerfd(timer, address, count);
         }
@@ -627,9 +714,19 @@ impl<'image> SyscallContext<'_, 'image> {
             let mut record = [0; SIGNALFD_INFO_SIZE];
             record[..4].copy_from_slice(&u32::from(info.number).to_le_bytes());
             record[8..12].copy_from_slice(&info.code.to_le_bytes());
-            record[12..16].copy_from_slice(&info.sender_pid.to_le_bytes());
-            record[16..20].copy_from_slice(&info.sender_uid.to_le_bytes());
-            record[40..44].copy_from_slice(&info.status.to_le_bytes());
+            match info.origin {
+                SignalOrigin::Sender { pid, uid, status } => {
+                    record[12..16].copy_from_slice(&pid.to_le_bytes());
+                    record[16..20].copy_from_slice(&uid.to_le_bytes());
+                    record[40..44].copy_from_slice(&status.to_le_bytes());
+                }
+                SignalOrigin::Timer { id, overrun, value } => {
+                    record[24..28].copy_from_slice(&id.to_le_bytes());
+                    record[32..36].copy_from_slice(&overrun.to_le_bytes());
+                    record[44..48].copy_from_slice(&(value as u32).to_le_bytes());
+                    record[48..56].copy_from_slice(&value.to_le_bytes());
+                }
+            }
             let Some(position) = address.checked_add(written) else {
                 return Ok(if written == 0 { errno(14) } else { written });
             };
@@ -651,6 +748,9 @@ impl<'image> SyscallContext<'_, 'image> {
         address: u64,
         count: u64,
     ) -> anyhow::Result<u64> {
+        if let EventFile::Pty(end) = file {
+            return self.write_pty(end, address, count);
+        }
         let EventFile::Counter(counter) = file else {
             return Ok(errno(22));
         };
@@ -687,7 +787,7 @@ impl<'image> SyscallContext<'_, 'image> {
         memory: &[u8],
         regs: u64,
         epoll_file: u64,
-        epoll: &Epoll<'image>,
+        epoll: &Rc<Epoll<'image>>,
     ) -> anyhow::Result<u64> {
         let op = read_u32(memory, regs + 8)?;
         if !matches!(op, 1..=3) {
@@ -700,10 +800,13 @@ impl<'image> SyscallContext<'_, 'image> {
         if file == epoll_file {
             return Ok(errno(22));
         }
-        let target = if let Some(pipe) = self.pipes.get(&file) {
-            WatchTarget::Pipe(Rc::downgrade(pipe))
-        } else if let Some(socket) = self.sockets.get(&file) {
-            WatchTarget::Socket(Rc::downgrade(socket))
+        let target = if let Some(stream) = self.stream_watch(file) {
+            WatchTarget::Stream(stream)
+        } else if let Some(EventFile::Poll(inner)) = self.event_files.get(&file) {
+            if Rc::ptr_eq(inner, epoll) {
+                return Ok(errno(22));
+            }
+            WatchTarget::Poll(Rc::downgrade(inner))
         } else if let Some(EventFile::Inotify(instance)) = self.event_files.get(&file) {
             WatchTarget::Inotify(Rc::downgrade(instance))
         } else if let Some(EventFile::Timer(timer)) = self.event_files.get(&file) {
@@ -712,6 +815,8 @@ impl<'image> SyscallContext<'_, 'image> {
             WatchTarget::Counter(Rc::downgrade(counter))
         } else if let Some(EventFile::Signals(signals)) = self.event_files.get(&file) {
             WatchTarget::Signals(Rc::downgrade(signals))
+        } else if let Some(EventFile::Pty(end)) = self.event_files.get(&file) {
+            WatchTarget::Pty(Rc::downgrade(end))
         } else if let Some(EventFile::Process(pidfd)) = self.event_files.get(&file) {
             WatchTarget::Process(Rc::downgrade(pidfd))
         } else if let Some(stream) = self.stream_files.get(&file)
@@ -748,6 +853,9 @@ impl<'image> SyscallContext<'_, 'image> {
             return Ok(errno(14));
         };
         let events = read_u32(&event, 0)? as u32;
+        if events & EPOLL_EXCLUSIVE != 0 && matches!(target, WatchTarget::Poll(_)) {
+            return Ok(errno(22));
+        }
         if events & (EPOLL_OPTIONS & !(EPOLL_ONESHOT | EPOLL_EDGE)) != 0 {
             return Ok(errno(95)); // EOPNOTSUPP
         }
@@ -762,7 +870,14 @@ impl<'image> SyscallContext<'_, 'image> {
         match (op, existing) {
             (1, Some(_)) => return Ok(errno(17)),
             (1, None) if watches.len() >= MAX_EPOLL_WATCHES => return Ok(errno(28)),
-            (1, None) => watches.push_back(watch),
+            (1, None) => {
+                watches.push_back(watch);
+                drop(watches);
+                if let Err(error) = self.epolls.validate_add(epoll) {
+                    epoll.watches.borrow_mut().pop_back();
+                    return Ok(errno(error));
+                }
+            }
             (3, Some(index)) => watches[index] = watch,
             _ => return Ok(errno(2)),
         }
@@ -771,7 +886,7 @@ impl<'image> SyscallContext<'_, 'image> {
 
     fn epoll_wait(
         &mut self,
-        memory: &[u8],
+        memory: &mut [u8],
         regs: u64,
         timespec: bool,
         epoll: &Epoll<'image>,
@@ -783,11 +898,10 @@ impl<'image> SyscallContext<'_, 'image> {
         }
         let mask = read_u64(memory, regs + 32)?;
         if mask != 0 {
-            if read_u64(memory, regs + 40)? != 8 {
-                return Ok(errno(22));
-            }
-            if self.cpu.user_read(&self.task.user, mask, 8)?.is_none() {
-                return Ok(errno(14));
+            let size = read_u64(memory, regs + 40)?;
+            let result = self.install_wait_mask(memory, mask, size)?;
+            if result != 0 {
+                return Ok(result);
             }
         }
         if self.poll_wait.deadline.is_none() {

@@ -116,9 +116,12 @@ impl SyscallContext<'_, '_> {
         bytes.push(thread.state.description().as_bytes()[0]);
         let pid = self.task.pid;
         let jobs = self.task.rootfs.jobs.borrow();
-        let cpu = match view {
-            TaskView::Thread => thread.cpu_time,
-            TaskView::Process | TaskView::Peer => self.threads.process_cpu_time,
+        let (cpu, system) = match view {
+            TaskView::Thread => (thread.cpu_time, thread.system_time),
+            TaskView::Process | TaskView::Peer => (
+                self.threads.process_cpu_time,
+                self.threads.process_system_time,
+            ),
         };
         let signal = read_u64(
             memory,
@@ -132,12 +135,19 @@ impl SyscallContext<'_, '_> {
         fields[5] = jobs.group(pid).unwrap_or_default().into();
         fields[6] = jobs.session(pid).unwrap_or_default().into();
         fields[8] = -1;
-        if let Ok(group) = jobs.foreground(pid) {
+        if let Some(pty) = jobs.controlling_pty(pid)
+            && let Some(control) = pty.control.get()
+        {
+            fields[7] = ((136 << 8) | pty.id).into();
+            fields[8] = control.group.into();
+        } else if let Ok(group) = jobs.foreground(pid) {
             fields[7] = 5 << 8; // /dev/tty in the userspace dev_t format
             fields[8] = group.into();
         }
-        fields[14] = cpu.as_millis() as i128 / 10;
+        fields[14] = (cpu - system).as_millis() as i128 / 10;
+        fields[15] = system.as_millis() as i128 / 10;
         fields[16] = self.reaped_usage.user_time.as_millis() as i128 / 10;
+        fields[17] = self.reaped_usage.system_time.as_millis() as i128 / 10;
         fields[18] = 20; // SCHED_OTHER, nice 0
         fields[20] = self.threads.count() as i128;
         fields[22] = thread.controls.started.as_millis() as i128 / 10;

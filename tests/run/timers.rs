@@ -86,3 +86,138 @@ for clock in (time.CLOCK_REALTIME, time.CLOCK_MONOTONIC, time.CLOCK_BOOTTIME):
 "#,
     )
 }
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn relative_sleeps_write_remaining_time_on_timer_interrupt() -> anyhow::Result<()> {
+    python(
+        r#"
+import ctypes as c, errno, signal, time
+libc = c.CDLL(None, use_errno=True)
+ts = c.c_long * 2
+spec = c.c_long * 4
+fired = []
+signal.signal(signal.SIGALRM, lambda sig, frame: fired.append(sig))
+signal.siginterrupt(signal.SIGALRM, False)
+for clock in (time.CLOCK_REALTIME, time.CLOCK_MONOTONIC, time.CLOCK_BOOTTIME, 11):
+    timer = c.c_void_p()
+    assert libc.timer_create(clock, None, c.byref(timer)) == 0, c.get_errno()
+    try:
+        for absolute in (0, 1):
+            fired.clear()
+            rem = ts(-1, -1)
+            deadline = time.clock_gettime_ns(clock) if absolute else 0
+            request = ts(*divmod(deadline + 500_000_000, 1_000_000_000))
+            assert libc.timer_settime(timer, 0, spec(0, 0, 0, 50_000_000), None) == 0
+            assert libc.clock_nanosleep(clock, absolute, request, rem) == errno.EINTR
+            assert fired == [signal.SIGALRM]
+            if absolute:
+                assert tuple(rem) == (-1, -1)
+            else:
+                assert rem[0] == 0 and 0 < rem[1] < 500_000_000, tuple(rem)
+    finally:
+        assert libc.timer_delete(timer) == 0
+for bad in (False, True):
+    rem = ts(-1, -1)
+    signal.setitimer(signal.ITIMER_REAL, 0.05)
+    assert libc.syscall(101, ts(0, 500_000_000), 1 if bad else rem) == -1
+    assert c.get_errno() == (errno.EFAULT if bad else errno.EINTR), c.get_errno()
+    if not bad:
+        assert rem[0] == 0 and 0 < rem[1] < 500_000_000
+"#,
+    )
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn posix_timers_report_payloads_and_overruns_through_signal_fds() -> anyhow::Result<()> {
+    python(
+        r#"
+import ctypes as c, errno, os, select, signal, struct, time
+libc = c.CDLL(None, use_errno=True)
+call = libc.syscall
+spec = c.c_long * 4
+sig = signal.SIGUSR1
+signal.pthread_sigmask(signal.SIG_BLOCK, [sig])
+payload = 0x12345678abcdef01
+event = c.create_string_buffer(struct.pack('Qii', payload, sig, 0), 64)
+ident = c.c_int()
+assert call(107, 1, event, c.byref(ident)) == 0, c.get_errno()
+t = ident.value
+status = spec()
+assert call(108, t, status) == 0 and tuple(status) == (0, 0, 0, 0)
+fd = call(74, -1, c.byref(c.c_ulong(1 << (sig - 1))), 8, os.O_NONBLOCK)
+assert fd >= 0, c.get_errno()
+assert call(110, t, 0, spec(0, 2_000_000, 0, 5_000_000), None) == 0
+assert select.select([fd], [], [], 2)[0] == [fd]
+time.sleep(0.02)
+assert call(108, t, status) == 0
+assert tuple(status)[:3] == (0, 2_000_000, 0) and 0 < status[3] <= 2_000_000
+record = os.read(fd, 128)
+def field(offset, kind='i'):
+    return struct.unpack_from(kind, record, offset)[0]
+assert field(0) == sig and field(8) == -2 and field(24) == t
+assert field(32) >= 5 and call(109, t) == field(32), (field(32), call(109, t))
+assert field(44, 'I') == payload & 0xffffffff and field(48, 'Q') == payload
+assert call(110, t, 0, spec(0, 1, 0, 0), status) == 0
+assert status[1] == 2_000_000
+assert call(108, t, status) == 0 and tuple(status) == (0, 0, 0, 0)
+assert call(109, t) == 0
+os.close(fd)
+assert call(110, t, 1, spec(0, 0, 0, 1), None) == 0
+info = signal.sigtimedwait([sig], 2)
+assert info and info.si_signo == sig and info.si_code == -2, info
+assert call(111, t) == 0
+assert call(108, t, status) == -1 and c.get_errno() == errno.EINVAL
+"#,
+    )
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn cpu_interval_timers_count_work_across_threads_and_skip_sleep() -> anyhow::Result<()> {
+    python(
+        r#"
+import os, resource, signal, threading, time
+for which, sig in [(signal.ITIMER_VIRTUAL, signal.SIGVTALRM), (signal.ITIMER_PROF, signal.SIGPROF)]:
+    assert signal.getitimer(which) == (0, 0)
+    signal.pthread_sigmask(signal.SIG_BLOCK, [sig])
+    assert signal.setitimer(which, .1, .05) == (0, 0)
+    time.sleep(.2)
+    assert signal.getitimer(which)[0] > 0 and sig not in signal.sigpending()
+    pid = os.fork()
+    if not pid:
+        os._exit(int(signal.getitimer(which) != (0, 0)))
+    assert os.waitpid(pid, 0) == (pid, 0)
+    for i in range(2):
+        deadline = time.monotonic() + 4
+        while sig not in signal.sigpending() and time.monotonic() < deadline:
+            for _ in range(1000):
+                pass
+        info = signal.sigtimedwait([sig], 0)
+        assert info and info.si_signo == sig and info.si_code == 128, info
+    remaining, period = signal.setitimer(which, 0)
+    assert remaining > 0 and period == .05
+    assert signal.getitimer(which) == (0, 0)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, [sig])
+
+get = resource.getrusage
+stats = []
+def work():
+    start = get(resource.RUSAGE_THREAD)
+    for _ in range(30000):
+        os.getpid()
+    end = get(resource.RUSAGE_THREAD)
+    stats.append((end.ru_utime - start.ru_utime, end.ru_stime - start.ru_stime))
+
+signal.setitimer(signal.ITIMER_PROF, 60)
+worker = threading.Thread(target=work)
+worker.start()
+worker.join()
+assert signal.setitimer(signal.ITIMER_PROF, 0)[0] > 0
+user, system = stats[0]
+assert user > 0 and system > 0
+assert get(resource.RUSAGE_SELF).ru_stime >= system
+"#,
+    )
+}

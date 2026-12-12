@@ -16,7 +16,7 @@ Kakuji means "each individually" in Japanese. Its first part, *kaku*, also sound
 
 ## Usage
 
-Kakuji runs a `linux/arm64` image on Linux AArch64 and macOS on Apple silicon. Each guest can create files and directories alongside the image contents. New entries are private to that guest and disappear when it exits. Files supplied by the image are still read-only. TCP is available on `127.0.0.1` within each guest.
+Kakuji runs a `linux/arm64` image on Linux AArch64 and macOS on Apple silicon. Each guest can create, modify, move, and delete files in its own view of the image. Changes are private to the guest and disappear when it exits. The original image stays unchanged. TCP is available on `127.0.0.1` within each guest.
 
 The image export below uses [Docker API 1.48 or later](https://docs.docker.com/reference/cli/docker/image/save/#save-a-specific-platform---platform).
 
@@ -57,6 +57,17 @@ kakuji run ./app.tar bash
 ```
 
 `--tty` forces a pseudoterminal and combines the guest's standard output and standard error. `--no-tty` keeps the streams separate. In an interactive shell, Ctrl+C and Ctrl+Z are sent to the foreground guest job.
+
+### Guest environment variables
+
+```sh
+kakuji run -e MODE=dev --env LABEL= --env LANG ./app.tar python3
+kakuji container run --env-file ./app.env -e MODE=dev python:3.14-slim
+```
+
+Both commands accept repeated `-e` or `--env` options. Use `NAME=value` to set a variable, `NAME=` for an empty value, or `NAME` to inherit the host value. If the host has no such variable, a bare name removes it from the guest. The last option for each name wins.
+
+Only `container run` accepts Docker-style `--env-file` options. Files are read in order before explicit options. Each line contains `NAME=value` or a host variable name. Missing host names, blank lines and lines starting with `#` are skipped. Quotes and dollar signs in values are literal.
 
 ### Share host files
 
@@ -231,7 +242,7 @@ linux_make -j4 init/version.o
 linux_make -j4 \
   init/main.ll init/version.ll init/init_task.o init/initramfs.ll lib/string.ll mm/memblock.ll \
   arch/arm64/kernel/syscall.ll arch/arm64/kernel/sys.ll mm/mmap.ll mm/util.ll mm/vma.ll mm/mprotect.ll mm/mremap.ll mm/msync.ll \
-  kernel/fork.ll kernel/futex/syscalls.ll kernel/sys_ni.ll kernel/sys.ll drivers/char/random.ll lib/iov_iter.ll \
+  kernel/fork.ll kernel/futex/syscalls.ll kernel/sys_ni.ll kernel/sys.ll kernel/sched/build_policy.ll drivers/char/random.ll lib/iov_iter.ll \
   kernel/time/posix-timers.ll kernel/time/time.ll fs/d_path.ll fs/stat.ll fs/statfs.ll fs/open.ll fs/utimes.ll fs/read_write.ll fs/splice.ll \
   fs/readdir.ll fs/select.ll kernel/signal.ll kernel/exit.ll fs/exec.ll fs/binfmt_elf.ll \
   fs/binfmt_script.ll

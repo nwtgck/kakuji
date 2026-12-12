@@ -4,7 +4,7 @@ use anyhow::Context as _;
 use clap::Args;
 
 use super::named_image::PullPolicy;
-use crate::host::process::{self, PrepareSource};
+use crate::host::process::{self, PrepareOutput, PrepareSource};
 
 #[derive(Args)]
 pub(super) struct PrepareArgs {
@@ -23,6 +23,12 @@ pub(super) struct PrepareArgs {
 }
 
 pub(super) fn prepare(args: PrepareArgs) -> anyhow::Result<u8> {
+    let output = match args.output {
+        Some(path) => PrepareOutput::Path(path),
+        None => PrepareOutput::Stream(
+            super::output::reserve_stdout().context("Reserving stdout for the prepared image")?,
+        ),
+    };
     let executable = process::current_executable()?;
     let source = match args.source {
         Some(name) if args.image => {
@@ -31,18 +37,16 @@ pub(super) fn prepare(args: PrepareArgs) -> anyhow::Result<u8> {
         Some(path) if path.as_os_str() != "-" => PrepareSource::Tar(path),
         _ => PrepareSource::Stdin,
     };
-    process::prepare_worker(&executable, source, args.output.as_deref())
+    process::prepare_worker(&executable, source, output)
 }
 
 pub(super) fn worker(stored: bool) -> anyhow::Result<u8> {
     if stored {
-        let [image] = process::receive_prepare_files()?;
-        crate::image::copy_prepared(image, std::io::stdout().lock())
-            .context("Writing the stored Kakuji image")?;
+        let [image, output] = process::receive_prepare_files()?;
+        crate::image::copy_prepared(image, output).context("Writing the stored Kakuji image")?;
     } else {
-        let [image, spool] = process::receive_prepare_files()?;
-        crate::image::prepare(image, spool, std::io::stdout().lock())
-            .context("Preparing the local Docker image")?;
+        let [image, spool, output] = process::receive_prepare_files()?;
+        crate::image::prepare(image, spool, output).context("Preparing the local Docker image")?;
     }
     Ok(0)
 }

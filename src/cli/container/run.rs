@@ -1,5 +1,6 @@
 use std::ffi::OsString;
 use std::io::{self, IsTerminal as _};
+use std::path::PathBuf;
 
 use anyhow::ensure;
 use clap::{Args, ValueEnum};
@@ -26,6 +27,12 @@ pub(super) struct RunArgs {
     /// Allocate a pseudoterminal.
     #[arg(short, long)]
     tty: bool,
+    /// Set a guest variable, or inherit it from the host by name. Repeatable.
+    #[arg(short = 'e', long, value_name = "NAME[=VALUE]")]
+    env: Vec<OsString>,
+    /// Read a Docker environment file. Explicit --env values take precedence.
+    #[arg(long, value_name = "FILE")]
+    env_file: Vec<PathBuf>,
     /// Control when to pull the image.
     #[arg(long, value_enum, default_value = "missing")]
     pull: PullPolicy,
@@ -48,6 +55,7 @@ pub(super) struct RunArgs {
 
 pub(super) fn run(args: RunArgs) -> anyhow::Result<u8> {
     let Platform::LinuxArm64 = args.platform;
+    let env = super::env_file::read(&args.env_file)?.arguments(args.env)?;
     ensure!(
         !args.tty || !args.interactive || io::stdin().is_terminal(),
         "The input device is not a TTY"
@@ -72,6 +80,7 @@ pub(super) fn run(args: RunArgs) -> anyhow::Result<u8> {
         &path,
         &args.command,
         RunOptions {
+            env,
             mounts,
             tty: args.tty,
             stdin: args.interactive,

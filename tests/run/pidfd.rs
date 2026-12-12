@@ -168,3 +168,140 @@ print('changes ok')
     assert!(output.stderr.is_empty(), "{output:?}");
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn waitid_leaves_siginfo_untouched_while_suspended() -> anyhow::Result<()> {
+    let script = r#"
+import ctypes,errno,os,signal,threading,time
+libc = ctypes.CDLL(None, use_errno=True)
+def waitid(which, ident, data, flags):
+    ctypes.set_errno(0)
+    result = libc.syscall(95, which, ident, data, flags, 0)
+    return ctypes.get_errno() if result == -1 else result
+buf = (ctypes.c_ubyte * 128)(*[173]*128)
+ready = threading.Event()
+r,w=os.pipe()
+pid = os.fork()
+if not pid:
+    os.close(w)
+    os.read(r,1)
+    os._exit(29)
+os.close(r)
+assert waitid(4, 0, buf, os.WEXITED) == errno.EINVAL
+assert waitid(os.P_PID, 0, buf, os.WEXITED) == errno.EINVAL
+assert waitid(os.P_PIDFD, -1, buf, os.WEXITED) == errno.EINVAL
+assert waitid(os.P_PGID, 0, buf, os.WNOHANG) == errno.EINVAL
+assert waitid(os.P_PGID, 0, buf, os.WEXITED | os.WNOHANG) == 0
+assert bytes(buf[:12]) == bytes(12)
+assert bytes(buf[12:16]) == bytes([173]*4)
+assert bytes(buf[16:28]) == bytes(12)
+assert bytes(buf[28:]) == bytes([173]*100)
+buf[:] = [173]*128
+written = []
+def release():
+    ready.wait(2)
+    time.sleep(.1)
+    written.append(bytes(buf[:28]))
+    os.close(w)
+t=threading.Thread(target=release)
+t.start()
+ready.set()
+assert waitid(os.P_PGID, 0, buf, os.WEXITED | os.WNOWAIT) == 0
+t.join()
+assert int.from_bytes(buf[16:20], 'little')==pid and int.from_bytes(buf[24:28], 'little')==29
+assert waitid(os.P_PID,pid,None,os.WEXITED)==0
+assert written == [bytes([173])*28], written
+print('waitid abi ok')
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn process_descriptor_info_tracks_the_guest_job_after_reaping() -> anyhow::Result<()> {
+    let script = r#"
+import errno,fcntl,os,struct,tempfile
+def fdinfo(fd):
+    with open(f'/proc/self/fdinfo/{fd}') as f:
+        return dict(line.strip().split(':',1) for line in f)
+def ioctl(fd, size=88, mask=0):
+    buf = bytearray([163]*size)
+    struct.pack_into('<Q', buf, 0, mask)
+    assert fcntl.ioctl(fd, 0xc000ff0b | (size<<16), buf) == 0
+    return buf
+def expect(error, fn, *args):
+    try:
+        fn(*args)
+    except OSError as e:
+        assert e.errno == error, (fn, error, e)
+    else:
+        raise AssertionError((fn, args))
+def check(fd,pid,ppid):
+    assert str(fd) in os.listdir('/proc/self/fdinfo')
+    fields = fdinfo(fd)
+    assert int(fields['Pid'])==pid
+    assert int(fields['NSpid'])==pid
+    flags=fcntl.fcntl(fd, fcntl.F_GETFL)
+    if not os.get_inheritable(fd):
+        flags |= os.O_CLOEXEC
+    assert int(fields['flags'], 8) == flags, (fields, flags)
+    assert int(fields['ino'])==os.fstat(fd).st_ino
+    for size in (64,72,80,88,96):
+        buf=ioctl(fd,size,0x20)
+        m=struct.unpack_from('<Q',buf,0)[0]
+        assert m&3 ==3
+        assert tuple(struct.unpack_from('<11I',buf,16)) == (pid,pid,ppid,os.getuid(),os.getgid(),os.geteuid(),os.getegid(),os.geteuid(),os.getegid(),os.geteuid(),os.getegid()), buf
+        if size >= 88 and m&32:
+            # Linux added the coredump code before the supported mask.
+            assert any(struct.unpack_from('<Q',buf,offset)[0]&3 == 3 for offset in (72,80))
+        assert buf[88:] == bytes(max(size-88,0))
+fd=os.pidfd_open(os.getpid())
+check(fd,os.getpid(),os.getppid())
+expect(errno.ENOTTY, ioctl, fd, 56)
+expect(errno.EINVAL, fcntl.ioctl,fd,0xc040ff0b,0)
+expect(errno.EFAULT, fcntl.ioctl,fd,0xc040ff0b,1)
+os.close(fd)
+r,w=os.pipe()
+pid=os.fork()
+if pid==0:
+    os.close(w)
+    os.read(r,1)
+    os._exit(37)
+os.close(r)
+fd=os.pidfd_open(pid)
+check(fd,pid,os.getpid())
+os.close(w)
+assert os.waitid(os.P_PIDFD,fd,os.WEXITED|os.WNOWAIT).si_status==37
+assert int(fdinfo(fd)['Pid'])==pid
+assert os.waitpid(pid,0)==(pid,37<<8)
+assert int(fdinfo(fd)['Pid']) == -1
+expect(errno.ESRCH,ioctl,fd)
+buf=ioctl(fd,88,8)
+assert struct.unpack_from('<Q',buf,0)[0]&8
+assert struct.unpack_from('<I',buf,60)[0] == 37<<8
+os.close(fd)
+with tempfile.NamedTemporaryFile() as f:
+    f.write(b'hello')
+    f.flush()
+    assert int(fdinfo(f.fileno())['pos']) == 5
+    assert int(fdinfo(f.fileno())['ino']) == os.fstat(f.fileno()).st_ino
+print('fdinfo ok')
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"fdinfo ok\n");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}

@@ -28,7 +28,10 @@ mod initramfs;
 mod inotify;
 mod job_control;
 mod load;
+mod pty;
+mod record_locks;
 mod sysv_shm;
+mod timer;
 mod tmpfs;
 
 #[allow(dead_code)]

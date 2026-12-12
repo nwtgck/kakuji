@@ -102,6 +102,9 @@ impl ElfLoader<'_> {
         symbols.0.insert("exec_name", path);
         let args = self.write_exec_vector(memory, argv)?;
         let env = self.write_exec_vector(memory, env)?;
+        let user = self.credentials.user;
+        let group = self.credentials.group;
+        self.user.dump_restricted = user.real != user.effective || group.real != group.effective;
         let result = match entry {
             ExecEntry::Child => exec::kernel_execve(memory, symbols, self, path, args, env)?,
             ExecEntry::Init => {
@@ -215,13 +218,15 @@ impl ElfLoader<'_> {
         update_executable: bool,
     ) -> anyhow::Result<u64> {
         let path = read_c_string(memory, name)?;
-        let (path, source) = match self
+        let (path, source, readable) = match self
             .rootfs
             .executable(path, self.credentials.file_identity(false))
         {
             Ok(executable) => executable,
             Err(error) => return Ok(-i64::from(error) as u64),
         };
+        // An execute-only program or interpreter also restricts the new image.
+        self.user.dump_restricted |= !readable;
         if update_executable {
             self.executable_path = path;
         }

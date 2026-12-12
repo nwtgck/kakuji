@@ -15,6 +15,8 @@ pub(crate) enum Device {
     Random,
     Urandom,
     Tty,
+    Ptmx,
+    Pts(u32),
 }
 
 impl Device {
@@ -26,6 +28,8 @@ impl Device {
             Self::Random => 8,
             Self::Urandom => 9,
             Self::Tty => return 5 << 20,
+            Self::Ptmx => return (5 << 20) | 2,
+            Self::Pts(index) => return (136 << 20) | index,
         };
         (1 << 20) | minor
     }

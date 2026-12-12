@@ -57,6 +57,7 @@ impl Cpu {
 }
 
 pub(crate) struct RunOptions {
+    pub(crate) env: environment::GuestEnv,
     pub(crate) mounts: super::mount::Sources,
     pub(crate) tty: bool,
     pub(crate) stdin: bool,
@@ -75,6 +76,7 @@ pub(crate) struct CpuPipes {
 }
 
 pub(crate) struct WorkerFiles {
+    pub(crate) env: environment::GuestEnv,
     pub(crate) signals: Option<File>,
     pub(crate) mounts: Vec<std::rc::Rc<super::mount::Mount>>,
     pub(crate) image: File,
@@ -197,6 +199,7 @@ pub(crate) fn run_worker(
     options: RunOptions,
 ) -> anyhow::Result<u8> {
     let RunOptions {
+        env,
         mounts,
         tty,
         stdin: attach_input,
@@ -325,6 +328,8 @@ pub(crate) fn run_worker(
         marker
     };
     send_files(&control, marker, &fds)?;
+    env.send(&mut control)
+        .context("Sending guest environment")?;
     if let Some(file) = event_log {
         send_files(&control, b'E', &[file.as_fd()])?;
     }
@@ -366,10 +371,15 @@ pub(crate) enum PrepareSource {
     Stored(PathBuf),
 }
 
+pub(crate) enum PrepareOutput {
+    Path(PathBuf),
+    Stream(File),
+}
+
 pub(crate) fn prepare_worker(
     executable: &Path,
     source: PrepareSource,
-    output: Option<&Path>,
+    output: PrepareOutput,
 ) -> anyhow::Result<u8> {
     let image = match &source {
         PrepareSource::Tar(path) | PrepareSource::Stored(path) => open_image(path)?,
@@ -380,21 +390,22 @@ pub(crate) fn prepare_worker(
     environment::set_worker_mode(&mut worker, false);
     worker
         .stdin(Stdio::from(OwnedFd::from(endpoint)))
+        .stdout(Stdio::null())
         .arg(PREPARE_WORKER_COMMAND);
     if matches!(source, PrepareSource::Stored(_)) {
         worker.arg("--stored");
     }
-    let staged = if let Some(path) = output {
-        let parent = path
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let staged =
-            tempfile::NamedTempFile::new_in(parent).context("Creating prepared image output")?;
-        worker.stdout(Stdio::from(staged.reopen()?));
-        Some((staged, path))
-    } else {
-        None
+    let (output, staged) = match output {
+        PrepareOutput::Stream(output) => (output, None),
+        PrepareOutput::Path(path) => {
+            let parent = path
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let staged = tempfile::NamedTempFile::new_in(parent)
+                .context("Creating prepared image output")?;
+            (staged.reopen()?, Some((staged, path)))
+        }
     };
     let mut child = RunProcess(
         worker
@@ -406,17 +417,21 @@ pub(crate) fn prepare_worker(
     match source {
         PrepareSource::Tar(_) | PrepareSource::Stdin => {
             let spool = tempfile::tempfile().context("Creating rootfs spool")?;
-            send_files(&control, b'P', &[image.as_fd(), spool.as_fd()])?;
+            send_files(
+                &control,
+                b'P',
+                &[image.as_fd(), spool.as_fd(), output.as_fd()],
+            )?;
         }
-        PrepareSource::Stored(_) => send_files(&control, b'P', &[image.as_fd()])?,
+        PrepareSource::Stored(_) => send_files(&control, b'P', &[image.as_fd(), output.as_fd()])?,
     }
-    drop((control, image));
+    drop((control, image, output));
     let code = worker_status(&mut child)?;
     if code == 0
         && let Some((staged, path)) = staged
     {
         staged
-            .persist(path)
+            .persist(&path)
             .with_context(|| format!("Publishing {}", path.display()))?;
     }
     Ok(code)
@@ -612,6 +627,8 @@ pub(crate) fn receive_worker_files(
         Cpu::Kwemu => receive_kwemu_files(marker, process_limit)?,
     };
     Ok(WorkerFiles {
+        env: environment::GuestEnv::receive(super::channel::Control)
+            .context("Receiving guest environment")?,
         image,
         spool,
         stdin,

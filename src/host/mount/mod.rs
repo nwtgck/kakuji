@@ -3,6 +3,7 @@
 //! and writes do not copy their payloads through the launcher.
 mod server;
 
+use super::channel::Control;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::FileExt as _;
@@ -42,24 +43,6 @@ const WRITE: u64 = 2;
 const TRUNC: u64 = 4;
 const EIO: i32 = 5;
 const EROFS: i32 = 30;
-
-// The control socket is fd 0 in the worker. Use unbuffered I/O so that
-// recvmsg can collect the next file descriptor without losing its marker.
-struct Control;
-impl Read for Control {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        Ok(rustix::io::read(io::stdin(), out)?)
-    }
-}
-
-impl Write for Control {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        Ok(rustix::io::write(io::stdin(), bytes)?)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
 
 fn reply() -> Result<Vec<u8>, i32> {
     let mut header = [0; 4];
@@ -132,6 +115,11 @@ impl From<WireMetadata> for Metadata {
 }
 
 impl Mount {
+    // Launcher indices are u8. Keep low guest mount IDs for built-in filesystems.
+    pub(crate) fn mount_id(&self) -> u64 {
+        256 + u64::from(self.index)
+    }
+
     pub(crate) fn inode(&self, local: u64) -> u64 {
         (1 << 62) | (u64::from(self.index) << 56) | (local & ((1 << 56) - 1))
     }

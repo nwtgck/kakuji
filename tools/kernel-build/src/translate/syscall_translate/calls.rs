@@ -330,8 +330,17 @@ pub(in crate::translate) fn emit_call(
                 args.join(", ")
             )
         }
-        ("find_get_pid" | "get_task_pid" | "do_wait" | "put_pid", args, _)
-            if caller == "kernel_wait4" =>
+        (_, args, _)
+            if matches!(
+                (caller, callee),
+                (
+                    "kernel_wait4",
+                    "find_get_pid" | "get_task_pid" | "do_wait" | "put_pid"
+                ) | (
+                    "kernel_waitid_prepare",
+                    "find_get_pid" | "get_task_pid" | "pidfd_get_pid"
+                ) | ("__arm64_sys_waitid", "do_wait" | "put_pid")
+            ) =>
         {
             format!(
                 "loader.process_call(memory, {callee:?}, &[{}])?",
@@ -409,6 +418,14 @@ pub(in crate::translate) fn emit_call(
     match &call.result {
         Some(result) => writeln!(output, "                {result} = {expression};")?,
         None => writeln!(output, "                {expression};")?,
+    }
+    // Linux blocks inside do_wait. Our scheduler retries the syscall from
+    // entry, so a suspended wait must not reach the user-space copyout yet.
+    if callee == "do_wait" {
+        writeln!(
+            output,
+            "                if loader.waiting {{ return Ok(0); }}"
+        )?;
     }
     Ok(())
 }

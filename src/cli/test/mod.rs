@@ -30,3 +30,30 @@ fn run_accepts_a_command_with_or_without_the_separator() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn run_keeps_environment_options_scoped_to_the_launcher() -> anyhow::Result<()> {
+    for flag in ["--env-file", "--en", "-E"] {
+        let Err(error) = Cli::try_parse_from(["kakuji", "run", flag, "X=1", "app.tar"]) else {
+            panic!("Unexpectedly accepted {flag}");
+        };
+        assert_eq!(error.kind(), ErrorKind::UnknownArgument);
+    }
+    let cli = Cli::try_parse_from([
+        "kakuji",
+        "run",
+        "-e",
+        "X=1",
+        "app.tar",
+        "node",
+        "-e",
+        "1+2",
+        "--env-file",
+        "app.env",
+    ])?;
+    let Command::Run(args) = cli.command else {
+        panic!("Expected run");
+    };
+    assert_eq!(args.command, ["node", "-e", "1+2", "--env-file", "app.env"]);
+    Ok(())
+}

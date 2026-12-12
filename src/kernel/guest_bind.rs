@@ -43,6 +43,10 @@ fn overlaps(a: &[u8], b: &[u8]) -> bool {
 }
 
 impl Binding {
+    pub(super) fn mount_id(&self) -> Option<u64> {
+        self.0.as_ref().map(|mount| mount.id)
+    }
+
     pub(super) fn same_mount(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
             (Some(a), Some(b)) => Rc::ptr_eq(a, b),

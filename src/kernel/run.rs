@@ -27,6 +27,7 @@ use super::cpu::{CpuEvent, CpuFault, CpuProbe, Registers, Stop, UserString};
 use super::event_log::Events;
 use super::job_control::{
     ExitStatus, SIGCONT, SIGINT, SIGKILL, SIGQUIT, SIGSEGV, SIGSTOP, SIGTSTP, SignalInfo,
+    SignalOrigin,
 };
 use super::{
     ELF_HWCAP_BASE, ELF_HWCAP_SHA2, ElfLoader, KERNEL_MEMORY, PT_REGS_PC, PT_REGS_SP, Symbols,
@@ -41,6 +42,8 @@ mod dns;
 mod egress;
 #[path = "gui_bridge.rs"]
 mod gui_bridge;
+#[path = "inet.rs"]
+mod inet;
 #[path = "port_bridge.rs"]
 mod port_bridge;
 #[path = "profile.rs"]
@@ -190,7 +193,7 @@ pub(crate) fn run_command(
         rootfs
             .jobs
             .borrow_mut()
-            .start(init.task.pid, init.task.credentials.user.real, stdin.tty);
+            .start(init.task.pid, &init.task.credentials, stdin.tty);
         init.attach_input(&mut memory, stdin)?;
         let unix_sockets = init.unix_sockets.clone();
         active[0] = Some(Process::new(init, symbols, None));
@@ -315,7 +318,9 @@ impl<'a, 'image> Process<'a, 'image> {
         service_host_io: bool,
         observer: &mut impl Observer,
     ) -> anyhow::Result<Step> {
-        self.kernel.expire_alarm();
+        self.kernel.notify_async_io();
+        self.kernel.expire_timers();
+        self.kernel.check_cpu_limit(memory)?;
         if self.vfork_result.is_some() {
             return Ok(Step::Wait);
         }
@@ -391,11 +396,13 @@ impl<'a, 'image> Process<'a, 'image> {
     ) -> anyhow::Result<Step> {
         self.kernel.cpu.reconcile_shared_pages()?;
         let retry = matches!(self.stop, ThreadStop::Retry(..));
+        let mut cpu_signal = false;
         let event = match std::mem::replace(&mut self.stop, ThreadStop::Ready { preempted: false })
         {
             ThreadStop::Retry(event, wait) => {
                 self.kernel.poll_wait = wait;
                 self.kernel.poll_wait.timer = None;
+                self.kernel.poll_wait.tcp_listener = false;
                 *event
             }
             ThreadStop::Complete(result) => {
@@ -411,7 +418,8 @@ impl<'a, 'image> Process<'a, 'image> {
                     service_host_io
                         || self.kernel.threads.has_runnable()
                         || peers.iter().any(Option::is_some)
-                        || self.kernel.alarm.deadline.is_some()
+                        || self.kernel.timer_deadline().is_some()
+                        || self.kernel.cpu_timers.active()
                         || self.kernel.stdin.as_ref().is_some_and(|input| input.tty),
                     observer,
                 );
@@ -438,6 +446,9 @@ impl<'a, 'image> Process<'a, 'image> {
                 };
                 self.kernel.threads.cpu_time += elapsed;
                 self.kernel.threads.process_cpu_time += elapsed;
+                if self.kernel.cpu_timers.active() {
+                    cpu_signal = self.kernel.charge_user_timers(elapsed);
+                }
                 let cpu_time = &self.kernel.task.rootfs.cpu_time;
                 cpu_time.set(cpu_time.get() + elapsed);
                 if event.stop == Stop::Budget {
@@ -477,8 +488,12 @@ impl<'a, 'image> Process<'a, 'image> {
             ThreadStop::Futex(_) => bail!("Attempted to run a sleeping guest thread"),
         };
         let timer = observer.profile().map(|_| Instant::now());
+        let kernel_start = self.kernel.cpu_timers.start_syscall()?;
         if event.syscall() == SYS_RT_SIGRETURN {
             let result = self.kernel.return_from_signal(memory, event.sp);
+            if let Some(start) = kernel_start {
+                self.kernel.finish_syscall_timer(start)?;
+            }
             if let (Some(profile), Some(start)) = (observer.profile(), timer) {
                 profile.syscall(event.syscall() as u32, retry, start.elapsed());
             }
@@ -510,6 +525,10 @@ impl<'a, 'image> Process<'a, 'image> {
                 tasks.min(u16::MAX as usize) as u16,
             );
         }
+        if event.syscall() == syscall::SYS_PRLIMIT64 {
+            self.kernel
+                .select_limit_target(memory, peers, event.registers[0] as u32)?;
+        }
         let mut result =
             self.kernel
                 .dispatch_svc(memory, &self.symbols, &event.registers, event.pc, event.sp);
@@ -532,6 +551,9 @@ impl<'a, 'image> Process<'a, 'image> {
                 self.kernel
                     .profile_stream(profile, number, event.registers[0] as u32);
             }
+        }
+        if let Some(start) = kernel_start {
+            cpu_signal |= self.kernel.finish_syscall_timer(start)?;
         }
         let poll_wait = std::mem::take(&mut self.kernel.poll_wait);
         let result = match result {
@@ -559,13 +581,27 @@ impl<'a, 'image> Process<'a, 'image> {
                 }
             },
         };
+        // A CPU timer can cross its deadline during the same step that
+        // blocks. Give its signal a delivery turn before waiting for I/O.
         if let Some(wait) = self.kernel.threads.take_wait() {
             self.stop = ThreadStop::Futex(wait);
-            return Ok(Step::Wait);
+            return Ok(if cpu_signal { Step::Resume } else { Step::Wait });
         }
         if std::mem::take(&mut self.kernel.waiting) {
             self.stop = ThreadStop::Retry(Box::new(event), poll_wait);
+            // The new mask may have unblocked an already-pending signal.
+            // Recheck delivery once before suspending the guest.
+            if cpu_signal
+                || (!retry
+                    && poll_wait.restore_signal_mask.is_some()
+                    && self.kernel.has_unblocked_signal(memory)?)
+            {
+                return Ok(Step::Resume);
+            }
             return Ok(Step::Wait);
+        }
+        if let Some(mask) = poll_wait.restore_signal_mask {
+            self.kernel.restore_wait_mask(memory, mask)?;
         }
         if result == -38i64 as u64 && self.kernel.task.rootfs.event_log.is_some() {
             let number = event.syscall() as u32;
@@ -671,6 +707,8 @@ impl<'a, 'image> Process<'a, 'image> {
         spawned.threads.controls.parent_death_signal = 0;
         spawned.next_pid = kernel.next_pid.clone();
         spawned.network = kernel.network.clone();
+        spawned.async_io = kernel.async_io.clone();
+        spawned.epolls = kernel.epolls.clone();
         spawned.unix_sockets = kernel.unix_sockets.clone();
         spawned.umask = kernel.umask;
         spawned.restore_files(memory, files)?;
@@ -747,6 +785,8 @@ impl<'a, 'image> Process<'a, 'image> {
         let files = kernel.inherited_files(memory, true)?;
         let working_directory = std::mem::take(&mut kernel.working_directory);
         let stdin = kernel.stdin.clone();
+        let async_io = kernel.async_io.clone();
+        let epolls = kernel.epolls.clone();
         let unix_sockets = kernel.unix_sockets.clone();
         unix_sockets.roots_changed();
         let next_pid = kernel.next_pid.clone();
@@ -764,9 +804,12 @@ impl<'a, 'image> Process<'a, 'image> {
         controls.set_name(name);
         let cpu_time = kernel.threads.cpu_time;
         let process_cpu_time = kernel.threads.process_cpu_time;
+        let system_time = kernel.threads.system_time;
+        let process_system_time = kernel.threads.process_system_time;
         let peak_resident_pages = kernel.cpu.peak_resident_pages;
         let reaped_usage = kernel.reaped_usage;
         let alarm = kernel.alarm;
+        let cpu_timers = kernel.cpu_timers;
         let signals = kernel.exec_signals(memory)?;
         let tid = kernel.threads.tid();
         let children = std::mem::take(&mut kernel.children);
@@ -781,15 +824,20 @@ impl<'a, 'image> Process<'a, 'image> {
         kernel.working_directory = working_directory;
         kernel.next_pid = next_pid;
         kernel.network = network;
+        kernel.async_io = async_io;
+        kernel.epolls = epolls;
         kernel.unix_sockets = unix_sockets;
         kernel.umask = umask;
         kernel.clocks = clocks;
         kernel.threads.controls = controls;
         kernel.threads.cpu_time = cpu_time;
         kernel.threads.process_cpu_time = process_cpu_time;
+        kernel.threads.system_time = system_time;
+        kernel.threads.process_system_time = process_system_time;
         kernel.cpu.peak_resident_pages = peak_resident_pages;
         kernel.reaped_usage = reaped_usage;
         kernel.alarm = alarm;
+        kernel.cpu_timers = cpu_timers;
         kernel.restore_exec_signals(memory, signals)?;
         kernel.children = children;
         kernel.restore_files(memory, files)?;
@@ -959,9 +1007,12 @@ fn schedule<'a, 'image>(
                         return Ok(status.shell_status());
                     }
                     for file in process.kernel.task.files.values() {
-                        if let Some(node) = &file.temporary {
-                            node.release_locks(process.kernel.task.pid);
-                        }
+                        process
+                            .kernel
+                            .task
+                            .rootfs
+                            .record_locks
+                            .close(file, process.kernel.task.pid);
                     }
                     if let Some(parent) = process.parent.and_then(|parent| active[parent].as_mut())
                     {
@@ -971,6 +1022,7 @@ fn schedule<'a, 'image>(
                             status,
                             process.kernel.task.credentials.user.real,
                             process.kernel.usage_for_parent(),
+                            &process.kernel.saved_limits(memory)?,
                         )?;
                     } else {
                         process
@@ -1001,9 +1053,11 @@ fn schedule<'a, 'image>(
                                     SignalInfo {
                                         number,
                                         code: 0, // SI_USER
-                                        sender_pid: process.kernel.task.pid as u32,
-                                        sender_uid: process.kernel.task.credentials.user.real,
-                                        status: 0,
+                                        origin: SignalOrigin::Sender {
+                                            pid: process.kernel.task.pid as u32,
+                                            uid: process.kernel.task.credentials.user.real,
+                                            status: 0,
+                                        },
                                     },
                                 );
                             }
@@ -1028,7 +1082,7 @@ fn schedule<'a, 'image>(
             active
                 .iter()
                 .flatten()
-                .flat_map(|proc| proc.kernel.sockets.values().cloned()),
+                .flat_map(|proc| proc.kernel.socket_roots()),
         );
         if !progressed {
             wait_for_guest(active, gui.as_ref(), ports, observer.profile())?;
@@ -1059,7 +1113,7 @@ fn wait_for_guest(
     let mut stdin = None;
     for process in active.iter().flatten() {
         wait.include(PollWait {
-            deadline: process.kernel.alarm.deadline,
+            deadline: process.kernel.timer_deadline(),
             ..PollWait::default()
         });
         if !process.stopped && process.vfork_result.is_none() {
@@ -1095,6 +1149,7 @@ fn wait_for_guest(
                     .and_then(|network| network.egress.as_ref()?.poll_fd());
                 input.wait_for_io(
                     wait.stdin,
+                    wait.tcp_listener && wait.deadline.is_none(),
                     timeout.as_ref(),
                     [gui.map(GuiBridge::poll_fd), outbound],
                 )?
@@ -1187,6 +1242,8 @@ fn continue_dynamic_loader(
                 | "__arm64_sys_munmap"
                 | "__arm64_sys_close"
                 | "__arm64_sys_openat"
+                | "__arm64_sys_mkdirat"
+                | "__arm64_sys_renameat"
                 | "__arm64_sys_pread64"
                 | "__arm64_sys_read"
                 | "__arm64_sys_newfstat"
@@ -1311,6 +1368,8 @@ fn continue_dynamic_loader(
                 assert_eq!(kernel.task.user.permissions(address), None);
                 println!("munmap {address:#x} + {size:#x}");
             }
+            // CPython publishes bytecode atomically in a writable image.
+            "__arm64_sys_renameat" => assert_eq!(result, 0),
             "__arm64_sys_close" if address == library_fd && !library_closed => {
                 assert_eq!(result, 0);
                 assert!(library_mappings >= 2);

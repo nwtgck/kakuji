@@ -133,3 +133,55 @@ assert cmdline('self') == args
     assert!(output.stderr.is_empty(), "{output:?}");
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn guest_scheduler_queries_use_the_guest_pid_namespace() -> anyhow::Result<()> {
+    let script = r#"
+import errno, os
+assert 'kernel' in os.listdir('/proc/sys')
+entries = {e.name:e.inode() for e in os.scandir('/proc/sys/kernel')}
+with open('/proc/sys/kernel/pid_max') as f:
+    assert entries['pid_max'] == os.fstat(f.fileno()).st_ino
+    upper = int(f.read())
+assert 1 < os.getpid() < upper
+for policy in (os.SCHED_FIFO, os.SCHED_RR):
+    assert os.sched_get_priority_min(policy) == 1
+    assert os.sched_get_priority_max(policy) == 99
+for policy in (os.SCHED_OTHER, os.SCHED_BATCH, os.SCHED_IDLE):
+    assert os.sched_get_priority_min(policy) == os.sched_get_priority_max(policy) == 0
+for op in (os.sched_get_priority_min, os.sched_get_priority_max):
+    try:
+        op(4)
+    except OSError as e:
+        assert e.errno == errno.EINVAL
+    else:
+        raise AssertionError('accepted an invalid policy')
+parent = os.getpid()
+child = os.fork()
+if child == 0:
+    assert os.sched_getparam(parent) == os.sched_getparam(0)
+    assert os.sched_getscheduler(parent) == os.SCHED_OTHER
+    assert os.sched_getaffinity(parent) == os.sched_getaffinity(0)
+    os._exit(0)
+assert os.waitpid(child, 0) == (child, 0)
+for pid in (child, upper):
+    try:
+        os.sched_getparam(pid)
+    except ProcessLookupError:
+        pass
+    else:
+        raise AssertionError('accepted an absent PID')
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}

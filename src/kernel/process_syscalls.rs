@@ -9,12 +9,12 @@ use super::generated::numbers::{
 };
 use super::threads::{CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_PARENT_SETTID, CLONE_THREAD};
 use super::{
-    AT_FDCWD, PAGE, SYS_GETPGID, SYS_GETSID, SYS_SCHED_GETAFFINITY, SYS_SCHED_GETPARAM,
+    AT_FDCWD, O_NONBLOCK, PAGE, SYS_GETPGID, SYS_GETSID, SYS_SCHED_GETAFFINITY, SYS_SCHED_GETPARAM,
     SYS_SCHED_GETSCHEDULER, SYS_SETPGID, SYS_SETSID, SyscallContext, UserString, destination,
     entry, exit, fork, time,
 };
 use crate::kernel::credentials::Ids;
-use crate::kernel::job_control::{ExitStatus, SIGCHLD, SignalInfo};
+use crate::kernel::job_control::{ExitStatus, SIGCHLD, SignalInfo, SignalOrigin};
 use crate::kernel::{GUEST_CPU_ID, GUEST_CPU_MASK};
 
 const CLONE_PIDFD: u64 = 0x1000;
@@ -29,6 +29,8 @@ const WCONTINUED: u64 = 8;
 const PIDTYPE_PID: u64 = 0;
 const PIDTYPE_PGID: u64 = 2;
 const PIDTYPE_MAX: u64 = 4;
+// Exclusive upper bound for the guest's shared PID and TID namespace.
+pub(super) const PID_MAX: u64 = 1 << 22;
 const MAX_ARG_STRLEN: usize = 32 * PAGE;
 
 #[derive(Clone, Copy)]
@@ -79,6 +81,7 @@ pub(in super::super) struct ChildProcess {
 #[derive(Clone, Copy, Default)]
 pub(in super::super) struct ResourceUsage {
     pub(super) user_time: Duration,
+    pub(super) system_time: Duration,
     peak_pages: usize,
 }
 
@@ -86,25 +89,28 @@ impl ResourceUsage {
     fn combined(self, other: Self) -> Self {
         Self {
             user_time: self.user_time + other.user_time,
+            system_time: self.system_time + other.system_time,
             peak_pages: self.peak_pages.max(other.peak_pages),
         }
     }
 
     fn encode(self) -> anyhow::Result<[u8; exit::RUSAGE_SIZE]> {
-        // Use the same Linux layout as wait4. Guest CPU clocks measure user
-        // execution. System time and other untracked counters remain zero.
         let mut bytes = [0; exit::RUSAGE_SIZE];
-        let user = exit::RUSAGE_FIELD_0;
-        write_u64(
-            &mut bytes,
-            (user + time::__KERNEL_OLD_TIMEVAL_FIELD_0) as u64,
-            self.user_time.as_secs(),
-        )?;
-        write_u64(
-            &mut bytes,
-            (user + time::__KERNEL_OLD_TIMEVAL_FIELD_1) as u64,
-            u64::from(self.user_time.subsec_micros()),
-        )?;
+        for (offset, elapsed) in [
+            (exit::RUSAGE_FIELD_0, self.user_time),
+            (exit::RUSAGE_FIELD_1, self.system_time),
+        ] {
+            write_u64(
+                &mut bytes,
+                (offset + time::__KERNEL_OLD_TIMEVAL_FIELD_0) as u64,
+                elapsed.as_secs(),
+            )?;
+            write_u64(
+                &mut bytes,
+                (offset + time::__KERNEL_OLD_TIMEVAL_FIELD_1) as u64,
+                u64::from(elapsed.subsec_micros()),
+            )?;
+        }
         write_u64(
             &mut bytes,
             exit::RUSAGE_FIELD_2 as u64,
@@ -123,7 +129,8 @@ pub(in super::super) struct ExecRequest {
 impl SyscallContext<'_, '_> {
     fn process_usage(&self) -> ResourceUsage {
         ResourceUsage {
-            user_time: self.threads.process_cpu_time,
+            user_time: self.threads.process_cpu_time - self.threads.process_system_time,
+            system_time: self.threads.process_system_time,
             peak_pages: self.cpu.peak_resident_pages,
         }
     }
@@ -152,7 +159,8 @@ impl SyscallContext<'_, '_> {
         let usage = match who as i32 {
             RUSAGE_SELF => self.process_usage(),
             RUSAGE_THREAD => ResourceUsage {
-                user_time: self.threads.cpu_time,
+                user_time: self.threads.cpu_time - self.threads.system_time,
+                system_time: self.threads.system_time,
                 ..self.process_usage()
             },
             RUSAGE_CHILDREN => self.reaped_usage,
@@ -177,6 +185,7 @@ impl SyscallContext<'_, '_> {
         } else {
             &mut cred.user
         };
+        let old_effective = ids.effective;
         let first = read_u32(memory, regs + entry::PT_REGS_FIELD_1 as u64)? as u32;
         let second = read_u32(memory, regs + 8)? as u32;
         let third = read_u32(memory, regs + 16)? as u32;
@@ -230,6 +239,10 @@ impl SyscallContext<'_, '_> {
                 }
             }
             _ => unreachable!("Not a guest credential setter"),
+        }
+        if old_effective != ids.effective {
+            // Use Linux's default suid_dumpable=0 for guest ID transitions.
+            self.task.user.dump_restricted = true;
         }
         cred.instance = Default::default();
         self.task.write_credentials(memory)?;
@@ -427,13 +440,24 @@ impl SyscallContext<'_, '_> {
     ) -> anyhow::Result<u64> {
         let pid = read_u32(memory, regs + entry::PT_REGS_FIELD_1 as u64)?;
         let arg = read_u64(memory, regs + 8)?;
+        if (pid as i32) < 0 {
+            return Ok(-22i64 as u64); // EINVAL
+        }
+        if syscall == SYS_SCHED_GETPARAM && arg == 0 {
+            return Ok(-22i64 as u64); // EINVAL
+        }
         if syscall == SYS_SCHED_GETAFFINITY {
             let len = arg as u32;
             if len < 8 || len % 8 != 0 {
                 return Ok(-22i64 as u64); // EINVAL
             }
         }
-        if !self.known_guest_task(pid) {
+        // Queries can name another process in this guest, including a
+        // parent or an exited task that has not been reaped yet.
+        if !self.known_guest_task(pid)
+            && (syscall == SYS_SCHED_SETAFFINITY
+                || self.task.rootfs.jobs.borrow().ids(pid).is_none())
+        {
             return Ok(-3i64 as u64); // ESRCH
         }
 
@@ -475,6 +499,8 @@ impl SyscallContext<'_, '_> {
     pub(super) fn process_control(&mut self, memory: &[u8], regs: u64) -> anyhow::Result<u64> {
         const PR_SET_PDEATHSIG: u64 = 1;
         const PR_GET_PDEATHSIG: u64 = 2;
+        const PR_GET_DUMPABLE: u64 = 3;
+        const PR_SET_DUMPABLE: u64 = 4;
         const PR_GET_KEEPCAPS: u64 = 7;
         const PR_SET_KEEPCAPS: u64 = 8;
         const PR_SET_NAME: u64 = 15;
@@ -501,6 +527,12 @@ impl SyscallContext<'_, '_> {
                     -14i64 as u64
                 })
             }
+            (PR_GET_DUMPABLE, _, _) => Ok(u64::from(!self.task.user.dump_restricted)),
+            (PR_SET_DUMPABLE, 0 | 1, _) => {
+                self.task.user.dump_restricted = arg == 0;
+                Ok(0)
+            }
+            (PR_SET_DUMPABLE, _, _) => Ok(-22i64 as u64),
             // Guest capabilities are empty. The flag still follows Linux's
             // per-thread inheritance and is cleared on exec.
             (PR_GET_KEEPCAPS, _, _) => Ok(u64::from(controls.keep_capabilities)),
@@ -582,6 +614,7 @@ impl SyscallContext<'_, '_> {
         status: ExitStatus,
         uid: u32,
         usage: ResourceUsage,
+        limits: &[u8],
     ) -> anyhow::Result<()> {
         let child = self
             .children
@@ -594,12 +627,12 @@ impl SyscallContext<'_, '_> {
         // The CPU slot and its task_struct storage can be reused before wait4.
         child.state = ChildState::Zombie(status);
         child.usage = usage;
+        let mut jobs = self.task.rootfs.jobs.borrow_mut();
+        jobs.mark_exited(pid, status, limits)?;
         let (code, status) = match status {
             ExitStatus::Exited(status) => (1, status),   // CLD_EXITED
             ExitStatus::Signaled(status) => (2, status), // CLD_KILLED
         };
-        let mut jobs = self.task.rootfs.jobs.borrow_mut();
-        jobs.mark_exited(pid)?;
         let number = jobs.exit_signal(pid).context("Missing child exit signal")?;
         if number == 0 {
             return Ok(());
@@ -609,9 +642,11 @@ impl SyscallContext<'_, '_> {
             SignalInfo {
                 number,
                 code,
-                sender_pid: pid as u32,
-                sender_uid: uid,
-                status: u32::from(status),
+                origin: SignalOrigin::Sender {
+                    pid: pid as u32,
+                    uid,
+                    status: u32::from(status),
+                },
             },
         );
         Ok(())
@@ -824,6 +859,25 @@ impl SyscallContext<'_, '_> {
                 // The CPU driver runs the queued child before resuming the guest parent.
                 Ok(0)
             }
+            ("pidfd_get_pid", &[fd, flags]) => {
+                let Some(handle) = self.pidfd(fd as u32) else {
+                    return Ok(-9i64 as u64); // EBADF
+                };
+                // A reaped job must never match a later job with the same PID.
+                if !handle.attached() {
+                    return Ok(-10i64 as u64); // ECHILD
+                }
+                write_u32(
+                    memory,
+                    flags,
+                    if handle.nonblocking.get() {
+                        O_NONBLOCK
+                    } else {
+                        0
+                    },
+                )?;
+                Ok(handle.pid)
+            }
             ("find_get_pid", &[pid]) => Ok(
                 if self.children.contains_key(&pid)
                     || self.task.rootfs.jobs.borrow().group_exists(pid)
@@ -846,6 +900,11 @@ impl SyscallContext<'_, '_> {
     }
 
     fn copy_process(&mut self, memory: &mut [u8], request: u64) -> anyhow::Result<u64> {
+        // IDs remain monotonic until the guest can recycle them without
+        // confusing outstanding references to exited tasks.
+        if self.next_pid.get() >= PID_MAX {
+            return Ok(-11i64 as u64); // EAGAIN
+        }
         let flags = read_u64(memory, request)?;
         let signal = read_u32(memory, request + fork::KERNEL_CLONE_ARGS_FIELD_5 as u64)?;
         if flags & CLONE_THREAD != 0 && flags & CLONE_PIDFD != 0 {
@@ -917,7 +976,8 @@ impl SyscallContext<'_, '_> {
         let flags = read_u32(memory, options + exit::WAIT_OPTS_FIELD_1 as u64)?;
         let pid = read_u64(memory, options + exit::WAIT_OPTS_FIELD_2 as u64)?;
         ensure!(
-            flags & WEXITED != 0 && matches!(kind, PIDTYPE_PID | PIDTYPE_PGID | PIDTYPE_MAX),
+            flags & (WEXITED | WUNTRACED | WCONTINUED) != 0
+                && matches!(kind, PIDTYPE_PID | PIDTYPE_PGID | PIDTYPE_MAX),
             "Unsupported guest child wait options"
         );
 
@@ -929,97 +989,32 @@ impl SyscallContext<'_, '_> {
             }
             Err(e) => return Ok(-i64::from(e) as u64),
         };
-        write_u32(
-            memory,
-            options + exit::WAIT_OPTS_FIELD_4 as u64,
-            event.status,
-        )?;
+        let info = read_u64(memory, options + exit::WAIT_OPTS_FIELD_3 as u64)?;
+        if info == 0 {
+            write_u32(
+                memory,
+                options + exit::WAIT_OPTS_FIELD_4 as u64,
+                event.status,
+            )?;
+        } else {
+            let (code, status) = event.info();
+            write_u32(
+                memory,
+                info + exit::WAITID_INFO_FIELD_0 as u64,
+                event.pid as u32,
+            )?;
+            write_u32(memory, info + exit::WAITID_INFO_FIELD_1 as u64, event.uid)?;
+            write_u32(memory, info + exit::WAITID_INFO_FIELD_2 as u64, status)?;
+            write_u32(memory, info + exit::WAITID_INFO_FIELD_3 as u64, code)?;
+        }
         let ru = read_u64(memory, options + exit::WAIT_OPTS_FIELD_5 as u64)?;
         if ru != 0 {
             destination(memory, ru, exit::RUSAGE_SIZE)?.copy_from_slice(&event.usage.encode()?);
         }
-        self.consume_child_event(&event)?;
+        if flags & WNOWAIT == 0 {
+            self.consume_child_event(&event)?;
+        }
         Ok(event.pid)
-    }
-
-    pub(super) fn waitid(&mut self, memory: &[u8], regs: u64) -> anyhow::Result<u64> {
-        const P_ALL: u64 = 0;
-        const P_PID: u64 = 1;
-        const P_PGID: u64 = 2;
-        const P_PIDFD: u64 = 3;
-        const EVENTS: u64 = WEXITED | WUNTRACED | WCONTINUED;
-        const INTERNAL: u64 = 0xe0000000; // __WNOTHREAD, __WALL, __WCLONE
-        let which = read_u32(memory, regs + entry::PT_REGS_FIELD_1 as u64)?;
-        let id = read_u32(memory, regs + 8)? as i32;
-        let info = read_u64(memory, regs + 16)?;
-        let flags = read_u32(memory, regs + 24)?;
-        let ru = read_u64(memory, regs + 32)?;
-        if flags & EVENTS == 0 || flags & !(EVENTS | INTERNAL | WNOWAIT | WNOHANG) != 0 {
-            return Ok(-22i64 as u64);
-        }
-        let mut nonblocking = false;
-        let (kind, pid) = match which {
-            P_ALL => (PIDTYPE_MAX, 0),
-            P_PID if id > 0 => (PIDTYPE_PID, id as u64),
-            P_PGID if id >= 0 => {
-                let group = if id == 0 {
-                    self.task
-                        .rootfs
-                        .jobs
-                        .borrow()
-                        .group(self.task.pid)
-                        .unwrap_or(0)
-                } else {
-                    id as u64
-                };
-                (PIDTYPE_PGID, group)
-            }
-            P_PIDFD if id >= 0 => {
-                let Some(fd) = self.pidfd(id as u32) else {
-                    return Ok(-9i64 as u64);
-                };
-                if !fd.attached() {
-                    return Ok(-10i64 as u64); // ECHILD
-                }
-                nonblocking = fd.nonblocking.get();
-                (PIDTYPE_PID, fd.pid)
-            }
-            _ => return Ok(-22i64 as u64),
-        };
-        let event = match self.child_event(kind, pid, flags) {
-            Ok(event) => event,
-            Err(e) => return Ok(-i64::from(e) as u64),
-        };
-        // Native AArch64 siginfo_t places the SIGCHLD union member at
-        // offset 16. Linux writes only the six fields through si_status.
-        let mut bytes = [0; 28];
-        if let Some(event) = event {
-            if flags & WNOWAIT == 0 {
-                self.consume_child_event(&event)?;
-            }
-            if ru != 0 && self.store_user(ru, &event.usage.encode()?)? != 0 {
-                return Ok(-14i64 as u64);
-            }
-            let (code, status) = event.info();
-            write_u32(&mut bytes, 0, u32::from(SIGCHLD))?;
-            write_u32(&mut bytes, 8, code)?;
-            write_u32(&mut bytes, 16, event.pid as u32)?;
-            write_u32(&mut bytes, 20, event.uid)?;
-            write_u32(&mut bytes, 24, status)?;
-        } else if flags & WNOHANG == 0 {
-            if nonblocking {
-                return Ok(-11i64 as u64); // EAGAIN
-            }
-            self.waiting = true;
-            return Ok(0);
-        }
-        if info != 0
-            && (self.store_user(info, &bytes[..12])? != 0
-                || self.store_user(info.saturating_add(16), &bytes[16..])? != 0)
-        {
-            return Ok(-14i64 as u64);
-        }
-        Ok(0)
     }
 
     // Use the same selection and accounting for Linux's translated wait4

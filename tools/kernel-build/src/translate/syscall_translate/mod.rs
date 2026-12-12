@@ -53,6 +53,30 @@ fn pointer_table(path: &Path, name: &str) -> anyhow::Result<Vec<Option<String>>>
     bail!("Missing Linux pointer table {name}")
 }
 
+// Clang can lower a switch returning a long to an indexed constant array.
+// The guest is little-endian AArch64 regardless of the build host.
+fn i64_table(declaration: &str) -> anyhow::Result<Vec<u8>> {
+    let (_, array) = declaration
+        .split_once(" constant ")
+        .context("Expected a constant table")?;
+    let (ty, values) = array.split_once(" [").context("Missing table values")?;
+    let (count, element) = super::ir::array_type(ty)?;
+    ensure!(element == "i64", "Expected an i64 table");
+    let (values, _) = values.split_once(']').context("Unterminated table")?;
+    let mut bytes = Vec::new();
+    for entry in values.split(", ") {
+        let value = entry
+            .strip_prefix("i64 ")
+            .context("Expected an i64 value")?;
+        bytes.extend_from_slice(&value.parse::<i64>()?.to_le_bytes());
+    }
+    ensure!(
+        bytes.len() / 8 == usize::try_from(count)?,
+        "Incorrect table length"
+    );
+    Ok(bytes)
+}
+
 fn translate_unit(
     unit: &Unit,
     kernel: &Path,
@@ -69,13 +93,17 @@ fn translate_unit(
     }
     writeln!(output, "pub const PRIVATE_BYTES: &[(&str, &[u8])] = &[")?;
     for (name, declaration) in layout.private_globals() {
-        if declaration.contains(" x i8] c\"") {
-            let bytes = super::boot_translate::decode_byte_array(declaration, name)?;
-            let key = layout
-                .qualified_symbol(name)
-                .context("Missing private symbol namespace")?;
-            writeln!(output, "    ({key:?}, &{bytes:?}),")?;
-        }
+        let bytes = if declaration.contains(" x i8] c\"") {
+            super::boot_translate::decode_byte_array(declaration, name)?
+        } else if name.starts_with("switch.table.") && declaration.contains(" x i64] [") {
+            i64_table(declaration).with_context(|| format!("Reading table {name}"))?
+        } else {
+            continue;
+        };
+        let key = layout
+            .qualified_symbol(name)
+            .context("Missing private symbol namespace")?;
+        writeln!(output, "    ({key:?}, &{bytes:?}),")?;
     }
     writeln!(output, "];")?;
     layout.emit_constants(output)?;

@@ -1,6 +1,7 @@
 mod container;
 mod mount;
 mod named_image;
+mod output;
 mod prepare;
 mod pull;
 mod run;

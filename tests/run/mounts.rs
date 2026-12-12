@@ -57,7 +57,7 @@ def read_only(fn, *args):
 
 assert {'data', 'single'} <= set(os.listdir('/'))
 assert os.listdir('/data') == ['source']
-for path in ('/data/source', '/single'):
+for path in ('/data/source', '/single', '/etc/passwd'):
     assert open(path, 'rb').read() == b'original\0data'
     read_only(os.open, path, os.O_WRONLY)
     read_only(open, path, 'wb')
@@ -74,6 +74,8 @@ assert os.listdir('/data') == ['source']
             "./data=/data",
             "--mount",
             "host:./data/source=guest:/single",
+            "--mount",
+            "./data/source=/etc/passwd",
         ])
         .arg(fs::canonicalize(image()?)?)
         .args(["--", "python3", "-S", "-c", script])

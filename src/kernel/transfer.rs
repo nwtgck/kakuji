@@ -1,12 +1,20 @@
 // Use Linux's sendfile and copy_file_range checks and the splice syscall
 // wrapper. The adapters below operate on guest queues and file contents.
 use super::{
-    FileData, FileMetadata, S_IFMT, S_IFREG, SYS_SENDFILE64, Socket, Stream, Symbols,
+    EventFile, FileData, FileMetadata, S_IFMT, S_IFREG, SYS_SENDFILE64, Socket, Stream, Symbols,
     SyscallContext, destination, entry, io, read_u32, read_u64, socket_syscalls::errno,
     tmpfs_syscalls::O_APPEND, write_u64,
 };
 use crate::kernel::{FileSource, inotify};
 use anyhow::{Context as _, bail};
+
+const SPLICE_F_NONBLOCK: u64 = 2;
+const SPLICE_F_ALL: u64 = 0xf;
+
+pub(super) enum PipeTransfer {
+    Splice,
+    Tee,
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Scratch {
@@ -231,6 +239,39 @@ impl SyscallContext<'_, '_> {
         Ok(copied)
     }
 
+    pub(super) fn tee(&mut self, memory: &[u8], regs: u64) -> anyhow::Result<u64> {
+        let flags = read_u32(memory, regs + 24)?;
+        if flags & !SPLICE_F_ALL != 0 {
+            return Ok(errno(22));
+        }
+        let len = read_u64(memory, regs + 16)?;
+        if len == 0 {
+            return Ok(0);
+        }
+        let src = read_u32(memory, regs + entry::PT_REGS_FIELD_1 as u64)? as u32;
+        let dst = read_u32(memory, regs + 8)? as u32;
+        let (Some(src), Some(dst)) = (self.descriptor_file(src), self.descriptor_file(dst)) else {
+            return Ok(errno(9));
+        };
+        if read_u32(memory, src + io::FILE_FIELD_1 as u64)? & u64::from(super::FMODE_READ) == 0
+            || read_u32(memory, dst + io::FILE_FIELD_1 as u64)? & u64::from(super::FMODE_WRITE) == 0
+        {
+            return Ok(errno(9));
+        }
+        let (Some(input), Some(output)) =
+            (self.pipes.get(&src).cloned(), self.pipes.get(&dst).cloned())
+        else {
+            return Ok(errno(22));
+        };
+        Ok(self.transfer_pipes(
+            &input,
+            &output,
+            len,
+            flags & SPLICE_F_NONBLOCK != 0,
+            PipeTransfer::Tee,
+        ))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn splice(
         &mut self,
@@ -254,17 +295,9 @@ impl SyscallContext<'_, '_> {
         }
         let input = self.pipes.get(&src).cloned();
         let output = self.pipes.get(&dst).cloned();
-        let nonblocking = flags & 2 != 0; // SPLICE_F_NONBLOCK
+        let nonblocking = flags & SPLICE_F_NONBLOCK != 0;
         if let (Some(input), Some(output)) = (&input, &output) {
-            if input.same_pipe(output) {
-                return Ok(errno(22));
-            }
-            let result = self.splice_from_pipe(input, dst, 0, len)?;
-            if result == errno(11) {
-                self.waiting =
-                    !nonblocking && !input.nonblocking.get() && !output.nonblocking.get();
-            }
-            return Ok(result);
+            return Ok(self.transfer_pipes(input, output, len, nonblocking, PipeTransfer::Splice));
         }
         let (file, ptr, write) = match (&input, &output) {
             (Some(_), None) => {
@@ -315,9 +348,11 @@ impl SyscallContext<'_, '_> {
                 return Ok(count);
             }
             self.splice_from_pipe(&pipe, dst, offset, count)?
-        } else if let Some(socket) = self.sockets.get(&src).cloned() {
+        } else if self.sockets.contains_key(&src)
+            || matches!(self.event_files.get(&src), Some(EventFile::Pty(_)))
+        {
             let pipe = output.context("Missing splice output pipe")?;
-            self.splice_socket(&socket, &pipe, len)?
+            self.splice_to_pipe(src, &pipe, len)?
         } else {
             self.transfer_file(memory, symbols, src, scratch.position, dst, None, len)?
         };
@@ -340,8 +375,13 @@ impl SyscallContext<'_, '_> {
         // Drain only bytes accepted by the destination, including on short
         // writes and failed nonblocking writes.
         let mut failure = None;
-        let result = pipe.read(len, |data| {
-            let sent = self.transfer_output(dst, offset, data)?;
+        let record = match self.sockets.get(&dst).map(|socket| socket.as_ref()) {
+            Some(Socket::Udp(_)) => true,
+            Some(Socket::Unix(socket)) => socket.kind() != 1,
+            _ => false,
+        };
+        let result = pipe.splice_read(len, record, |copied, data| {
+            let sent = self.transfer_output(dst, offset + copied as u64, data)?;
             if (sent as i64) < 0 {
                 failure = Some(sent);
                 return Ok(0);
@@ -351,32 +391,38 @@ impl SyscallContext<'_, '_> {
         if result == errno(11) {
             self.waiting = !pipe.nonblocking.get();
         }
+        if (result as i64) > 0 {
+            self.waiting = false;
+            return Ok(result);
+        }
         Ok(failure.unwrap_or(result))
     }
 
-    fn splice_socket(
-        &mut self,
-        socket: &Socket<'_>,
-        pipe: &super::PipeEnd,
-        len: u64,
-    ) -> anyhow::Result<u64> {
+    fn splice_to_pipe(&mut self, src: u64, pipe: &super::PipeEnd, len: u64) -> anyhow::Result<u64> {
         let room = match pipe.splice_room() {
             Ok(room) => room,
             Err(e) => {
-                self.waiting = e == 11 && !pipe.nonblocking.get();
-                return Ok(errno(e));
+                return Ok(self.pipe_result(errno(e), pipe.nonblocking.get()));
             }
         };
         let count = len.min(room as u64) as usize;
         let write = |data: &[u8]| {
-            let written = pipe.write(data.len() as u64, |n| Ok(Some(&data[..n])))?;
+            let written = pipe.splice_write(data);
             anyhow::ensure!(
                 written == data.len() as u64,
                 "Guest pipe room changed during splice"
             );
             Ok(data.len())
         };
-        let result = match socket {
+        if let Some(EventFile::Pty(end)) = self.event_files.get(&src).cloned() {
+            return self.read_pty_into(&end, count, |_, data| write(data));
+        }
+        let socket = self
+            .sockets
+            .get(&src)
+            .cloned()
+            .context("Missing splice source")?;
+        let result = match socket.as_ref() {
             Socket::Tcp(tcp) => tcp.receive(count, false, write)?,
             Socket::Unix(unix) if unix.kind() == 1 => {
                 let received = unix.receive(count, false, true, write)?;
@@ -437,21 +483,24 @@ impl SyscallContext<'_, '_> {
     fn transfer_output(&mut self, dst: u64, offset: u64, bytes: &[u8]) -> anyhow::Result<u64> {
         let count = bytes.len() as u64;
         if let Some(pipe) = self.pipes.get(&dst) {
-            let result = pipe.write(count, |n| Ok(Some(&bytes[..n])))?;
-            self.waiting = result == errno(11) && !pipe.nonblocking.get();
-            return Ok(result);
+            let result = pipe.splice_write(bytes);
+            return Ok(self.pipe_result(result, pipe.nonblocking.get()));
         }
         if let Some(socket) = self.sockets.get(&dst).cloned() {
             let result = match socket.as_ref() {
                 Socket::Tcp(tcp) => tcp.send(bytes),
-                Socket::Udp(udp) => udp.send(bytes, None, self.events()),
+                Socket::Udp(udp) => udp.send(bytes, None, false, self.events()),
                 Socket::Unix(unix) => {
-                    unix.send(count, self.message_credentials()?, Vec::new(), |n| {
+                    let sender = self.message_credentials()?;
+                    unix.send(count, sender, Default::default(), |n| {
                         Ok(Some(bytes[..n].to_vec()))
                     })?
                 }
             };
             return Ok(self.socket_result(socket.nonblocking().get(), result, 0));
+        }
+        if let Some(EventFile::Pty(end)) = self.event_files.get(&dst).cloned() {
+            return Ok(self.write_pty_bytes(&end, bytes));
         }
         if let Some(stream) = self.stream(dst) {
             self.write_stdio(stream != Stream::Error, bytes)?;

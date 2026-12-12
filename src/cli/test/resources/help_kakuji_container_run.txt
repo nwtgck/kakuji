@@ -11,6 +11,10 @@ Options:
           Keep standard input open
   -t, --tty
           Allocate a pseudoterminal
+  -e, --env <NAME[=VALUE]>
+          Set a guest variable, or inherit it from the host by name. Repeatable
+      --env-file <FILE>
+          Read a Docker environment file. Explicit --env values take precedence
       --pull <PULL>
           Control when to pull the image [default: missing] [possible values: missing, always, never]
       --platform <PLATFORM>

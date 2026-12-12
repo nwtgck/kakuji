@@ -14,13 +14,40 @@ use crate::host::process::WorkerFiles;
 use crate::image::{self, Launch};
 use io::GuestInput;
 
-fn guest_environment(configured: &[String], tty: bool) -> Vec<&[u8]> {
+fn guest_environment<'a>(
+    configured: &'a [String],
+    tty: bool,
+    overrides: impl IntoIterator<Item = &'a [u8]>,
+) -> Vec<&'a [u8]> {
     let mut env: Vec<_> = configured.iter().map(String::as_bytes).collect();
     // Describe the guest PTY without forwarding the host's environment. Keep
     // explicit image settings, including TERM=dumb and an empty TERM.
     if tty && !env.iter().any(|entry| entry.starts_with(b"TERM=")) {
         env.push(b"TERM=xterm");
     }
+    let mut overrides = overrides.into_iter().peekable();
+    if overrides.peek().is_none() {
+        return env;
+    }
+    let name = |entry: &'a [u8]| entry.split(|&b| b == b'=').next().unwrap_or_default();
+    let mut positions = std::collections::HashMap::new();
+    for (index, entry) in env.iter_mut().enumerate() {
+        // Image metadata can contain duplicate names. Avoid leaving stale
+        // copies behind when a variable is replaced or removed.
+        if *positions.entry(name(entry)).or_insert(index) != index {
+            *entry = &[];
+        }
+    }
+    // Keep the image's order. A bare override removes the variable, while
+    // NAME= is an explicit empty value. The last occurrence wins.
+    for entry in overrides {
+        let index = *positions.entry(name(entry)).or_insert_with(|| {
+            env.push(&[]);
+            env.len() - 1
+        });
+        env[index] = entry;
+    }
+    env.retain(|entry| entry.contains(&b'='));
     env
 }
 
@@ -34,7 +61,7 @@ pub(crate) fn run_image(
         .event_log
         .take()
         .map(|file| diagnostic::JsonLines::new(file, "event log", start()));
-    if let Some(file) = files.profile.take() {
+    let result = if let Some(file) = files.profile.take() {
         let log = diagnostic::JsonLines::new(file, "profile", start());
         let mut profile = crate::kernel::Profile::new(log, files.tty);
         let result = launch(files, command, events, &mut profile);
@@ -42,6 +69,12 @@ pub(crate) fn run_image(
         result
     } else {
         launch(files, command, events, &mut ())
+    };
+    match result {
+        // The launcher went away during an idle wait. Report a hangup to
+        // the worker's reaper without printing a guest execution failure.
+        Err(error) if error.is::<io::LauncherClosed>() => Ok(129),
+        result => result,
     }
 }
 
@@ -67,7 +100,7 @@ fn launch(
         .iter()
         .map(|arg| arg.as_encoded_bytes())
         .collect::<Vec<_>>();
-    let env = guest_environment(&env, files.tty);
+    let env = guest_environment(&env, files.tty, files.env.entries());
     crate::kernel::run_command(
         rootfs,
         files.cpu,

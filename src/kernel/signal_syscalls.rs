@@ -3,7 +3,7 @@ use crate::kernel::FileSource;
 use crate::kernel::address_space::{EXECUTE, PAGE, READ, USER_END, VM_MAY_ACCESS};
 use crate::kernel::cpu::{CpuFault, Registers};
 use crate::kernel::job_control::{
-    SIGCHLD, SIGCONT, SIGILL, SIGKILL, SIGSEGV, SIGSTOP, SignalInfo, signal_bit,
+    SIGCHLD, SIGCONT, SIGILL, SIGKILL, SIGSEGV, SIGSTOP, SignalInfo, SignalOrigin, signal_bit,
 };
 use anyhow::Context as _;
 
@@ -63,6 +63,12 @@ pub(in super::super) struct SignalAction {
     flags: u64,
     restorer: u64,
     mask: u64,
+}
+
+impl SignalAction {
+    fn ignored(&self, number: u8) -> bool {
+        self.handler == 1 || self.handler == 0 && matches!(number, SIGCHLD | SIGCONT | 23 | 28)
+    }
 }
 
 pub(in super::super) struct ExecSignals {
@@ -134,15 +140,34 @@ impl ThreadSignal {
             info: SignalInfo {
                 number: read_u32(memory, info)? as u8,
                 code: read_u32(memory, info + signal::ANON_12_FIELD_2 as u64)? as i32,
-                sender_pid: read_u32(memory, fields)? as u32,
-                sender_uid: read_u32(memory, fields + signal::ANON_16_FIELD_1 as u64)? as u32,
-                status: 0,
+                origin: SignalOrigin::Sender {
+                    pid: read_u32(memory, fields)? as u32,
+                    uid: read_u32(memory, fields + signal::ANON_16_FIELD_1 as u64)? as u32,
+                    status: 0,
+                },
             },
         })
     }
 }
 
 impl SyscallContext<'_, '_> {
+    pub(super) fn signal_current_thread(&self, number: u8) {
+        // Standard signals are never rejected on queue exhaustion.
+        let _ = self.task.rootfs.jobs.borrow_mut().queue_thread_signal(
+            self.task.pid,
+            self.threads.tid(),
+            SignalInfo {
+                number,
+                code: 0,
+                origin: SignalOrigin::Sender {
+                    pid: self.task.pid as u32,
+                    uid: self.task.credentials.user.real,
+                    status: 0,
+                },
+            },
+        );
+    }
+
     pub(in super::super) fn finish_thread_signal(
         &mut self,
         peers: &[Option<super::super::Process<'_, '_>>],
@@ -262,35 +287,59 @@ impl SyscallContext<'_, '_> {
         self.task.current_task + signal::TASK_STRUCT_FIELD_95 as u64
     }
 
+    // The timeout and mask belong to a single syscall, including all of
+    // its scheduler retries. Only the current guest thread changes masks.
+    pub(super) fn install_wait_mask(
+        &mut self,
+        memory: &mut [u8],
+        address: u64,
+        size: u64,
+    ) -> anyhow::Result<u64> {
+        if self.poll_wait.restore_signal_mask.is_some() {
+            return Ok(0);
+        }
+        if size != 8 {
+            return Ok(-22i64 as u64); // EINVAL
+        }
+        let Some(bytes) = self.cpu.user_read(&self.task.user, address, 8)? else {
+            return Ok(-14i64 as u64); // EFAULT
+        };
+        let offset = self.blocked_offset();
+        self.poll_wait.restore_signal_mask = Some(read_u64(memory, offset)?);
+        write_u64(memory, offset, read_u64(&bytes, 0)? & !UNBLOCKABLE)?;
+        Ok(0)
+    }
+
+    pub(in super::super) fn has_unblocked_signal(&self, memory: &[u8]) -> anyhow::Result<bool> {
+        let mask = read_u64(memory, self.blocked_offset())?;
+        Ok(self
+            .task
+            .rootfs
+            .jobs
+            .borrow()
+            .signals(self.task.pid, self.threads.tid())
+            .has(!mask))
+    }
+
+    pub(in super::super) fn restore_wait_mask(
+        &self,
+        memory: &mut [u8],
+        mask: u64,
+    ) -> anyhow::Result<()> {
+        write_u64(memory, self.blocked_offset(), mask)?;
+        Ok(())
+    }
+
     pub(super) fn suspend_for_signal(
         &mut self,
         memory: &mut [u8],
         regs: u64,
     ) -> anyhow::Result<u64> {
-        self.poll_wait.deadline = None;
-        if self.poll_wait.restore_signal_mask.is_none() {
-            if read_u64(memory, regs + 8)? != 8 {
-                return Ok(-22i64 as u64); // EINVAL
-            }
-            let address = read_u64(memory, regs)?;
-            let Some(mask) = self.cpu.user_read(&self.task.user, address, 8)? else {
-                return Ok(-14i64 as u64); // EFAULT
-            };
-            let offset = self.blocked_offset();
-            let mask = read_u64(&mask, 0)? & !UNBLOCKABLE;
-            self.poll_wait.restore_signal_mask = Some(read_u64(memory, offset)?);
-            write_u64(memory, offset, mask)?;
-            if self
-                .task
-                .rootfs
-                .jobs
-                .borrow()
-                .signals(self.task.pid, self.threads.tid())
-                .has(!mask)
-            {
-                // Recheck delivery before waiting for host I/O.
-                self.poll_wait.deadline = Some(std::time::Instant::now());
-            }
+        let address = read_u64(memory, regs)?;
+        let size = read_u64(memory, regs + 8)?;
+        let result = self.install_wait_mask(memory, address, size)?;
+        if result != 0 {
+            return Ok(result);
         }
         self.waiting = true;
         Ok(-4i64 as u64) // EINTR once a signal runs its handler
@@ -323,6 +372,17 @@ impl SyscallContext<'_, '_> {
         Ok(Delivery::Handler(info, action))
     }
 
+    pub(super) fn resume_timer_signals(&self, memory: &[u8], number: u8) -> anyhow::Result<()> {
+        if !self.signal_action(memory, number)?.ignored(number) {
+            self.task
+                .rootfs
+                .jobs
+                .borrow_mut()
+                .resume_timer_signals(self.task.pid, number);
+        }
+        Ok(())
+    }
+
     pub(in super::super) fn next_job_signal(
         &mut self,
         memory: &mut [u8],
@@ -339,22 +399,26 @@ impl SyscallContext<'_, '_> {
                         .recipient(owner, blocked, signal_bit(number) & !UNBLOCKABLE)
                 },
             );
-            let Some((tid, info)) = pending else {
+            let Some((tid, mut info)) = pending else {
                 return Ok(None);
             };
             let number = info.number;
+            let action = self.signal_action(memory, number)?;
+            if matches!(info.origin, SignalOrigin::Timer { .. }) {
+                self.task.rootfs.jobs.borrow_mut().finish_timer_signal(
+                    self.task.pid,
+                    &mut info,
+                    action.ignored(number),
+                );
+            }
             if matches!(number, SIGKILL | SIGSTOP) || number == SIGCONT && stopped {
                 return Ok(Some(Delivery::Default(number)));
             }
-            let action = self.signal_action(memory, number)?;
             if action.handler > 1 {
                 self.activate_recipient(memory, stop, tid)?;
                 return Ok(Some(Delivery::Handler(Signal::Queued(info), action)));
             }
-            if self.task.pid != 1
-                && action.handler == 0
-                && !matches!(number, SIGCHLD | SIGCONT | 23 | 28)
-            {
+            if self.task.pid != 1 && !action.ignored(number) {
                 return Ok(Some(Delivery::Default(number)));
             }
         }
@@ -416,6 +480,11 @@ impl SyscallContext<'_, '_> {
         match std::mem::replace(stop, ThreadStop::Ready { preempted: false }) {
             ThreadStop::Ready { .. } => {}
             ThreadStop::Complete(value) => saved.x[0] = value,
+            // An interrupted MSG_WAITALL must return bytes already copied,
+            // even with SA_RESTART. Restarting would lose the consumed prefix.
+            ThreadStop::Retry(_, _) if let Some(result) = self.interrupt_receive(memory)? => {
+                saved.x[0] = result;
+            }
             ThreadStop::Retry(event, _)
                 if action.flags & SA_RESTART != 0 && restartable(event.syscall()) =>
             {
@@ -423,6 +492,36 @@ impl SyscallContext<'_, '_> {
                     .pc
                     .checked_sub(4)
                     .context("Invalid guest syscall PC")?;
+            }
+            ThreadStop::Retry(event, wait)
+                if matches!(
+                    event.syscall(),
+                    numbers::SYS_NANOSLEEP | numbers::SYS_CLOCK_NANOSLEEP
+                ) =>
+            {
+                // Relative sleeps write the remaining duration even when the
+                // handler requests SA_RESTART. Absolute sleeps ignore rem.
+                let rem = if event.syscall() == numbers::SYS_NANOSLEEP {
+                    event.registers[1]
+                } else if event.registers[1] as u32 == 0 {
+                    event.registers[3]
+                } else {
+                    0
+                };
+                saved.x[0] = -4i64 as u64; // EINTR
+                if rem != 0
+                    && let Some(deadline) = wait.deadline
+                {
+                    let mut bytes = [0; 16];
+                    super::clock_syscalls::write_timespec(
+                        &mut bytes,
+                        0,
+                        deadline.saturating_duration_since(std::time::Instant::now()),
+                    )?;
+                    if self.store_user(rem, &bytes)? != 0 {
+                        saved.x[0] = -14i64 as u64; // EFAULT
+                    }
+                }
             }
             ThreadStop::Retry(_, _) | ThreadStop::Futex(_) => {
                 saved.x[0] = -4i64 as u64; // EINTR
@@ -565,9 +664,18 @@ fn write_queued_signal(bytes: &mut [u8], info: SignalInfo) -> anyhow::Result<()>
     bytes.fill(0);
     write_u32(bytes, 0, u32::from(info.number))?;
     write_u32(bytes, 8, info.code as u32)?;
-    write_u32(bytes, 16, info.sender_pid)?;
-    write_u32(bytes, 20, info.sender_uid)?;
-    write_u32(bytes, 24, info.status)?;
+    match info.origin {
+        SignalOrigin::Sender { pid, uid, status } => {
+            write_u32(bytes, 16, pid)?;
+            write_u32(bytes, 20, uid)?;
+            write_u32(bytes, 24, status)?;
+        }
+        SignalOrigin::Timer { id, overrun, value } => {
+            write_u32(bytes, 16, id)?;
+            write_u32(bytes, 20, overrun)?;
+            write_u64(bytes, 24, value)?;
+        }
+    }
     Ok(())
 }
 

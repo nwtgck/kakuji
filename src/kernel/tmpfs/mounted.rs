@@ -28,6 +28,10 @@ impl Mounted {
 }
 
 impl TempNode {
+    pub(in crate::kernel) fn host_mount_id(&self) -> Option<u64> {
+        self.mounted.as_ref().map(|m| m.entry.mount.mount_id())
+    }
+
     pub(in crate::kernel) fn open_mounted(
         &self,
         read: bool,

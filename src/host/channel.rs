@@ -3,6 +3,24 @@ use std::io::{self, IoSlice, Read as _, Write as _};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 
+// The control socket is fd 0 in the worker. Use unbuffered I/O so that
+// recvmsg can collect the next file descriptor without losing its marker.
+pub(super) struct Control;
+impl io::Read for Control {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        Ok(rustix::io::read(io::stdin(), out)?)
+    }
+}
+
+impl io::Write for Control {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        Ok(rustix::io::write(io::stdin(), bytes)?)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 const LENGTH: usize = 2;
 
 // Both endpoints run the same executable, so changes to this framing can be

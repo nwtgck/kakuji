@@ -9,7 +9,10 @@ use super::{ElfLoader, Symbols, SyscallContext, clock, entry, time};
 pub(super) const CLOCK_REALTIME: u64 = 0;
 pub(super) const CLOCK_MONOTONIC: u64 = 1;
 pub(super) const CLOCK_BOOTTIME: u64 = 7;
-const CLOCK_TAI: u64 = 11;
+pub(super) const CLOCK_TAI: u64 = 11;
+// The guest ARM64 kernel configuration uses CONFIG_HZ=250. Linux uses
+// one tick for both coarse clock resolution and the initial CPU itimer slack.
+pub(super) const TICK: Duration = Duration::from_millis(4);
 pub(super) const TIMER_ABSTIME: u64 = 1;
 
 fn tai_time() -> anyhow::Result<Duration> {
@@ -81,7 +84,11 @@ impl GuestClocks {
     }
 }
 
-fn write_timespec(memory: &mut [u8], timespec: u64, time: Duration) -> anyhow::Result<()> {
+pub(super) fn write_timespec(
+    memory: &mut [u8],
+    timespec: u64,
+    time: Duration,
+) -> anyhow::Result<()> {
     write_u64(
         memory,
         timespec + clock::TIMESPEC64_FIELD_0 as u64,
@@ -186,7 +193,10 @@ impl SyscallContext<'_, '_> {
             _ => return Ok(-22i64 as u64),
         };
         let time = if resolution {
-            Duration::from_nanos(1)
+            match name {
+                "clock_realtime_coarse" | "clock_monotonic_coarse" => TICK,
+                _ => Duration::from_nanos(1),
+            }
         } else {
             time
         };

@@ -89,6 +89,9 @@ pub(super) struct VmPages {
 
 #[derive(Clone, Default)]
 pub(super) struct AddressSpace<'a> {
+    // PR_SET_DUMPABLE is shared by guest threads and copied on fork.
+    // Kakuji never changes host dump policy or writes host core files.
+    pub(super) dump_restricted: bool,
     mappings: BTreeMap<u64, Mapping<'a>>,
     private_pages: BTreeMap<u64, PrivatePage>,
     next_mapping: u64,
@@ -337,10 +340,7 @@ impl<'a> AddressSpace<'a> {
         // mapping preserves its ID and offsets; replacing it assigns a new ID.
         if before.id != after.id
             || before.flags != after.flags
-            || !matches!(
-                before.file,
-                None | Some((Backing::Private(FileSource::Image(_)), _))
-            )
+            || matches!(before.file, Some((Backing::Shared { .. }, _)))
         {
             return false;
         }
@@ -348,7 +348,12 @@ impl<'a> AddressSpace<'a> {
             self.private_pages.get(&base),
             child.private_pages.get(&base),
         ) {
-            (None, None) => true,
+            // A mutable file may have changed underneath a clean mapping.
+            // A private snapshot held by both tasks already pins its bytes.
+            (None, None) => !matches!(
+                before.file,
+                Some((Backing::Private(FileSource::Temporary(_)), _))
+            ),
             (Some(PrivatePage::Heap(before)), Some(PrivatePage::Heap(after))) => {
                 Arc::ptr_eq(before, after)
             }
@@ -816,6 +821,36 @@ fn vfork_reuse_requires_an_unchanged_mapping_and_snapshot() -> anyhow::Result<()
     assert!(!parent.same_vfork_page(&child, second));
     assert!(!parent.same_vfork_page(&child, third));
     assert!(!parent.same_vfork_page(&child, fourth));
+    Ok(())
+}
+
+#[test]
+fn vfork_reuses_only_identical_private_snapshots_of_mutable_files() -> anyhow::Result<()> {
+    let file = super::tmpfs::TmpFs::default()
+        .memfd(Vec::new(), (0, 0), false)
+        .map_err(std::io::Error::from_raw_os_error)?;
+    file.write_at(0, b"a")
+        .map_err(std::io::Error::from_raw_os_error)?;
+    let mut parent = AddressSpace::with_budget(Some(MemoryBudget::new(8 * PAGE_SIZE)));
+    let base = parent.map(
+        0,
+        PAGE_SIZE,
+        READ | WRITE,
+        MAP_PRIVATE,
+        Some((FileSource::Temporary(file.clone()), 0)),
+    )?;
+    assert!(!parent.same_vfork_page(&parent.clone(), base));
+    let snapshot = parent.managed_page(base)?.context("missing managed page")?;
+    parent.snapshot_managed_page(base, snapshot);
+    let mut child = parent.clone();
+    file.write_at(0, b"b")
+        .map_err(std::io::Error::from_raw_os_error)?;
+    assert!(parent.same_vfork_page(&child, base));
+    assert_eq!(child.materialize(base)?[0], b'a');
+    assert_eq!(child.write(base, b"c"), 0);
+    assert!(!parent.same_vfork_page(&child, base));
+    assert_eq!(parent.materialize(base)?[0], b'a');
+    assert_eq!(child.materialize(base)?[0], b'c');
     Ok(())
 }
 

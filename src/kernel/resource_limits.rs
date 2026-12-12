@@ -4,7 +4,8 @@ use super::{
     FILE_TABLE_SIZE, SYS_SETRLIMIT, Symbols, SyscallContext, destination, entry, limit, read_u32,
     read_u64,
 };
-use crate::kernel::job_control::SignalInfo;
+use crate::guest::memory::{write_u32, write_u64};
+use crate::kernel::job_control::{SignalInfo, SignalOrigin};
 use anyhow::Context as _;
 
 const FSIZE: usize = 1;
@@ -12,6 +13,100 @@ pub(super) const NOFILE: usize = 7;
 pub(super) const SIGPENDING: usize = 11;
 const LIMIT_BYTES: usize = limit::SIGNAL_STRUCT_FIELD_55 - limit::SIGNAL_STRUCT_FIELD_54;
 const _: () = assert!(LIMIT_BYTES == 16 * limit::RLIMIT_SIZE && limit::RLIMIT_SIZE == 16);
+
+// A borrowed address in the shared kernel workspace. Valid only until this
+// syscall completes, before the scheduler can run, exec or reap another task.
+pub(super) struct Target {
+    pub(super) tid: u64,
+    pub(super) task: u64,
+    pid: u64,
+    limits: u64,
+}
+
+pub(super) fn initialize_task(memory: &mut [u8], task: u64, cred: u64) -> anyhow::Result<()> {
+    write_u64(memory, task + limit::TASK_STRUCT_FIELD_85 as u64, cred)?;
+    write_u64(memory, task + limit::TASK_STRUCT_FIELD_62 as u64, task)?;
+    // The translated pid_alive checks thread_pid for presence only. Use a
+    // non-null guest-local identity for each task that still owns its PID.
+    write_u64(memory, task + limit::TASK_STRUCT_FIELD_65 as u64, task)?;
+    write_u32(memory, task + limit::TASK_STRUCT_FIELD_4 as u64, 1)?;
+    Ok(())
+}
+
+impl SyscallContext<'_, '_> {
+    pub(in super::super) fn select_limit_target(
+        &mut self,
+        memory: &mut [u8],
+        peers: &[Option<super::super::Process<'_, '_>>],
+        tid: u32,
+    ) -> anyhow::Result<()> {
+        let tid = u64::from(tid);
+        debug_assert!(self.limit_target.is_none());
+        if tid == 0 || tid == self.task.pid || self.threads.ids().any(|id| id == tid) {
+            return Ok(());
+        }
+        // Search this guest's scheduler only. Each thread shares its process's
+        // signal_struct, the canonical storage used by Linux's do_prlimit.
+        for peer in peers.iter().flatten() {
+            let target = &peer.kernel;
+            if target.task.pid == tid || target.threads.ids().any(|id| id == tid) {
+                self.limit_target = Some(Target {
+                    tid,
+                    pid: target.task.pid,
+                    task: target.task.current_task,
+                    limits: target.resource_limits,
+                });
+                return Ok(());
+            }
+        }
+
+        // Linux keeps an unreaped PID visible. Its original workspace may
+        // already belong to a different process. Recreate only the fields
+        // prlimit64 needs, in the caller's private syscall scratch page.
+        let mut jobs = self.task.rootfs.jobs.borrow_mut();
+        let Some((user, group)) = jobs.ids(tid) else {
+            return Ok(());
+        };
+        let Some(saved) = jobs.zombie_limits(tid) else {
+            return Ok(());
+        };
+        const BYTES: usize = limit::TASK_STRUCT_SIZE + limit::SIGNAL_STRUCT_SIZE + limit::CRED_SIZE;
+        const _: () = assert!(BYTES <= super::PAGE);
+        let task = self.scratch.bytes;
+        let signal = task + limit::TASK_STRUCT_SIZE as u64;
+        let cred = signal + limit::SIGNAL_STRUCT_SIZE as u64;
+        let limits = signal + limit::SIGNAL_STRUCT_FIELD_54 as u64;
+        destination(memory, task, BYTES)?.fill(0);
+        initialize_task(memory, task, cred)?;
+        write_u64(memory, task + limit::TASK_STRUCT_FIELD_93 as u64, signal)?;
+        crate::kernel::credentials::write_ids(memory, cred, user, group)?;
+        destination(memory, limits, LIMIT_BYTES)?.copy_from_slice(saved);
+        self.limit_target = Some(Target {
+            tid,
+            pid: tid,
+            task,
+            limits,
+        });
+        Ok(())
+    }
+
+    pub(super) fn finish_prlimit(&mut self, memory: &mut [u8]) -> anyhow::Result<()> {
+        let Some(target) = self.limit_target.take() else {
+            return self.update_signal_limits(memory);
+        };
+        let mut jobs = self.task.rootfs.jobs.borrow_mut();
+        if target.task == self.scratch.bytes {
+            let saved = jobs
+                .zombie_limits(target.pid)
+                .context("Missing zombie resource limits")?;
+            saved.copy_from_slice(destination(memory, target.limits, LIMIT_BYTES)?);
+        } else {
+            let address = target.limits + (SIGPENDING * limit::RLIMIT_SIZE) as u64;
+            jobs.set_pending_limit(target.pid, read_u64(memory, address)?);
+        }
+        Ok(())
+    }
+}
 
 impl SyscallContext<'_, '_> {
     pub(super) fn fd_limit(&self, memory: &[u8]) -> anyhow::Result<u32> {
@@ -25,25 +120,45 @@ impl SyscallContext<'_, '_> {
         let address = self.resource_limits + (SIGPENDING * limit::RLIMIT_SIZE) as u64;
         self.task.rootfs.jobs.borrow_mut().update_signal_limits(
             self.task.pid,
-            self.task.credentials.user.real,
+            &self.task.credentials,
             read_u64(memory, address)?,
         );
         Ok(())
     }
 
-    pub(super) fn signal_file_size_limit(&self) {
-        // Standard signals are never rejected on queue exhaustion.
-        let _ = self.task.rootfs.jobs.borrow_mut().queue_thread_signal(
+    pub(in super::super) fn check_cpu_limit(&self, memory: &mut [u8]) -> anyhow::Result<()> {
+        // RLIMIT_CPU is the first rlimit. Use the guest process CPU clock,
+        // which includes all its threads and excludes time spent waiting.
+        let elapsed = self.threads.process_cpu_time.as_secs();
+        let soft = read_u64(memory, self.resource_limits)?;
+        if elapsed < soft {
+            return Ok(());
+        }
+        let hard = read_u64(memory, self.resource_limits + 8)?;
+        let number = if elapsed >= hard {
+            crate::kernel::job_control::SIGKILL
+        } else {
+            // Linux increments the soft limit on every SIGXCPU delivery.
+            write_u64(memory, self.resource_limits, soft + 1)?;
+            24 // SIGXCPU
+        };
+        self.task.rootfs.jobs.borrow_mut().queue_process_signal(
             self.task.pid,
-            self.threads.tid(),
             SignalInfo {
-                number: 25, // SIGXFSZ
-                code: 0,
-                sender_pid: self.task.pid as u32,
-                sender_uid: self.task.credentials.user.real,
-                status: 0,
+                number,
+                code: 128, // SI_KERNEL
+                origin: SignalOrigin::Sender {
+                    pid: 0,
+                    uid: 0,
+                    status: 0,
+                },
             },
         );
+        Ok(())
+    }
+
+    pub(super) fn signal_file_size_limit(&self) {
+        self.signal_current_thread(25); // SIGXFSZ
     }
 
     // Like inode_newsize_ok, check only extensions. Shrinking a file

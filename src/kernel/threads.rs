@@ -142,6 +142,7 @@ struct SuspendedThread {
     stop: ThreadStop,
     controls: ThreadControls,
     cpu_time: Duration,
+    system_time: Duration,
 }
 
 pub(super) const TASK_COMM_LEN: usize = 16;
@@ -169,6 +170,7 @@ pub(super) struct ThreadInfo {
     pub(super) controls: ThreadControls,
     pub(super) state: ThreadState,
     pub(super) cpu_time: Duration,
+    pub(super) system_time: Duration,
 }
 
 impl ThreadControls {
@@ -187,8 +189,12 @@ pub(in super::super) struct Threads {
     exited_leader: Option<Box<ThreadInfo>>,
     waiting: Option<FutexWait>,
     pub(in super::super) controls: ThreadControls,
+    // CPU clocks hold totals. Keep the measured syscall portion separate
+    // for resource usage and procfs, including across thread switches.
     pub(in super::super) cpu_time: Duration,
+    pub(in super::super) system_time: Duration,
     pub(in super::super) process_cpu_time: Duration,
+    pub(in super::super) process_system_time: Duration,
 }
 
 impl Threads {
@@ -202,7 +208,9 @@ impl Threads {
             waiting: None,
             controls: ThreadControls::default(),
             cpu_time: Duration::ZERO,
+            system_time: Duration::ZERO,
             process_cpu_time: Duration::ZERO,
+            process_system_time: Duration::ZERO,
         }
     }
 
@@ -257,6 +265,7 @@ impl Threads {
                 controls: self.controls,
                 state: ThreadState::Running,
                 cpu_time: self.cpu_time,
+                system_time: self.system_time,
             });
         }
         self.suspended
@@ -267,6 +276,7 @@ impl Threads {
                 controls: thread.controls,
                 state: thread.stop.state(),
                 cpu_time: thread.cpu_time,
+                system_time: thread.system_time,
             })
             .or_else(|| {
                 self.exited_leader
@@ -428,6 +438,7 @@ impl SyscallContext<'_, '_> {
                 ..self.threads.controls
             },
             cpu_time: Duration::ZERO,
+            system_time: Duration::ZERO,
         });
         Ok(())
     }
@@ -498,6 +509,7 @@ impl SyscallContext<'_, '_> {
                 controls: self.threads.controls,
                 state: ThreadState::Zombie,
                 cpu_time: self.threads.cpu_time,
+                system_time: self.threads.system_time,
             }));
         } else if !exiting {
             self.threads.suspended.push_back(SuspendedThread {
@@ -507,12 +519,14 @@ impl SyscallContext<'_, '_> {
                 stop: previous,
                 controls: self.threads.controls,
                 cpu_time: self.threads.cpu_time,
+                system_time: self.threads.system_time,
             });
         }
         thread.attributes.write(memory, task)?;
         self.threads.tid = thread.tid;
         self.threads.controls = thread.controls;
         self.threads.cpu_time = thread.cpu_time;
+        self.threads.system_time = thread.system_time;
         self.cpu.restore_registers(
             &thread.registers,
             !matches!(*stop, ThreadStop::Ready { .. }),
@@ -629,6 +643,7 @@ fn a_scheduler_scan_only_counts_ready_threads_and_due_futexes() -> anyhow::Resul
             }),
             controls: ThreadControls::default(),
             cpu_time: Duration::ZERO,
+            system_time: Duration::ZERO,
         });
     }
     assert_eq!(threads.expire_and_count_runnable(now), 1);

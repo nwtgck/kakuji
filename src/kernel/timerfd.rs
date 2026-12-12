@@ -31,21 +31,10 @@ struct State {
 
 impl State {
     fn set(&mut self, now: Instant, origin: Duration, value: Duration, interval: Duration) {
-        self.timer = IntervalTimer {
-            interval,
-            deadline: None,
-        };
-        self.ticks = 0;
-        self.notified = false;
-        if value.is_zero() {
-            return;
-        }
-        if let Some(overdue) = origin.checked_sub(value) {
-            self.ticks = self.timer.advance(now, overdue);
-            self.notified = true;
+        (self.timer, self.ticks) = IntervalTimer::arm(now, origin, value, interval);
+        self.notified = self.ticks != 0;
+        if self.notified {
             self.revision = self.revision.wrapping_add(1);
-        } else {
-            self.timer.deadline = now.checked_add(value - origin);
         }
     }
 
@@ -68,18 +57,7 @@ impl State {
 
     fn value(&mut self, now: Instant) -> [u8; 32] {
         self.advance(now);
-        let remaining = self.timer.deadline.map_or(Duration::ZERO, |deadline| {
-            deadline.saturating_duration_since(now)
-        });
-        let mut bytes = [0; 32];
-        for (field, value) in bytes
-            .chunks_exact_mut(16)
-            .zip([self.timer.interval, remaining])
-        {
-            field[..8].copy_from_slice(&value.as_secs().to_le_bytes());
-            field[8..].copy_from_slice(&u64::from(value.subsec_nanos()).to_le_bytes());
-        }
-        bytes
+        self.timer.itimerspec(now)
     }
 }
 
@@ -99,13 +77,6 @@ impl TimerFd {
     pub(super) fn revision(&self) -> u64 {
         self.state.get().revision
     }
-}
-
-fn timespec(bytes: &[u8], offset: u64) -> anyhow::Result<Option<Duration>> {
-    let seconds = read_u64(bytes, offset)?;
-    let nanos = read_u64(bytes, offset + 8)?;
-    Ok(((seconds as i64) >= 0 && nanos < 1_000_000_000)
-        .then(|| Duration::new(seconds, nanos as u32).min(Duration::from_nanos(i64::MAX as u64))))
 }
 
 impl SyscallContext<'_, '_> {
@@ -141,8 +112,7 @@ impl SyscallContext<'_, '_> {
             let Some(bytes) = self.cpu.user_read(&self.task.user, input, 32)? else {
                 return Ok(errno(14));
             };
-            let (Some(interval), Some(value)) = (timespec(&bytes, 0)?, timespec(&bytes, 16)?)
-            else {
+            let Some((interval, value)) = crate::kernel::timer::read_itimerspec(&bytes)? else {
                 return Ok(errno(22));
             };
             // A guest cannot change the wall clock. No guest clock_settime

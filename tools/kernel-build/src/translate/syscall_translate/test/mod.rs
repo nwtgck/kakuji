@@ -3,6 +3,18 @@ use std::collections::BTreeSet;
 use super::UNITS;
 
 #[test]
+fn switch_tables_preserve_negative_errno_and_check_lengths() -> anyhow::Result<()> {
+    let table = "private unnamed_addr constant [2 x i64] [i64 99, i64 -22], align 8";
+    assert_eq!(
+        super::i64_table(table)?,
+        [99i64.to_le_bytes(), (-22i64).to_le_bytes()].concat()
+    );
+    assert!(super::i64_table(&table.replace("2 x", "3 x")).is_err());
+    assert!(super::i64_table(&table.replace("i64 99", "i32 99")).is_err());
+    Ok(())
+}
+
+#[test]
 fn syscall_units_have_distinct_output_names() {
     let mut seen = BTreeSet::new();
     for unit in UNITS {

@@ -1,0 +1,1 @@
+- For binary output and stdio protocols, call `cli::output::reserve_stdout()` before starting threads or workers. Pass the returned writer explicitly, as `PrepareOutput::Stream` does in `src/cli/prepare.rs`. Send diagnostics to stderr.

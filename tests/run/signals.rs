@@ -2,6 +2,53 @@ use super::{Path, image, run};
 
 #[test]
 #[ignore = "requires a linux/arm64 Python image tar"]
+fn temporary_poll_masks_wake_for_pending_signals_and_restore() -> anyhow::Result<()> {
+    let script = r#"
+import ctypes, errno, os, select, signal
+libc = ctypes.CDLL(None, use_errno=True)
+sig = signal.SIGUSR1
+received = []
+signal.signal(sig, lambda num, frame: received.append(num))
+signal.siginterrupt(sig, False)
+signal.pthread_sigmask(signal.SIG_BLOCK, {sig})
+ep = select.epoll()
+event = ctypes.create_string_buffer(16)
+empty = ctypes.c_uint64(0)
+def wait(number, millis, size=8):
+    timeout = (ctypes.c_long * 2)(0, millis * 1_000_000)
+    if number == 72:  # pselect6 uses a pointer and size pair.
+        pair = (ctypes.c_uint64 * 2)(ctypes.addressof(empty), size)
+        return libc.syscall(number, 0, 0, 0, 0, timeout, pair)
+    if number == 73:  # ppoll
+        return libc.syscall(number, 0, 0, timeout, ctypes.byref(empty), size)
+    # epoll_pwait uses milliseconds, epoll_pwait2 uses a timespec.
+    return libc.syscall(number, ep.fileno(), event, 1, millis if number == 22 else timeout,
+                        ctypes.byref(empty), size)
+for number in (72, 73, 22, 441):
+    assert wait(number, 0, 7) == -1 and ctypes.get_errno() == errno.EINVAL
+    for millis in (0, 5):
+        assert wait(number, millis) == 0
+        assert sig in signal.pthread_sigmask(signal.SIG_BLOCK, set())
+    os.kill(os.getpid(), sig)
+    assert sig in signal.sigpending()
+    assert wait(number, 100) == -1 and ctypes.get_errno() == errno.EINTR, number
+    assert received == [sig]
+    assert sig in signal.pthread_sigmask(signal.SIG_BLOCK, set())
+    received.clear()
+ep.close()
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
 fn pending_signals_are_private_to_the_receiving_thread() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, errno, os, select, signal, struct, threading
@@ -345,6 +392,77 @@ print('wait-ok')
     )?;
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"wait-ok\n");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn async_io_signals_the_guest_owner_across_dup_and_fork() -> anyhow::Result<()> {
+    let script = r#"
+import errno, fcntl, os, signal, socket, struct
+sigio = {signal.SIGIO}
+signal.pthread_sigmask(signal.SIG_BLOCK, sigio)
+def receive():
+    event = signal.sigtimedwait(sigio, 1)
+    assert event and event.si_signo == signal.SIGIO and event.si_code == 128, event
+def check(fd, writer):
+    alias = os.dup(fd)
+    flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+    fcntl.ioctl(alias, 0x5452, struct.pack('i', 1))  # FIOASYNC
+    assert fcntl.fcntl(fd, fcntl.F_GETFL) == flags | os.O_ASYNC
+    fcntl.fcntl(alias, fcntl.F_SETOWN, os.getpid())
+    os.close(alias)
+    assert fcntl.fcntl(fd, fcntl.F_GETOWN) == os.getpid()
+    assert signal.sigtimedwait(sigio, 0) is None
+    for byte in (b'a', b'b'):
+        os.write(writer, byte)
+        receive()
+    assert os.read(fd, 2) == b'ab'
+    fcntl.fcntl(fd, fcntl.F_SETFL, flags)
+    os.write(writer, b'c')
+    assert signal.sigtimedwait(sigio, 0.01) is None
+    assert os.read(fd, 1) == b'c'
+    assert fcntl.fcntl(fd, fcntl.F_GETOWN) == os.getpid()
+
+a, b = socket.socketpair()
+with a, b:
+    check(a.fileno(), b.fileno())
+with socket.socket() as server:
+    server.bind(('127.0.0.1', 0))
+    server.listen()
+    with socket.create_connection(server.getsockname()) as client:
+        peer, _ = server.accept()
+        with peer:
+            check(peer.fileno(), client.fileno())
+r, w = os.pipe()
+check(r, w)
+try:
+    fcntl.fcntl(r, fcntl.F_SETOWN, 2147483647)
+except OSError as exc:
+    assert exc.errno == errno.ESRCH
+else:
+    raise AssertionError('accepted a missing PID')
+fcntl.fcntl(r, fcntl.F_SETFL, os.O_ASYNC)
+pid = os.fork()
+if pid == 0:
+    os.close(r)
+    os.write(w, b'd')
+    os._exit(0)
+receive()
+assert os.read(r, 1) == b'd'
+assert os.waitpid(pid, 0) == (pid, 0)
+os.close(w)
+receive()
+assert os.read(r, 1) == b''
+os.close(r)
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
     Ok(())
 }

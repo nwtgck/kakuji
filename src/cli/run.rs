@@ -63,6 +63,11 @@ pub(super) struct RunArgs {
     /// Control when to pull a named image. Requires --image.
     #[arg(long, value_enum, requires = "image", default_value = "missing")]
     pull: PullPolicy,
+    // Keep --env-file specific to container run. File syntax and expansion
+    // rules vary across tools, so run needs a deliberate choice of format.
+    /// Set a guest variable, or inherit it from the host by name. Repeatable.
+    #[arg(short = 'e', long, value_name = "NAME[=VALUE]")]
+    env: Vec<OsString>,
     /// Force a guest pseudoterminal.
     #[arg(long, conflicts_with = "no_tty")]
     tty: bool,
@@ -120,6 +125,7 @@ pub(super) struct WorkerArgs {
 }
 
 pub(super) fn run(args: RunArgs) -> anyhow::Result<u8> {
+    let env = crate::host::environment::GuestEnv::default().arguments(args.env)?;
     let mounts = crate::host::mount::Sources::prepare(args.mounts.bindings()?)?;
     let executable = process::current_executable()?;
     let tty = args.tty || (!args.no_tty && process::stdio_shares_terminal());
@@ -137,6 +143,7 @@ pub(super) fn run(args: RunArgs) -> anyhow::Result<u8> {
         &path,
         &args.command,
         process::RunOptions {
+            env,
             mounts,
             tty,
             stdin: true,

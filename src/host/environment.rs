@@ -1,11 +1,93 @@
 use std::env;
+use std::ffi::{OsStr, OsString};
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::Command;
+
+use anyhow::ensure;
 
 const WORKER_MODE: &str = "KAKUJI_INTERNAL_WORKER";
 const PARENT_PID: &str = "KAKUJI_PARENT_PID";
 #[cfg(not(any(target_os = "macos", windows)))]
 const XDG_DATA_HOME: &str = "XDG_DATA_HOME";
+
+// Only explicitly requested entries cross the launcher/worker socket. Never
+// put guest variables in the worker's own environment or argument list.
+#[derive(Default)]
+pub(crate) struct GuestEnv(Vec<u8>);
+
+const MAX_ENV_BYTES: usize = 2 * 1024 * 1024;
+
+impl GuestEnv {
+    pub(crate) fn arguments(mut self, entries: Vec<OsString>) -> anyhow::Result<Self> {
+        for entry in entries {
+            self.push(&entry, false)?;
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn file_entry(&mut self, entry: &str) -> anyhow::Result<()> {
+        self.push(OsStr::new(entry), true)
+    }
+
+    fn push(&mut self, entry: &OsStr, from_file: bool) -> anyhow::Result<()> {
+        let bytes = entry.as_encoded_bytes();
+        ensure!(
+            !bytes.is_empty() && bytes[0] != b'=',
+            "Empty environment variable name"
+        );
+        ensure!(!bytes.contains(&0), "NUL in environment entry");
+        let value = if bytes.contains(&b'=') {
+            None
+        } else {
+            match env::var_os(entry) {
+                Some(value) => Some(value),
+                // Docker skips unresolved names in a file. A bare CLI name
+                // instead removes the corresponding image variable.
+                None if from_file => return Ok(()),
+                None => None,
+            }
+        };
+        let size = bytes.len() + 1 + value.as_ref().map_or(0, |v| v.len() + 1);
+        ensure!(
+            self.0.len() + size <= MAX_ENV_BYTES,
+            "Guest environment is too large"
+        );
+        self.0.extend_from_slice(bytes);
+        if let Some(value) = value {
+            self.0.push(b'=');
+            self.0.extend_from_slice(value.as_encoded_bytes());
+        }
+        self.0.push(0);
+        Ok(())
+    }
+
+    pub(super) fn send(self, mut writer: impl Write) -> anyhow::Result<()> {
+        writer.write_all(&u32::try_from(self.0.len())?.to_le_bytes())?;
+        writer.write_all(&self.0)?;
+        Ok(())
+    }
+
+    pub(super) fn receive(mut reader: impl Read) -> anyhow::Result<Self> {
+        let mut len = [0; 4];
+        reader.read_exact(&mut len)?;
+        let len = u32::from_le_bytes(len) as usize;
+        ensure!(len <= MAX_ENV_BYTES, "Guest environment is too large");
+        let mut data = vec![0; len];
+        reader.read_exact(&mut data)?;
+        ensure!(
+            data.is_empty() || data.last() == Some(&0),
+            "Truncated environment entry"
+        );
+        Ok(Self(data))
+    }
+
+    pub(crate) fn entries(&self) -> impl Iterator<Item = &[u8]> {
+        self.0
+            .split(|&byte| byte == 0)
+            .filter(|entry| !entry.is_empty())
+    }
+}
 
 pub(super) fn home_directory() -> Option<PathBuf> {
     env::home_dir()

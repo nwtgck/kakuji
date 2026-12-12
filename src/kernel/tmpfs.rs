@@ -1,8 +1,9 @@
+mod image;
 mod mounted;
+pub(super) use image::ImageFile;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::ops::Range;
 use std::rc::{Rc, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -64,13 +65,6 @@ pub(super) enum LockKind {
     Write,
 }
 
-#[derive(Clone)]
-pub(super) struct FileLock {
-    pub(super) owner: u64,
-    pub(super) range: Range<u64>,
-    pub(super) kind: LockKind,
-}
-
 // Only the direct parent and basename change on rename. A watch on an
 // ancestor does not receive events for its grandchildren.
 struct Location {
@@ -112,7 +106,6 @@ pub(super) struct TempInode {
     link: Option<Vec<u8>>,
     pipe: RefCell<Weak<RefCell<Pipe>>>,
     allocation: Rc<Allocation>,
-    locks: RefCell<Vec<FileLock>>,
     flocks: RefCell<Vec<(Weak<FileState>, LockKind)>>,
     memfd: Option<Memfd>,
 }
@@ -157,6 +150,15 @@ enum FileContents {
 }
 
 impl FileContents {
+    // The image already accounts for its immutable extent. Additional logical
+    // size uses the writable quota. SharedMemory charges each resident page.
+    fn writable_len(&self) -> usize {
+        match self {
+            Self::Inline(data) => data.len(),
+            Self::Shared(file) => file.len - file.lower_len(),
+        }
+    }
+
     fn len(&self) -> usize {
         match self {
             Self::Inline(data) => data.len(),
@@ -166,6 +168,7 @@ impl FileContents {
 }
 
 struct SharedFile {
+    lower: Option<Box<ImageFile>>,
     memory: Rc<SharedMemory>,
     pages: BTreeMap<usize, Rc<SharedPage>>,
     len: usize,
@@ -174,6 +177,7 @@ struct SharedFile {
 impl SharedFile {
     fn from_bytes(memory: &Rc<SharedMemory>, bytes: &[u8]) -> Result<Self, i32> {
         let mut file = Self {
+            lower: None,
             memory: memory.clone(),
             pages: BTreeMap::new(),
             len: bytes.len(),
@@ -188,27 +192,48 @@ impl SharedFile {
         Ok(file)
     }
 
-    fn allocate_page(&mut self, index: usize) -> Result<&Rc<SharedPage>, i32> {
-        use std::collections::btree_map::Entry;
-        match self.pages.entry(index) {
-            Entry::Occupied(page) => Ok(page.into_mut()),
-            Entry::Vacant(slot) => {
-                let page = self
-                    .memory
-                    .allocate()
-                    .map_err(|error| error.raw_os_error())?;
-                Ok(slot.insert(page))
-            }
+    fn lower_len(&self) -> usize {
+        self.lower.as_ref().map_or(0, |source| source.len)
+    }
+
+    fn new_page(&self, index: usize) -> Result<Rc<SharedPage>, i32> {
+        let page = self
+            .memory
+            .allocate()
+            .map_err(|error| error.raw_os_error())?;
+        let offset = index * PAGE_SIZE;
+        if let Some(lower) = &self.lower
+            && offset < lower.len
+        {
+            let mut data = [0; PAGE_SIZE];
+            lower.read(offset, &mut data)?;
+            page.write(0, &data).map_err(|_| EIO)?;
         }
+        Ok(page)
+    }
+
+    fn allocate_page(&mut self, index: usize) -> Result<&Rc<SharedPage>, i32> {
+        if !self.pages.contains_key(&index) {
+            let page = self.new_page(index)?;
+            self.pages.insert(index, page);
+        }
+        self.pages.get(&index).ok_or(EIO)
     }
 
     fn read_at(&self, mut offset: usize, mut output: &mut [u8]) -> Result<(), i32> {
+        if self.pages.is_empty()
+            && let Some(lower) = &self.lower
+        {
+            return lower.read(offset, output);
+        }
         while !output.is_empty() {
             let page_offset = offset % PAGE_SIZE;
             let count = output.len().min(PAGE_SIZE - page_offset);
             let chunk = &mut output[..count];
             if let Some(page) = self.pages.get(&(offset / PAGE_SIZE)) {
                 page.read(page_offset, chunk).map_err(|_| EIO)?;
+            } else if let Some(lower) = &self.lower {
+                lower.read(offset, chunk)?;
             } else {
                 chunk.fill(0);
             }
@@ -223,11 +248,7 @@ impl SharedFile {
         let mut missing = BTreeMap::new();
         for index in offset / PAGE_SIZE..end.div_ceil(PAGE_SIZE) {
             if !self.pages.contains_key(&index) {
-                let page = self
-                    .memory
-                    .allocate()
-                    .map_err(|error| error.raw_os_error())?;
-                missing.insert(index, page);
+                missing.insert(index, self.new_page(index)?);
             }
         }
         self.pages.append(&mut missing);
@@ -251,6 +272,10 @@ impl SharedFile {
                 && let Some(page) = self.pages.get(&(len / PAGE_SIZE))
             {
                 page.write(tail, &[0; PAGE_SIZE][tail..]).map_err(|_| EIO)?;
+            }
+            // A later extension must expose zeros, not discarded lower bytes.
+            if let Some(lower) = &mut self.lower {
+                lower.len = lower.len.min(len);
             }
             let removed = self.pages.split_off(&len.div_ceil(PAGE_SIZE));
             if !removed.is_empty() {
@@ -290,7 +315,6 @@ impl TempNode {
             link: None,
             pipe: RefCell::default(),
             allocation,
-            locks: RefCell::default(),
             flocks: RefCell::default(),
             memfd: None,
         });
@@ -483,7 +507,13 @@ impl TempNode {
             },
             allocated_blocks: match data.as_deref() {
                 Some(FileContents::Shared(file)) => {
-                    Some(file.pages.len() as u64 * (PAGE_SIZE / 512) as u64)
+                    let lower = file.lower_len().div_ceil(PAGE_SIZE);
+                    let extra = if lower == 0 {
+                        file.pages.len()
+                    } else {
+                        file.pages.range(lower..).count()
+                    };
+                    Some((lower + extra) as u64 * (PAGE_SIZE / 512) as u64)
                 }
                 _ => None,
             },
@@ -505,11 +535,15 @@ impl TempNode {
         };
         // Written zeros are data. A hole has no page, so skip it via the index.
         let page = offset as usize / PAGE_SIZE;
-        let mut allocated = file.pages.range(page..).map(|(&index, _)| index);
+        let lower = file.lower_len().div_ceil(PAGE_SIZE);
+        if seek_data && page < lower {
+            return Some(offset);
+        }
+        let mut allocated = file.pages.range(page.max(lower)..).map(|(&index, _)| index);
         if seek_data {
             return Some(offset.max((allocated.next()? * PAGE_SIZE) as u64));
         }
-        let mut hole = page;
+        let mut hole = page.max(lower);
         for index in allocated {
             if index != hole {
                 break;
@@ -701,6 +735,7 @@ impl TempNode {
         let end = offset.checked_add(bytes.len()).ok_or(ENOSPC)?;
         let mut data = self.bytes.as_ref().ok_or(EISDIR)?.borrow_mut();
         let old = data.len();
+        let old_charge = data.writable_len();
         let size = end.max(old);
         if self.write_sealed() || end > old && self.seals().unwrap_or_default() & SEAL_GROW != 0 {
             return Err(EPERM);
@@ -713,7 +748,7 @@ impl TempNode {
             }
             FileContents::Shared(data) => data.write_at(offset, bytes)?,
         }
-        self.account_resize(old, size);
+        self.account_resize(old_charge, data.writable_len());
         if !bytes.is_empty() {
             self.record_modification(wall_time());
             self.notify(inotify::MODIFY);
@@ -738,6 +773,7 @@ impl TempNode {
         let size = usize::try_from(size).map_err(|_| ENOSPC)?;
         let mut data = self.bytes.as_ref().ok_or(EISDIR)?.borrow_mut();
         let old = data.len();
+        let old_charge = data.writable_len();
         let seals = self.seals().unwrap_or_default();
         if size < old && seals & SEAL_SHRINK != 0 || size > old && seals & SEAL_GROW != 0 {
             return Err(EPERM);
@@ -747,7 +783,7 @@ impl TempNode {
             FileContents::Inline(data) => Self::resize_inline(data, size)?,
             FileContents::Shared(data) => data.truncate(size)?,
         }
-        self.account_resize(old, size);
+        self.account_resize(old_charge, data.writable_len());
         if size != old || touch_unchanged {
             self.record_modification(wall_time());
         }
@@ -823,54 +859,8 @@ impl TempNode {
             })
     }
 
-    pub(super) fn conflict(
-        &self,
-        owner: u64,
-        range: &Range<u64>,
-        kind: LockKind,
-    ) -> Option<FileLock> {
-        self.locks
-            .borrow()
-            .iter()
-            .find(|lock| {
-                lock.owner != owner
-                    && (lock.kind == LockKind::Write || kind == LockKind::Write)
-                    && lock.range.start < range.end
-                    && range.start < lock.range.end
-            })
-            .cloned()
-    }
-
-    pub(super) fn replace_lock(&self, owner: u64, range: Range<u64>, kind: Option<LockKind>) {
-        let mut locks = self.locks.borrow_mut();
-        let mut retained = Vec::new();
-        for lock in locks.drain(..) {
-            if lock.owner != owner || lock.range.start >= range.end || range.start >= lock.range.end
-            {
-                retained.push(lock);
-                continue;
-            }
-            if lock.range.start < range.start {
-                retained.push(FileLock {
-                    range: lock.range.start..range.start,
-                    ..lock.clone()
-                });
-            }
-            if range.end < lock.range.end {
-                retained.push(FileLock {
-                    range: range.end..lock.range.end,
-                    ..lock
-                });
-            }
-        }
-        if let Some(kind) = kind {
-            retained.push(FileLock { owner, range, kind });
-        }
-        *locks = retained;
-    }
-
-    pub(super) fn release_locks(&self, owner: u64) {
-        self.locks.borrow_mut().retain(|lock| lock.owner != owner);
+    pub(super) fn lock_key(&self) -> (u32, u64) {
+        (self.filesystem as u32, self.inode)
     }
 }
 
@@ -919,7 +909,7 @@ impl Drop for TempInode {
         if let Some(data) = &mut self.bytes {
             self.allocation
                 .bytes
-                .set(self.allocation.bytes.get() - data.get_mut().len());
+                .set(self.allocation.bytes.get() - data.get_mut().writable_len());
         }
         if self.mounted.is_none()
             && let Some(link) = &self.link
@@ -937,8 +927,8 @@ pub(super) struct TempPath {
     pub(super) mount: &'static [u8],
     pub(super) trailing_slash: bool,
     pub(super) node: Option<Rc<TempNode>>,
-    // Only a missing name directly below an immutable image directory needs
-    // its parent's metadata. Reading the image never creates a writable node.
+    // A mutation may need a private parent for a missing name or an
+    // existing image directory that has not been attached to its parent.
     pub(super) image_parent: Option<FileMetadata>,
     pub(super) host: Option<crate::host::mount::Entry>,
 }
@@ -967,6 +957,7 @@ pub(super) struct TmpFs {
     image_dirs: BTreeMap<Box<[u8]>, Rc<TempNode>>,
     // Index only basenames, so moving a subtree never copies descendant paths.
     entries: BTreeMap<u64, BTreeMap<Box<[u8]>, Rc<TempNode>>>,
+    image_changes: image::ImageChanges,
     allocation: Rc<Allocation>,
     next_inode: u64,
     memory: Option<Rc<SharedMemory>>,
@@ -1001,6 +992,7 @@ impl Default for TmpFs {
         Self {
             roots,
             image_dirs: BTreeMap::new(),
+            image_changes: image::ImageChanges::default(),
             entries: BTreeMap::new(),
             allocation,
             next_inode: FIRST_INODE + 2,
@@ -1127,6 +1119,9 @@ impl TmpFs {
             })?;
         if !mount.is_empty() {
             reversed.extend(mount.iter().rev());
+            reversed.push(b'/');
+        }
+        if reversed.is_empty() {
             reversed.push(b'/');
         }
         reversed.reverse();
@@ -1419,7 +1414,12 @@ impl TmpFs {
             (false, true) => return Err(EISDIR),
             _ => {}
         }
-        if directory && self.entries.contains_key(&node.inode) {
+        if directory
+            && self
+                .entries
+                .get(&node.inode)
+                .is_some_and(|children| !children.is_empty())
+        {
             return Err(ENOTEMPTY);
         }
         let now = wall_time();
@@ -1490,10 +1490,11 @@ impl TmpFs {
                 return Err(ENOTDIR);
             }
             if target_dir
-                && to
-                    .node
-                    .as_ref()
-                    .is_some_and(|node| self.entries.contains_key(&node.inode))
+                && to.node.as_ref().is_some_and(|node| {
+                    self.entries
+                        .get(&node.inode)
+                        .is_some_and(|children| !children.is_empty())
+                })
             {
                 return Err(ENOTEMPTY);
             }
@@ -1524,7 +1525,7 @@ impl TmpFs {
         Ok(())
     }
 
-    fn writable_parent(
+    pub(super) fn writable_parent(
         &mut self,
         path: &TempPath,
         identity: FileIdentity<'_>,
@@ -1533,27 +1534,16 @@ impl TmpFs {
         let name = parent(&path.path);
         if let Some(metadata) = path.image_parent
             && !self.image_dirs.contains_key(name)
+            && self.image_child(name, true).is_none()
         {
             if !identity.permits(metadata.mode, metadata.owner, WRITE | EXECUTE) {
                 return Err(EACCES);
             }
-            // Reserve space for both the directory metadata and the new name.
-            if self.allocation.names.get() + 1 >= self.node_limit() {
+            // A new name needs a slot in addition to the parent directory.
+            if self.allocation.names.get() + usize::from(path.node.is_none()) >= self.node_limit() {
                 return Err(ENOSPC);
             }
-            let directory = TempNode::new(
-                Filesystem::Image,
-                metadata.inode,
-                metadata.mode,
-                metadata.owner,
-                NodeKind::Directory,
-                self.allocation.clone(),
-            );
-            directory.links.set(metadata.links);
-            directory.modified.set(metadata.modified);
-            directory.accessed.set(metadata.accessed);
-            directory.changed.set(metadata.changed);
-            self.image_dirs.insert(name.into(), Rc::new(directory));
+            self.image_directory(name, metadata)?;
         }
         let parent = if path.mount.is_empty() {
             self.image_dir(name)

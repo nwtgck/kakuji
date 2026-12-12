@@ -1,5 +1,5 @@
-use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, VecDeque};
+use std::cell::{Cell, OnceCell};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use crate::image::FileData;
@@ -13,8 +13,8 @@ use super::generated::numbers::{
 };
 use super::{
     Descriptor, FMODE_CAN_READ, FMODE_CAN_WRITE, FMODE_READ, FMODE_STREAM, FMODE_WRITE, O_CLOEXEC,
-    O_NONBLOCK, S_IFIFO, Socket, Stream, SyscallContext, entry, io, read_u32, read_u64, write_u16,
-    write_u32, write_u64,
+    O_DIRECT, O_NONBLOCK, S_IFIFO, Socket, Stream, SyscallContext, entry, io, read_u32, read_u64,
+    write_u16, write_u32, write_u64,
 };
 use crate::kernel::tmpfs::TempNode;
 
@@ -24,227 +24,17 @@ mod reopen;
 // Bound each guest pipe independently of the host's tunables. Capacity
 // describes how much data may be queued, not an eager allocation.
 pub(super) const MAX_PIPE_SIZE: usize = 64 * 1024;
-const PIPE_BUF: usize = 4096;
+
 const CLOSE_RANGE_CLOEXEC: u32 = 4;
 const CLOSE_RANGE_UNSHARE: u32 = 2;
 
-pub(in crate::kernel) struct Pipe {
-    capacity: usize,
-    bytes: VecDeque<u8>,
-    readers: usize,
-    writers: usize,
-    reader_generation: u64,
-    writer_generation: u64,
-    read_revision: u64,
-    write_revision: u64,
-}
-
-impl Default for Pipe {
-    fn default() -> Self {
-        Self {
-            capacity: MAX_PIPE_SIZE,
-            bytes: VecDeque::new(),
-            readers: 0,
-            writers: 0,
-            reader_generation: 0,
-            writer_generation: 0,
-            read_revision: 0,
-            write_revision: 0,
-        }
-    }
-}
-
-pub(super) struct PipeEnd {
-    pipe: Rc<RefCell<Pipe>>,
-    readable: bool,
-    writable: bool,
-    pub(super) nonblocking: Cell<bool>,
-}
-
-impl PipeEnd {
-    fn pair(nonblocking: bool) -> [Rc<Self>; 2] {
-        let pipe = Rc::new(RefCell::new(Pipe::default()));
-        [
-            Self::open(pipe.clone(), true, false, nonblocking),
-            Self::open(pipe, false, true, nonblocking),
-        ]
-    }
-
-    pub(super) fn open(
-        pipe: Rc<RefCell<Pipe>>,
-        readable: bool,
-        writable: bool,
-        nonblocking: bool,
-    ) -> Rc<Self> {
-        let mut state = pipe.borrow_mut();
-        if readable {
-            state.readers += 1;
-            state.reader_generation = state.reader_generation.wrapping_add(1);
-        }
-        if writable {
-            state.writers += 1;
-            state.writer_generation = state.writer_generation.wrapping_add(1);
-        }
-        drop(state);
-        Rc::new(Self {
-            pipe,
-            readable,
-            writable,
-            nonblocking: Cell::new(nonblocking),
-        })
-    }
-
-    pub(super) fn peer(pipe: &RefCell<Pipe>, write: bool) -> (usize, u64) {
-        let state = pipe.borrow();
-        if write {
-            (state.readers, state.reader_generation)
-        } else {
-            (state.writers, state.writer_generation)
-        }
-    }
-
-    pub(super) fn peer_ready(&self, generation: u64) -> bool {
-        let (count, current) = Self::peer(&self.pipe, self.writable);
-        count != 0 || generation != current
-    }
-
-    pub(super) fn capacity(&self) -> u64 {
-        self.pipe.borrow().capacity as u64
-    }
-
-    pub(super) fn resize(&self, bytes: u32) -> u64 {
-        let Some(size) = bytes.max(super::PAGE as u32).checked_next_power_of_two() else {
-            return -22i64 as u64; // EINVAL
-        };
-        let size = size as usize;
-        if size > MAX_PIPE_SIZE {
-            return -1i64 as u64; // EPERM
-        }
-        let mut pipe = self.pipe.borrow_mut();
-        if size < pipe.bytes.len() {
-            return -16i64 as u64; // EBUSY
-        }
-        if size > pipe.capacity && pipe.bytes.len() == pipe.capacity {
-            pipe.write_revision = pipe.write_revision.wrapping_add(1);
-        }
-        pipe.bytes.shrink_to(size);
-        pipe.capacity = size;
-        size as u64
-    }
-
-    pub(super) fn same_pipe(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.pipe, &other.pipe)
-    }
-
-    // Reserve no bytes across guest scheduling points. The socket receive
-    // callback runs synchronously and can only consume this much input.
-    pub(super) fn splice_room(&self) -> Result<usize, i32> {
-        let pipe = self.pipe.borrow();
-        if pipe.readers == 0 {
-            return Err(32); // EPIPE
-        }
-        match pipe.capacity - pipe.bytes.len() {
-            0 => Err(11), // EAGAIN
-            room => Ok(room),
-        }
-    }
-
-    pub(super) fn read(
-        &self,
-        count: u64,
-        copy: impl FnOnce(&[u8]) -> anyhow::Result<usize>,
-    ) -> anyhow::Result<u64> {
-        let mut pipe = self.pipe.borrow_mut();
-        if count == 0 {
-            return Ok(0);
-        }
-        if pipe.bytes.is_empty() {
-            return Ok(if pipe.writers == 0 { 0 } else { -11i64 as u64 });
-        }
-        let count = count.min(pipe.bytes.len() as u64) as usize;
-        let was_full = pipe.bytes.len() == pipe.capacity;
-        let copied = copy(&pipe.bytes.make_contiguous()[..count])?;
-        pipe.bytes.drain(..copied);
-        if was_full && copied != 0 {
-            pipe.write_revision = pipe.write_revision.wrapping_add(1);
-        }
-        Ok(if copied == 0 {
-            -14i64 as u64
-        } else {
-            copied as u64
-        })
-    }
-
-    pub(super) fn write<B: AsRef<[u8]>>(
-        &self,
-        count: u64,
-        read: impl FnOnce(usize) -> anyhow::Result<Option<B>>,
-    ) -> anyhow::Result<u64> {
-        let mut pipe = self.pipe.borrow_mut();
-        if count == 0 {
-            return Ok(0);
-        }
-        if pipe.readers == 0 {
-            return Ok(-32i64 as u64);
-        }
-        let available = pipe.capacity - pipe.bytes.len();
-        if available == 0 || (count <= PIPE_BUF as u64 && count > available as u64) {
-            return Ok(-11i64 as u64);
-        }
-        let count = count.min(available as u64) as usize;
-        let Some(bytes) = read(count)? else {
-            return Ok(-14i64 as u64);
-        };
-        pipe.bytes.extend(bytes.as_ref());
-        pipe.read_revision = pipe.read_revision.wrapping_add(1);
-        Ok(count as u64)
-    }
-
-    pub(super) fn poll(&self) -> u64 {
-        const POLLIN: u64 = 0x0001;
-        const POLLOUT: u64 = 0x0004;
-        const POLLERR: u64 = 0x0008;
-        const POLLHUP: u64 = 0x0010;
-        const POLLRDNORM: u64 = 0x0040;
-        const POLLWRNORM: u64 = 0x0100;
-        let pipe = self.pipe.borrow();
-        let mut events = 0;
-        if self.writable {
-            let ready = if pipe.bytes.len() < pipe.capacity {
-                POLLOUT | POLLWRNORM
-            } else {
-                0
-            };
-            let error = if pipe.readers == 0 { POLLERR } else { 0 };
-            events |= ready | error;
-        }
-        if self.readable {
-            let ready = if pipe.bytes.is_empty() {
-                0
-            } else {
-                POLLIN | POLLRDNORM
-            };
-            let closed = if pipe.writers == 0 { POLLHUP } else { 0 };
-            events |= ready | closed;
-        }
-        events
-    }
-
-    pub(super) fn poll_revisions(&self) -> [u64; 2] {
-        let pipe = self.pipe.borrow();
-        [pipe.read_revision, pipe.write_revision]
-    }
-}
-
-impl Drop for PipeEnd {
-    fn drop(&mut self) {
-        let mut state = self.pipe.borrow_mut();
-        state.readers -= usize::from(self.readable);
-        state.writers -= usize::from(self.writable);
-    }
-}
+#[path = "descriptors/pipe.rs"]
+mod pipe;
+pub(in crate::kernel) use pipe::Pipe;
+pub(super) use pipe::PipeEnd;
 
 pub(in crate::kernel) struct FileState {
+    pub(in crate::kernel) record_locks: OnceCell<Box<crate::kernel::record_locks::Registration>>,
     // Only the original redirected stdin description publishes its file
     // position to the launcher. A procfs reopen gets an independent offset.
     pub(super) sync_input: Cell<bool>,
@@ -286,6 +76,7 @@ impl<'image> SyscallContext<'_, 'image> {
             .entry(file)
             .or_insert_with(|| {
                 Rc::new(FileState {
+                    record_locks: OnceCell::new(),
                     sync_input: Cell::new(false),
                     position: Cell::new(position),
                     flags: Cell::new(flags),
@@ -458,8 +249,11 @@ impl<'image> SyscallContext<'_, 'image> {
                 continue;
             };
             if self.control_file == Some(file) || (exec && slot.close_on_exec) {
-                if exec && let Some(node) = &self.task.file(file)?.temporary {
-                    node.release_locks(self.task.pid);
+                if exec {
+                    self.task
+                        .rootfs
+                        .record_locks
+                        .close(self.task.file(file)?, self.task.pid);
                 }
                 continue;
             }
@@ -523,9 +317,7 @@ impl<'image> SyscallContext<'_, 'image> {
             .files
             .get_mut(&file)
             .context("Missing closed file")?;
-        if let Some(node) = &handle.temporary {
-            node.release_locks(self.task.pid);
-        }
+        self.task.rootfs.record_locks.close(handle, self.task.pid);
         debug_assert_eq!(
             handle.duplicates as usize,
             self.files
@@ -684,7 +476,7 @@ impl<'image> SyscallContext<'_, 'image> {
     }
 
     fn pipe2(&mut self, memory: &mut [u8], output: u64, flags: u32) -> anyhow::Result<u64> {
-        if flags & !(O_CLOEXEC as u32 | O_NONBLOCK) != 0 {
+        if flags & !(O_CLOEXEC as u32 | O_NONBLOCK | O_DIRECT) != 0 {
             return Ok(-22i64 as u64);
         }
         let Some([read, write]) = self.free_fd_pair(memory)? else {
@@ -697,7 +489,7 @@ impl<'image> SyscallContext<'_, 'image> {
             return Ok(-14i64 as u64);
         }
         let pipe_inode = (1u64 << 63) | self.task.pid << 32 | u64::from(read);
-        let ends = PipeEnd::pair(flags & O_NONBLOCK != 0);
+        let ends = PipeEnd::pair(flags);
         for (access, (fd, end)) in [read, write].into_iter().zip(ends).enumerate() {
             let file = self.task.open(memory, FileData::Bytes(b""))?;
             let inode = self.task.file(file)?.inode;
@@ -722,7 +514,7 @@ impl<'image> SyscallContext<'_, 'image> {
             write_u32(
                 memory,
                 file + io::FILE_FIELD_6 as u64,
-                flags & O_NONBLOCK | access as u32,
+                flags & O_NONBLOCK | u32::from(end.direct.get()) * O_DIRECT | access as u32,
             )?;
             write_u64(
                 memory,

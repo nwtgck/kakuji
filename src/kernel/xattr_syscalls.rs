@@ -210,10 +210,16 @@ impl SyscallContext<'_, '_> {
             return Ok(errno(EBADF));
         }
         let follow = at_flags & AT_SYMLINK_NOFOLLOW == 0;
-        let path = match self.lookup_guest_path(dfd, &path, follow)? {
+        let mut path = match self.lookup_guest_path(dfd, &path, follow)? {
             Ok(path) => path,
             Err(error) => return Ok(errno(error)),
         };
+        if matches!(op, Set | Remove) {
+            path.temporary = match path.writable_node(self.task.rootfs) {
+                Ok(node) => node,
+                Err(error) => return Ok(errno(error)),
+            };
+        }
         if op != List {
             let identity = self.task.credentials.file_identity(false);
             if let Err(error) = check_access(&path, identity, &name, op != Get) {

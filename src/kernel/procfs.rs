@@ -49,6 +49,12 @@ const SYS_FS_FILES: &[(&[u8], u64, u64)] = &[
     ),
 ];
 
+const SYS_KERNEL_FILES: &[(&[u8], u64, u64)] = &[(
+    b"pid_max",
+    MEMINFO_INODE + 13,
+    super::process_syscalls::PID_MAX,
+)];
+
 const ROOT_FILES: &[(&[u8], u64)] = &[
     (b"cpuinfo", CPUINFO_INODE),
     (b"stat", STAT_INODE),
@@ -84,6 +90,10 @@ pub(super) enum DeferredSnapshot {
 }
 
 pub(super) enum ProcFile {
+    FdInfo {
+        inode: u64,
+        fd: u32,
+    },
     Sysctl {
         inode: u64,
         value: u64,
@@ -118,7 +128,8 @@ impl ProcFile {
     pub(super) fn metadata(&self) -> FileMetadata {
         FileMetadata {
             inode: match self {
-                Self::Sysctl { inode, .. }
+                Self::FdInfo { inode, .. }
+                | Self::Sysctl { inode, .. }
                 | Self::Task { inode, .. }
                 | Self::Deferred { inode, .. } => *inode,
                 Self::Mounts => MOUNTS_INODE,
@@ -153,6 +164,7 @@ impl ProcFile {
                 context.pending_proc = Some(*request);
                 return Ok(FileData::Bytes(b""));
             }
+            Self::FdInfo { fd, .. } => context.proc_fd_info(memory, *fd)?,
             Self::Sysctl { value, .. } => format!("{value}\n"),
             Self::Mounts | Self::MountInfo => {
                 let detail = matches!(self, Self::MountInfo);
@@ -172,8 +184,8 @@ impl ProcFile {
                 if *sha2 { " sha2" } else { "" },
             ),
             Self::Uptime => {
-                let (user, idle) = context.cpu_ticks();
-                let uptime = user + idle;
+                let (user, system, idle) = context.cpu_ticks();
+                let uptime = user + system + idle;
                 format!(
                     "{}.{:02} {}.{:02}\n",
                     uptime / 100,
@@ -196,11 +208,13 @@ pub(super) enum ProcDirectory {
     Root,
     Sys,
     SysFs,
+    SysKernel,
     Process(u64),
     Peer(u64),
     Tasks(u64),
     Thread(u64, u64),
     Fds(u64),
+    FdInfo(u64),
 }
 
 impl ProcDirectory {
@@ -210,10 +224,12 @@ impl ProcDirectory {
                 Self::Root => 0,
                 Self::Sys => (1 << 47) + 8,
                 Self::SysFs => (1 << 47) + 9,
+                Self::SysKernel => (1 << 47) + 12,
                 Self::Process(pid) | Self::Peer(pid) => pid * 8 + 1,
                 Self::Tasks(pid) => pid * 8 + 2,
                 Self::Thread(_, tid) => tid * 8 + 3,
                 Self::Fds(pid) => pid * 8 + 5,
+                Self::FdInfo(pid) => pid * 8 + 6,
             }
     }
 
@@ -224,8 +240,8 @@ impl ProcDirectory {
     fn parent(self) -> Self {
         match self {
             Self::Root | Self::Sys | Self::Process(_) | Self::Peer(_) => Self::Root,
-            Self::SysFs => Self::Sys,
-            Self::Tasks(pid) | Self::Fds(pid) => Self::Process(pid),
+            Self::SysFs | Self::SysKernel => Self::Sys,
+            Self::Tasks(pid) | Self::Fds(pid) | Self::FdInfo(pid) => Self::Process(pid),
             Self::Thread(pid, _) => Self::Tasks(pid),
         }
     }
@@ -235,10 +251,12 @@ impl ProcDirectory {
             Self::Root => b"/proc".to_vec(),
             Self::Sys => b"/proc/sys".to_vec(),
             Self::SysFs => b"/proc/sys/fs".to_vec(),
+            Self::SysKernel => b"/proc/sys/kernel".to_vec(),
             Self::Process(pid) | Self::Peer(pid) => format!("/proc/{pid}").into_bytes(),
             Self::Tasks(pid) => format!("/proc/{pid}/task").into_bytes(),
             Self::Thread(pid, tid) => format!("/proc/{pid}/task/{tid}").into_bytes(),
             Self::Fds(pid) => format!("/proc/{pid}/fd").into_bytes(),
+            Self::FdInfo(pid) => format!("/proc/{pid}/fdinfo").into_bytes(),
         }
     }
 
@@ -249,11 +267,11 @@ impl ProcDirectory {
             owner: (0, 0),
             links: match self {
                 Self::Root => 4,
-                Self::Sys => 3,
-                Self::SysFs => 2,
-                Self::Process(_) => 4,
+                Self::Sys => 4,
+                Self::SysFs | Self::SysKernel => 2,
+                Self::Process(_) => 5,
                 Self::Tasks(_) => 2 + threads as u32,
-                Self::Thread(_, _) | Self::Fds(_) | Self::Peer(_) => 2,
+                Self::Thread(_, _) | Self::Fds(_) | Self::FdInfo(_) | Self::Peer(_) => 2,
             },
             size: 0,
             device: 0,
@@ -270,11 +288,12 @@ pub(super) enum ProcEntry {
 }
 
 impl SyscallContext<'_, '_> {
-    fn cpu_ticks(&self) -> (u128, u128) {
+    fn cpu_ticks(&self) -> (u128, u128, u128) {
         // The guest has one logical CPU. AArch64 reports 100 ticks per second.
         let user = self.task.rootfs.cpu_time.get().as_millis() / 10;
+        let system = self.task.rootfs.system_time.get().as_millis() / 10;
         let uptime = self.clocks.elapsed().as_millis() / 10;
-        (user, uptime.saturating_sub(user))
+        (user, system, uptime.saturating_sub(user + system))
     }
 
     // Tools such as vmstat keep proc descriptors open and rewind them
@@ -357,8 +376,8 @@ impl SyscallContext<'_, '_> {
                         .map(|value| format!("{}.{:02}", value / 100, value % 100));
                     format!("{one} {five} {fifteen} {running}/{total} {last}\n")
                 } else {
-                    let (user, idle) = self.cpu_ticks();
-                    let counters = format!("{user} 0 0 {idle} 0 0 0 0 0 0");
+                    let (user, system, idle) = self.cpu_ticks();
+                    let counters = format!("{user} 0 {system} {idle} 0 0 0 0 0 0");
                     let boot = self.clocks.boot_seconds;
                     format!(
                         "cpu  {counters}\ncpu{GUEST_CPU_ID} {counters}\nbtime {boot}\nprocesses {last}\nprocs_running {running}\nprocs_blocked 0\n"
@@ -419,20 +438,11 @@ impl SyscallContext<'_, '_> {
             if let Some(&(_, inode)) = ROOT_FILES.iter().find(|&&(leaf, _)| leaf == name) {
                 return self.root_file(inode);
             }
-            if name.starts_with(b"sys/") {
-                return match self.proc_entry(path, true)? {
-                    ProcEntry::File(file) => Some(file),
-                    _ => None,
-                };
+            if let Some(ProcEntry::File(file)) = self.proc_entry(path, true) {
+                return Some(file);
             }
         }
         match path {
-            _ if path.ends_with(b"/mounts") || path.ends_with(b"/mountinfo") => {
-                if let Some(ProcEntry::File(file)) = self.proc_entry(path, true) {
-                    return Some(file);
-                }
-                None
-            }
             _ if path.starts_with(b"/proc/") || path.starts_with(b"proc/") => {
                 let mut parts = path.rsplitn(2, |&b| b == b'/');
                 let leaf = parts.next()?;
@@ -495,9 +505,14 @@ impl SyscallContext<'_, '_> {
             return match (components.next(), components.next(), components.next()) {
                 (None, None, None) => Some(Directory(ProcDirectory::Sys)),
                 (Some(b"fs"), None, None) => Some(Directory(ProcDirectory::SysFs)),
-                (Some(b"fs"), Some(name), None) => {
-                    let &(_, inode, value) =
-                        SYS_FS_FILES.iter().find(|&&(leaf, _, _)| name == leaf)?;
+                (Some(b"kernel"), None, None) => Some(Directory(ProcDirectory::SysKernel)),
+                (Some(directory), Some(name), None) => {
+                    let files = match directory {
+                        b"fs" => SYS_FS_FILES,
+                        b"kernel" => SYS_KERNEL_FILES,
+                        _ => return None,
+                    };
+                    let &(_, inode, value) = files.iter().find(|&&(leaf, _, _)| name == leaf)?;
                     Some(ProcEntry::File(ProcFile::Sysctl { inode, value }))
                 }
                 _ => None,
@@ -523,6 +538,15 @@ impl SyscallContext<'_, '_> {
             (Some(b"mountinfo"), None, None) => Some(ProcEntry::File(ProcFile::MountInfo)),
             (Some(b"task"), None, None) => Some(Directory(ProcDirectory::Tasks(pid))),
             (Some(b"fd"), None, None) => Some(Directory(ProcDirectory::Fds(pid))),
+            (Some(b"fdinfo"), None, None) => Some(Directory(ProcDirectory::FdInfo(pid))),
+            (Some(b"fdinfo"), Some(fd), None) => {
+                let fd = u32::try_from(parse_id(fd)?).ok()?;
+                self.descriptor_file(fd)?;
+                Some(ProcEntry::File(ProcFile::FdInfo {
+                    inode: self.proc_fdinfo_inode(fd),
+                    fd,
+                }))
+            }
             (Some(b"task"), Some(tid), None) => {
                 let tid = parse_id(tid)?;
                 self.threads
@@ -553,6 +577,45 @@ impl SyscallContext<'_, '_> {
         PROC_INODE_BASE + (1 << 48) + (self.task.pid << 16) + u64::from(fd)
     }
 
+    fn proc_fdinfo_inode(&self, fd: u32) -> u64 {
+        self.proc_fd_inode(fd) + (1 << 49)
+    }
+
+    fn proc_fd_info(&self, memory: &[u8], fd: u32) -> anyhow::Result<String> {
+        let slot = self.files.get(&fd).context("Missing guest descriptor")?;
+        let file = slot.file.context("Missing guest file")?;
+        let mut flags = self.file_flags(memory, file)?;
+        if slot.close_on_exec {
+            flags |= super::O_CLOEXEC;
+        }
+        let position = super::read_u64(memory, file + super::io::FILE_FIELD_12 as u64)?;
+        let metadata = self.file_metadata(file)?;
+        let handle = self.task.file(file)?;
+        let mount = handle
+            .binding
+            .mount_id()
+            .or_else(|| {
+                handle
+                    .temporary
+                    .as_ref()
+                    .and_then(|node| node.host_mount_id())
+            })
+            .unwrap_or(metadata.filesystem as u64);
+        let mut data = format!(
+            "pos:\t{position}\nflags:\t0{flags:o}\nmnt_id:\t{mount}\nino:\t{}\n",
+            metadata.inode
+        );
+        if let Some(handle) = self.pidfd(fd) {
+            let pid = if handle.attached() {
+                handle.pid as i64
+            } else {
+                -1
+            };
+            data.push_str(&format!("Pid:\t{pid}\nNSpid:\t{pid}\n"));
+        }
+        Ok(data)
+    }
+
     pub(super) fn proc_fd_link(
         &self,
         fd: u32,
@@ -579,7 +642,7 @@ impl SyscallContext<'_, '_> {
         } else if self.pipes.contains_key(&file) || self.stream_files.contains_key(&file) {
             Some(format!("pipe:[{}]", entry.inode).into_bytes())
         } else if let Some(event) = self.event_files.get(&file) {
-            Some(event.proc_link().to_vec())
+            Some(event.proc_link())
         } else {
             self.task.rootfs.path_for_inode(entry.inode)
         }
@@ -645,9 +708,18 @@ impl SyscallContext<'_, '_> {
         match dir {
             ProcDirectory::Sys => {
                 entries.push(directory_entry(Cow::Borrowed(b"fs"), ProcDirectory::SysFs));
+                entries.push(directory_entry(
+                    Cow::Borrowed(b"kernel"),
+                    ProcDirectory::SysKernel,
+                ));
             }
-            ProcDirectory::SysFs => {
-                entries.extend(SYS_FS_FILES.iter().map(|&(name, inode, _)| DirectoryEntry {
+            ProcDirectory::SysFs | ProcDirectory::SysKernel => {
+                let files = if matches!(dir, ProcDirectory::SysFs) {
+                    SYS_FS_FILES
+                } else {
+                    SYS_KERNEL_FILES
+                };
+                entries.extend(files.iter().map(|&(name, inode, _)| DirectoryEntry {
                     name: Cow::Borrowed(name),
                     inode,
                     kind: 8, // DT_REG
@@ -698,6 +770,10 @@ impl SyscallContext<'_, '_> {
                     ProcDirectory::Fds(pid),
                 ));
                 entries.push(directory_entry(
+                    Cow::Borrowed(b"fdinfo"),
+                    ProcDirectory::FdInfo(pid),
+                ));
+                entries.push(directory_entry(
                     Cow::Borrowed(b"task"),
                     ProcDirectory::Tasks(pid),
                 ));
@@ -712,15 +788,20 @@ impl SyscallContext<'_, '_> {
                 entries[2..].sort_unstable_by(|left, right| left.name.cmp(&right.name));
             }
             ProcDirectory::Thread(_, _) | ProcDirectory::Peer(_) => {}
-            ProcDirectory::Fds(_) => {
+            ProcDirectory::Fds(_) | ProcDirectory::FdInfo(_) => {
+                let info = matches!(dir, ProcDirectory::FdInfo(_));
                 entries.extend(
                     self.files
                         .iter()
                         .filter(|(_, slot)| slot.file.is_some())
                         .map(|(&fd, _)| DirectoryEntry {
                             name: Cow::Owned(fd.to_string().into_bytes()),
-                            inode: self.proc_fd_inode(fd),
-                            kind: u64::from(SYMLINK >> 12),
+                            inode: if info {
+                                self.proc_fdinfo_inode(fd)
+                            } else {
+                                self.proc_fd_inode(fd)
+                            },
+                            kind: if info { 8 } else { u64::from(SYMLINK >> 12) },
                         }),
                 );
             }

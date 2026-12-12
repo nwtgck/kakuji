@@ -43,6 +43,10 @@ fn guest_stdin_events(host_events: PollFlags) -> u64 {
         .fold(0, |events, guest| events | guest)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("The launcher closed its connection to the worker")]
+pub(super) struct LauncherClosed;
+
 #[derive(Clone)]
 pub(crate) struct GuestInput {
     file: Rc<RefCell<BufReader<Arc<File>>>>,
@@ -158,6 +162,7 @@ impl GuestInput {
     pub(crate) fn wait_for_io(
         &self,
         interest: PollFlags,
+        idle_listener: bool,
         timeout: Option<&Timespec>,
         extra: [Option<(BorrowedFd<'_>, PollFlags)>; 2],
     ) -> anyhow::Result<Option<bool>> {
@@ -184,13 +189,90 @@ impl GuestInput {
             fds[count] = PollFd::from_borrowed_fd(fd, flags);
             count += 1;
         }
-        if count == 0 {
+        // A standalone server can legitimately wait with no guest clients
+        // or published ports. Sleep on the launcher connection in this case
+        // only. Guest stdin may already be at EOF and must not wake the wait.
+        let launcher_only = count == 0 && idle_listener;
+        if launcher_only {
+            fds[0] = PollFd::new(&control, PollFlags::IN);
+            count = 1;
+        } else if count == 0 {
             return Ok(None);
         }
         match poll(&mut fds[..count], timeout) {
-            Ok(count) => Ok(Some(count != 0)),
+            Ok(0) => Ok(Some(false)),
+            Ok(_) if launcher_only => {
+                let events = fds[0].revents();
+                anyhow::ensure!(
+                    events.intersects(PollFlags::IN | PollFlags::HUP)
+                        && !events.intersects(PollFlags::ERR | PollFlags::NVAL),
+                    "Polling the launcher connection failed ({events:?})"
+                );
+                // A closed stream can report readable EOF, with or without HUP.
+                if events.contains(PollFlags::IN) {
+                    anyhow::ensure!(
+                        rustix::io::read(&control, &mut [0u8])? == 0,
+                        "Unexpected launcher data while the guest listener is idle"
+                    );
+                }
+                Err(LauncherClosed.into())
+            }
+            Ok(_) => Ok(Some(true)),
             Err(rustix::io::Errno::INTR) => Ok(Some(true)),
             Err(error) => Err(error.into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn idle_listener_watches_launcher_even_when_guest_stdin_is_closed() -> anyhow::Result<()> {
+        let (launcher, worker) = UnixStream::pair()?;
+        let input = GuestInput::new(
+            File::open("/dev/null")?,
+            false,
+            Some(File::from(OwnedFd::from(worker))),
+        );
+        let probe = |listener| {
+            input.wait_for_io(
+                PollFlags::empty(),
+                listener,
+                Some(&Timespec::default()),
+                [None, None],
+            )
+        };
+        // A profiling tick is a timeout, not a guest wakeup.
+        assert_eq!(probe(false)?, None);
+        assert_eq!(probe(true)?, Some(false));
+        drop(launcher);
+        assert!(probe(true).unwrap_err().is::<LauncherClosed>());
+        assert_eq!(probe(false)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn unexpected_launcher_input_is_not_a_disconnect() -> anyhow::Result<()> {
+        let (launcher, worker) = UnixStream::pair()?;
+        let input = GuestInput::new(
+            File::open("/dev/null")?,
+            false,
+            Some(File::from(OwnedFd::from(worker))),
+        );
+        rustix::io::write(&launcher, b"x")?;
+        let error = input
+            .wait_for_io(
+                PollFlags::empty(),
+                true,
+                Some(&Timespec::default()),
+                [None, None],
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("Unexpected launcher data"));
+        Ok(())
     }
 }

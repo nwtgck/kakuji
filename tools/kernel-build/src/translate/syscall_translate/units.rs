@@ -136,6 +136,10 @@ const EXIT_TYPES: &[&str] = &[
     "%struct.task_struct",
     "%struct.signal_struct",
     "%struct.wait_opts",
+    "%struct.waitid_info",
+    "%struct.anon.55",
+    "%union.__sifields",
+    "%struct.anon.59",
     "%struct.rusage",
 ];
 const UTIL_TYPES: &[&str] = &[
@@ -389,6 +393,20 @@ const UNIMPLEMENTED: &[FunctionSpec] = &[
     },
     FunctionSpec {
         name: "__arm64_sys_rseq",
+        returns: "i64",
+        params: &["ptr"],
+        takes_memblock: false,
+    },
+];
+const SCHED: &[FunctionSpec] = &[
+    FunctionSpec {
+        name: "__arm64_sys_sched_get_priority_max",
+        returns: "i64",
+        params: &["ptr"],
+        takes_memblock: false,
+    },
+    FunctionSpec {
+        name: "__arm64_sys_sched_get_priority_min",
         returns: "i64",
         params: &["ptr"],
         takes_memblock: false,
@@ -892,6 +910,18 @@ const EXIT: &[FunctionSpec] = &[
         takes_memblock: false,
     },
     FunctionSpec {
+        name: "__arm64_sys_waitid",
+        returns: "i64",
+        params: &["ptr"],
+        takes_memblock: false,
+    },
+    FunctionSpec {
+        name: "kernel_waitid_prepare",
+        returns: "i32",
+        params: &["ptr", "i32", "i32", "ptr", "i32", "ptr"],
+        takes_memblock: false,
+    },
+    FunctionSpec {
         name: "__arm64_sys_wait4",
         returns: "i64",
         params: &["ptr"],
@@ -996,6 +1026,13 @@ pub(super) const UNITS: &[Unit] = &[
         types: &[],
         functions: UNIMPLEMENTED,
         imports: "",
+    },
+    Unit {
+        name: "sched",
+        file: "kernel/sched/build_policy.ll",
+        types: ENTRY_TYPES,
+        functions: SCHED,
+        imports: "read_u64",
     },
     Unit {
         name: "limit",

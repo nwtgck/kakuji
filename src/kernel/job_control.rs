@@ -1,8 +1,15 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
+
+use super::credentials::{Ids, TaskCredentials};
 
 use anyhow::{Context as _, ensure};
+
+#[path = "posix_timers.rs"]
+mod posix_timers;
+pub(super) use posix_timers::Notification;
+use posix_timers::PosixTimers;
 
 const EPERM: i32 = 1;
 const ESRCH: i32 = 3;
@@ -53,9 +60,13 @@ impl ExitStatus {
 pub(super) struct SignalInfo {
     pub(super) number: u8,
     pub(super) code: i32,
-    pub(super) sender_pid: u32,
-    pub(super) sender_uid: u32,
-    pub(super) status: u32,
+    pub(super) origin: SignalOrigin,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum SignalOrigin {
+    Sender { pid: u32, uid: u32, status: u32 },
+    Timer { id: u32, overrun: u32, value: u64 },
 }
 
 // Linux reserves the first 31 signal numbers for standard signals. libc
@@ -68,17 +79,39 @@ struct PendingSignal {
     more: VecDeque<SignalInfo>,
 }
 
+// Descriptors may outlive the zombie. Retain only the exit status once
+// the scheduler has discarded the rest of the process.
+#[derive(Clone, Copy, Default)]
+pub(super) enum JobState {
+    #[default]
+    Running,
+    Zombie(u32),
+    Reaped(Option<u32>),
+}
+
+impl JobState {
+    pub(super) fn status(self) -> Option<u32> {
+        match self {
+            Self::Running => None,
+            Self::Zombie(status) => Some(status),
+            Self::Reaped(status) => status,
+        }
+    }
+}
+
 struct ProcessGroup {
-    real_uid: u32,
+    user: Ids,
+    group_ids: Ids,
     pending_limit: u64,
+    // A zombie retains its limits until wait, even after its slot is reused.
+    zombie_limits: Option<Box<[u8]>>,
+    timers: PosixTimers,
     group: u64,
     session: u64,
     parent: u64,
     execed: bool,
     exit_signal: u8,
-    // Open process descriptors observe exit through a weak reference.
-    // Dropping the process at reap disconnects all of them permanently.
-    exited: Rc<Cell<bool>>,
+    state: Rc<Cell<JobState>>,
     // TID zero denotes a process-directed signal. A single number may be
     // pending independently for the process and for each of its threads.
     pending: BTreeMap<(u64, u8), PendingSignal>,
@@ -92,10 +125,9 @@ impl ProcessGroup {
 
     fn queue_for(&mut self, tid: u64, signal: SignalInfo, repeat: bool) {
         if signal.number == SIGCONT {
-            self.pending
-                .retain(|&(_, number), _| signal_bit(number) & STOP_SIGNALS == 0);
+            self.discard(STOP_SIGNALS, false);
         } else if signal_bit(signal.number) & STOP_SIGNALS != 0 {
-            self.pending.retain(|&(_, number), _| number != SIGCONT);
+            self.discard(signal_bit(SIGCONT), false);
         }
         use std::collections::btree_map::Entry;
         match self.pending.entry((tid, signal.number)) {
@@ -109,6 +141,12 @@ impl ProcessGroup {
             Entry::Occupied(_) => return,
         }
         self.signal_revision = self.signal_revision.wrapping_add(1);
+    }
+
+    fn discard(&mut self, mask: u64, ignored: bool) {
+        self.pending
+            .retain(|&(_, number), _| signal_bit(number) & mask == 0);
+        self.timers.discard(mask, ignored);
     }
 
     fn dequeue(&mut self, key: (u64, u8)) -> Option<SignalInfo> {
@@ -167,23 +205,27 @@ struct Terminal {
 pub(super) struct JobControl {
     processes: BTreeMap<u64, ProcessGroup>,
     terminal: Option<Terminal>,
+    pub(super) ptys: super::pty::Terminals,
 }
 
 impl JobControl {
-    pub(super) fn start(&mut self, pid: u64, real_uid: u32, tty: bool) {
+    pub(super) fn start(&mut self, pid: u64, credentials: &TaskCredentials, tty: bool) {
         self.processes.insert(
             pid,
             ProcessGroup {
-                real_uid,
+                user: credentials.user,
+                group_ids: credentials.group,
                 pending_limit: MAX_QUEUED_SIGNALS,
+                zombie_limits: None,
                 group: pid,
                 session: pid,
                 parent: 0,
                 execed: true,
                 exit_signal: SIGCHLD,
-                exited: Rc::default(),
+                state: Rc::default(),
                 pending: BTreeMap::new(),
                 signal_revision: 0,
+                timers: PosixTimers::default(),
             },
         );
         if tty {
@@ -200,16 +242,19 @@ impl JobControl {
             .get(&parent)
             .context("Missing parent process group")?;
         let process = ProcessGroup {
-            real_uid: process.real_uid,
+            user: process.user,
+            group_ids: process.group_ids,
             pending_limit: process.pending_limit,
+            zombie_limits: None,
             group: process.group,
             session: process.session,
             parent,
             execed: false,
             exit_signal,
-            exited: Rc::default(),
+            state: Rc::default(),
             pending: BTreeMap::new(),
             signal_revision: 0,
+            timers: PosixTimers::default(),
         };
         ensure!(
             self.processes.insert(child, process).is_none(),
@@ -223,6 +268,7 @@ impl JobControl {
             .processes
             .get_mut(&pid)
             .context("Missing process group for exec")?;
+        process.clear_timers();
         process.execed = true;
         process.exit_signal = SIGCHLD;
         // Only the calling thread survives exec and it becomes the leader.
@@ -240,29 +286,56 @@ impl JobControl {
     }
 
     pub(super) fn reap(&mut self, pid: u64) {
-        self.processes.remove(&pid);
+        if let Some(process) = self.processes.remove(&pid) {
+            process
+                .state
+                .set(JobState::Reaped(process.state.get().status()));
+        }
     }
 
     // The process group survives until wait, but the CPU slot is reusable
     // immediately on exit. Only live processes have a readable address space.
-    pub(super) fn mark_exited(&mut self, pid: u64) -> anyhow::Result<()> {
+    pub(super) fn zombie_limits(&mut self, pid: u64) -> Option<&mut [u8]> {
+        self.processes.get_mut(&pid)?.zombie_limits.as_deref_mut()
+    }
+
+    pub(super) fn mark_exited(
+        &mut self,
+        pid: u64,
+        status: ExitStatus,
+        limits: &[u8],
+    ) -> anyhow::Result<()> {
         let process = self
             .processes
             .get_mut(&pid)
             .context("Missing exiting guest process")?;
-        process.exited.set(true);
+        process.timers = PosixTimers::default();
+        process.state.set(JobState::Zombie(status.wait_status()));
+        process.zombie_limits = Some(limits.into());
         process.pending.clear();
+        // Losing the session leader releases the controlling terminal even
+        // while another process still holds a descriptor to its slave.
+        if process.session == pid
+            && let Some(pair) = self.ptys.controlling(pid)
+            && let Some(control) = pair.control.take()
+        {
+            self.signal_group(control.group, 1); // SIGHUP
+        }
         Ok(())
     }
 
     pub(super) fn live_pids(&self) -> impl Iterator<Item = u64> + '_ {
-        self.processes
-            .iter()
-            .filter_map(|(&pid, process)| (!process.exited.get()).then_some(pid))
+        self.processes.iter().filter_map(|(&pid, process)| {
+            matches!(process.state.get(), JobState::Running).then_some(pid)
+        })
     }
 
-    pub(super) fn exit_state(&self, pid: u64) -> Option<Weak<Cell<bool>>> {
-        self.processes.get(&pid).map(|p| Rc::downgrade(&p.exited))
+    pub(super) fn exit_state(&self, pid: u64) -> Option<Rc<Cell<JobState>>> {
+        self.processes.get(&pid).map(|p| p.state.clone())
+    }
+
+    pub(super) fn ids(&self, pid: u64) -> Option<(Ids, Ids)> {
+        self.processes.get(&pid).map(|p| (p.user, p.group_ids))
     }
 
     pub(super) fn exit_signal(&self, pid: u64) -> Option<u8> {
@@ -270,13 +343,13 @@ impl JobControl {
     }
 
     pub(super) fn real_uid(&self, pid: u64) -> Option<u32> {
-        self.processes.get(&pid).map(|p| p.real_uid)
+        self.processes.get(&pid).map(|p| p.user.real)
     }
 
     pub(super) fn is_live(&self, pid: u64) -> bool {
         self.processes
             .get(&pid)
-            .is_some_and(|process| !process.exited.get())
+            .is_some_and(|process| matches!(process.state.get(), JobState::Running))
     }
 
     pub(super) fn parent(&self, pid: u64) -> u64 {
@@ -352,6 +425,57 @@ impl JobControl {
         Ok(pid)
     }
 
+    pub(super) fn attach_pty(&self, pid: u64, pty: &super::pty::Pty) -> Result<(), i32> {
+        let session = self.session(pid)?;
+        if pid != session || self.foreground(pid).is_ok() {
+            return Err(EPERM);
+        }
+        if let Some(current) = pty.control.get() {
+            return if current.session == session {
+                Ok(())
+            } else {
+                Err(EPERM)
+            };
+        }
+        if self.ptys.controlling(session).is_some() {
+            return Err(EPERM);
+        }
+        pty.control.set(Some(super::pty::Control {
+            session,
+            group: self.group(pid)?,
+        }));
+        Ok(())
+    }
+
+    pub(super) fn set_pty_group(
+        &self,
+        pid: u64,
+        pty: &super::pty::Pty,
+        group: u64,
+    ) -> Result<(), i32> {
+        let session = self.session(pid)?;
+        let mut control = pty
+            .control
+            .get()
+            .filter(|c| c.session == session)
+            .ok_or(ENOTTY)?;
+        let member = self
+            .processes
+            .values()
+            .find(|member| member.group == group)
+            .ok_or(ESRCH)?;
+        if member.session != session {
+            return Err(EPERM);
+        }
+        control.group = group;
+        pty.control.set(Some(control));
+        Ok(())
+    }
+
+    pub(super) fn controlling_pty(&self, pid: u64) -> Option<Rc<super::pty::Pty>> {
+        self.ptys.controlling(self.session(pid).ok()?)
+    }
+
     pub(super) fn foreground(&self, pid: u64) -> Result<u64, i32> {
         let session = self.session(pid)?;
         let terminal = self
@@ -390,9 +514,11 @@ impl JobControl {
         let info = SignalInfo {
             number: signal,
             code: 0, // SI_USER
-            sender_pid: caller as u32,
-            sender_uid: uid,
-            status: 0,
+            origin: SignalOrigin::Sender {
+                pid: caller as u32,
+                uid,
+                status: 0,
+            },
         };
         if target > 0 {
             let pid = target as u64;
@@ -427,33 +553,75 @@ impl JobControl {
         Ok(())
     }
 
-    pub(super) fn signal_foreground(&mut self, signal: u8) {
-        if let Some(terminal) = &self.terminal {
-            for process in self
-                .processes
-                .values_mut()
-                .filter(|p| p.group == terminal.foreground)
+    pub(super) fn signal_io(&mut self, owner: i32, user: Ids) {
+        let id = u64::from(owner.unsigned_abs());
+        for (&pid, process) in &mut self.processes {
+            let selected = if owner < 0 {
+                process.group == id
+            } else {
+                pid == id
+            };
+            let recipients = [process.user.real, process.user.saved];
+            if selected
+                && matches!(process.state.get(), JobState::Running)
+                && (user.effective == 0
+                    || recipients.contains(&user.real)
+                    || recipients.contains(&user.effective))
             {
                 process.queue(SignalInfo {
-                    number: signal,
-                    code: 128, // SI_KERNEL
-                    sender_pid: 0,
-                    sender_uid: 0,
-                    status: 0,
+                    number: 29, // SIGIO
+                    code: 128,  // SI_KERNEL
+                    origin: SignalOrigin::Sender {
+                        pid: 0,
+                        uid: 0,
+                        status: 0,
+                    },
                 });
             }
         }
     }
 
-    pub(super) fn update_signal_limits(&mut self, pid: u64, real_uid: u32, limit: u64) {
+    pub(super) fn signal_foreground(&mut self, signal: u8) {
+        if let Some(terminal) = &self.terminal {
+            self.signal_group(terminal.foreground, signal);
+        }
+    }
+
+    pub(super) fn signal_group(&mut self, group: u64, signal: u8) {
+        for process in self.processes.values_mut().filter(|p| p.group == group) {
+            process.queue(SignalInfo {
+                number: signal,
+                code: 128, // SI_KERNEL
+                origin: SignalOrigin::Sender {
+                    pid: 0,
+                    uid: 0,
+                    status: 0,
+                },
+            });
+        }
+    }
+
+    pub(super) fn update_signal_limits(
+        &mut self,
+        pid: u64,
+        credentials: &TaskCredentials,
+        limit: u64,
+    ) {
         if let Some(process) = self.processes.get_mut(&pid) {
-            process.real_uid = real_uid;
+            process.user = credentials.user;
+            process.group_ids = credentials.group;
+            self.set_pending_limit(pid, limit);
+        }
+    }
+
+    pub(super) fn set_pending_limit(&mut self, pid: u64, limit: u64) {
+        if let Some(process) = self.processes.get_mut(&pid) {
             process.pending_limit = limit.min(MAX_QUEUED_SIGNALS);
         }
     }
 
-    // Only real-time sends need to count queued entries. Count the receiving
-    // user's pending signals across this guest, never across host processes.
+    // Linux reserves a pending signal per POSIX timer at creation. Its
+    // notification does not consume an extra slot when actually queued.
     fn queue_full(&self, pid: u64) -> bool {
         let Some(target) = self.processes.get(&pid) else {
             return true;
@@ -461,9 +629,17 @@ impl JobControl {
         let used: u64 = self
             .processes
             .values()
-            .filter(|p| p.real_uid == target.real_uid)
-            .flat_map(|p| p.pending.values())
-            .map(|q| 1 + q.more.len() as u64)
+            .filter(|p| p.user.real == target.user.real)
+            .map(|p| {
+                let pending = p
+                    .pending
+                    .values()
+                    .flat_map(|q| std::iter::once(&q.first).chain(&q.more));
+                p.timers.len()
+                    + pending
+                        .filter(|info| matches!(info.origin, SignalOrigin::Sender { .. }))
+                        .count() as u64
+            })
             .sum();
         used >= target.pending_limit
     }
@@ -472,7 +648,7 @@ impl JobControl {
         // kill() can coalesce real-time signals when the queue is full.
         let repeat = info.number >= SIGRTMIN && !self.queue_full(pid);
         if let Some(process) = self.processes.get_mut(&pid)
-            && !process.exited.get()
+            && matches!(process.state.get(), JobState::Running)
         {
             process.queue_for(0, info, repeat);
         }
@@ -498,14 +674,13 @@ impl JobControl {
     pub(super) fn drop_thread_signals(&mut self, pid: u64, tid: u64) {
         if let Some(process) = self.processes.get_mut(&pid) {
             process.pending.retain(|&(owner, _), _| owner != tid);
+            process.timers.drop_thread(tid);
         }
     }
 
     pub(super) fn discard_signals(&mut self, pid: u64, mask: u64) {
         if let Some(process) = self.processes.get_mut(&pid) {
-            process
-                .pending
-                .retain(|&(_, number), _| signal_bit(number) & mask == 0);
+            process.discard(mask, true);
         }
     }
 
@@ -549,6 +724,8 @@ impl JobControl {
         mask: u64,
     ) -> Option<SignalInfo> {
         let key = self.signals(pid, tid).first(mask)?;
-        self.processes.get_mut(&pid)?.dequeue(key)
+        let mut info = self.processes.get_mut(&pid)?.dequeue(key)?;
+        self.finish_timer_signal(pid, &mut info, false);
+        Some(info)
     }
 }

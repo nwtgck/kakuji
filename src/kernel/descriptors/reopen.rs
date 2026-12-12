@@ -8,8 +8,8 @@ use crate::kernel::initramfs::Filesystem;
 use super::super::{
     FMODE_ATOMIC_POS, FMODE_CAN_READ, FMODE_CAN_WRITE, FMODE_LSEEK, FMODE_PATH, FMODE_PREAD,
     FMODE_PWRITE, FMODE_READ, FMODE_STREAM, FMODE_WRITE, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL,
-    O_NOFOLLOW, O_NONBLOCK, O_PATH, S_IFCHR, S_IFDIR, S_IFIFO, S_IFMT, S_IFREG, Stream,
-    SyscallContext, io, read_u32,
+    O_NOFOLLOW, O_PATH, S_IFCHR, S_IFDIR, S_IFIFO, S_IFMT, S_IFREG, Stream, SyscallContext, io,
+    read_u32,
 };
 use super::{FileData, OpenFile, PipeEnd};
 
@@ -140,12 +140,19 @@ impl SyscallContext<'_, '_> {
                 } else if let Some(end) = self.pipes.get(&file) {
                     // Anonymous pipes never wait for a peer during open.
                     // Each new end owns its flags and contributes to EOF.
-                    opened.pipe = Some(PipeEnd::open(
-                        end.pipe.clone(),
-                        read,
-                        write,
-                        flags & u64::from(O_NONBLOCK) != 0,
-                    ));
+                    opened.pipe = Some(PipeEnd::open(end.pipe.clone(), read, write, flags as u32));
+                } else if !path_only
+                    && let FileData::Device(device) = handle.data
+                    && matches!(
+                        self.event_files.get(&file),
+                        Some(super::super::EventFile::Pty(_))
+                    )
+                {
+                    match self.open_pty(device, flags) {
+                        Ok(Some(end)) => opened.event = Some(super::super::EventFile::Pty(end)),
+                        Ok(None) => return Ok(-6i64 as u64),
+                        Err(error) => return Ok(-i64::from(error) as u64),
+                    }
                 } else if let Some(stream) = self.stream(file) {
                     match stream {
                         Stream::Input if write => return Ok(-13i64 as u64),

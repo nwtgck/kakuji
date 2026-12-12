@@ -11,6 +11,8 @@ Options:
           Interpret SOURCE as a Docker Hub image name. Reuse images from pull and container pull
       --pull <PULL>
           Control when to pull a named image. Requires --image [default: missing] [possible values: missing, always, never]
+  -e, --env <NAME[=VALUE]>
+          Set a guest variable, or inherit it from the host by name. Repeatable
       --tty
           Force a guest pseudoterminal
       --no-tty

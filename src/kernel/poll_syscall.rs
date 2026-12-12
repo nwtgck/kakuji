@@ -7,7 +7,7 @@ use crate::guest::memory::{read_u32, read_u64};
 use anyhow::{bail, ensure};
 use rustix::event::{PollFlags, Timespec};
 
-use super::{FILE_TABLE_SIZE, POLL_GUEST_STREAM, Stream, SyscallContext, entry, poll};
+use super::{FILE_TABLE_SIZE, POLL_GUEST_STREAM, Socket, Stream, SyscallContext, entry, poll};
 
 const POLLOUT: u64 = 0x0004;
 const POLLWRNORM: u64 = 0x0100;
@@ -25,6 +25,8 @@ pub(in super::super) struct PollWait {
     // caller's timeout when another reader drains or rearms a timer.
     pub timer: Option<Instant>,
     pub stdin: PollFlags,
+    pub tcp_listener: bool,
+    pub pty_bytes: u16,
     pub restore_signal_mask: Option<u64>,
 }
 
@@ -34,12 +36,22 @@ impl Default for PollWait {
             deadline: None,
             timer: None,
             stdin: PollFlags::empty(),
+            tcp_listener: false,
+            pty_bytes: 0,
             restore_signal_mask: None,
         }
     }
 }
 
 impl PollWait {
+    pub(super) fn watch_socket(&mut self, socket: &Socket<'_>, events: u64) {
+        if events & (POLLIN | POLLRDNORM) != 0
+            && matches!(socket, Socket::Tcp(tcp) if tcp.listening())
+        {
+            self.tcp_listener = true;
+        }
+    }
+
     pub(super) fn watch_timer(&mut self, deadline: Option<Instant>) {
         self.timer = self.timer.into_iter().chain(deadline).min();
     }
@@ -52,6 +64,7 @@ impl PollWait {
             .chain(other.timer)
             .min();
         self.stdin |= other.stdin;
+        self.tcp_listener |= other.tcp_listener;
     }
 }
 
@@ -67,13 +80,11 @@ impl SyscallContext<'_, '_> {
         let timeout = read_u64(memory, regs + 16)?;
         let mask = read_u64(memory, regs + 24)?;
         if mask != 0 {
-            if read_u64(memory, regs + 32)? != 8 {
-                return Ok(-22i64 as u64);
+            let size = read_u64(memory, regs + 32)?;
+            let result = self.install_wait_mask(memory, mask, size)?;
+            if result != 0 {
+                return Ok(result);
             }
-            if self.cpu.user_read(&self.task.user, mask, 8)?.is_none() {
-                return Ok(-14i64 as u64);
-            }
-            // The worker has no asynchronous guest signal delivery.
         }
         if timeout != 0 && self.poll_wait.deadline.is_none() {
             let Some(bytes) = self.cpu.user_read(&self.task.user, timeout, 16)? else {
@@ -113,24 +124,21 @@ impl SyscallContext<'_, '_> {
         Ok(result)
     }
 
-    pub(super) fn pselect(&mut self, memory: &[u8], regs: u64) -> anyhow::Result<u64> {
+    pub(super) fn pselect(&mut self, memory: &mut [u8], regs: u64) -> anyhow::Result<u64> {
         let nfds = read_u32(memory, regs + entry::PT_REGS_FIELD_1 as u64)? as u32;
         if nfds > FILE_TABLE_SIZE {
             return Ok(-22i64 as u64);
         }
         let sigmask = read_u64(memory, regs + 40)?;
-        if sigmask != 0 {
+        if sigmask != 0 && self.poll_wait.restore_signal_mask.is_none() {
             let Some(mask) = self.cpu.user_read(&self.task.user, sigmask, 16)? else {
                 return Ok(-14i64 as u64);
             };
             let address = read_u64(&mask, 0)?;
             if address != 0 {
-                if read_u64(&mask, 8)? != 8 {
-                    return Ok(-22i64 as u64);
-                }
-                // Validate the guest mask without changing the host process mask.
-                if self.cpu.user_read(&self.task.user, address, 8)?.is_none() {
-                    return Ok(-14i64 as u64);
+                let result = self.install_wait_mask(memory, address, read_u64(&mask, 8)?)?;
+                if result != 0 {
+                    return Ok(result);
                 }
             }
         }
@@ -185,6 +193,11 @@ impl SyscallContext<'_, '_> {
                     ready += 1;
                 } else {
                     set[byte] &= !bit;
+                    if index == 0
+                        && let Some(socket) = self.sockets.get(&file)
+                    {
+                        self.poll_wait.watch_socket(socket, POLLIN);
+                    }
                     let waits_for_input =
                         if matches!(self.stream(file), Some(Stream::Input | Stream::Terminal))
                             && index != 1
@@ -194,12 +207,14 @@ impl SyscallContext<'_, '_> {
                             } else {
                                 PollFlags::PRI
                             }
-                        } else {
+                        } else if index == 0 {
                             self.event_files
                                 .get(&file)
                                 .map_or(PollFlags::empty(), |event| {
                                     event.input_interest(&mut self.poll_wait)
                                 })
+                        } else {
+                            PollFlags::empty()
                         };
                     interest |= waits_for_input;
                 }
@@ -315,17 +330,26 @@ impl SyscallContext<'_, '_> {
             "The poll probe expects immediate polling of a guest stream"
         );
         let handle = self.task.file(file)?;
-        if matches!(handle.data, crate::image::FileData::Device(_)) && self.stream(file).is_none() {
+        if matches!(handle.data, crate::image::FileData::Device(_))
+            && self.stream(file).is_none()
+            && !self.event_files.contains_key(&file)
+        {
             return Ok(POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM);
         }
         if let Some(pipe) = self.pipes.get(&file) {
             return Ok(pipe.poll());
         }
+        let key = read_u32(memory, table + poll::POLL_TABLE_STRUCT_FIELD_1 as u64)?;
         if let Some(socket) = self.sockets.get(&file) {
+            self.poll_wait.watch_socket(socket, key);
             return Ok(socket.poll_events());
         }
         if let Some(event) = self.event_files.get(&file) {
-            let interest = event.input_interest(&mut self.poll_wait);
+            let interest = if key & (POLLIN | POLLRDNORM) != 0 {
+                event.input_interest(&mut self.poll_wait)
+            } else {
+                PollFlags::empty()
+            };
             self.poll_wait.stdin |= interest;
             let input_ready = self.stdin_ready(interest)?;
             return Ok(u64::from(
@@ -340,7 +364,6 @@ impl SyscallContext<'_, '_> {
             ));
         }
         if matches!(self.stream(file), Some(Stream::Input | Stream::Terminal)) {
-            let key = read_u64(memory, table + poll::POLL_TABLE_STRUCT_FIELD_1 as u64)?;
             let interest = stdin_poll_flags(key);
             self.poll_wait.stdin |= interest;
             return Ok(self.descriptor_events(file, self.stdin_ready(interest)?));

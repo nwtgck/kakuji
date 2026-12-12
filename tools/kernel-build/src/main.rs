@@ -64,7 +64,7 @@ fn main() -> anyhow::Result<()> {
         )?;
     }
     command::compile_worker_sandbox(&repo, &artifacts.join("worker-sandbox.o"))?;
-    fs::write(artifacts.join("format"), "linux-aarch64-v16\n")?;
+    fs::write(artifacts.join("format"), "linux-aarch64-v18\n")?;
     fs::rename(&artifacts, &output)
         .with_context(|| format!("Publishing artifacts to {}", output.display()))?;
     println!("{}", output.display());
