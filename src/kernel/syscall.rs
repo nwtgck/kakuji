@@ -178,6 +178,9 @@ fn dispatch(
         SYS_CHDIR | SYS_FCHDIR => loader.change_directory(memory, regs, index == SYS_FCHDIR),
         SYS_GETRANDOM => random::__arm64_sys_getrandom(memory, symbols, loader, regs),
         SYS_RSEQ if WEAK_RSEQ => unimplemented::__arm64_sys_rseq(memory, symbols, loader, regs),
+        SYS_INOTIFY_INIT1 | SYS_INOTIFY_ADD_WATCH | SYS_INOTIFY_RM_WATCH => {
+            loader.inotify_call(memory, index, regs)
+        }
         SYS_EVENTFD2 | SYS_SIGNALFD4 | SYS_EPOLL_CREATE1 | SYS_EPOLL_CTL | SYS_EPOLL_PWAIT
         | SYS_EPOLL_PWAIT2 => loader.event_syscall(memory, index, regs),
         SYS_SOCKET | SYS_SOCKETPAIR | SYS_BIND | SYS_LISTEN | SYS_CONNECT | SYS_ACCEPT
@@ -1757,10 +1760,10 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
             let Some(stdin) = &self.stdin else {
                 return Ok(0);
             };
+            // A blocking host read would also suspend every other guest task.
             let nonblocking =
                 read_u32(memory, file + io::FILE_FIELD_6 as u64)? & u64::from(O_NONBLOCK) != 0;
             if count != 0
-                && (nonblocking || stdin.tty)
                 && stdin.poll_for(
                     rustix::event::PollFlags::IN,
                     Some(&rustix::event::Timespec::default()),
@@ -1837,6 +1840,11 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
             if chunk == 0 || unwritten != 0 {
                 break;
             }
+        }
+        if copied > 0
+            && let Some(node) = temporary
+        {
+            node.notify(crate::kernel::inotify::ACCESS);
         }
         Ok(if copied == 0 { -14i64 as u64 } else { copied })
     }

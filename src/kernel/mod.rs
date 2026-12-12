@@ -23,6 +23,7 @@ mod run;
 pub(crate) use run::run_command;
 #[path = "initramfs.rs"]
 mod initramfs;
+mod inotify;
 mod job_control;
 mod sysv_shm;
 mod tmpfs;
@@ -118,6 +119,7 @@ struct FileHandle<'a> {
     directory: Option<Vec<initramfs::DirectoryEntry<'a>>>,
     directory_path: Option<Vec<u8>>,
     temporary: Option<Rc<tmpfs::TempNode>>,
+    notify_open: Option<Rc<inotify::OpenFile>>,
 }
 
 #[derive(Clone)]
@@ -323,6 +325,7 @@ impl<'a> ElfLoader<'a> {
                 directory: None,
                 directory_path: None,
                 temporary: None,
+                notify_open: None,
             },
         );
         write_u64(memory, file + FILE_FIELD_2 as u64, self.file_ops)?;

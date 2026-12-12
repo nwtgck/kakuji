@@ -90,6 +90,10 @@ impl GuestInput {
                 })
     }
 
+    pub(crate) fn buffered_len(&self) -> usize {
+        self.file.borrow().buffer().len()
+    }
+
     pub(crate) fn poll_for(
         &self,
         interest: PollFlags,

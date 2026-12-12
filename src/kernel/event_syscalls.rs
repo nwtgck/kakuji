@@ -5,8 +5,12 @@ use std::time::{Duration, Instant};
 
 use rustix::event::PollFlags;
 
+use super::generated::numbers::{SYS_INOTIFY_INIT1, SYS_INOTIFY_RM_WATCH};
 use crate::guest::io::stdin_poll_flags;
 use crate::image::FileData;
+use crate::kernel::credentials::READ;
+use crate::kernel::initramfs::GuestPath;
+use crate::kernel::inotify::{self, Inotify};
 use crate::kernel::job_control::{JobControl, SIGKILL, SIGSTOP, signal_bit};
 
 use super::generated::numbers::{
@@ -49,6 +53,7 @@ impl EventFd {
 #[derive(Clone)]
 pub(super) enum EventFile<'image> {
     Counter(Rc<EventFd>),
+    Inotify(Rc<Inotify>),
     Poll(Rc<Epoll<'image>>),
     Signals(Rc<SignalFd>),
 }
@@ -68,6 +73,7 @@ impl EventFile<'_> {
     pub(super) fn nonblocking(&self) -> Option<&Cell<bool>> {
         match self {
             Self::Counter(counter) => Some(&counter.nonblocking),
+            Self::Inotify(instance) => Some(&instance.nonblocking),
             Self::Poll(_) => None,
             Self::Signals(signals) => Some(&signals.nonblocking),
         }
@@ -83,6 +89,7 @@ impl EventFile<'_> {
     pub(super) fn poll(&self, jobs: &JobControl, pid: u64, input_ready: u32) -> u32 {
         match self {
             Self::Counter(counter) => counter.poll(),
+            Self::Inotify(instance) => u32::from(instance.bytes() > 0) * EPOLL_READ,
             Self::Poll(epoll) => u32::from(epoll.has_ready(jobs, input_ready)) * EPOLL_READ,
             Self::Signals(signals) => signals.poll(jobs, pid),
         }
@@ -93,6 +100,7 @@ enum WatchTarget<'image> {
     Pipe(Weak<PipeEnd>),
     Socket(Weak<Socket<'image>>),
     Counter(Weak<EventFd>),
+    Inotify(Weak<Inotify>),
     Signals(Weak<SignalFd>, u64),
     Stdio(Weak<usize>),
 }
@@ -103,6 +111,7 @@ impl WatchTarget<'_> {
             (Self::Pipe(a), Self::Pipe(b)) => a.ptr_eq(b),
             (Self::Socket(a), Self::Socket(b)) => a.ptr_eq(b),
             (Self::Counter(a), Self::Counter(b)) => a.ptr_eq(b),
+            (Self::Inotify(a), Self::Inotify(b)) => a.ptr_eq(b),
             (Self::Signals(a, _), Self::Signals(b, _)) => a.ptr_eq(b),
             (Self::Stdio(a), Self::Stdio(b)) => a.ptr_eq(b),
             _ => false,
@@ -114,6 +123,7 @@ impl WatchTarget<'_> {
             Self::Pipe(pipe) => pipe.strong_count() != 0,
             Self::Socket(socket) => socket.strong_count() != 0,
             Self::Counter(counter) => counter.strong_count() != 0,
+            Self::Inotify(instance) => instance.strong_count() != 0,
             Self::Signals(signals, _) => signals.strong_count() != 0,
             Self::Stdio(stream) => stream.strong_count() != 0,
         }
@@ -127,6 +137,12 @@ impl WatchTarget<'_> {
             Self::Socket(socket) => socket.upgrade().map_or((0, [0; 2]), |socket| {
                 let (events, revisions) = socket.poll_state(edge);
                 (events as u32, revisions)
+            }),
+            Self::Inotify(instance) => instance.upgrade().map_or((0, [0; 2]), |instance| {
+                (
+                    u32::from(instance.bytes() > 0) * EPOLL_READ,
+                    [instance.revision(), 0],
+                )
             }),
             Self::Counter(counter) => counter.upgrade().map_or((0, [0; 2]), |counter| {
                 (
@@ -266,6 +282,77 @@ impl Epoll<'_> {
 }
 
 impl<'image> SyscallContext<'_, 'image> {
+    pub(super) fn inotify_call(
+        &mut self,
+        memory: &mut [u8],
+        call: u64,
+        regs: u64,
+    ) -> anyhow::Result<u64> {
+        let first = read_u32(memory, regs + entry::PT_REGS_FIELD_1 as u64)? as u32;
+        if call == SYS_INOTIFY_INIT1 {
+            if first & !(O_NONBLOCK | O_CLOEXEC as u32) != 0 {
+                return Ok(errno(22));
+            }
+            let instance = self
+                .task
+                .rootfs
+                .temporary
+                .borrow()
+                .notifications()
+                .create(first & O_NONBLOCK != 0);
+            return match instance {
+                Ok(instance) => {
+                    self.install_event_file(memory, first, EventFile::Inotify(instance))
+                }
+                Err(error) => Ok(errno(error)),
+            };
+        }
+
+        let Some(file) = self.descriptor_file(first) else {
+            return Ok(errno(9));
+        };
+        let Some(EventFile::Inotify(instance)) = self.event_files.get(&file).cloned() else {
+            return Ok(errno(22));
+        };
+        if call == SYS_INOTIFY_RM_WATCH {
+            let wd = read_u32(memory, regs + 8)? as u32;
+            return Ok(instance.remove(wd).map_or_else(errno, |()| 0));
+        }
+        let mask = read_u32(memory, regs + 16)? as u32;
+        if let Err(error) = Inotify::validate(mask) {
+            return Ok(errno(error));
+        }
+        let name = match self.load_at_path(super::AT_FDCWD, read_u64(memory, regs + 8)?)? {
+            Ok(name) => name,
+            Err(error) => return Ok(errno(error)),
+        };
+        let identity = self.task.credentials.file_identity(false);
+        let metadata =
+            match self
+                .task
+                .rootfs
+                .resolve(&name, mask & inotify::DONT_FOLLOW == 0, identity)
+            {
+                Ok(GuestPath::Temporary(path)) => {
+                    let Some(node) = path.node else {
+                        return Ok(errno(2));
+                    };
+                    node.metadata()
+                }
+                Ok(GuestPath::Image(image)) => image.metadata(),
+                Err(error) => return Ok(errno(error)),
+            };
+        if mask & inotify::ONLYDIR != 0 && metadata.mode & super::S_IFMT != super::S_IFDIR {
+            return Ok(errno(20));
+        }
+        if !identity.permits(metadata.mode, metadata.owner, READ) {
+            return Ok(errno(13));
+        }
+        Ok(instance
+            .add(metadata.inode, mask)
+            .map_or_else(errno, u64::from))
+    }
+
     pub(super) fn event_syscall(
         &mut self,
         memory: &mut [u8],
@@ -349,12 +436,20 @@ impl<'image> SyscallContext<'_, 'image> {
             return Ok(errno(24));
         };
         let file = self.task.open(memory, FileData::Bytes(b""))?;
-        let mode = FMODE_STREAM | FMODE_READ | FMODE_CAN_READ | FMODE_WRITE | FMODE_CAN_WRITE;
+        let writable = !matches!(event, EventFile::Inotify(_));
+        let mode = FMODE_STREAM
+            | FMODE_READ
+            | FMODE_CAN_READ
+            | if writable {
+                FMODE_WRITE | FMODE_CAN_WRITE
+            } else {
+                0
+            };
         write_u32(memory, file + io::FILE_FIELD_1 as u64, mode)?;
         write_u32(
             memory,
             file + io::FILE_FIELD_6 as u64,
-            2 | (flags & O_NONBLOCK),
+            (if writable { 2 } else { 0 }) | (flags & O_NONBLOCK),
         )?;
         write_u64(
             memory,
@@ -378,6 +473,19 @@ impl<'image> SyscallContext<'_, 'image> {
         address: u64,
         count: u64,
     ) -> anyhow::Result<u64> {
+        if let EventFile::Inotify(instance) = file {
+            return match instance.read(count) {
+                Ok(bytes) => Ok(if self.store_user(address, &bytes)? == 0 {
+                    bytes.len() as u64
+                } else {
+                    errno(14)
+                }),
+                Err(error) => {
+                    self.waiting = error == 11 && !instance.nonblocking.get();
+                    Ok(errno(error))
+                }
+            };
+        }
         if let EventFile::Signals(signals) = file {
             return self.read_signal_fd(signals, address, count);
         }
@@ -506,6 +614,8 @@ impl<'image> SyscallContext<'_, 'image> {
             WatchTarget::Pipe(Rc::downgrade(pipe))
         } else if let Some(socket) = self.sockets.get(&file) {
             WatchTarget::Socket(Rc::downgrade(socket))
+        } else if let Some(EventFile::Inotify(instance)) = self.event_files.get(&file) {
+            WatchTarget::Inotify(Rc::downgrade(instance))
         } else if let Some(EventFile::Counter(counter)) = self.event_files.get(&file) {
             WatchTarget::Counter(Rc::downgrade(counter))
         } else if let Some(EventFile::Signals(signals)) = self.event_files.get(&file) {

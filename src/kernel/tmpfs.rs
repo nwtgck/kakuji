@@ -11,6 +11,7 @@ use crate::guest::shared_memory::{PAGE_SIZE, SharedMemory, SharedPage};
 
 use super::credentials::{EXECUTE, FileIdentity, WRITE};
 use super::initramfs::{DirectoryEntry, FileMetadata};
+use super::inotify;
 use super::run::{FileState, Pipe};
 
 const DIRECTORY: u16 = 0o040000;
@@ -38,6 +39,7 @@ const ENOTEMPTY: i32 = 39;
 const EFAULT: i32 = 14;
 
 struct Allocation {
+    notifications: inotify::Notifications,
     bytes: Cell<usize>,
     nodes: Cell<usize>,
     limit: Cell<usize>,
@@ -56,7 +58,15 @@ pub(super) struct FileLock {
     pub(super) kind: LockKind,
 }
 
+// Only the direct parent and basename change on rename. A watch on an
+// ancestor does not receive events for its grandchildren.
+struct Location {
+    parent: u64,
+    name: Box<[u8]>,
+}
+
 pub(super) struct TempNode {
+    location: RefCell<Option<Location>>,
     inode: u64,
     mode: Cell<u16>,
     owner: Cell<(u32, u32)>,
@@ -227,6 +237,7 @@ impl TempNode {
         allocation.nodes.set(allocation.nodes.get() + 1);
         Self {
             inode,
+            location: RefCell::default(),
             mode: Cell::new(kind as u16 | mode),
             owner: Cell::new(owner),
             links: Cell::new(if kind == NodeKind::Directory { 2 } else { 1 }),
@@ -239,6 +250,65 @@ impl TempNode {
             flocks: RefCell::default(),
             memfd: None,
         }
+    }
+
+    fn set_location(&self, parent: u64, path: &[u8]) {
+        let name = path.rsplit(|&ch| ch == b'/').next().unwrap_or_default();
+        self.location.replace(Some(Location {
+            parent,
+            name: name.into(),
+        }));
+    }
+
+    fn event_mask(&self, event: u32) -> u32 {
+        if self.is_directory() {
+            event | inotify::ISDIR
+        } else {
+            event
+        }
+    }
+
+    fn notify_parent(&self, event: u32, cookie: u32) {
+        if let Some(location) = self.location.borrow().as_ref() {
+            self.allocation.notifications.send(
+                location.parent,
+                self.event_mask(event),
+                cookie,
+                &location.name,
+                self.links.get() == 0,
+            );
+        }
+    }
+
+    pub(super) fn notify(&self, event: u32) {
+        let notifications = &self.allocation.notifications;
+        if !notifications.active() {
+            return;
+        }
+        self.notify_parent(event, 0);
+        notifications.send(self.inode, self.event_mask(event), 0, &[], false);
+    }
+
+    fn unlink(&self) {
+        self.links.set(0);
+        self.allocation
+            .notifications
+            .send(self.inode, inotify::ATTRIB, 0, &[], false);
+    }
+
+    fn moved(&self, parent: u64, path: &[u8]) {
+        let notifications = &self.allocation.notifications;
+        let cookie = notifications.cookie();
+        self.notify_parent(inotify::MOVED_FROM, cookie);
+        self.set_location(parent, path);
+        self.notify_parent(inotify::MOVED_TO, cookie);
+        notifications.send(
+            self.inode,
+            self.event_mask(inotify::MOVE_SELF),
+            0,
+            &[],
+            false,
+        );
     }
 
     pub(super) fn is_directory(&self) -> bool {
@@ -387,6 +457,7 @@ impl TempNode {
             mode
         };
         self.mode.set((self.mode.get() & !0o7777) | (mode & 0o7777));
+        self.notify(inotify::ATTRIB);
         Ok(())
     }
 
@@ -408,6 +479,7 @@ impl TempNode {
             self.mode.set(self.mode.get() & !0o6000);
         }
         self.owner.set((uid, gid));
+        self.notify(inotify::ATTRIB);
         Ok(())
     }
 
@@ -459,6 +531,7 @@ impl TempNode {
         self.account_resize(old, size);
         if !bytes.is_empty() {
             self.modified.set(wall_time());
+            self.notify(inotify::MODIFY);
         }
         Ok(())
     }
@@ -478,6 +551,7 @@ impl TempNode {
         }
         self.account_resize(old, size);
         self.modified.set(wall_time());
+        self.notify(inotify::MODIFY);
         Ok(())
     }
 
@@ -613,6 +687,11 @@ fn wall_time() -> Timespec {
 
 impl Drop for TempNode {
     fn drop(&mut self) {
+        if self.links.get() == 0 && self.location.get_mut().is_some() {
+            self.allocation
+                .notifications
+                .send(self.inode, inotify::DELETE_SELF, 0, &[], false);
+        }
         self.allocation.nodes.set(self.allocation.nodes.get() - 1);
         if let Some(data) = &mut self.bytes {
             self.allocation
@@ -661,6 +740,7 @@ pub(super) struct TmpFs {
 impl Default for TmpFs {
     fn default() -> Self {
         let allocation = Rc::new(Allocation {
+            notifications: inotify::Notifications::default(),
             bytes: Cell::new(0),
             nodes: Cell::new(0),
             limit: Cell::new(MAX_BYTES),
@@ -689,6 +769,10 @@ impl Default for TmpFs {
 }
 
 impl TmpFs {
+    pub(super) fn notifications(&self) -> &inotify::Notifications {
+        &self.allocation.notifications
+    }
+
     pub(super) fn use_budget(&mut self, memory: Rc<SharedMemory>, bytes: u64) {
         self.allocation
             .limit
@@ -822,9 +906,11 @@ impl TmpFs {
             node.share(memory)?;
         }
         node.link = target;
+        node.set_location(directory_parent.inode, &path.path);
         let node = Rc::new(node);
         self.next_inode += 1;
         self.entries.insert(path.path.clone(), node.clone());
+        node.notify_parent(inotify::CREATE, 0);
         if kind == NodeKind::Directory {
             let parent = &self.entries[parent(&path.path)];
             parent.links.set(parent.links.get() + 1);
@@ -852,7 +938,8 @@ impl TmpFs {
             return Err(ENOTEMPTY);
         }
         self.entries.remove(&path.path);
-        node.links.set(0);
+        node.notify_parent(inotify::DELETE, 0);
+        node.unlink();
         if directory {
             let parent = &self.entries[parent(&path.path)];
             parent.links.set(parent.links.get() - 1);
@@ -910,9 +997,13 @@ impl TmpFs {
             let replaced = self.detach_subtree(&to.path);
             self.attach_subtree(&from.path, replaced);
         } else if let Some(replaced) = self.entries.remove(&to.path) {
-            replaced.links.set(0);
+            replaced.unlink();
         }
         self.attach_subtree(&to.path, moved);
+        source.moved(new_parent.inode, &to.path);
+        if exchange && let Some(target) = &to.node {
+            target.moved(old_parent.inode, &from.path);
+        }
         old_parent.links.set(
             old_parent.links.get() - u32::from(source_dir) + u32::from(exchange && target_dir),
         );

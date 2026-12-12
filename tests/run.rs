@@ -907,6 +907,125 @@ print('guest threads synchronized')
 
 #[test]
 #[ignore = "requires a linux/arm64 Python image tar"]
+fn guest_inotify_tracks_inodes_across_edits_and_moves() -> anyhow::Result<()> {
+    let image = image()?;
+    let script = r#"
+import ctypes, errno, fcntl, os, select, struct, termios
+libc = ctypes.CDLL(None, use_errno=True)
+fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+assert fd >= 0
+assert fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_NONBLOCK
+assert fcntl.fcntl(fd, fcntl.F_GETFD) & fcntl.FD_CLOEXEC
+watch = lambda path, mask: libc.inotify_add_watch(fd, path, mask)
+def read_events():
+    pending, = struct.unpack('i', fcntl.ioctl(fd, termios.FIONREAD, bytes(4)))
+    data = os.read(fd, 65536)
+    assert len(data) == pending
+    events = []
+    while data:
+        wd, mask, cookie, size = struct.unpack_from("iIII", data)
+        assert size % 16 == 0
+        events.append((wd, mask, cookie, data[16:16+size].rstrip(b'\0')))
+        data = data[16+size:]
+    return events
+os.mkdir('/tmp/watch')
+os.chdir('/tmp/watch')
+assert watch(b'missing', 2) == -1 and ctypes.get_errno() == errno.ENOENT
+assert watch(b'.', 0) == -1 and ctypes.get_errno() == errno.EINVAL
+directory = watch(b'.', 0xfff)
+assert directory > 0
+assert watch(b'.', 0x10000002) == -1 and ctypes.get_errno() == errno.EEXIST
+ep = select.epoll()
+ep.register(fd, select.EPOLLIN | select.EPOLLET)
+assert ep.poll(0) == []
+pid = os.fork()
+if pid == 0:
+    with open('draft', 'wb') as out:
+        out.write(b'text')
+    os._exit(0)
+assert ep.poll(10) == [(fd, select.EPOLLIN)]
+assert os.waitpid(pid, 0) == (pid, 0)
+assert select.select([fd], [], [], 0)[0] == [fd]
+try:
+    os.read(fd, 31)
+    assert False
+except OSError as error:
+    assert error.errno == errno.EINVAL
+created = read_events()
+assert created == [(directory, event, 0, b'draft') for event in (256, 32, 2, 8)], created
+assert watch(b'draft', 0x01000002) == -1 and ctypes.get_errno() == errno.ENOTDIR
+item = watch(b'draft', 2048 | 1024 | 2)
+assert item > 0 and directory != item
+os.rename('draft', 'final')
+assert ep.poll(0) == [(fd, select.EPOLLIN)]
+moved = read_events()
+cookie = moved[0][2]
+assert cookie and moved == [(directory, 64, cookie, b'draft'), (directory, 128, cookie, b'final'), (item, 2048, 0, b'')], moved
+with open('final', 'ab') as out:
+    copy = os.dup(out.fileno())
+    out.write(b'!')
+edited = read_events()
+assert (directory, 2, 0, b'final') in edited and (item, 2, 0, b'') in edited
+assert all(mask != 8 for _, mask, _, _ in edited)
+os.close(copy)
+assert read_events() == [(directory, 8, 0, b'final')]
+os.unlink('final')
+deleted = read_events()
+assert (item, 1024, 0, b'') in deleted and (item, 0x8000, 0, b'') in deleted
+assert (directory, 512, 0, b'final') in deleted
+assert libc.inotify_rm_watch(fd, directory) == 0
+assert read_events() == [(directory, 0x8000, 0, b'')]
+try:
+    os.read(fd, 32)
+    assert False
+except BlockingIOError:
+    pass
+print('inotify ok')
+"#;
+    let output = run(
+        Path::new(&image),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"inotify ok\n");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn guest_background_job_runs_while_shell_waits_on_piped_input() -> anyhow::Result<()> {
+    let mut child = runner()
+        .arg("--no-tty")
+        .arg(image()?)
+        .arg("sh")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut input = child.stdin.take().context("Missing shell input")?;
+    let output = child.stdout.as_mut().context("Missing shell output")?;
+    input.write_all(b"(echo child) </dev/null &\n")?;
+    let mut events = [PollFd::new(&*output, PollFlags::IN)];
+    let timeout = Timespec {
+        tv_sec: 15,
+        tv_nsec: 0,
+    };
+    let ready = poll(&mut events, Some(&timeout))?;
+    drop(input);
+    let output = child.wait_with_output()?;
+    assert_ne!(ready, 0, "No output before the input pipe closed");
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"child\n");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_tmpfs_supports_sqlite_and_open_file_lifetimes() -> anyhow::Result<()> {
     let image = image()?;
     let script = r#"
@@ -2157,7 +2276,7 @@ print('process-shared semaphore')
 #[test]
 #[ignore = "requires a linux/arm64 Python image tar"]
 fn tty_shell_returns_to_the_prompt_after_an_external_command() -> anyhow::Result<()> {
-    tty_session(&["sh"], b"# ", b"ls -la\n", " usr\r\n", b"exit 7\n", 7)
+    tty_session(&["sh"], "# ", b"ls -la\n", " usr\r\n", b"exit 7\n", 7)
 }
 
 #[test]
@@ -2165,11 +2284,39 @@ fn tty_shell_returns_to_the_prompt_after_an_external_command() -> anyhow::Result
 fn tty_python_reads_a_command_at_its_prompt() -> anyhow::Result<()> {
     tty_session(
         &["python3"],
-        b">>> ",
+        ">>> ",
         b"import os; print(os.isatty(0), os.get_terminal_size().columns)\n",
-        "\r\nTrue 80\r\n",
+        "True 80\r\n",
         b"exit(8)\n",
         8,
+    )
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn tty_pending_input_includes_buffered_bytes() -> anyhow::Result<()> {
+    let script = r#"import fcntl, os, select, struct, termios
+def pending():
+    return struct.unpack('i', fcntl.ioctl(0, termios.FIONREAD, bytes(4)))[0]
+assert pending() == 0
+print('INPUT> ', end='', flush=True)
+assert select.select([0], [], [], 10)[0]
+assert pending() == 6
+assert os.read(0, 2) == b'fi'
+assert pending() == 4
+assert os.read(0, 4) == b'rst\n'
+assert pending() == 0
+print('input drained')
+print('INPUT> ', end='', flush=True)
+assert os.read(0, 10) == b'exit\n'
+"#;
+    tty_session(
+        &["python3", "-S", "-u", "-c", script],
+        "INPUT> ",
+        b"first\n",
+        "input drained\r\n",
+        b"exit\n",
+        0,
     )
 }
 
@@ -2195,7 +2342,7 @@ assert os.read(0, 4096) == b'exit\n'
 "#;
     tty_session(
         &["python3", "-S", "-u", "-c", script],
-        b"INPUT> ",
+        "INPUT> ",
         b"first\n",
         "epoll saw input\r\n",
         b"exit\n",
@@ -2205,7 +2352,7 @@ assert os.read(0, 4096) == b'exit\n'
 
 fn tty_session(
     command_line: &[&str],
-    prompt_suffix: &[u8],
+    prompt: &str,
     command: &[u8],
     expected_output: &str,
     exit: &[u8],
@@ -2228,13 +2375,21 @@ fn tty_session(
             tv_sec: if test_kwemu() { 15 } else { 45 },
             tv_nsec: 0,
         };
-        let mut prompt = || -> anyhow::Result<String> {
+        let mut wait_for_prompt = |after: &str| -> anyhow::Result<()> {
             let mut text = Vec::new();
-            while !text.ends_with(prompt_suffix) {
+            loop {
+                // Line editors redraw the prompt during input and may send
+                // cursor movement and color sequences after it.
+                if let Some((_, rest)) = String::from_utf8_lossy(&text).split_once(after)
+                    && rest.contains(prompt)
+                {
+                    return Ok(());
+                }
                 let mut fd = [PollFd::new(&*output, PollFlags::IN)];
                 anyhow::ensure!(
                     poll(&mut fd, Some(&timeout))? > 0,
-                    "Timed out waiting for guest prompt"
+                    "Timed out waiting for guest prompt: {}",
+                    String::from_utf8_lossy(&text)
                 );
                 let mut bytes = [0; 4096];
                 let count = output.read(&mut bytes)?;
@@ -2245,15 +2400,10 @@ fn tty_session(
                 );
                 text.extend_from_slice(&bytes[..count]);
             }
-            Ok(String::from_utf8(text)?)
         };
-        prompt()?;
+        wait_for_prompt("")?;
         input.write_all(command)?;
-        let result = prompt()?;
-        anyhow::ensure!(
-            result.contains(expected_output),
-            "Unexpected guest output: {result}"
-        );
+        wait_for_prompt(expected_output)?;
         input.write_all(exit)?;
         Ok(())
     })();

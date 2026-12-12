@@ -323,7 +323,8 @@ impl SyscallContext<'_, '_> {
             if !node.is_file() {
                 return Ok(errno(6)); // ENXIO
             }
-            if flags & O_TRUNC != 0
+            if path.node.is_some()
+                && flags & O_TRUNC != 0
                 && let Err(error) = node.truncate(0)
             {
                 return Ok(errno(error));
@@ -337,6 +338,7 @@ impl SyscallContext<'_, '_> {
             .get_mut(&file)
             .context("Missing temporary file handle")?;
         write_u16(memory, handle.inode, node.metadata().mode)?;
+        handle.notify_open = Some(crate::kernel::inotify::OpenFile::new(node.clone(), write));
         handle.temporary = Some(node);
         handle.directory = entries;
         let mut mode = FMODE_LSEEK | FMODE_ATOMIC_POS;
@@ -473,7 +475,11 @@ impl SyscallContext<'_, '_> {
             .map_or_else(errno, |()| 0))
     }
 
-    fn load_at_path(&mut self, fd: i32, address: u64) -> anyhow::Result<Result<Vec<u8>, i32>> {
+    pub(super) fn load_at_path(
+        &mut self,
+        fd: i32,
+        address: u64,
+    ) -> anyhow::Result<Result<Vec<u8>, i32>> {
         let name = match self.cpu.user_c_string(&self.task.user, address)? {
             UserString::Value(name) if !name.is_empty() => name,
             UserString::Value(_) => return Ok(Err(2)),

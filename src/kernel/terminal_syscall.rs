@@ -19,6 +19,7 @@ const TCSETSF: u32 = 0x5404;
 const TIOCGPGRP: u32 = 0x540f;
 const TIOCSPGRP: u32 = 0x5410;
 const TIOCGWINSZ: u32 = 0x5413;
+const FIONREAD: u32 = 0x541b;
 const FIONBIO: u32 = 0x5421;
 const TIOCGSID: u32 = 0x5429;
 
@@ -54,6 +55,12 @@ impl SyscallContext<'_, '_> {
             return Ok(-9i64 as u64);
         };
         let address = read_u64(memory, regs + 16)?;
+        if command == FIONREAD
+            && let Some(super::EventFile::Inotify(instance)) = self.event_files.get(&file)
+        {
+            let bytes = instance.bytes() as u32;
+            return self.write_ioctl_result(address, &bytes.to_le_bytes());
+        }
         if command == FIONBIO {
             let Some(bytes) = self.cpu.user_read(&self.task.user, address, 4)? else {
                 return Ok(-14i64 as u64);
@@ -69,12 +76,24 @@ impl SyscallContext<'_, '_> {
             }
             return Ok(0);
         }
-        if !self.stdin.as_ref().is_some_and(|stdin| stdin.tty)
-            || !self.stream_files.contains_key(&file)
-        {
+        let Some(stdin) = self.stdin.as_ref().filter(|input| input.tty) else {
+            return Ok(-25i64 as u64);
+        };
+        if !self.stream_files.contains_key(&file) {
             return Ok(-25i64 as u64);
         }
         match command {
+            FIONREAD => {
+                // All three streams use the same PTY slave. Include bytes
+                // already read from it but not yet consumed by the guest.
+                let pending = match rustix::io::ioctl_fionread(io::stdout()) {
+                    Ok(pending) => pending,
+                    Err(error) => return Ok((-i64::from(error.raw_os_error())) as u64),
+                };
+                let count = pending.saturating_add(stdin.buffered_len() as u64);
+                let count = i32::try_from(count).unwrap_or(i32::MAX);
+                self.write_ioctl_result(address, &count.to_le_bytes())
+            }
             TIOCGPGRP | TIOCGSID => {
                 let pid = self.task.pid;
                 let value = {

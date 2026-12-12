@@ -47,7 +47,7 @@ kakuji run ./app.kakuji
 
 The image's default command runs when only the image path is given. Extra arguments replace the image's `Cmd` and are appended to its `Entrypoint` when one is configured.
 
-When all three standard streams use the same terminal, Kakuji opens a guest pseudoterminal. Use the host shell to pipe input into a guest or redirect standard output and standard error independently.
+When all three standard streams use the same terminal, Kakuji opens a guest pseudoterminal. If the image does not set `TERM`, Kakuji supplies `TERM=xterm` for the pseudoterminal. Use the host shell to pipe input into a guest or redirect standard output and standard error independently.
 
 ```sh
 printf 'print("Hello from Kakuji")\n' | kakuji run ./app.tar python3 > output.txt

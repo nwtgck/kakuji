@@ -90,10 +90,11 @@ static struct sock_filter filter[] = {
 /* Installed only when stdout is an isolated PTY slave. The filter limit is
  * independent of which guest descriptor requested a terminal operation. */
 static const struct sock_filter terminal_ioctls[] = {
-    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_ioctl, 0, 14),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_ioctl, 0, 15),
     BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0])),
-    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, STDOUT_FILENO, 0, 10),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, STDOUT_FILENO, 0, 11),
     BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[1])),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, FIONREAD, 10, 0),
     BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, TIOCGWINSZ, 9, 0),
     BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, TCGETS, 8, 0),
     BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, TCSETS, 7, 0),

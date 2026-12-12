@@ -195,6 +195,7 @@ pub(in super::super) struct OpenFile<'image> {
     directory: Option<Vec<DirectoryEntry<'image>>>,
     directory_path: Option<Vec<u8>>,
     temporary: Option<Rc<TempNode>>,
+    notify_open: Option<Rc<crate::kernel::inotify::OpenFile>>,
     mode: u32,
     flags: u32,
     state: Option<Rc<FileState>>,
@@ -241,6 +242,7 @@ impl<'image> SyscallContext<'_, 'image> {
             directory: handle.directory.clone(),
             directory_path: handle.directory_path.clone(),
             temporary: handle.temporary.clone(),
+            notify_open: handle.notify_open.clone(),
             mode,
             flags,
             state,
@@ -291,6 +293,7 @@ impl<'image> SyscallContext<'_, 'image> {
         handle.directory = description.directory;
         handle.directory_path = description.directory_path;
         handle.temporary = description.temporary;
+        handle.notify_open = description.notify_open;
         write_u32(memory, file + io::FILE_FIELD_1 as u64, description.mode)?;
         let flags = description
             .state
@@ -415,6 +418,7 @@ impl<'image> SyscallContext<'_, 'image> {
         handle.open = false;
         handle.directory = None;
         handle.directory_path = None;
+        handle.notify_open = None;
         handle.temporary = None;
         self.pipes.remove(&file);
         if self.sockets.remove(&file).is_some() {

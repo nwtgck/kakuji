@@ -2,6 +2,8 @@ pub(crate) mod io;
 pub(crate) mod memory;
 pub(crate) mod memory_budget;
 pub(crate) mod shared_memory;
+#[cfg(test)]
+mod test;
 
 use std::ffi::OsString;
 
@@ -10,6 +12,16 @@ use anyhow::Context as _;
 use crate::host::process::WorkerFiles;
 use crate::image::{self, Launch};
 use io::GuestInput;
+
+fn guest_environment(configured: &[String], tty: bool) -> Vec<&[u8]> {
+    let mut env: Vec<_> = configured.iter().map(String::as_bytes).collect();
+    // Describe the guest PTY without forwarding the host's environment. Keep
+    // explicit image settings, including TERM=dumb and an empty TERM.
+    if tty && !env.iter().any(|entry| entry.starts_with(b"TERM=")) {
+        env.push(b"TERM=xterm");
+    }
+    env
+}
 
 pub(crate) fn run_image(files: WorkerFiles, command: Option<Vec<OsString>>) -> anyhow::Result<u8> {
     let (
@@ -25,7 +37,7 @@ pub(crate) fn run_image(files: WorkerFiles, command: Option<Vec<OsString>>) -> a
         .iter()
         .map(|arg| arg.as_encoded_bytes())
         .collect::<Vec<_>>();
-    let env = env.iter().map(|entry| entry.as_bytes()).collect::<Vec<_>>();
+    let env = guest_environment(&env, files.tty);
     crate::kernel::run_command(
         rootfs,
         files.cpu,
