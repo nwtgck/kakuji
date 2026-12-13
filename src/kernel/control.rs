@@ -1,12 +1,13 @@
 // Additional commands are independent processes in this scheduler. Their
 // parent in Linux is PID 1, but the launcher owns their exit notifications.
 // The initial /init must only wait for the command it started itself.
+use crate::diagnostic::Required as _;
+use crate::diagnostic::{DiagnosticError, ensure};
+use crate::kernel::{KernelError, KernelResult};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::ops::Range;
-
-use anyhow::{Context as _, bail, ensure};
 
 use super::super::{Rootfs, credentials::TaskCredentials, job_control::JobControl};
 use super::syscall::{ControlIo, PID_MAX};
@@ -25,6 +26,49 @@ pub(super) struct Controller<'a> {
     pending: Option<Event>,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(super) enum InstallError {
+    #[error("Attaching guest terminal (errno {0})")]
+    Terminal(i32),
+    #[error(transparent)]
+    Internal(KernelError),
+}
+
+// An additional command can fail independently of the primary process.
+// There is deliberately no conversion from StartError to KernelError.
+#[derive(Debug, thiserror::Error)]
+enum StartError {
+    #[error("Guest process limit reached")]
+    ProcessLimit,
+    #[error("Too many pending guest executions")]
+    PendingLimit,
+    #[error("No more guest process IDs available")]
+    PidLimit,
+    #[error("Guest command not found: {0}")]
+    NotFound(String),
+    #[error("Permission denied for guest command {0}")]
+    PermissionDenied(String),
+    #[error("{operation}: {source}")]
+    Guest {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error(transparent)]
+    Setup(KernelError),
+    #[error(transparent)]
+    InvalidState(#[from] crate::diagnostic::DiagnosticError),
+}
+
+impl StartError {
+    fn guest(operation: &'static str, errno: i32) -> Self {
+        Self::Guest {
+            operation,
+            source: std::io::Error::from_raw_os_error(errno),
+        }
+    }
+}
+
 struct Session {
     stream: u64,
     pid: u64,
@@ -40,12 +84,12 @@ struct Session {
 }
 
 // A launcher disconnect can surface on either half of the duplex channel.
-fn bridge_io<T>(result: std::io::Result<T>) -> anyhow::Result<T> {
+fn bridge_io<T>(result: std::io::Result<T>) -> KernelResult<T> {
     result.map_err(|error| match error.kind() {
         ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe => {
-            crate::guest::io::LauncherClosed.into()
+            KernelError::LauncherClosed(crate::guest::io::LauncherClosed)
         }
-        _ => error.into(),
+        _ => KernelError::Io(error).context("Exchanging control messages with the launcher"),
     })
 }
 
@@ -72,14 +116,16 @@ impl<'a> Controller<'a> {
         &mut self,
         init: &mut SyscallContext<'_, '_>,
         memory: &mut [u8],
-    ) -> anyhow::Result<()> {
-        let (io, ends) = ControlIo::open(
-            None,
-            &init.task.rootfs.jobs,
-            self.credentials.user.effective,
-        )
-        .map_err(std::io::Error::from_raw_os_error)?;
-        ends.install(init, memory)?;
+    ) -> KernelResult<()> {
+        let (io, ends) = ControlIo::pipes();
+        match ends.install(init, memory) {
+            Ok(()) => {}
+            Err(InstallError::Terminal(errno)) => {
+                return Err(KernelError::Io(std::io::Error::from_raw_os_error(errno))
+                    .context("Attaching primary terminal"));
+            }
+            Err(InstallError::Internal(error)) => return Err(error),
+        }
         self.owners[0] = Some(0);
         self.sessions.push_back(Session::new(0, init.task.pid, io));
         Ok(())
@@ -117,7 +163,7 @@ impl<'a> Controller<'a> {
         }
     }
 
-    fn send(&mut self, event: Event) -> anyhow::Result<bool> {
+    fn send(&mut self, event: Event) -> KernelResult<bool> {
         if bridge_io(self.worker.try_send(&event))? {
             return Ok(true);
         }
@@ -133,8 +179,8 @@ impl<'a> Controller<'a> {
         spare: &mut [Option<Spare<'slot, 'image>>],
         workspaces: &[Range<usize>],
         memory: &mut [u8],
-    ) -> anyhow::Result<bool> {
-        let init = active[0].as_ref().context("Missing guest init")?;
+    ) -> KernelResult<bool> {
+        let init = active[0].as_ref().or_invariant("Missing guest init")?;
         // Give /init the first process slot even when a client connects
         // before the initial image has loaded.
         if init.kernel.next_pid.get() == 2 {
@@ -180,7 +226,17 @@ impl<'a> Controller<'a> {
                     let result = self.start(stream, &argv, tty, active, spare, workspaces, memory);
                     let event = match result {
                         Ok(()) => Event::Started { stream },
-                        Err(error) => Event::Rejected {
+                        // Review the fate of the session for each new failure.
+                        Err(
+                            error @ (StartError::ProcessLimit
+                            | StartError::PendingLimit
+                            | StartError::PidLimit
+                            | StartError::NotFound(_)
+                            | StartError::PermissionDenied(_)
+                            | StartError::Guest { .. }
+                            | StartError::Setup(_)
+                            | StartError::InvalidState(_)),
+                        ) => Event::Rejected {
                             stream,
                             message: format!("{error:#}").chars().take(512).collect(),
                         },
@@ -230,8 +286,11 @@ impl<'a> Controller<'a> {
         spare: &mut [Option<Spare<'slot, 'image>>],
         workspaces: &[Range<usize>],
         memory: &mut [u8],
-    ) -> anyhow::Result<()> {
-        let init = &active[0].as_ref().context("Missing guest init")?.kernel;
+    ) -> Result<(), StartError> {
+        let init = &active[0]
+            .as_ref()
+            .or_invariant("Missing guest init")?
+            .kernel;
         ensure!(
             stream != 0 && self.sessions.iter().all(|s| s.stream != stream),
             "Invalid guest execution stream"
@@ -239,66 +298,79 @@ impl<'a> Controller<'a> {
         let index = spare
             .iter()
             .position(Option::is_some)
-            .context("Guest process limit reached")?;
+            .ok_or(StartError::ProcessLimit)?;
         // Also bound the number of completed commands still draining output.
-        ensure!(
-            self.sessions.len() < spare.len(),
-            "Too many pending guest executions"
-        );
+        if self.sessions.len() >= spare.len() {
+            return Err(StartError::PendingLimit);
+        }
         let pid = init.next_pid.get();
-        ensure!(pid < PID_MAX, "No more guest process IDs available");
+        if pid >= PID_MAX {
+            return Err(StartError::PidLimit);
+        }
         let rootfs = init.task.rootfs;
         let cwd = rootfs
             .working_directory(self.directory, self.credentials.file_identity(false))
-            .map_err(std::io::Error::from_raw_os_error)
-            .context("Opening guest working directory")?;
+            .map_err(|errno| StartError::guest("Opening guest working directory", errno))?;
         let directory = cwd
             .path(rootfs)
-            .context("Missing guest working directory")?;
+            .or_invariant("Missing guest working directory")?;
         let path = self.executable(rootfs, &directory, &argv[0])?;
         let argv: Vec<_> = argv.iter().map(Vec::as_slice).collect();
-        let (io, ends) = ControlIo::open(tty, &rootfs.jobs, self.credentials.user.effective)
-            .map_err(std::io::Error::from_raw_os_error)
-            .context("Allocating guest terminal")?;
+        let (io, ends) = match tty {
+            None => ControlIo::pipes(),
+            Some(size) => {
+                match ControlIo::terminal(size, &rootfs.jobs, self.credentials.user.effective) {
+                    Ok(io) => io,
+                    Err(errno) => {
+                        return Err(StartError::guest("Allocating guest terminal", errno));
+                    }
+                }
+            }
+        };
         let mut symbols = Symbols::default();
-        let (task, cpu) = spare[index]
-            .take()
-            .context("Missing execution slot")?
-            .start(
-                memory,
-                &mut symbols,
-                rootfs,
-                init.task.hwcap,
-                workspaces[index].clone(),
-            )?;
+        let (task, cpu) = Spare::claim(
+            &mut spare[index],
+            memory,
+            &mut symbols,
+            rootfs,
+            init.task.hwcap,
+            workspaces[index].clone(),
+        )
+        .map_err(StartError::Setup)?;
         task.pid = pid;
         task.credentials.clone_from(&self.credentials);
-        let mut load = || -> anyhow::Result<()> {
-            task.write_credentials(memory)?;
-            let result = task.exec_command(
-                memory,
-                &mut symbols,
-                init.task.current_task,
-                &path,
-                &argv,
-                self.env.for_tty(tty.is_some()),
-                ExecEntry::Child,
-            )? as i32;
+        let mut load = || -> Result<(), StartError> {
+            task.write_credentials(memory)
+                .map_err(|fault| StartError::Setup(KernelError::Memory(fault)))?;
+            let result = task
+                .exec_command(
+                    memory,
+                    &mut symbols,
+                    init.task.current_task,
+                    &path,
+                    &argv,
+                    self.env.for_tty(tty.is_some()),
+                    ExecEntry::Child,
+                )
+                .map_err(StartError::Setup)? as i32;
             if result < 0 {
-                return Err(std::io::Error::from_raw_os_error(-result))
-                    .context("Executing guest program");
+                return Err(StartError::guest("Executing guest program", -result));
             }
             ensure!(result == 0, "Unexpected guest exec result {result}");
-            boot_cpu(cpu, task, memory)
+            boot_cpu(cpu, task, memory).map_err(StartError::Setup)
         };
         if let Err(error) = load() {
-            task.user = Default::default();
-            task.files.clear();
-            spare[index] = Some(Spare::Recycled(task, cpu));
+            spare[index] = Some(Spare::recycle(task, cpu));
             return Err(error);
         }
-        let mut kernel = SyscallContext::new(task, cpu, memory, &mut symbols)?;
-        kernel.working_directory = cwd;
+        let mut kernel = match SyscallContext::try_new(task, cpu, memory, &mut symbols) {
+            Ok(kernel) => kernel,
+            Err(failure) => {
+                spare[index] = Some(Spare::recycle(failure.task, failure.cpu));
+                return Err(StartError::Setup(failure.error));
+            }
+        };
+        kernel.working_directory = cwd.into();
         kernel.clocks = init.clocks;
         kernel.threads.controls.started = init.clocks.elapsed();
         kernel
@@ -315,13 +387,17 @@ impl<'a> Controller<'a> {
             jobs.start(pid, &kernel.task.credentials, false);
             jobs.reparent(pid, 1);
         }
+        kernel.publish_proc_links();
         if let Err(error) = ends.install(&mut kernel, memory) {
             rootfs.jobs.borrow_mut().reap(pid);
             let SyscallContext { task, cpu, .. } = kernel;
-            task.user = Default::default();
-            task.files.clear();
-            spare[index] = Some(Spare::Recycled(task, cpu));
-            return Err(error);
+            spare[index] = Some(Spare::recycle(task, cpu));
+            return Err(match error {
+                InstallError::Terminal(errno) => {
+                    StartError::guest("Attaching guest terminal", errno)
+                }
+                InstallError::Internal(error) => StartError::Setup(error),
+            });
         }
         init.next_pid.set(pid + 1);
         active[index] = Some(Process::new(kernel, symbols, None));
@@ -337,7 +413,7 @@ impl<'a> Controller<'a> {
         mut self,
         status: ExitStatus,
         jobs: &RefCell<JobControl>,
-    ) -> anyhow::Result<()> {
+    ) -> KernelResult<()> {
         let mut primary = self.sessions.drain(..).find(|s| s.stream == 0);
         if let Some(session) = &mut primary {
             session.status = Some(status);
@@ -374,7 +450,9 @@ impl<'a> Controller<'a> {
             }
             match rustix::event::poll(&mut [self.poll_fd()], None) {
                 Ok(_) | Err(rustix::io::Errno::INTR) => {}
-                Err(error) => return Err(error.into()),
+                Err(error) => {
+                    return Err(KernelError::Os(error).context("Polling the control channel"));
+                }
             }
         }
     }
@@ -386,7 +464,7 @@ impl<'a> Controller<'a> {
         rootfs: &Rootfs,
         directory: &[u8],
         name: &[u8],
-    ) -> anyhow::Result<Vec<u8>> {
+    ) -> Result<Vec<u8>, StartError> {
         let search = self
             .env
             .primary
@@ -414,19 +492,15 @@ impl<'a> Controller<'a> {
                 Ok(_) => return Ok(path),
                 Err(2 | 20) if !direct => {}
                 Err(13) if !direct => denied = true,
-                Err(number) => {
-                    return Err(std::io::Error::from_raw_os_error(number))
-                        .context("Resolving guest executable");
-                }
+                Err(number) => return Err(StartError::guest("Resolving guest executable", number)),
             }
         }
-        if denied {
-            bail!(
-                "Permission denied for guest command {}",
-                String::from_utf8_lossy(name)
-            );
-        }
-        bail!("Guest command not found: {}", String::from_utf8_lossy(name))
+        let command = String::from_utf8_lossy(name).into_owned();
+        Err(if denied {
+            StartError::PermissionDenied(command)
+        } else {
+            StartError::NotFound(command)
+        })
     }
 }
 
@@ -447,7 +521,11 @@ impl Session {
         }
     }
 
-    fn accept(&mut self, command: Command, jobs: &RefCell<JobControl>) -> anyhow::Result<()> {
+    fn accept(
+        &mut self,
+        command: Command,
+        jobs: &RefCell<JobControl>,
+    ) -> Result<(), DiagnosticError> {
         match command {
             Command::Exec { .. } | Command::Inspect { .. } => unreachable!(),
             Command::Data { bytes, .. } if !self.cancelled && self.status.is_none() => {
@@ -476,7 +554,7 @@ impl Session {
         &mut self,
         jobs: &RefCell<JobControl>,
         idle: bool,
-    ) -> anyhow::Result<(Option<Event>, bool)> {
+    ) -> Result<(Option<Event>, bool), DiagnosticError> {
         let stream = self.stream;
         let mut moved = false;
         if self.status.is_none() && !self.cancelled {

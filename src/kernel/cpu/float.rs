@@ -1,3 +1,5 @@
+mod rounding;
+use rounding::Arithmetic;
 use std::cmp::Ordering;
 
 use super::aarch64::condition_holds;
@@ -188,7 +190,7 @@ enum Operation {
     Round {
         dst: usize,
         source: usize,
-        rounding: Rounding,
+        rounding: IntegralRounding,
     },
     Sign {
         dst: usize,
@@ -214,7 +216,7 @@ enum VectorOperation {
     FusedMultiply {
         subtract: bool,
     },
-    Round(Rounding),
+    Round(IntegralRounding),
     Compare(VectorComparison),
 }
 
@@ -228,19 +230,24 @@ enum VectorComparison {
 }
 
 #[derive(Clone, Copy)]
+enum IntegralRounding {
+    Fixed(Rounding),
+    Current { exact: bool },
+}
+
+#[derive(Clone, Copy)]
 enum Rounding {
     Even,
     Up,
     Down,
     Zero,
     Away,
-    EvenExact,
 }
 
 impl Rounding {
     fn round(self, value: f64) -> f64 {
         match self {
-            Self::Even | Self::EvenExact => value.round_ties_even(),
+            Self::Even => value.round_ties_even(),
             Self::Up => value.ceil(),
             Self::Down => value.floor(),
             Self::Zero => value.trunc(),
@@ -447,12 +454,13 @@ pub(super) fn decode(word: u32) -> Option<Instruction> {
         }
     } else if word & 0xffbc_7c00 == 0x1e24_4000 {
         let rounding = match (word >> 15) & 7 {
-            0 | 7 => Rounding::Even,
-            1 => Rounding::Up,
-            2 => Rounding::Down,
-            3 => Rounding::Zero,
-            4 => Rounding::Away,
-            6 => Rounding::EvenExact,
+            0 => IntegralRounding::Fixed(Rounding::Even),
+            1 => IntegralRounding::Fixed(Rounding::Up),
+            2 => IntegralRounding::Fixed(Rounding::Down),
+            3 => IntegralRounding::Fixed(Rounding::Zero),
+            4 => IntegralRounding::Fixed(Rounding::Away),
+            6 => IntegralRounding::Current { exact: true },
+            7 => IntegralRounding::Current { exact: false },
             _ => return None,
         };
         Operation::Round {
@@ -505,21 +513,21 @@ fn decode_vector(word: u32) -> Option<Instruction> {
                 rounding: simd_conversion_rounding(kind)?,
             }
         }
-        0x0e21_8800 => VectorOperation::Round(if unsigned {
+        0x0e21_8800 => VectorOperation::Round(IntegralRounding::Fixed(if unsigned {
             Rounding::Away
         } else {
             Rounding::Even
-        }),
-        0x0ea1_8800 if !unsigned => VectorOperation::Round(Rounding::Up),
+        })),
+        0x0ea1_8800 if !unsigned => VectorOperation::Round(IntegralRounding::Fixed(Rounding::Up)),
         0x0e21_9800 => VectorOperation::Round(if unsigned {
-            Rounding::EvenExact
+            IntegralRounding::Current { exact: true }
         } else {
-            Rounding::Down
+            IntegralRounding::Fixed(Rounding::Down)
         }),
         0x0ea1_9800 => VectorOperation::Round(if unsigned {
-            Rounding::Even
+            IntegralRounding::Current { exact: false }
         } else {
-            Rounding::Zero
+            IntegralRounding::Fixed(Rounding::Zero)
         }),
         _ => match arithmetic {
             0x0e20_d400 => VectorOperation::Binary(Binary::Add),
@@ -684,10 +692,10 @@ fn decode_simd_fixed(word: u32) -> Option<Instruction> {
 // Keep floating-point dispatch out of the scalar interpreter loop.
 #[inline(never)]
 pub(super) fn step(regs: &mut Registers, instruction: Instruction) -> Result<(), Stop> {
-    if regs.fpcr != 0 {
-        return Err(Stop::Illegal(instruction.word));
-    }
     let size = instruction.size;
+    let Some(fp) = Arithmetic::new(size, regs.fpcr) else {
+        return Err(Stop::Illegal(instruction.word));
+    };
     match instruction.operation {
         Operation::ReduceExtremum {
             dst,
@@ -724,7 +732,7 @@ pub(super) fn step(regs: &mut Registers, instruction: Instruction) -> Result<(),
             let first = regs.simd[first];
             let second = second.map_or([0; 2], |reg| regs.simd[usize::from(reg)]);
             let (result, flags) = vector_operation(
-                size,
+                fp,
                 first,
                 second,
                 regs.simd[dst],
@@ -748,7 +756,7 @@ pub(super) fn step(regs: &mut Registers, instruction: Instruction) -> Result<(),
             } else {
                 regs.simd[source][0]
             };
-            let (bits, flags) = convert_integer(size, value, wide, unsigned, fraction);
+            let (bits, flags) = convert_integer(fp, value, wide, unsigned, fraction);
             regs.fpsr |= flags;
             regs.simd[dst] = [bits, 0];
         }
@@ -787,7 +795,7 @@ pub(super) fn step(regs: &mut Registers, instruction: Instruction) -> Result<(),
         } => {
             let left = regs.simd[left][0];
             let right = regs.simd[right][0];
-            let (result, flags) = binary_operation(size, left, right, operation);
+            let (result, flags) = binary_operation(fp, left, right, operation);
             regs.simd[dst] = [result, 0];
             regs.fpsr |= flags;
         }
@@ -803,7 +811,7 @@ pub(super) fn step(regs: &mut Registers, instruction: Instruction) -> Result<(),
             let left = regs.simd[usize::from(left)][0] ^ if negate_product { sign } else { 0 };
             let addend = regs.simd[usize::from(addend)][0] ^ if negate_addend { sign } else { 0 };
             let (result, flags) =
-                fused_multiply_add(size, left, regs.simd[usize::from(right)][0], addend);
+                fused_multiply_add(fp, left, regs.simd[usize::from(right)][0], addend);
             regs.simd[usize::from(dst)] = [result, 0];
             regs.fpsr |= flags;
         }
@@ -834,12 +842,12 @@ pub(super) fn step(regs: &mut Registers, instruction: Instruction) -> Result<(),
             }
         }
         Operation::ConvertPrecision { dst, source } => {
-            let (result, flags) = convert_precision(size, regs.simd[source][0]);
+            let (result, flags) = convert_precision(fp, regs.simd[source][0]);
             regs.simd[dst] = [result, 0];
             regs.fpsr |= flags;
         }
         Operation::SquareRoot { dst, source } => {
-            let (result, flags) = square_root(size, regs.simd[source][0]);
+            let (result, flags) = square_root(fp, regs.simd[source][0]);
             regs.simd[dst] = [result, 0];
             regs.fpsr |= flags;
         }
@@ -860,7 +868,7 @@ pub(super) fn step(regs: &mut Registers, instruction: Instruction) -> Result<(),
             };
             for element in 0..2 {
                 let (bits, flags) =
-                    convert_precision(size, lane(input, start_in + element, source_bits));
+                    convert_precision(fp, lane(input, start_in + element, source_bits));
                 put_lane(&mut result, start_out + element, target_bits, bits);
                 regs.fpsr |= flags;
             }
@@ -890,7 +898,7 @@ pub(super) fn step(regs: &mut Registers, instruction: Instruction) -> Result<(),
             rounding,
         } => {
             let bits = regs.simd[source][0];
-            let (result, flags) = round_float(size, bits, rounding);
+            let (result, flags) = round_float(fp, bits, rounding);
             regs.simd[dst] = [result, 0];
             regs.fpsr |= flags;
         }
@@ -914,7 +922,7 @@ pub(super) fn step(regs: &mut Registers, instruction: Instruction) -> Result<(),
 }
 
 fn vector_operation(
-    size: Size,
+    fp: Arithmetic,
     first: [u64; 2],
     second: [u64; 2],
     previous: [u64; 2],
@@ -924,6 +932,7 @@ fn vector_operation(
 ) -> ([u64; 2], u32) {
     use super::vector::{lane, put_lane};
 
+    let size = fp.size;
     let wide = matches!(size, Size::Double);
     let bits = if wide { 64 } else { 32 };
     let mut result = [0; 2];
@@ -933,31 +942,31 @@ fn vector_operation(
         let right = lane(second, second_element.unwrap_or(index), bits);
         let (value, exceptions) = match operation {
             VectorOperation::ConvertInt { unsigned, fraction } => {
-                convert_integer(size, left, wide, unsigned, fraction)
+                convert_integer(fp, left, wide, unsigned, fraction)
             }
             VectorOperation::ConvertFloat {
                 unsigned,
                 fraction,
                 rounding,
             } => convert_to_integer(size, left, wide, unsigned, fraction, rounding),
-            VectorOperation::Binary(operation) => binary_operation(size, left, right, operation),
+            VectorOperation::Binary(operation) => binary_operation(fp, left, right, operation),
             VectorOperation::PairwiseAdd => {
                 let pairs = elements.div_ceil(2);
                 let source = if index < pairs { first } else { second };
                 let pair = (index % pairs) * 2;
                 add(
-                    size,
+                    fp,
                     lane(source, pair, bits),
                     lane(source, pair + 1, bits),
                     false,
                 )
             }
-            VectorOperation::SquareRoot => square_root(size, left),
+            VectorOperation::SquareRoot => square_root(fp, left),
             VectorOperation::FusedMultiply { subtract } => {
                 let left = left ^ if subtract { size.sign_bit() } else { 0 };
-                fused_multiply_add(size, left, right, lane(previous, index, bits))
+                fused_multiply_add(fp, left, right, lane(previous, index, bits))
             }
-            VectorOperation::Round(rounding) => round_float(size, left, rounding),
+            VectorOperation::Round(rounding) => round_float(fp, left, rounding),
             VectorOperation::Compare(comparison) => match size.compare(left, right) {
                 Some(order) => {
                     let matched = match comparison {
@@ -984,18 +993,19 @@ fn vector_operation(
     (result, flags)
 }
 
-fn binary_operation(size: Size, left: u64, right: u64, operation: Binary) -> (u64, u32) {
+fn binary_operation(fp: Arithmetic, left: u64, right: u64, operation: Binary) -> (u64, u32) {
+    let size = fp.size;
     match operation {
-        Binary::Multiply => multiply(size, left, right),
+        Binary::Multiply => multiply(fp, left, right),
         Binary::NegatedMultiply => {
-            let (product, flags) = multiply(size, left, right);
+            let (product, flags) = multiply(fp, left, right);
             (product ^ size.sign_bit(), flags)
         }
-        Binary::Divide => divide(size, left, right),
-        Binary::Add => add(size, left, right, false),
-        Binary::Subtract => add(size, left, right, true),
+        Binary::Divide => divide(fp, left, right),
+        Binary::Add => add(fp, left, right, false),
+        Binary::Subtract => add(fp, left, right, true),
         Binary::AbsoluteDifference => {
-            let (result, flags) = add(size, left, right, true);
+            let (result, flags) = add(fp, left, right, true);
             (size.absolute(result), flags)
         }
         Binary::Extremum {
@@ -1005,7 +1015,14 @@ fn binary_operation(size: Size, left: u64, right: u64, operation: Binary) -> (u6
     }
 }
 
-fn convert_integer(size: Size, value: u64, wide: bool, unsigned: bool, fraction: u8) -> (u64, u32) {
+fn convert_integer(
+    fp: Arithmetic,
+    value: u64,
+    wide: bool,
+    unsigned: bool,
+    fraction: u8,
+) -> (u64, u32) {
+    let size = fp.size;
     let mut flags = 0;
     let value = if wide { value } else { u64::from(value as u32) };
     let signed = if wide {
@@ -1029,7 +1046,13 @@ fn convert_integer(size: Size, value: u64, wide: bool, unsigned: bool, fraction:
         (Size::Double, false) => (signed as f64 * scale).to_bits(),
         (Size::Double, true) => (value as f64 * scale).to_bits(),
     };
-    (bits, flags)
+    fp.adjust((bits, flags), |rounded| {
+        Term {
+            significand: magnitude.into(),
+            exponent: -i32::from(fraction),
+        }
+        .compare_magnitude(rounded)
+    })
 }
 
 fn convert_to_integer(
@@ -1059,22 +1082,24 @@ fn convert_to_integer(
     (result, flags)
 }
 
-fn round_float(size: Size, bits: u64, rounding: Rounding) -> (u64, u32) {
+fn round_float(fp: Arithmetic, bits: u64, rounding: IntegralRounding) -> (u64, u32) {
+    let size = fp.size;
+    let (rounding, exact) = match rounding {
+        IntegralRounding::Fixed(mode) => (mode, false),
+        IntegralRounding::Current { exact } => (fp.mode, exact),
+    };
     if let Some(nan) = propagate_nan(size, bits, 0) {
         nan
     } else {
         let value = size.to_f64(bits);
         let result = rounding.round(value);
-        let flags = if matches!(rounding, Rounding::EvenExact) && value != result {
-            INEXACT
-        } else {
-            0
-        };
+        let flags = if exact && value != result { INEXACT } else { 0 };
         (size.from_f64(result), flags)
     }
 }
 
-fn square_root(size: Size, bits: u64) -> (u64, u32) {
+fn square_root(fp: Arithmetic, bits: u64) -> (u64, u32) {
+    let size = fp.size;
     let bits = size.scalar(bits);
     if let Some(nan) = propagate_nan(size, bits, 0) {
         return nan;
@@ -1093,10 +1118,13 @@ fn square_root(size: Size, bits: u64) -> (u64, u32) {
     let (input, input_exponent) = size.significand(bits);
     let exact = u128::from(root) * u128::from(root) == u128::from(input)
         && 2 * root_exponent == input_exponent;
-    (result, if exact { 0 } else { INEXACT })
+    fp.adjust((result, if exact { 0 } else { INEXACT }), |rounded| {
+        Term::from_bits(size, bits).compare_magnitude(rounded.product(rounded))
+    })
 }
 
-fn convert_precision(source: Size, bits: u64) -> (u64, u32) {
+fn convert_precision(fp: Arithmetic, bits: u64) -> (u64, u32) {
+    let source = fp.size;
     let target = match source {
         Size::Single => Size::Double,
         Size::Double => Size::Single,
@@ -1134,7 +1162,9 @@ fn convert_precision(source: Size, bits: u64) -> (u64, u32) {
     } else {
         INEXACT
     };
-    (result, flags)
+    Arithmetic { size: target, ..fp }.adjust((result, flags), |rounded| {
+        Term::from_bits(source, bits).compare_magnitude(rounded)
+    })
 }
 
 fn propagate_nan(size: Size, left: u64, right: u64) -> Option<(u64, u32)> {
@@ -1244,7 +1274,18 @@ fn residual_sign(product: Term, addend: Term, rounded: Term) -> Ordering {
     }
 }
 
-fn fused_multiply_add(size: Size, left: u64, right: u64, addend: u64) -> (u64, u32) {
+fn fused_multiply_add(fp: Arithmetic, left: u64, right: u64, addend: u64) -> (u64, u32) {
+    let size = fp.size;
+    let nearest = nearest_fused(size, left, right, addend);
+    fp.sum(nearest, left ^ right, addend, || {
+        (
+            Term::from_bits(size, left).product(Term::from_bits(size, right)),
+            Term::from_bits(size, addend),
+        )
+    })
+}
+
+fn nearest_fused(size: Size, left: u64, right: u64, addend: u64) -> (u64, u32) {
     let infinity = size.infinity();
     let a = size.absolute(left);
     let b = size.absolute(right);
@@ -1278,10 +1319,7 @@ fn fused_multiply_add(size: Size, left: u64, right: u64, addend: u64) -> (u64, u
     }
     let first = Term::from_bits(size, left);
     let second = Term::from_bits(size, right);
-    let product = Term {
-        significand: first.significand * second.significand,
-        exponent: first.exponent + second.exponent,
-    };
+    let product = first.product(second);
     let rounded = Term::from_bits(size, result);
     let residual = residual_sign(product, Term::from_bits(size, addend), rounded);
     if residual == Ordering::Equal {
@@ -1293,7 +1331,20 @@ fn fused_multiply_add(size: Size, left: u64, right: u64, addend: u64) -> (u64, u
     (result, if tiny { UNDERFLOW | INEXACT } else { INEXACT })
 }
 
-fn add(size: Size, left: u64, right: u64, subtract: bool) -> (u64, u32) {
+fn add(fp: Arithmetic, left: u64, right: u64, subtract: bool) -> (u64, u32) {
+    let size = fp.size;
+    let nearest = nearest_add(size, left, right, subtract);
+    let second = if subtract {
+        right ^ size.sign_bit()
+    } else {
+        right
+    };
+    fp.sum(nearest, left, second, || {
+        (Term::from_bits(size, left), Term::from_bits(size, second))
+    })
+}
+
+fn nearest_add(size: Size, left: u64, right: u64, subtract: bool) -> (u64, u32) {
     if let Some(nan) = propagate_nan(size, left, right) {
         return nan;
     }
@@ -1334,7 +1385,16 @@ fn add(size: Size, left: u64, right: u64, subtract: bool) -> (u64, u32) {
     )
 }
 
-fn multiply(size: Size, left: u64, right: u64) -> (u64, u32) {
+fn multiply(fp: Arithmetic, left: u64, right: u64) -> (u64, u32) {
+    let size = fp.size;
+    fp.adjust(nearest_multiply(size, left, right), |rounded| {
+        Term::from_bits(size, left)
+            .product(Term::from_bits(size, right))
+            .compare_magnitude(rounded)
+    })
+}
+
+fn nearest_multiply(size: Size, left: u64, right: u64) -> (u64, u32) {
     if let Some(nan) = propagate_nan(size, left, right) {
         return nan;
     }
@@ -1372,7 +1432,14 @@ fn multiply(size: Size, left: u64, right: u64) -> (u64, u32) {
     (result, if tiny { UNDERFLOW | INEXACT } else { INEXACT })
 }
 
-fn divide(size: Size, left: u64, right: u64) -> (u64, u32) {
+fn divide(fp: Arithmetic, left: u64, right: u64) -> (u64, u32) {
+    let size = fp.size;
+    fp.adjust(nearest_divide(size, left, right), |rounded| {
+        Term::from_bits(size, left).compare_magnitude(rounded.product(Term::from_bits(size, right)))
+    })
+}
+
+fn nearest_divide(size: Size, left: u64, right: u64) -> (u64, u32) {
     if let Some(nan) = propagate_nan(size, left, right) {
         return nan;
     }
@@ -1417,34 +1484,4 @@ fn divide(size: Size, left: u64, right: u64) -> (u64, u32) {
 }
 
 #[cfg(test)]
-#[test]
-fn fused_multiply_add_rounds_once_and_reports_exceptions() {
-    let size = Size::Double;
-    let delta = 2.0_f64.powi(-27);
-    assert_eq!(
-        fused_multiply_add(
-            size,
-            (1.0 + delta).to_bits(),
-            (1.0 - delta).to_bits(),
-            (-1.0_f64).to_bits()
-        ),
-        ((-delta * delta).to_bits(), 0)
-    );
-    assert_eq!(
-        fused_multiply_add(
-            size,
-            1.0_f64.to_bits(),
-            1.0_f64.to_bits(),
-            f64::MIN_POSITIVE.to_bits()
-        ),
-        (1.0_f64.to_bits(), INEXACT)
-    );
-    assert_eq!(
-        fused_multiply_add(size, 1, 0.5_f64.to_bits(), 0),
-        (0, UNDERFLOW | INEXACT)
-    );
-    assert_eq!(
-        fused_multiply_add(size, 0, f64::INFINITY.to_bits(), f64::NAN.to_bits()),
-        (f64::NAN.to_bits(), INVALID)
-    );
-}
+mod test;

@@ -22,10 +22,13 @@ Limits
 
 Event names
   syscall.unsupported
+  syscall.aborted
+  socket.unsupported_family
   socket.unsupported_option
   network.denied
   cpu.unsupported_instruction
   cpu.memory_fault
+  cpu.breakpoint
 
 Errors
   error.code  Signed integer error code.

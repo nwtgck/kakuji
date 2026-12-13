@@ -1,5 +1,7 @@
-use crate::guest::memory::{EarlyKernelFault, write_u64};
-use anyhow::{Context as _, bail, ensure};
+use super::BootDataError;
+use crate::diagnostic::Required as _;
+use crate::diagnostic::{bail, ensure};
+use crate::guest::memory::{EarlyKernelError, write_u64};
 use object::{Object as _, ObjectSection, ObjectSymbol as _};
 
 use super::memblock;
@@ -21,16 +23,16 @@ pub struct AllocationRequest {
 fn append_section<'data>(
     memory: &mut Vec<u8>,
     section: &impl ObjectSection<'data>,
-) -> anyhow::Result<u64> {
+) -> Result<u64, BootDataError> {
     let alignment = usize::try_from(section.align().max(1))?;
     let address = memory
         .len()
         .checked_next_multiple_of(alignment)
-        .context("Memblock section alignment overflow")?;
+        .or_invariant("Memblock section alignment overflow")?;
     let size = usize::try_from(section.size())?;
     let end = address
         .checked_add(size)
-        .context("Memblock section size overflow")?;
+        .or_invariant("Memblock section size overflow")?;
     memory.try_reserve(end - memory.len())?;
     memory.resize(end, 0);
     let bytes = section.data()?;
@@ -43,7 +45,7 @@ fn append_section<'data>(
 }
 
 impl MemblockData {
-    pub fn load(memory: &mut Vec<u8>, object_bytes: &[u8]) -> anyhow::Result<Self> {
+    pub fn load(memory: &mut Vec<u8>, object_bytes: &[u8]) -> Result<Self, BootDataError> {
         let object = object::File::parse(object_bytes)?;
         ensure!(
             object.architecture() == object::Architecture::Aarch64
@@ -53,13 +55,16 @@ impl MemblockData {
         );
         let symbol = object
             .symbol_by_name("memblock")
-            .context("Missing upstream memblock initializer")?;
+            .or_invariant("Missing upstream memblock initializer")?;
         ensure!(
             symbol.size() == memblock::MEMBLOCK_SIZE as u64,
             "Upstream memblock layout changed"
         );
-        let section =
-            object.section_by_index(symbol.section_index().context("Missing memblock section")?)?;
+        let section = object.section_by_index(
+            symbol
+                .section_index()
+                .or_invariant("Missing memblock section")?,
+        )?;
         ensure!(
             symbol.address() == section.address() && symbol.size() == section.size(),
             "Expected memblock in its own data section"
@@ -76,7 +81,7 @@ impl MemblockData {
             let expected = offsets
                 .iter()
                 .position(|&field| field == offset)
-                .context("Unexpected memblock relocation offset")?;
+                .or_invariant("Unexpected memblock relocation offset")?;
             offsets.swap_remove(expected);
             ensure!(
                 matches!(
@@ -93,7 +98,7 @@ impl MemblockData {
                     (
                         target
                             .section_index()
-                            .context("Undefined memblock relocation target")?,
+                            .or_invariant("Undefined memblock relocation target")?,
                         target.address(),
                     )
                 }
@@ -112,7 +117,7 @@ impl MemblockData {
             );
             let position = symbol_offset
                 .checked_add_signed(relocation.addend())
-                .context("Memblock relocation overflow")?;
+                .or_invariant("Memblock relocation overflow")?;
             ensure!(
                 position < target.size(),
                 "Memblock relocation target is outside its section"
@@ -135,10 +140,10 @@ impl MemblockData {
         let frame = memory
             .len()
             .checked_next_multiple_of(8)
-            .context("Allocation frame alignment overflow")?;
+            .or_invariant("Allocation frame alignment overflow")?;
         let end = frame
             .checked_add(memblock::MEMBLOCK_FIND_IN_RANGE_NODE_FRAME_BYTES)
-            .context("Allocation frame size overflow")?;
+            .or_invariant("Allocation frame size overflow")?;
         memory.try_reserve(end - memory.len())?;
         memory.resize(end, 0);
         Ok(Self {
@@ -153,7 +158,7 @@ impl MemblockData {
         &self,
         memory: &mut [u8],
         request: AllocationRequest,
-    ) -> Result<u64, EarlyKernelFault> {
+    ) -> Result<u64, EarlyKernelError> {
         // The early boot configuration has no NUMA requirement or mirrored-memory preference.
         let address = memblock::memblock_find_in_range_node(
             memory,

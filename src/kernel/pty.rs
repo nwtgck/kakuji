@@ -17,6 +17,12 @@ const EAGAIN: i32 = 11;
 const EIO: i32 = 5;
 const ICANON: u32 = 2;
 const ECHO: u32 = 8;
+const IXON: u32 = 0x400;
+const IXANY: u32 = 0x800;
+const IUTF8: u32 = 0x4000;
+const IEXTEN: u32 = 0x8000;
+const VSTART: usize = 8;
+const VSTOP: usize = 9;
 
 // Native Linux arm64 struct termios. Keep these bytes independent of host
 // libc, including on hosts with a different order or number of controls.
@@ -110,15 +116,21 @@ impl Pty {
         self.line.borrow().attrs
     }
 
+    pub(super) fn stop_background_writes(&self) -> bool {
+        self.line.borrow().flag(12) & 0x100 != 0 // TOSTOP
+    }
+
     pub(super) fn eof_input(&self) -> (u8, usize) {
         let line = self.line.borrow();
         let eof = line.cc(4); // VEOF
-        // With an unfinished canonical line the first VEOF flushes that line.
-        // Only VEOF on an empty line produces a zero-length read.
-        let count = match eof {
-            0 => 0,
-            _ if line.canonical() && !line.editing.is_empty() => 2,
-            _ => 1,
+        // VEOF is ordinary data outside canonical mode. In canonical mode
+        // an unfinished line needs one VEOF to flush it and one for EOF.
+        let count = if !line.canonical() || eof == 0 {
+            0
+        } else if line.editing.is_empty() {
+            1
+        } else {
+            2
         };
         (eof, count)
     }
@@ -127,6 +139,9 @@ impl Pty {
         let mut line = self.line.borrow_mut();
         let before = line.canonical();
         line.attrs = bytes;
+        if line.flag(0) & IXON == 0 {
+            line.resume(Stop::Input);
+        }
         if flush {
             line.clear_input();
         } else if before != line.canonical() {
@@ -185,7 +200,7 @@ impl Endpoint {
     pub(super) fn available(&self) -> usize {
         let line = self.pty.line.borrow();
         if self.master {
-            line.output.len()
+            line.visible_output()
         } else {
             line.input.len()
         }
@@ -208,11 +223,14 @@ impl Endpoint {
     pub(super) fn poll(&self) -> u32 {
         let line = self.pty.line.borrow();
         let (readable, writable) = if self.master {
-            (!line.output.is_empty(), line.room())
+            (
+                line.visible_output() > 0,
+                !line.master_stopped && line.room(),
+            )
         } else {
             (
                 line.readable(if line.cc(5) == 0 { usize::MAX } else { 1 }),
-                line.output.len() + 1 < CAPACITY,
+                line.stopped.is_none() && line.output.len() + 1 < CAPACITY,
             )
         };
         let mut events = u32::from(readable) * POLLIN | u32::from(writable) * POLLOUT;
@@ -236,23 +254,59 @@ impl Endpoint {
             line.clear_input();
         }
         if output {
-            line.output.clear();
+            line.clear_output();
         }
     }
 
-    pub(super) fn read(
+    pub(super) fn flow(&self, action: u64) -> Result<(), i32> {
+        let mut line = self.pty.line.borrow_mut();
+        match action {
+            0 | 1 if self.master => {
+                if line.master_stopped && action == 1 {
+                    line.revisions[1][1] = line.revisions[1][1].wrapping_add(1);
+                }
+                line.master_stopped = action == 0;
+            }
+            0 => line.stopped = Some(Stop::Ioctl), // TCOOFF
+            1 => line.resume(Stop::Ioctl),         // TCOON
+            2 | 3 => {
+                let byte = line.cc(if action == 2 { VSTOP } else { VSTART });
+                if byte == 0 {
+                    return Ok(());
+                }
+                if self.master {
+                    drop(line);
+                    return self.write(&[byte], |_, _| {}).map(|_| ());
+                }
+                // TCIOFF/TCION send a single unprocessed control character
+                // even while normal output is suspended.
+                if line.output.len() == CAPACITY {
+                    return Err(EAGAIN);
+                }
+                let index = line.visible_output();
+                line.output.insert(index, byte);
+                line.revisions[1][0] = line.revisions[1][0].wrapping_add(1);
+            }
+            _ => return Err(22),
+        }
+        Ok(())
+    }
+
+    /// The inner result is the guest byte count or errno. Only the caller's
+    /// copy operation can return the outer error, leaving the queue intact.
+    pub(super) fn read<E>(
         &self,
         count: usize,
         expired: bool,
-        copy: impl FnOnce(&[u8]) -> anyhow::Result<usize>,
-    ) -> anyhow::Result<Result<usize, i32>> {
+        copy: impl FnOnce(&[u8]) -> Result<usize, E>,
+    ) -> Result<Result<usize, i32>, E> {
         if count == 0 {
             return Ok(Ok(0));
         }
         let mut line = self.pty.line.borrow_mut();
         let canonical = !self.master && line.canonical();
         let ready = if self.master {
-            !line.output.is_empty()
+            line.visible_output() > 0
         } else {
             line.readable(if expired || self.nonblocking.get() {
                 1
@@ -269,7 +323,9 @@ impl Endpoint {
             }
             return Ok(Err(EAGAIN));
         }
-        let size = if canonical {
+        let size = if self.master {
+            count.min(line.visible_output())
+        } else if canonical {
             count.min(line.records[0])
         } else {
             count
@@ -310,11 +366,22 @@ impl Endpoint {
             return Err(EIO);
         }
         let mut line = self.pty.line.borrow_mut();
-        let before = [line.input.len() + line.records.len(), line.output.len()];
+        let stopped = if self.master {
+            line.master_stopped
+        } else {
+            line.stopped.is_some()
+        };
+        if stopped && !bytes.is_empty() {
+            return Err(EAGAIN);
+        }
+        let before = [line.input.len() + line.records.len(), line.visible_output()];
+        if !self.master && line.stopped.is_none() && !bytes.is_empty() {
+            line.held_echo = 0;
+        }
         let mut written = 0;
         for &byte in bytes {
             if self.master {
-                if !line.room() {
+                if !line.room() && !line.flow_character(byte) {
                     break;
                 }
                 if let Some(number) = line.input_byte(byte)
@@ -327,7 +394,10 @@ impl Endpoint {
             }
             written += 1;
         }
-        let after = [line.input.len() + line.records.len(), line.output.len()];
+        if self.master && line.stopped.is_none() && written != 0 {
+            line.held_echo = 0;
+        }
+        let after = [line.input.len() + line.records.len(), line.visible_output()];
         for i in 0..2 {
             if before[i] != after[i] {
                 let revision = &mut line.revisions[i][0];
@@ -342,6 +412,12 @@ impl Endpoint {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    Input,
+    Ioctl,
+}
+
 struct Line {
     // Per-endpoint edge notifications, indexed by slave/master and read/write.
     revisions: [[u64; 2]; 2],
@@ -352,6 +428,11 @@ struct Line {
     records: VecDeque<usize>,
     editing: Vec<u8>,
     output: VecDeque<u8>,
+    stopped: Option<Stop>,
+    master_stopped: bool,
+    // Echo produced after VSTOP is the hidden tail of the same bounded
+    // queue. Bytes already delivered to the master remain readable.
+    held_echo: usize,
 }
 
 impl Default for Line {
@@ -363,6 +444,9 @@ impl Default for Line {
             records: VecDeque::new(),
             editing: Vec::new(),
             output: VecDeque::new(),
+            stopped: None,
+            master_stopped: false,
+            held_echo: 0,
         }
     }
 }
@@ -385,6 +469,28 @@ impl Line {
         self.records.clear();
         self.editing.clear();
     }
+    fn clear_output(&mut self) {
+        self.output.clear();
+        self.held_echo = 0;
+    }
+    fn visible_output(&self) -> usize {
+        self.output.len() - self.held_echo
+    }
+    fn flow_character(&self, byte: u8) -> bool {
+        self.flag(0) & IXON != 0 && byte != 0 && (byte == self.cc(VSTART) || byte == self.cc(VSTOP))
+    }
+    fn resume(&mut self, reason: Stop) {
+        if self.stopped == Some(reason) {
+            self.stopped = None;
+            self.revisions[0][1] = self.revisions[0][1].wrapping_add(1);
+        }
+        // VSTART processes echoes immediately. TCOON only wakes writers;
+        // the next input or output processes any pending echo.
+        if reason == Stop::Input && self.stopped.is_none() && self.held_echo != 0 {
+            self.held_echo = 0;
+            self.revisions[1][0] = self.revisions[1][0].wrapping_add(1);
+        }
+    }
     fn room(&self) -> bool {
         self.input.len() + self.editing.len() < CAPACITY && self.records.len() < MAX_CANON
     }
@@ -401,7 +507,14 @@ impl Line {
     }
 
     fn emit(&mut self, byte: u8) -> bool {
-        let cr = byte == b'\n' && self.flag(4) & 5 == 5; // OPOST | ONLCR
+        let flags = self.flag(4);
+        let cr = byte == b'\n' && flags & 5 == 5; // OPOST | ONLCR
+        // OCRNL converts CR to LF without applying ONLCR to that LF.
+        let byte = if byte == b'\r' && flags & 9 == 9 {
+            b'\n'
+        } else {
+            byte
+        };
         if self.output.len() + usize::from(cr) >= CAPACITY {
             return false;
         }
@@ -409,6 +522,9 @@ impl Line {
             self.output.push_back(b'\r');
         }
         self.output.push_back(byte);
+        if self.stopped.is_some() {
+            self.held_echo += 1 + usize::from(cr);
+        }
         true
     }
 
@@ -424,18 +540,70 @@ impl Line {
         }
     }
 
+    fn erase(&mut self, key: u8) {
+        let single = key == self.cc(2); // VERASE
+        let word = key == self.cc(14); // VWERASE
+        let utf8 = self.flag(0) & IUTF8 != 0;
+        let local = self.flag(12);
+        let mut seen_word = false;
+        while !self.editing.is_empty() {
+            let mut start = self.editing.len() - 1;
+            // Follow n_tty's byte-oriented rule even for incomplete UTF-8.
+            while utf8 && self.editing[start] & 0xc0 == 0x80 {
+                if start == 0 {
+                    return;
+                }
+                start -= 1;
+            }
+            let first = self.editing[start];
+            if word && !single {
+                if first.is_ascii_alphanumeric() || first == b'_' {
+                    seen_word = true;
+                } else if seen_word {
+                    break;
+                }
+            }
+            self.editing.truncate(start);
+            if local & ECHO != 0 {
+                if local & 16 != 0 {
+                    // ECHOE
+                    for b in b"\x08 \x08" {
+                        self.emit(*b);
+                    }
+                } else {
+                    self.echo(key);
+                }
+            }
+            if single {
+                break;
+            }
+        }
+    }
+
     fn input_byte(&mut self, mut byte: u8) -> Option<u8> {
         let local = self.flag(12);
         let input = self.flag(0);
         let echo = local & ECHO != 0;
+        if self.flow_character(byte) {
+            if byte == self.cc(VSTART) {
+                self.resume(Stop::Input);
+            } else if self.stopped.is_none() {
+                self.stopped = Some(Stop::Input);
+            }
+            return None;
+        }
+        if input & (IXON | IXANY) == (IXON | IXANY) {
+            self.resume(Stop::Input);
+        }
         if local & 1 != 0 && byte != 0 {
             // ISIG
             for (index, signal) in [(0, SIGINT), (1, SIGQUIT), (10, SIGTSTP)] {
                 if byte == self.cc(index) {
                     if local & 0x80 == 0 {
                         self.clear_input();
-                        self.output.clear();
+                        self.clear_output();
                     }
+                    self.resume(Stop::Input);
                     if echo {
                         self.echo(byte);
                     }
@@ -458,23 +626,12 @@ impl Line {
                 self.complete();
                 return None;
             }
-            if byte != 0 && (byte == self.cc(2) || byte == self.cc(3)) {
-                let count = if byte == self.cc(2) {
-                    1
-                } else {
-                    self.editing.len()
-                };
-                for _ in 0..count {
-                    if self.editing.pop().is_some() && echo {
-                        if local & 16 != 0 {
-                            for b in b"\x08 \x08" {
-                                self.emit(*b);
-                            }
-                        } else {
-                            self.echo(byte);
-                        }
-                    }
-                }
+            if byte != 0
+                && (byte == self.cc(2)
+                    || byte == self.cc(3)
+                    || (local & IEXTEN != 0 && byte == self.cc(14)))
+            {
+                self.erase(byte);
                 return None;
             }
             let end = byte == b'\n' || byte != 0 && (byte == self.cc(11) || byte == self.cc(16));
@@ -504,5 +661,42 @@ pub(super) fn metadata(id: u32, uid: u32) -> super::initramfs::FileMetadata {
         links: 1,
         device: crate::image::Device::Pts(id).number(),
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_distinguishes_guest_errno_from_copy_failure_and_preserves_the_line() {
+        let master = Terminals::default()
+            .allocate(Weak::new(), 0, false)
+            .unwrap();
+        master.pty.locked.set(false);
+        let slave = master.pty.open(false).unwrap();
+        assert_eq!(
+            slave.read::<i32>(8, false, |_| unreachable!()),
+            Ok(Err(EAGAIN))
+        );
+        assert_eq!(master.write(b"abc\n", |_, _| unreachable!()), Ok(4));
+
+        // Even when the two layers use the same code, only a completed
+        // copy may consume bytes from the line.
+        assert_eq!(slave.read(8, false, |_| Err(EAGAIN)), Err(EAGAIN));
+        assert_eq!(
+            slave.read::<i32>(8, false, |data| {
+                assert_eq!(data, b"abc\n");
+                Ok(2)
+            }),
+            Ok(Ok(2))
+        );
+        assert_eq!(
+            slave.read::<i32>(8, false, |data| {
+                assert_eq!(data, b"c\n");
+                Ok(data.len())
+            }),
+            Ok(Ok(2))
+        );
     }
 }

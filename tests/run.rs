@@ -18,6 +18,10 @@ mod epoll;
 mod event_log;
 #[path = "run/fd_links.rs"]
 mod fd_links;
+#[path = "run/fd_tables.rs"]
+mod fd_tables;
+#[path = "run/futex.rs"]
+mod futex;
 #[path = "run/guest_pty.rs"]
 mod guest_pty;
 #[path = "run/inet_options.rs"]
@@ -50,12 +54,18 @@ mod rootfs;
 mod signals;
 #[path = "run/stream_flags.rs"]
 mod stream_flags;
+#[path = "run/sysv_ipc.rs"]
+mod sysv_ipc;
 #[path = "run/timers.rs"]
 mod timers;
 #[path = "run/transfer.rs"]
 mod transfer;
+#[path = "run/tun.rs"]
+mod tun;
 #[path = "run/udp.rs"]
 mod udp;
+#[path = "run/vectored_io.rs"]
+mod vectored_io;
 
 const KAKUJI_BIN: &str = env!("CARGO_BIN_EXE_kakuji");
 
@@ -657,6 +667,54 @@ fn bash_can_wait_for_a_background_job_across_input_lines() -> anyhow::Result<()>
 
 #[test]
 #[ignore = "requires a linux/arm64 Python image tar"]
+fn guest_times_tracks_elapsed_cpu_and_reaped_children() -> anyhow::Result<()> {
+    let script = r#"
+import ctypes, errno, os, resource, time
+libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall.restype = ctypes.c_long
+SYS_times = 153
+assert libc.syscall(SYS_times, None) >= 0
+assert libc.syscall(SYS_times, ctypes.c_void_p(1)) == -1
+assert ctypes.get_errno() == errno.EFAULT
+tick = 1 / os.sysconf('SC_CLK_TCK')
+def burn():
+    end = time.process_time() + 4 * tick
+    for _ in range(10000):
+        if time.process_time() >= end:
+            return
+        sum(range(1000))
+    raise AssertionError("process clock did not advance")
+before = os.times()
+time.sleep(0.05)
+start = os.times()
+assert start.elapsed - before.elapsed >= 0.03, (start, before)
+burn()
+parent = os.times()
+assert (parent.user + parent.system) - (start.user + start.system) >= 2 * tick, (parent, start)
+pid = os.fork()
+if not pid:
+    burn()
+    os._exit(0)
+os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+assert os.times()[2:4] == parent[2:4]
+assert os.waitpid(pid, 0) == (pid, 0)
+end = os.times()
+usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+assert end.children_user + end.children_system >= 2 * tick, end
+assert abs(end.children_user - usage.ru_utime) < tick, (end, usage)
+assert abs(end.children_system - usage.ru_stime) < tick, (end, usage)
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_getrusage_accounts_for_threads_and_reaped_children() -> anyhow::Result<()> {
     let image = image()?;
     let script = r#"
@@ -839,6 +897,32 @@ with subprocess.Popen([path]) as child:
 
 #[test]
 #[ignore = "requires a linux/arm64 Python image tar"]
+fn guest_exec_rejects_bad_argument_and_environment_vectors_locally() -> anyhow::Result<()> {
+    let script = r#"
+import ctypes as c, errno, os
+execve = c.CDLL(None, use_errno=True).execve
+execve.argtypes = (c.c_char_p, c.c_void_p, c.c_void_p)
+normal = (c.c_char_p * 2)(b'true', None)
+bad_string = (c.c_void_p * 2)(1, None)
+oversized = (c.c_char_p * 2)(b'x' * (32 * 4096), None)
+for vector, expected in [(1, errno.EFAULT), (bad_string, errno.EFAULT), (oversized, errno.E2BIG)]:
+    for argv, env in [(vector, normal), (normal, vector)]:
+        assert execve(b'/bin/true', argv, env) == -1
+        assert c.get_errno() == expected, (c.get_errno(), expected)
+os.execve('/bin/echo', ['echo', 'still running'], {})
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"still running\n");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_executes_an_elf_written_to_a_temporary_file() -> anyhow::Result<()> {
     let image = image()?;
     let script = r#"import errno, os, shutil, subprocess
@@ -907,6 +991,48 @@ print('guest working directory')
     );
     assert_eq!(output.stdout, b"guest working directory\n");
     assert!(output.stderr.is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn guest_personality_follows_the_calling_thread_across_clone_and_exec() -> anyhow::Result<()> {
+    let script = r#"
+import ctypes, errno, os, sys, threading
+personality = ctypes.CDLL(None, use_errno=True).personality
+personality.argtypes = [ctypes.c_ulong]
+query = 0xffffffff
+fixed = 0x40000
+assert personality(query) == 0
+assert personality(fixed) == 0
+assert personality(query) == fixed
+assert personality(8) == -1 and ctypes.get_errno() == errno.EINVAL
+assert personality(query) == fixed
+seen = []
+def worker():
+    seen.append(personality(0))
+    seen.append(personality(query))
+t = threading.Thread(target=worker)
+t.start()
+t.join()
+assert seen == [fixed, 0], seen
+assert personality(query) == fixed
+pid = os.fork()
+if not pid:
+    assert personality(query) == fixed
+    os.execv(sys.executable, [sys.executable, '-S', '-c',
+             'import ctypes; assert ctypes.CDLL(None).personality(-1) == 0x40000'])
+assert os.waitpid(pid, 0) == (pid, 0)
+assert personality(0) == fixed
+assert personality(query) == 0
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
     Ok(())
 }
 
@@ -1026,17 +1152,23 @@ for thread in threads:
     thread.start()
 for event in started:
     event.wait()
-assert os.stat('self/task/', dir_fd=proc).st_nlink == 5
-assert set(os.listdir('/proc/self/task')) == {
-    str(threading.get_native_id()), *(str(thread.native_id) for thread in threads)
-}
-for thread in threads:
-    assert os.stat(f'self/task/{thread.native_id}/', dir_fd=proc).st_nlink == 2
-    assert os.sched_getscheduler(thread.native_id) == os.SCHED_OTHER
-    assert os.sched_getparam(thread.native_id).sched_priority == 0
-    assert os.sched_getaffinity(thread.native_id) == {0}
-assert not results
-release.set()
+try:
+    assert os.stat('self/task/', dir_fd=proc).st_nlink == 5
+    assert set(os.listdir('/proc/self/task')) == {
+        str(threading.get_native_id()), *(str(thread.native_id) for thread in threads)
+    }
+    for thread in threads:
+        task = f'/proc/self/task/{thread.native_id}'
+        with os.scandir(task) as entries:
+            dirs = {e.name for e in entries if e.is_dir(follow_symlinks=False)}
+        assert {'fd', 'fdinfo'} <= dirs
+        assert os.stat(f'self/task/{thread.native_id}/', dir_fd=proc).st_nlink == 2 + len(dirs)
+        assert os.sched_getscheduler(thread.native_id) == os.SCHED_OTHER
+        assert os.sched_getparam(thread.native_id).sched_priority == 0
+        assert os.sched_getaffinity(thread.native_id) == {0}
+    assert not results
+finally:
+    release.set()
 for thread in threads:
     thread.join()
 assert sorted(results) == [0, 1]
@@ -1849,6 +1981,10 @@ if child == 0:
 status = os.waitpid(child, 0)[1]
 assert os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGKILL, status
 assert data[0] == 1
+# With the child gone, overwriting all 32 MiB must not need a second copy.
+for offset in range(0, len(data), 4096):
+    data[offset] = 3
+assert data[-4096] == 3
 data.madvise(mmap.MADV_DONTNEED)
 assert data[0] == 0
 print('guest memory budget ok')
@@ -2505,6 +2641,64 @@ print('merged guest protections')
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(output.stdout, b"merged guest protections\n");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn guest_mmap_populate_and_mincore_track_guest_pages() -> anyhow::Result<()> {
+    let script = r#"
+import ctypes as c, errno, mmap, os
+libc = c.CDLL(None, use_errno=True)
+libc.mincore.argtypes = (c.c_void_p, c.c_size_t, c.c_void_p)
+page = mmap.PAGESIZE
+def address(region):
+    return c.addressof(c.c_char.from_buffer(region))
+def residency(region):
+    vec = (c.c_ubyte * 3)()
+    assert libc.mincore(address(region), 2*page+1, vec) == 0
+    return [v & 1 for v in vec]
+
+anon = mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
+populate, nonblock = 0x8000, 0x10000
+with mmap.mmap(-1, 3*page, flags=anon | populate | nonblock) as region:
+    assert residency(region) == [0, 0, 0]
+    region[page] = 42
+    assert residency(region) == [0, 1, 0]
+    region.madvise(mmap.MADV_DONTNEED)
+    assert residency(region) == [0, 0, 0]
+    start = address(region)
+    assert libc.mincore(start, 0, None) == 0
+    assert libc.mincore(start+1, page, None) == -1 and c.get_errno() == errno.EINVAL
+    assert libc.mincore(start, page, None) == -1 and c.get_errno() == errno.EFAULT
+assert libc.mincore(start, page, None) == -1 and c.get_errno() == errno.ENOMEM
+
+with mmap.mmap(-1, 3*page, flags=anon | populate) as region:
+    assert residency(region) == [1, 1, 1]
+    assert region[:] == bytes(3*page)
+
+fd = os.memfd_create('resident')
+os.ftruncate(fd, 3*page)
+with mmap.mmap(fd, 3*page, flags=mmap.MAP_SHARED) as a, mmap.mmap(fd, 3*page, flags=mmap.MAP_SHARED) as b:
+    a[page*2] = 7
+    assert residency(b) == [0, 0, 1]
+    assert b[page*2] == 7
+with mmap.mmap(fd, 3*page, flags=mmap.MAP_PRIVATE | populate) as region:
+    assert residency(region) == [1, 1, 1]
+    assert region[2*page] == 7
+    region[2*page] = 8
+    assert os.pread(fd, 1, 2*page) == bytes([7])
+os.close(fd)
+print('guest residency')
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"guest residency\n");
+    assert!(output.stderr.is_empty());
     Ok(())
 }
 
@@ -3352,6 +3546,10 @@ with socket.socket() as listener:
     select.select([listener], [], [])
     raise AssertionError('an idle listener reported a connection')
 "#;
+    expect_idle_guest(script)
+}
+
+fn expect_idle_guest(script: &str) -> anyhow::Result<()> {
     let mut child = runner()
         .arg("--no-tty")
         .arg(image()?)
@@ -3366,13 +3564,16 @@ with socket.socket() as listener:
             Ok(poll(&mut fds, Some(&Timespec::try_from(timeout)?))? > 0)
         };
     let check = (|| -> anyhow::Result<()> {
-        anyhow::ensure!(readable(&output, Duration::from_secs(30))?, "No listener");
+        anyhow::ensure!(
+            readable(&output, Duration::from_secs(30))?,
+            "No ready marker"
+        );
         let mut marker = [0; 6];
         output.read_exact(&mut marker)?;
-        anyhow::ensure!(&marker == b"ready\n", "Unexpected listener output");
+        anyhow::ensure!(&marker == b"ready\n", "Unexpected guest output");
         anyhow::ensure!(
             !readable(&output, Duration::from_millis(200))?,
-            "The guest stopped waiting for a connection"
+            "The guest stopped waiting"
         );
         Ok(())
     })();

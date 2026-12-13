@@ -1,15 +1,19 @@
+use super::Iovec;
+use super::tmpfs_syscalls::ReadPathError;
+use crate::kernel::FileSlotError;
+use crate::kernel::{KernelError, KernelResult};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
-use anyhow::Context as _;
 use rustix::event::PollFlags;
 
 #[path = "nested_epoll.rs"]
 mod nesting;
 pub(in super::super) use nesting::EpollSet;
 
+use super::super::tun::Tun;
 use super::async_io::StreamWatch;
 use super::generated::numbers::{SYS_INOTIFY_INIT1, SYS_INOTIFY_RM_WATCH};
 use super::pidfd::PidFd;
@@ -19,7 +23,9 @@ use crate::image::FileData;
 use crate::kernel::credentials::READ;
 use crate::kernel::initramfs::{FileMetadata, GuestPath};
 use crate::kernel::inotify::{self, Inotify};
-use crate::kernel::job_control::{PendingSignals, SIGKILL, SIGSTOP, SignalOrigin, signal_bit};
+use crate::kernel::job_control::{
+    PendingSignals, SIGKILL, SIGSTOP, SignalNotifications, SignalOrigin, signal_bit,
+};
 use crate::kernel::pty::Endpoint;
 
 use super::generated::numbers::{
@@ -73,6 +79,7 @@ pub(super) enum EventFile<'image> {
     Poll(Rc<Epoll<'image>>),
     Signals(Rc<SignalFd>),
     Process(Rc<PidFd>),
+    Tun(Rc<Tun>),
     Pty(Rc<Endpoint>),
 }
 
@@ -90,6 +97,7 @@ impl SignalFd {
 impl EventFile<'_> {
     pub(super) fn proc_link(&self) -> Vec<u8> {
         let name: &[u8] = match self {
+            Self::Tun(_) => b"/dev/net/tun",
             Self::Pty(end) => return end.path(),
             Self::Timer(_) => b"anon_inode:[timerfd]",
             Self::Counter(_) => b"anon_inode:[eventfd]",
@@ -109,6 +117,7 @@ impl EventFile<'_> {
             Self::Poll(_) => None,
             Self::Signals(signals) => Some(&signals.nonblocking),
             Self::Process(fd) => Some(&fd.nonblocking),
+            Self::Tun(tun) => Some(&tun.nonblocking),
             Self::Pty(end) => Some(&end.nonblocking),
         }
     }
@@ -134,6 +143,7 @@ impl EventFile<'_> {
             }
             Self::Signals(signals) => signals.poll(pending),
             Self::Process(fd) => fd.poll(),
+            Self::Tun(tun) => tun.poll().0,
             Self::Pty(end) => end.poll(),
         }
     }
@@ -145,9 +155,10 @@ enum WatchTarget<'image> {
     Poll(Weak<Epoll<'image>>),
     Counter(Weak<EventFd>),
     Inotify(Weak<Inotify>),
-    Signals(Weak<SignalFd>),
+    Signals(Weak<SignalFd>, SignalNotifications),
     Stdio(Weak<Stream>),
     Process(Weak<PidFd>),
+    Tun(Weak<Tun>),
     Pty(Weak<Endpoint>),
 }
 
@@ -159,9 +170,10 @@ impl WatchTarget<'_> {
             (Self::Poll(a), Self::Poll(b)) => a.ptr_eq(b),
             (Self::Counter(a), Self::Counter(b)) => a.ptr_eq(b),
             (Self::Inotify(a), Self::Inotify(b)) => a.ptr_eq(b),
-            (Self::Signals(a), Self::Signals(b)) => a.ptr_eq(b),
+            (Self::Signals(a, _), Self::Signals(b, _)) => a.ptr_eq(b),
             (Self::Stdio(a), Self::Stdio(b)) => a.ptr_eq(b),
             (Self::Process(a), Self::Process(b)) => a.ptr_eq(b),
+            (Self::Tun(a), Self::Tun(b)) => a.ptr_eq(b),
             (Self::Pty(a), Self::Pty(b)) => a.ptr_eq(b),
             _ => false,
         }
@@ -174,9 +186,10 @@ impl WatchTarget<'_> {
             Self::Poll(epoll) => epoll.strong_count() != 0,
             Self::Counter(counter) => counter.strong_count() != 0,
             Self::Inotify(instance) => instance.strong_count() != 0,
-            Self::Signals(signals) => signals.strong_count() != 0,
+            Self::Signals(signals, _) => signals.strong_count() != 0,
             Self::Stdio(stream) => stream.strong_count() != 0,
             Self::Process(fd) => fd.strong_count() != 0,
+            Self::Tun(tun) => tun.strong_count() != 0,
             Self::Pty(end) => end.strong_count() != 0,
         }
     }
@@ -218,12 +231,12 @@ impl WatchTarget<'_> {
                     [counter.read_revision.get(), counter.write_revision.get()],
                 )
             }),
-            Self::Signals(signals) => signals.upgrade().map_or((0, [0; 2]), |signals| {
-                (
-                    signals.poll(pending),
-                    [pending.revision(), signals.mask.get()],
-                )
-            }),
+            Self::Signals(signals, notifications) => {
+                signals.upgrade().map_or((0, [0; 2]), |signals| {
+                    (signals.poll(pending), [notifications.revision(), 0])
+                })
+            }
+            Self::Tun(tun) => tun.upgrade().map_or((0, [0; 2]), |tun| tun.poll()),
             Self::Pty(end) => end
                 .upgrade()
                 .map_or((0, [0; 2]), |end| (end.poll(), end.revisions())),
@@ -272,11 +285,11 @@ impl Watch<'_> {
         let (events, revisions) = self.target.poll(pending, edge, input_ready, samples);
         let ready = events & (self.events | EPOLL_ALWAYS) & !EPOLL_OPTIONS;
         let previous = self.edges.get();
-        if matches!(self.target, WatchTarget::Signals(_)) {
+        if matches!(self.target, WatchTarget::Signals(..)) {
             // epoll has one ready list even when several threads share it.
             // A waiter without a matching signal can remove the notification
             // without consuming the recipient's private pending signal.
-            if previous.events == 0 && previous.revisions == revisions {
+            if previous.events == 0 && previous.pending == 0 && previous.revisions == revisions {
                 return 0;
             }
             if !edge {
@@ -385,21 +398,24 @@ impl Epoll<'_> {
         ready
     }
 
-    fn scan(
+    fn scan<E>(
         &self,
         pending: PendingSignals<'_>,
         input_ready: u32,
         max_events: usize,
-        mut write_event: impl FnMut(usize, &[u8]) -> anyhow::Result<bool>,
-    ) -> anyhow::Result<u64> {
+        mut write_event: impl FnMut(usize, &[u8]) -> Result<bool, E>,
+    ) -> Result<u64, E> {
         let mut samples = Samples::new();
         let mut watches = self.watches.borrow_mut();
         let mut written = 0;
         for _ in 0..watches.len() {
-            let Some(mut watch) = watches.pop_front() else {
+            // Keep this watch at the front until its event was delivered.
+            // Both a guest EFAULT and a failed copier must leave it armed.
+            let Some(watch) = watches.front_mut() else {
                 break;
             };
             if !watch.target.is_open() {
+                watches.pop_front();
                 continue;
             }
             let ready = watch.ready(pending, input_ready, self, &mut samples);
@@ -408,7 +424,6 @@ impl Epoll<'_> {
                 event[..4].copy_from_slice(&ready.to_le_bytes());
                 event[8..].copy_from_slice(&watch.data.to_le_bytes());
                 if !write_event(written, &event)? {
-                    watches.push_front(watch);
                     return Ok(if written == 0 {
                         errno(14)
                     } else {
@@ -422,7 +437,7 @@ impl Epoll<'_> {
                 });
                 written += 1;
             }
-            watches.push_back(watch);
+            watches.rotate_left(1);
             if written == max_events {
                 break;
             }
@@ -431,13 +446,60 @@ impl Epoll<'_> {
     }
 }
 
+#[test]
+fn epoll_keeps_an_undelivered_one_shot_event_on_copy_failure() {
+    use std::convert::Infallible;
+    let jobs = crate::kernel::job_control::JobControl::default();
+    let pending = jobs.signals(1, 1);
+    let counter = Rc::new(EventFd {
+        count: Cell::new(1),
+        read_revision: Cell::default(),
+        write_revision: Cell::default(),
+        nonblocking: Cell::new(false),
+        semaphore: false,
+    });
+    let epoll = Epoll::default();
+    for fd in 1..=2 {
+        epoll.watches.borrow_mut().push_back(Watch {
+            fd,
+            target: WatchTarget::Counter(Rc::downgrade(&counter)),
+            events: EPOLL_READ | EPOLL_EDGE | EPOLL_ONESHOT,
+            data: fd.into(),
+            enabled: true,
+            edges: Cell::default(),
+        });
+    }
+    let result = epoll.scan(pending, 0, 2, |index, _| {
+        if index == 0 {
+            Ok(true)
+        } else {
+            Err(std::io::ErrorKind::BrokenPipe)
+        }
+    });
+    assert_eq!(result, Err(std::io::ErrorKind::BrokenPipe));
+    // A bad guest pointer also leaves the same event pending.
+    assert_eq!(
+        epoll.scan::<Infallible>(pending, 0, 2, |_, _| Ok(false)),
+        Ok(errno(14))
+    );
+    let retry = epoll.scan::<Infallible>(pending, 0, 2, |_, event| {
+        assert_eq!(event[8..], 2u64.to_le_bytes());
+        Ok(true)
+    });
+    assert_eq!(retry, Ok(1));
+    assert_eq!(
+        epoll.scan::<Infallible>(pending, 0, 2, |_, _| unreachable!()),
+        Ok(0)
+    );
+}
+
 impl<'image> SyscallContext<'_, 'image> {
     pub(super) fn inotify_call(
         &mut self,
         memory: &mut [u8],
         call: u64,
         regs: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         let first = read_u32(memory, regs + entry::PT_REGS_FIELD_1 as u64)? as u32;
         if call == SYS_INOTIFY_INIT1 {
             if first & !(O_NONBLOCK | O_CLOEXEC as u32) != 0 {
@@ -472,26 +534,28 @@ impl<'image> SyscallContext<'_, 'image> {
         if let Err(error) = Inotify::validate(mask) {
             return Ok(errno(error));
         }
-        let name = match self.load_at_path(super::AT_FDCWD, read_u64(memory, regs + 8)?)? {
+        let name = match self.load_at_path(super::AT_FDCWD, read_u64(memory, regs + 8)?) {
             Ok(name) => name,
-            Err(error) => return Ok(errno(error)),
+            Err(ReadPathError::Guest(error)) => return Ok(errno(error)),
+            Err(ReadPathError::InvalidState(error)) => return Err(KernelError::Diagnostic(error)),
+            Err(ReadPathError::Cpu(error)) => return Err(error),
         };
         let identity = self.task.credentials.file_identity(false);
-        let metadata =
-            match self
-                .task
-                .rootfs
-                .resolve(&name, mask & inotify::DONT_FOLLOW == 0, identity)
-            {
-                Ok(GuestPath::Temporary(path)) => {
-                    let Some(node) = path.node else {
-                        return Ok(errno(2));
-                    };
-                    node.metadata()
-                }
-                Ok(GuestPath::Image(image)) => image.metadata(),
-                Err(error) => return Ok(errno(error)),
-            };
+        let metadata = match self.task.rootfs.resolve_at(
+            &name.name,
+            mask & inotify::DONT_FOLLOW == 0,
+            identity,
+            name.start,
+        ) {
+            Ok(GuestPath::Temporary(path)) => {
+                let Some(node) = path.node else {
+                    return Ok(errno(2));
+                };
+                node.metadata()
+            }
+            Ok(GuestPath::Image(image)) => image.metadata(),
+            Err(error) => return Ok(errno(error)),
+        };
         if mask & inotify::ONLYDIR != 0 && metadata.mode & super::S_IFMT != super::S_IFDIR {
             return Ok(errno(20));
         }
@@ -508,7 +572,7 @@ impl<'image> SyscallContext<'_, 'image> {
         memory: &mut [u8],
         call: u64,
         regs: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         let first = read_u32(memory, regs + entry::PT_REGS_FIELD_1 as u64)? as u32;
         match call {
             SYS_SIGNALFD4 => self.signal_fd(memory, regs, first),
@@ -548,7 +612,7 @@ impl<'image> SyscallContext<'_, 'image> {
         }
     }
 
-    fn signal_fd(&mut self, memory: &mut [u8], regs: u64, fd: u32) -> anyhow::Result<u64> {
+    fn signal_fd(&mut self, memory: &mut [u8], regs: u64, fd: u32) -> KernelResult<u64> {
         let address = read_u64(memory, regs + 8)?;
         let size = read_u64(memory, regs + 16)?;
         let flags = read_u32(memory, regs + 24)? as u32;
@@ -573,6 +637,13 @@ impl<'image> SyscallContext<'_, 'image> {
             return Ok(errno(22));
         };
         signals.mask.set(mask);
+        self.task
+            .rootfs
+            .jobs
+            .borrow()
+            .signals(self.task.pid, self.threads.tid())
+            .notifications()
+            .wake();
         Ok(u64::from(fd))
     }
 
@@ -581,16 +652,16 @@ impl<'image> SyscallContext<'_, 'image> {
         memory: &mut [u8],
         flags: u32,
         event: EventFile<'image>,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         let Some(fd) = self.free_fd(memory)? else {
             return Ok(errno(24));
         };
-        let file = self.task.open(memory, FileData::Bytes(b""))?;
-        let handle = self
-            .task
-            .files
-            .get_mut(&file)
-            .context("Missing event file")?;
+        let (file, handle) = match self.task.open(memory, FileData::Bytes(b"")) {
+            Ok(pair) => pair,
+            Err(FileSlotError::Full) => return Ok(-23i64 as u64),
+            Err(FileSlotError::Occupied(error)) => return Err(KernelError::Diagnostic(error)),
+            Err(FileSlotError::Memory(error)) => return Err(KernelError::Memory(error)),
+        };
         let metadata = FileMetadata {
             inode: match &event {
                 EventFile::Process(fd) => ANONYMOUS_INODE + fd.pid,
@@ -641,18 +712,23 @@ impl<'image> SyscallContext<'_, 'image> {
     pub(super) fn read_event_file(
         &mut self,
         file: &EventFile<'image>,
-        address: u64,
+        buffers: &[Iovec],
         count: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
+        if let EventFile::Tun(tun) = file {
+            return self.read_tun(tun, buffers, count);
+        }
         if let EventFile::Pty(end) = file {
-            return self.read_pty(end, address, count);
+            return self.read_pty_into(end, count as usize, |this, bytes| {
+                this.store_vectors(buffers, 0, bytes)
+            });
         }
         if let EventFile::Timer(timer) = file {
-            return self.read_timerfd(timer, address, count);
+            return self.read_timerfd(timer, buffers, count);
         }
         if let EventFile::Inotify(instance) = file {
             return match instance.read(count) {
-                Ok(bytes) => Ok(if self.store_user(address, &bytes)? == 0 {
+                Ok(bytes) => Ok(if self.store_vectors(buffers, 0, &bytes)? == bytes.len() {
                     bytes.len() as u64
                 } else {
                     errno(14)
@@ -664,7 +740,7 @@ impl<'image> SyscallContext<'_, 'image> {
             };
         }
         if let EventFile::Signals(signals) = file {
-            return self.read_signal_fd(signals, address, count);
+            return self.read_signal_fd(signals, buffers, count);
         }
         let EventFile::Counter(counter) = file else {
             return Ok(errno(22));
@@ -684,19 +760,21 @@ impl<'image> SyscallContext<'_, 'image> {
                 .write_revision
                 .set(counter.write_revision.get().wrapping_add(1));
         }
-        Ok(if self.store_user(address, &taken.to_le_bytes())? == 0 {
-            8
-        } else {
-            errno(14)
-        })
+        Ok(
+            if self.store_vectors(buffers, 0, &taken.to_le_bytes())? == 8 {
+                8
+            } else {
+                errno(14)
+            },
+        )
     }
 
     fn read_signal_fd(
         &mut self,
         signals: &SignalFd,
-        address: u64,
+        buffers: &[Iovec],
         count: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         if count < SIGNALFD_INFO_SIZE as u64 {
             return Ok(errno(22));
         }
@@ -708,6 +786,7 @@ impl<'image> SyscallContext<'_, 'image> {
                 pid,
                 self.threads.tid(),
                 signals.mask.get(),
+                &mut self.alarm,
             ) else {
                 break;
             };
@@ -715,10 +794,22 @@ impl<'image> SyscallContext<'_, 'image> {
             record[..4].copy_from_slice(&u32::from(info.number).to_le_bytes());
             record[8..12].copy_from_slice(&info.code.to_le_bytes());
             match info.origin {
-                SignalOrigin::Sender { pid, uid, status } => {
+                SignalOrigin::Sender { pid, uid } => {
+                    record[12..16].copy_from_slice(&pid.to_le_bytes());
+                    record[16..20].copy_from_slice(&uid.to_le_bytes());
+                }
+                SignalOrigin::Child {
+                    pid,
+                    uid,
+                    status,
+                    user_ticks,
+                    system_ticks,
+                } => {
                     record[12..16].copy_from_slice(&pid.to_le_bytes());
                     record[16..20].copy_from_slice(&uid.to_le_bytes());
                     record[40..44].copy_from_slice(&status.to_le_bytes());
+                    record[56..64].copy_from_slice(&user_ticks.to_le_bytes());
+                    record[64..72].copy_from_slice(&system_ticks.to_le_bytes());
                 }
                 SignalOrigin::Timer { id, overrun, value } => {
                     record[24..28].copy_from_slice(&id.to_le_bytes());
@@ -727,10 +818,7 @@ impl<'image> SyscallContext<'_, 'image> {
                     record[48..56].copy_from_slice(&value.to_le_bytes());
                 }
             }
-            let Some(position) = address.checked_add(written) else {
-                return Ok(if written == 0 { errno(14) } else { written });
-            };
-            if self.store_user(position, &record)? != 0 {
+            if self.store_vectors(buffers, written as usize, &record)? != SIGNALFD_INFO_SIZE {
                 return Ok(if written == 0 { errno(14) } else { written });
             }
             written += SIGNALFD_INFO_SIZE as u64;
@@ -747,7 +835,17 @@ impl<'image> SyscallContext<'_, 'image> {
         file: &EventFile<'image>,
         address: u64,
         count: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
+        if let EventFile::Tun(tun) = file {
+            return self.write_tun(
+                tun,
+                &[Iovec {
+                    address,
+                    len: count,
+                }],
+                count,
+            );
+        }
         if let EventFile::Pty(end) = file {
             return self.write_pty(end, address, count);
         }
@@ -788,7 +886,7 @@ impl<'image> SyscallContext<'_, 'image> {
         regs: u64,
         epoll_file: u64,
         epoll: &Rc<Epoll<'image>>,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         let op = read_u32(memory, regs + 8)?;
         if !matches!(op, 1..=3) {
             return Ok(errno(22));
@@ -800,7 +898,7 @@ impl<'image> SyscallContext<'_, 'image> {
         if file == epoll_file {
             return Ok(errno(22));
         }
-        let target = if let Some(stream) = self.stream_watch(file) {
+        let mut target = if let Some(stream) = self.stream_watch(file) {
             WatchTarget::Stream(stream)
         } else if let Some(EventFile::Poll(inner)) = self.event_files.get(&file) {
             if Rc::ptr_eq(inner, epoll) {
@@ -814,7 +912,17 @@ impl<'image> SyscallContext<'_, 'image> {
         } else if let Some(EventFile::Counter(counter)) = self.event_files.get(&file) {
             WatchTarget::Counter(Rc::downgrade(counter))
         } else if let Some(EventFile::Signals(signals)) = self.event_files.get(&file) {
-            WatchTarget::Signals(Rc::downgrade(signals))
+            WatchTarget::Signals(
+                Rc::downgrade(signals),
+                self.task
+                    .rootfs
+                    .jobs
+                    .borrow()
+                    .signals(self.task.pid, self.threads.tid())
+                    .notifications(),
+            )
+        } else if let Some(EventFile::Tun(tun)) = self.event_files.get(&file) {
+            WatchTarget::Tun(Rc::downgrade(tun))
         } else if let Some(EventFile::Pty(end)) = self.event_files.get(&file) {
             WatchTarget::Pty(Rc::downgrade(end))
         } else if let Some(EventFile::Process(pidfd)) = self.event_files.get(&file) {
@@ -859,13 +967,29 @@ impl<'image> SyscallContext<'_, 'image> {
         if events & (EPOLL_OPTIONS & !(EPOLL_ONESHOT | EPOLL_EDGE)) != 0 {
             return Ok(errno(95)); // EOPNOTSUPP
         }
+        let mut edges = EdgeState::default();
+        if let WatchTarget::Signals(signals, notifications) = &mut target {
+            // MOD rechecks the caller's pending signals immediately, but
+            // only DEL followed by ADD installs a different wait queue.
+            if let Some(index) = existing
+                && let WatchTarget::Signals(_, original) = &watches[index].target
+            {
+                *notifications = original.clone();
+            }
+            edges.revisions[0] = notifications.revision();
+            if let Some(signals) = signals.upgrade() {
+                let jobs = self.task.rootfs.jobs.borrow();
+                edges.pending =
+                    signals.poll(jobs.signals(self.task.pid, self.threads.tid())) & events;
+            }
+        }
         let watch = Watch {
             fd,
             target,
             events,
             data: read_u64(&event, 8)?,
             enabled: true,
-            edges: Cell::default(),
+            edges: Cell::new(edges),
         };
         match (op, existing) {
             (1, Some(_)) => return Ok(errno(17)),
@@ -890,7 +1014,7 @@ impl<'image> SyscallContext<'_, 'image> {
         regs: u64,
         timespec: bool,
         epoll: &Epoll<'image>,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         let address = read_u64(memory, regs + 8)?;
         let max_events = read_u32(memory, regs + 16)? as i32;
         if !(1..=i32::MAX / EPOLL_EVENT_SIZE as i32).contains(&max_events) {
@@ -932,7 +1056,7 @@ impl<'image> SyscallContext<'_, 'image> {
         }
         let interest = epoll.input_interest(&mut self.poll_wait);
         self.poll_wait.stdin |= interest;
-        let input_ready = self.stdin_ready(interest)? as u32;
+        let input_ready = self.stdin_ready(interest) as u32;
         let rootfs = self.task.rootfs;
         let result = epoll.scan(
             rootfs
@@ -941,7 +1065,7 @@ impl<'image> SyscallContext<'_, 'image> {
                 .signals(self.task.pid, self.threads.tid()),
             input_ready,
             max_events as usize,
-            |index, event| {
+            |index, event| -> KernelResult<bool> {
                 let Some(start) = address.checked_add((index * EPOLL_EVENT_SIZE) as u64) else {
                     return Ok(false);
                 };

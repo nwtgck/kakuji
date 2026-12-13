@@ -1,10 +1,12 @@
+use crate::kernel::KernelResult;
 use std::rc::Rc;
 
 use super::super::tcp_loopback::{BUFFER_SIZE, WOULD_BLOCK};
 use super::super::unix_socket::{Credentials, Received};
+use super::Iovec;
 use super::generated::numbers::SYS_RECVMSG;
 use super::socket_syscalls::{EFAULT, MSG_DONTWAIT, MSG_PEEK, SOCK_STREAM, errno};
-use super::unix_socket_syscalls::{Iovec, Message, RECV_FLAGS, received_len};
+use super::unix_socket_syscalls::{Message, MessageError, RECV_FLAGS, received_len};
 use super::{Socket, SyscallContext, read_u64};
 
 const MSG_WAITALL: u64 = 0x100;
@@ -34,6 +36,19 @@ impl Destination {
 }
 
 impl<'image> SyscallContext<'_, 'image> {
+    // The socket already limited this chunk to the available iovec space.
+    // A short user copy means EFAULT. Commit none of this chunk so a stream
+    // retry starts at the same byte, even if earlier vectors were written.
+    pub(super) fn store_socket_chunk(
+        &mut self,
+        buffers: &[Iovec],
+        offset: usize,
+        bytes: &[u8],
+    ) -> KernelResult<usize> {
+        let copied = self.store_vectors(buffers, offset, bytes)?;
+        Ok(if copied == bytes.len() { copied } else { 0 })
+    }
+
     // A receive in progress keeps the socket alive even if another thread
     // closes the descriptor. Its queued SCM_RIGHTS are still reachable.
     pub(in super::super) fn socket_roots(&self) -> impl Iterator<Item = Rc<Socket<'image>>> + '_ {
@@ -51,7 +66,7 @@ impl<'image> SyscallContext<'_, 'image> {
         regs: u64,
         address: u64,
         count_or_flags: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         let flags = if call == SYS_RECVMSG {
             count_or_flags
         } else {
@@ -60,15 +75,18 @@ impl<'image> SyscallContext<'_, 'image> {
         let allowed = match &*socket {
             Socket::Tcp(_) => MSG_DONTWAIT | MSG_PEEK | MSG_WAITALL,
             Socket::Unix(_) => RECV_FLAGS | MSG_WAITALL,
-            Socket::Udp(_) => unreachable!(),
+            Socket::Udp(_) | Socket::Route(_) => unreachable!(),
         };
         if flags & !allowed != 0 {
             return Ok(errno(95)); // EOPNOTSUPP
         }
         let destination = if call == SYS_RECVMSG {
-            let header = match self.load_message(address)? {
+            let header = match self.load_message(address) {
                 Ok(header) => header,
-                Err(error) => return Ok(errno(error)),
+                Err(MessageError::InvalidLength) => return Ok(errno(22)),
+                Err(MessageError::TooManyVectors) => return Ok(errno(90)),
+                Err(MessageError::Fault) => return Ok(errno(EFAULT)),
+                Err(MessageError::Internal(error)) => return Err(error),
             };
             Destination::Message { address, header }
         } else {
@@ -93,41 +111,11 @@ impl<'image> SyscallContext<'_, 'image> {
         )
     }
 
-    fn store_vectors(
-        &mut self,
-        buffers: &[Iovec],
-        mut skip: usize,
-        bytes: &[u8],
-    ) -> anyhow::Result<usize> {
-        let mut copied = 0;
-        for vector in buffers {
-            if copied == bytes.len() {
-                break;
-            }
-            let len = vector.len as usize;
-            if skip >= len {
-                skip -= len;
-                continue;
-            }
-            let Some(address) = vector.address.checked_add(skip as u64) else {
-                break;
-            };
-            let size = (len - skip).min(bytes.len() - copied);
-            let left = self.store_user(address, &bytes[copied..copied + size])?;
-            copied += size - left;
-            if left != 0 {
-                break;
-            }
-            skip = 0;
-        }
-        Ok(copied)
-    }
-
     pub(super) fn resume_receive(
         &mut self,
         memory: &mut [u8],
         mut request: PendingReceive<'image>,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         let flags = request.flags;
         let peek = flags & MSG_PEEK != 0;
         let nonblocking = flags & MSG_DONTWAIT != 0 || request.socket.nonblocking().get();
@@ -137,13 +125,13 @@ impl<'image> SyscallContext<'_, 'image> {
                 // Unix stream peeks stop at the end of the queued data. Packet
                 // sockets must never combine records from separate sends.
                 Socket::Unix(socket) => socket.kind() == SOCK_STREAM && !peek,
-                Socket::Udp(_) => unreachable!(),
+                Socket::Udp(_) | Socket::Route(_) => unreachable!(),
             };
         let (buffers, len) = request.destination.buffers();
         let result = loop {
             let offset = request.copied;
             let remaining = len - offset;
-            let store = |bytes: &[u8]| self.store_vectors(buffers, offset, bytes);
+            let store = |bytes: &[u8]| self.store_socket_chunk(buffers, offset, bytes);
             let received = match &*request.socket {
                 Socket::Tcp(socket) => {
                     let result = if peek && wait_all {
@@ -160,9 +148,13 @@ impl<'image> SyscallContext<'_, 'image> {
                     if offset != 0 && socket.sender_changed(request.credentials) {
                         break Received::default();
                     }
-                    socket.receive(remaining, peek, nonblocking, store)?
+                    let result = socket.receive(remaining, peek, nonblocking, store)?;
+                    if !peek && matches!(result, Err(EFAULT)) {
+                        self.unix_sockets.roots_changed();
+                    }
+                    result
                 }
-                Socket::Udp(_) => unreachable!(),
+                Socket::Udp(_) | Socket::Route(_) => unreachable!(),
             };
             match received {
                 Err(WOULD_BLOCK) if !nonblocking => {
@@ -193,7 +185,7 @@ impl<'image> SyscallContext<'_, 'image> {
         self.finish_receive(memory, request, result)
     }
 
-    pub(super) fn interrupt_receive(&mut self, memory: &mut [u8]) -> anyhow::Result<Option<u64>> {
+    pub(super) fn interrupt_receive(&mut self, memory: &mut [u8]) -> KernelResult<Option<u64>> {
         let Some(mut request) = self.receives.remove(&self.threads.tid()) else {
             return Ok(None);
         };
@@ -216,7 +208,7 @@ impl<'image> SyscallContext<'_, 'image> {
         memory: &mut [u8],
         request: PendingReceive<'image>,
         mut result: Received<'image>,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         result.copied = request.copied;
         result.credentials = request.credentials;
         match request.destination {

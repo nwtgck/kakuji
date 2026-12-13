@@ -1,16 +1,16 @@
+use crate::diagnostic::{bail, ensure};
+use crate::kernel::KernelResult;
 use std::time::{Duration, Instant};
 
 use crate::guest::io::{
-    POLLERR, POLLHUP, POLLIN, POLLPRI, POLLRDBAND, POLLRDNORM, stdin_poll_flags,
+    Output, POLLERR, POLLHUP, POLLIN, POLLOUT, POLLPRI, POLLRDBAND, POLLRDNORM, POLLWRNORM,
+    stdin_poll_flags,
 };
 use crate::guest::memory::{read_u32, read_u64};
-use anyhow::{bail, ensure};
 use rustix::event::{PollFlags, Timespec};
 
 use super::{FILE_TABLE_SIZE, POLL_GUEST_STREAM, Socket, Stream, SyscallContext, entry, poll};
 
-const POLLOUT: u64 = 0x0004;
-const POLLWRNORM: u64 = 0x0100;
 const POLLWRBAND: u64 = 0x0200;
 const SELECT_EVENTS: [u64; 3] = [
     POLLIN | POLLRDNORM | POLLRDBAND | POLLHUP | POLLERR,
@@ -25,8 +25,15 @@ pub(in super::super) struct PollWait {
     // caller's timeout when another reader drains or rearms a timer.
     pub timer: Option<Instant>,
     pub stdin: PollFlags,
-    pub tcp_listener: bool,
-    pub pty_bytes: u16,
+    pub stdout: bool,
+    pub stderr: bool,
+    // A standalone listener or IPC call can legitimately have no other
+    // source of wakeups. In that case, sleep until the launcher exits.
+    pub allow_idle: bool,
+    // A partial transfer may have woken another guest task. Give it a
+    // turn before putting the host worker to sleep.
+    pub progressed: bool,
+    pub pty_bytes: usize,
     pub restore_signal_mask: Option<u64>,
 }
 
@@ -36,7 +43,10 @@ impl Default for PollWait {
             deadline: None,
             timer: None,
             stdin: PollFlags::empty(),
-            tcp_listener: false,
+            stdout: false,
+            stderr: false,
+            allow_idle: false,
+            progressed: false,
             pty_bytes: 0,
             restore_signal_mask: None,
         }
@@ -44,11 +54,18 @@ impl Default for PollWait {
 }
 
 impl PollWait {
+    pub(super) fn watch_output(&mut self, output: Output) {
+        match output {
+            Output::Stdout => self.stdout = true,
+            Output::Stderr => self.stderr = true,
+        }
+    }
+
     pub(super) fn watch_socket(&mut self, socket: &Socket<'_>, events: u64) {
         if events & (POLLIN | POLLRDNORM) != 0
             && matches!(socket, Socket::Tcp(tcp) if tcp.listening())
         {
-            self.tcp_listener = true;
+            self.allow_idle = true;
         }
     }
 
@@ -64,17 +81,39 @@ impl PollWait {
             .chain(other.timer)
             .min();
         self.stdin |= other.stdin;
-        self.tcp_listener |= other.tcp_listener;
+        self.stdout |= other.stdout;
+        self.stderr |= other.stderr;
+        self.allow_idle |= other.allow_idle;
     }
 }
 
 impl SyscallContext<'_, '_> {
+    // Raw ppoll and pselect6 update the caller's timespec, including on
+    // EINTR. As in poll_select_finish, a read-only timeout cannot turn a
+    // completed descriptor scan into EFAULT.
+    pub(super) fn finish_poll_timeout(
+        &mut self,
+        pointer: u64,
+        deadline: Option<Instant>,
+    ) -> KernelResult<()> {
+        if let Some(deadline) = deadline {
+            let mut bytes = [0; 16];
+            super::clock_syscalls::write_timespec(
+                &mut bytes,
+                0,
+                deadline.saturating_duration_since(Instant::now()),
+            )?;
+            let _uncopied = self.store_user(pointer, &bytes)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn ppoll(
         &mut self,
         memory: &mut [u8],
         symbols: &super::Symbols,
         regs: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         let fds = read_u64(memory, regs + entry::PT_REGS_FIELD_1 as u64)?;
         let nfds = read_u32(memory, regs + 8)?;
         let timeout = read_u64(memory, regs + 16)?;
@@ -107,24 +146,15 @@ impl SyscallContext<'_, '_> {
         // The worker can retry the scan while other guest tasks run.
         self.poll_wait.stdin = PollFlags::empty();
         let result = poll::do_sys_poll(memory, symbols, self, fds, nfds, self.immediate_poll)?;
-        let remaining = self
-            .poll_wait
-            .deadline
-            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
-        self.waiting = result == 0 && remaining != Some(Duration::ZERO);
-        if !self.waiting
-            && (result as i64) >= 0
-            && let Some(remaining) = remaining
-        {
-            let mut bytes = [0; 16];
-            bytes[..8].copy_from_slice(&remaining.as_secs().to_le_bytes());
-            bytes[8..].copy_from_slice(&u64::from(remaining.subsec_nanos()).to_le_bytes());
-            self.store_user(timeout, &bytes)?;
+        let deadline = self.poll_wait.deadline;
+        self.waiting = result == 0 && deadline.is_none_or(|end| Instant::now() < end);
+        if !self.waiting {
+            self.finish_poll_timeout(timeout, deadline)?;
         }
         Ok(result)
     }
 
-    pub(super) fn pselect(&mut self, memory: &mut [u8], regs: u64) -> anyhow::Result<u64> {
+    pub(super) fn pselect(&mut self, memory: &mut [u8], regs: u64) -> KernelResult<u64> {
         let nfds = read_u32(memory, regs + entry::PT_REGS_FIELD_1 as u64)? as u32;
         if nfds > FILE_TABLE_SIZE {
             return Ok(-22i64 as u64);
@@ -155,8 +185,19 @@ impl SyscallContext<'_, '_> {
             let timeout = Duration::new(tv_sec as u64, tv_nsec as u32)
                 .min(Duration::from_nanos(i64::MAX as u64));
             self.poll_wait.deadline = Instant::now().checked_add(timeout);
+            if timeout.is_zero() {
+                return self.scan_select(memory, regs, nfds);
+            }
         }
 
+        let result = self.scan_select(memory, regs, nfds)?;
+        if !self.waiting {
+            self.finish_poll_timeout(timeout_pointer, self.poll_wait.deadline)?;
+        }
+        Ok(result)
+    }
+
+    fn scan_select(&mut self, memory: &[u8], regs: u64, nfds: u32) -> KernelResult<u64> {
         let addresses = [
             read_u64(memory, regs + 8)?,
             read_u64(memory, regs + 16)?,
@@ -176,7 +217,7 @@ impl SyscallContext<'_, '_> {
         let mut interest = PollFlags::empty();
         let mut ready = 0;
         let immediate_input = self
-            .stdin_ready(PollFlags::IN | PollFlags::PRI | PollFlags::RDNORM | PollFlags::RDBAND)?;
+            .stdin_ready(PollFlags::IN | PollFlags::PRI | PollFlags::RDNORM | PollFlags::RDBAND);
         for fd in 0..nfds {
             let byte = fd as usize / 8;
             let bit = 1u8 << (fd % 8);
@@ -188,7 +229,7 @@ impl SyscallContext<'_, '_> {
                 let Some(file) = self.descriptor_file(fd) else {
                     return Ok(-9i64 as u64);
                 };
-                let events = self.descriptor_events(file, immediate_input);
+                let events = self.descriptor_events(file, immediate_input, SELECT_EVENTS[index]);
                 if events & SELECT_EVENTS[index] != 0 {
                     ready += 1;
                 } else {
@@ -248,16 +289,21 @@ impl SyscallContext<'_, '_> {
         Ok(ready)
     }
 
-    pub(super) fn stdin_ready(&self, interest: PollFlags) -> anyhow::Result<u64> {
+    pub(super) fn stdin_ready(&self, interest: PollFlags) -> u64 {
         if interest.is_empty() {
-            return Ok(0);
+            return 0;
         }
-        self.stdin.as_ref().map_or(Ok(POLLHUP), |input| {
-            input.poll_for(interest, Some(&Timespec::default()))
-        })
+        let Some(input) = &self.stdin else {
+            return POLLHUP;
+        };
+        // A host probe failure affects this stream only. Wake readers so
+        // read(2) can report the error without disrupting other guest tasks.
+        input
+            .poll_for(interest, Some(&Timespec::default()))
+            .unwrap_or(POLLERR)
     }
 
-    fn descriptor_events(&self, file: u64, stdin: u64) -> u64 {
+    fn descriptor_events(&mut self, file: u64, stdin: u64, interest: u64) -> u64 {
         if let Some(pipe) = self.pipes.get(&file) {
             pipe.poll()
         } else if let Some(socket) = self.sockets.get(&file) {
@@ -276,11 +322,19 @@ impl SyscallContext<'_, '_> {
         } else {
             match self.stream(file) {
                 Some(Stream::Input) => stdin,
-                Some(Stream::Terminal) => stdin | POLLOUT | POLLWRNORM,
-                Some(Stream::Output | Stream::Error) => POLLOUT | POLLWRNORM,
+                Some(Stream::Terminal) => stdin | self.output_events(Output::Stdout, interest),
+                Some(Stream::Output) => self.output_events(Output::Stdout, interest),
+                Some(Stream::Error) => self.output_events(Output::Stderr, interest),
                 None => POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM,
             }
         }
+    }
+
+    fn output_events(&mut self, output: Output, interest: u64) -> u64 {
+        if interest & (POLLOUT | POLLWRNORM) != 0 {
+            self.poll_wait.watch_output(output);
+        }
+        output.events()
     }
 
     pub(super) fn poll_call(
@@ -288,7 +342,7 @@ impl SyscallContext<'_, '_> {
         memory: &mut [u8],
         call: &str,
         args: &[u64],
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         match (call, args) {
             ("poll_select_set_timeout", &[_, seconds, nanos])
                 if (seconds as i64) < 0 || nanos >= 1_000_000_000 =>
@@ -324,7 +378,7 @@ impl SyscallContext<'_, '_> {
         target: u64,
         file: u64,
         table: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         ensure!(
             target == POLL_GUEST_STREAM && read_u64(memory, table)? == 0,
             "The poll probe expects immediate polling of a guest stream"
@@ -351,7 +405,7 @@ impl SyscallContext<'_, '_> {
                 PollFlags::empty()
             };
             self.poll_wait.stdin |= interest;
-            let input_ready = self.stdin_ready(interest)?;
+            let input_ready = self.stdin_ready(interest);
             return Ok(u64::from(
                 event.poll(
                     self.task
@@ -366,12 +420,12 @@ impl SyscallContext<'_, '_> {
         if matches!(self.stream(file), Some(Stream::Input | Stream::Terminal)) {
             let interest = stdin_poll_flags(key);
             self.poll_wait.stdin |= interest;
-            return Ok(self.descriptor_events(file, self.stdin_ready(interest)?));
+            return Ok(self.descriptor_events(file, self.stdin_ready(interest), key));
         }
         ensure!(
             matches!(self.stream(file), Some(Stream::Output | Stream::Error)),
             "Guest poll referenced an unknown stream"
         );
-        Ok(POLLOUT | POLLWRNORM)
+        Ok(self.descriptor_events(file, 0, key))
     }
 }

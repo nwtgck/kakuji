@@ -2,6 +2,47 @@ use super::{Path, image, run};
 
 #[test]
 #[ignore = "requires a linux/arm64 Python image tar"]
+fn arm64_writable_pages_allow_reads_before_and_after_faults() -> anyhow::Result<()> {
+    let script = r#"
+import ctypes as c, errno, mmap, os
+libc = c.CDLL(None, use_errno=True)
+libc.mmap.restype = c.c_void_p
+page = mmap.PAGESIZE
+fd = os.memfd_create('access')
+assert os.write(fd, b'x' * (2 * page)) == 2 * page
+r, w = os.pipe()
+for source in (-1, fd):
+    flags = mmap.MAP_PRIVATE | (mmap.MAP_ANONYMOUS if source < 0 else 0)
+    address = libc.mmap(None, 2 * page, mmap.PROT_WRITE, flags, source, 0)
+    assert address != c.c_void_p(-1).value
+    ptr = c.c_void_p(address)
+    first = c.c_ubyte.from_address(address)
+    expected = 0 if source < 0 else ord('x')
+    assert first.value == expected
+    assert libc.write(w, c.c_void_p(address + page), 1) == 1
+    assert os.read(r, 1) == bytes([expected])
+    assert libc.mprotect(ptr, page, 0) == 0
+    assert libc.write(w, ptr, 1) == -1 and c.get_errno() == errno.EFAULT
+    assert libc.mprotect(ptr, page, mmap.PROT_WRITE) == 0
+    assert first.value == expected
+    first.value = 42
+    assert first.value == 42 and os.pread(fd, 1, 0) == b'x'
+    assert libc.munmap(ptr, 2 * page) == 0
+for f in (r, w, fd):
+    os.close(f)
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_mremap_moves_private_pages_and_preserves_shared_offsets() -> anyhow::Result<()> {
     let image = image()?;
     let script = r#"
@@ -174,7 +215,7 @@ assert after < active and freed < used - n // 2, (after, freed, active, used)
 fn guest_proc_memory_lists_only_live_guest_processes() -> anyhow::Result<()> {
     let image = image()?;
     let script = r#"
-import ctypes, os, signal
+import ctypes, fcntl, os, signal
 
 def read(path):
     with open(path, 'rb') as f:
@@ -191,7 +232,10 @@ def child(name):
         assert ctypes.CDLL(None).prctl(15, name, 0, 0, 0) == 0
         # The parent must have its own name and its own descriptor table.
         assert read(f'/proc/{os.getppid()}/comm') == b'python3\n'
-        assert not os.path.exists(f'/proc/{os.getppid()}/fd/{w}')
+        child_fd = fcntl.fcntl(w, fcntl.F_DUPFD, 100)
+        assert not os.path.exists(f'/proc/{os.getppid()}/fd/{child_fd}')
+        assert os.path.exists(f'/proc/{os.getppid()}/fd/{r}')
+        assert not os.path.exists(f'/proc/self/fd/{r}')
         os.write(w, b'!')
         os.close(w)
         os.kill(os.getpid(), signal.SIGSTOP)
@@ -215,7 +259,9 @@ for name in [b'first ) worker', b'second']:
     assert read(base + '/comm') == name + b'\n'
     entries = set(os.listdir(base))
     assert {'comm', 'stat', 'statm', 'status'} <= entries
-    assert 'fd' not in entries and 'task' not in entries
+    assert {'fd', 'fdinfo', 'task'} <= entries
+    assert os.listdir(base + '/task') == [str(pid)]
+    assert read(f'{base}/task/{pid}/comm') == name + b'\n'
     s = read(base + '/stat')
     assert s.startswith(str(pid).encode() + b' (' + name + b') T '), s
     fields = [None, None, None, *s.rsplit(b') ', 1)[1].split()]
@@ -226,7 +272,9 @@ for name in [b'first ) worker', b'second']:
     info = dict(line.split(b':', 1) for line in read(base + '/status').splitlines())
     assert int(info[b'Pid']) == pid and int(info[b'PPid']) == os.getpid()
     assert info[b'State'].strip().startswith(b'T')
-    assert not os.path.exists(base + '/fd/0')
+    assert '100' in os.listdir(base + '/fd') and '100' in os.listdir(base + '/fdinfo')
+    assert os.readlink(base + '/fd/100').startswith('pipe:[')
+    assert not os.path.lexists('/proc/self/fd/100')
     assert not os.path.exists(base + '/task/' + str(os.getpid()) + '/comm')
     os.kill(pid, signal.SIGCONT)
     assert os.waitpid(pid, 0) == (pid, 0)
@@ -301,6 +349,216 @@ os.unlink(path)
 "#;
     let output = run(
         Path::new(&image),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn file_pages_follow_writes_until_private_and_fault_after_truncate() -> anyhow::Result<()> {
+    let image = image()?;
+    let script = r#"
+import errno, mmap, os, signal
+page = mmap.PAGESIZE
+fd = os.open('/tmp/mapped-file', os.O_RDWR | os.O_CREAT, 0o600)
+os.unlink('/tmp/mapped-file')
+assert os.write(fd, b'A' * (3 * page)) == 3 * page
+private = mmap.mmap(fd, 2 * page, flags=mmap.MAP_PRIVATE, offset=page)
+shared = mmap.mmap(fd, 2 * page, flags=mmap.MAP_SHARED, offset=page)
+assert private[0] == shared[0] == 65
+os.pwrite(fd, b'B', page)
+assert private[0] == shared[0] == 66
+shared[0] = 67
+assert private[0] == 67
+private[0] = 68
+assert shared[0] == 67
+shared[0] = 69
+assert private[0] == 68 and shared[0] == 69
+assert private[page] == shared[page] == 65
+assert os.preadv(fd, [memoryview(private)[page:page+1]], page) == 1
+assert private[page] == 69 and shared[page] == 65
+
+child = os.fork()
+if not child:
+    os.ftruncate(fd, 2 * page)
+    os.ftruncate(fd, 3 * page)
+    os._exit(0 if private[page] == shared[page] == 0 else 92)
+assert os.waitpid(child, 0) == (child, 0)
+assert private[0] == 68 and shared[0] == 69
+assert private[page] == shared[page] == 0
+
+clean = mmap.mmap(fd, page, flags=mmap.MAP_PRIVATE, offset=page)
+assert clean[5] == 65
+os.ftruncate(fd, page + 1)
+assert private[5] == 65 and shared[5] == clean[5] == 0
+for view in (private, shared):
+    child = os.fork()
+    if not child:
+        view[page]
+        os._exit(93)
+    _, status = os.waitpid(child, 0)
+    assert os.waitstatus_to_exitcode(status) == -signal.SIGBUS, status
+
+r,w = os.pipe()
+try:
+    os.write(w, memoryview(private)[page:page+1])
+except OSError as exc:
+    assert exc.errno == errno.EFAULT, exc
+else:
+    raise AssertionError('copy beyond EOF succeeded')
+os.close(r)
+os.close(w)
+for view in (private, shared, clean):
+    view.close()
+os.close(fd)
+"#;
+    let output = run(
+        Path::new(&image),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar with glibc"]
+fn readahead_advice_checks_mappings_without_discarding_data() -> anyhow::Result<()> {
+    let image = image()?;
+    let script = r#"
+import ctypes as c, errno, mmap
+libc = c.CDLL(None, use_errno=True)
+page = mmap.PAGESIZE
+m = mmap.mmap(-1, 3 * page, flags=mmap.MAP_PRIVATE)
+base = c.addressof(c.c_char.from_buffer(m))
+libc.madvise.argtypes = [c.c_void_p, c.c_size_t, c.c_int]
+assert libc.munmap(c.c_void_p(base + page), page) == 0
+m[0], m[2 * page] = 17, 42
+for advice in (mmap.MADV_NORMAL, mmap.MADV_RANDOM, mmap.MADV_SEQUENTIAL, mmap.MADV_WILLNEED):
+    assert libc.madvise(base, 1, advice) == 0
+    assert libc.madvise(base + page, 0, advice) == 0
+    assert libc.madvise(base + 1, 0, advice) == -1 and c.get_errno() == errno.EINVAL
+    assert libc.madvise(base + 1, 1, advice) == -1 and c.get_errno() == errno.EINVAL
+    assert libc.madvise(base, -1, advice) == -1 and c.get_errno() == errno.EINVAL
+    assert libc.madvise(-page, page, advice) == -1 and c.get_errno() == errno.EINVAL
+    assert libc.madvise(1 << 48, page, advice) == -1 and c.get_errno() == errno.ENOMEM
+    assert libc.madvise(base, 2*page+1, advice) == -1 and c.get_errno() == errno.ENOMEM
+    assert (m[0], m[2 * page]) == (17, 42)
+m.close()
+"#;
+    let output = run(
+        Path::new(&image),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn first_shared_file_store_updates_mtime_and_ctime() -> anyhow::Result<()> {
+    let script = r#"
+import mmap, os, time
+
+fd = os.open('/tmp/mapped', os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+os.unlink('/tmp/mapped')
+os.ftruncate(fd, mmap.PAGESIZE)
+def stamps():
+    st = os.fstat(fd)
+    return st.st_mtime_ns, st.st_ctime_ns
+
+for method in ('store', 'load-before-store', 'copy-to-user'):
+    os.utime(fd, (1000000000, 1000000000))
+    before = stamps()
+    time.sleep(.03)
+    with mmap.mmap(fd, mmap.PAGESIZE, flags=mmap.MAP_PRIVATE) as private:
+        private[0] = 88
+    assert stamps() == before
+    with mmap.mmap(fd, mmap.PAGESIZE, flags=mmap.MAP_SHARED) as shared:
+        if method != 'store':
+            assert shared[0] == os.pread(fd, 1, 0)[0]
+        assert stamps() == before
+        if method == 'copy-to-user':
+            r, w = os.pipe()
+            assert os.write(w, b'Y') == 1 and os.readv(r, [shared]) == 1
+            os.close(r)
+            os.close(w)
+        else:
+            shared[0] = 89
+        shared.flush()
+        assert os.pread(fd, 1, 0) == b'Y'
+        modified, changed = stamps()
+        assert modified > before[0] and changed > before[1], (method, stamps(), before)
+os.close(fd)
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn fallocate_reserves_and_punches_pages_shared_with_mappings() -> anyhow::Result<()> {
+    let script = r#"
+import ctypes as c, errno, fcntl, mmap, os
+libc = c.CDLL(None, use_errno=True)
+libc.fallocate.argtypes = [c.c_int, c.c_int, c.c_longlong, c.c_longlong]
+page = mmap.PAGESIZE
+keep, punch = 1, 3
+
+def allocate(mode, start, count, error=0):
+    rc = libc.fallocate(fd, mode, start, count)
+    assert (rc, c.get_errno() if rc else 0) == (-int(bool(error)), error)
+
+for kind in ['memfd', 'temporary']:
+    if kind == 'memfd':
+        fd = os.memfd_create('reserve', os.MFD_ALLOW_SEALING)
+    else:
+        fd = os.open('/tmp/reserve', os.O_CREAT | os.O_RDWR)
+    allocate(keep, page, 2*page)
+    assert os.fstat(fd).st_size == 0
+    assert os.fstat(fd).st_blocks == 2*page//512
+    os.ftruncate(fd, 3*page)
+    try:
+        os.lseek(fd, 0, os.SEEK_DATA)
+    except OSError as e:
+        assert e.errno == errno.ENXIO
+    else:
+        raise AssertionError('unwritten reservation reported as data')
+    assert os.pwrite(fd, b'abc', page) == 3
+    assert os.lseek(fd, 0, os.SEEK_DATA) == page
+    assert os.lseek(fd, page, os.SEEK_HOLE) == 2*page
+    allocate(punch, page+1, 1)
+    assert os.pread(fd, 3, page) == b'a\0c'
+    with mmap.mmap(fd, 3*page) as shared:
+        assert shared[page] == ord('a')
+        allocate(punch, page, page)
+        assert os.fstat(fd).st_blocks == page//512
+        assert shared[page:page+3] == bytes(3)
+        shared[page] = 12
+        assert os.pread(fd, 1, page) == bytes([12])
+    assert os.fstat(fd).st_size == 3*page
+    if kind == 'memfd':
+        fcntl.fcntl(fd, fcntl.F_ADD_SEALS, fcntl.F_SEAL_GROW)
+        allocate(keep, 4*page, page, errno.EPERM)
+        fcntl.fcntl(fd, fcntl.F_ADD_SEALS, fcntl.F_SEAL_WRITE)
+        allocate(punch, 0, page, errno.EPERM)
+    os.close(fd)
+"#;
+    let output = run(
+        Path::new(&image()?),
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;

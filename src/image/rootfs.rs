@@ -1,8 +1,10 @@
+use crate::diagnostic::ensure;
+use crate::image::{ImageError, ImageResult};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, BufRead as _, BufReader, BufWriter, Read};
 
-use anyhow::{Context as _, ensure};
+use anyhow::Context as _;
 use flate2::bufread::MultiGzDecoder;
 use rustix::fs::Timespec;
 
@@ -59,7 +61,7 @@ impl Rootfs {
         }
     }
 
-    pub(super) fn apply_layer(&mut self, source: impl Read) -> anyhow::Result<()> {
+    pub(super) fn apply_layer(&mut self, source: impl Read) -> ImageResult<()> {
         let mut input = BufReader::with_capacity(IO_BUFFER_SIZE, source);
         if input.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
             self.apply_tar(MultiGzDecoder::new(input))
@@ -68,7 +70,7 @@ impl Rootfs {
         }
     }
 
-    fn apply_tar(&mut self, source: impl Read) -> anyhow::Result<()> {
+    fn apply_tar(&mut self, source: impl Read) -> ImageResult<()> {
         let mut archive = tar::Archive::new(source.take(MAX_LAYER_BYTES + 1));
         let mut updates = BTreeMap::new();
         for (index, entry) in archive.entries()?.enumerate() {
@@ -92,7 +94,10 @@ impl Rootfs {
             let header = entry.header();
             let kind = header.entry_type();
             if kind.is_hard_link() {
-                let target = entry.link_name_bytes().context("Hard link has no target")?;
+                let target = entry
+                    .link_name_bytes()
+                    .context("Hard link has no target")
+                    .map_err(ImageError::Anyhow)?;
                 updates.insert(path, Update::Link(guest_path(&target)?));
                 continue;
             }
@@ -103,7 +108,8 @@ impl Rootfs {
             } else if kind.is_symlink() {
                 let target = entry
                     .link_name_bytes()
-                    .context("Symbolic link has no target")?;
+                    .context("Symbolic link has no target")
+                    .map_err(ImageError::Anyhow)?;
                 ensure!(
                     target.len() <= MAX_PATH && !target.contains(&0),
                     "Invalid symbolic link"
@@ -114,7 +120,7 @@ impl Rootfs {
                 let content = self.spool_file(&mut entry, len)?;
                 (REGULAR, content)
             } else {
-                anyhow::bail!(
+                crate::diagnostic::bail!(
                     "Unsupported tar entry type at {}",
                     String::from_utf8_lossy(&path)
                 );
@@ -148,7 +154,7 @@ impl Rootfs {
         }
         for (path, update) in updates {
             let Update::Node(node) = update else {
-                anyhow::bail!("Unresolved layer hard link");
+                crate::diagnostic::bail!("Unresolved layer hard link");
             };
             if node.mode & TYPE_MASK != DIRECTORY {
                 remove_tree(&mut self.entries, &path, true);
@@ -162,9 +168,12 @@ impl Rootfs {
         Ok(())
     }
 
-    fn spool_file(&mut self, input: impl Read, len: u64) -> anyhow::Result<Content> {
+    fn spool_file(&mut self, input: impl Read, len: u64) -> ImageResult<Content> {
         let offset = self.written;
-        let end = offset.checked_add(len).context("Rootfs size overflow")?;
+        let end = offset
+            .checked_add(len)
+            .context("Rootfs size overflow")
+            .map_err(ImageError::Anyhow)?;
         ensure!(
             end <= MAX_CONTENT_BYTES,
             "Rootfs file data exceeds its size limit"
@@ -177,13 +186,16 @@ impl Rootfs {
         Ok(Content::File { offset, len })
     }
 
-    fn inode(&mut self) -> anyhow::Result<u32> {
+    fn inode(&mut self) -> ImageResult<u32> {
         let inode = self.next_inode;
-        self.next_inode = inode.checked_add(1).context("Too many guest inodes")?;
+        self.next_inode = inode
+            .checked_add(1)
+            .context("Too many guest inodes")
+            .map_err(ImageError::Anyhow)?;
         Ok(inode)
     }
 
-    pub(super) fn finish(mut self) -> anyhow::Result<ImageRootfs> {
+    pub(super) fn finish(mut self) -> ImageResult<ImageRootfs> {
         ensure!(
             !self.entries.contains_key(b"init".as_slice()),
             "Image already contains /init"
@@ -236,19 +248,26 @@ impl Rootfs {
             );
         }
         Ok(ImageRootfs {
-            files: self.spool.into_inner()?,
+            files: self
+                .spool
+                .into_inner()
+                .map_err(std::io::IntoInnerError::into_error)?,
             entries: self.entries,
         })
     }
 }
 
-fn modification_time(entry: &mut tar::Entry<'_, impl Read>) -> anyhow::Result<Timespec> {
+fn modification_time(entry: &mut tar::Entry<'_, impl Read>) -> ImageResult<Timespec> {
     if let Some(extensions) = entry.pax_extensions()? {
         let mut modified = None;
         for extension in extensions {
             let extension = extension?;
             if extension.key_bytes() == b"mtime" {
-                modified = Some(pax_time(extension.value()?).context("Invalid PAX mtime")?);
+                modified = Some(
+                    pax_time(extension.value()?)
+                        .context("Invalid PAX mtime")
+                        .map_err(ImageError::Anyhow)?,
+                );
             }
         }
         if let Some(modified) = modified {
@@ -271,7 +290,7 @@ fn modification_time(entry: &mut tar::Entry<'_, impl Read>) -> anyhow::Result<Ti
     })
 }
 
-fn pax_time(value: &str) -> anyhow::Result<Timespec> {
+fn pax_time(value: &str) -> ImageResult<Timespec> {
     // PAX uses decimal seconds. Floating point would lose low nanosecond bits.
     let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
     let mut tv_sec = whole.parse::<i64>()?;
@@ -284,7 +303,10 @@ fn pax_time(value: &str) -> anyhow::Result<Timespec> {
         tv_nsec = tv_nsec * 10 + rustix::fs::Nsecs::from(digit - b'0');
     }
     if whole.starts_with('-') && tv_nsec != 0 {
-        tv_sec = tv_sec.checked_sub(1).context("Timestamp out of range")?;
+        tv_sec = tv_sec
+            .checked_sub(1)
+            .context("Timestamp out of range")
+            .map_err(ImageError::Anyhow)?;
         tv_nsec = 1_000_000_000 - tv_nsec;
     }
     Ok(Timespec { tv_sec, tv_nsec })
@@ -310,7 +332,7 @@ fn resolve_hard_link<'a>(
     updates: &'a BTreeMap<Vec<u8>, Update>,
     entries: &'a BTreeMap<Vec<u8>, ImageNode>,
     mut target: &'a [u8],
-) -> anyhow::Result<&'a ImageNode> {
+) -> ImageResult<&'a ImageNode> {
     let mut seen = BTreeSet::new();
     let node = loop {
         match updates.get(target) {
@@ -319,7 +341,12 @@ fn resolve_hard_link<'a>(
                 ensure!(seen.insert(target), "Layer hard link cycle");
                 target = next;
             }
-            None => break entries.get(target).context("Missing hard link target")?,
+            None => {
+                break entries
+                    .get(target)
+                    .context("Missing hard link target")
+                    .map_err(ImageError::Anyhow)?;
+            }
         }
     };
     ensure!(
@@ -352,7 +379,7 @@ fn remove_tree(entries: &mut BTreeMap<Vec<u8>, ImageNode>, path: &[u8], children
     }
 }
 
-pub(super) fn guest_path(path: &[u8]) -> anyhow::Result<Vec<u8>> {
+pub(super) fn guest_path(path: &[u8]) -> ImageResult<Vec<u8>> {
     ensure!(
         path.len() <= MAX_PATH && !path.starts_with(b"/") && !path.contains(&0),
         "Invalid archive path"
@@ -361,7 +388,7 @@ pub(super) fn guest_path(path: &[u8]) -> anyhow::Result<Vec<u8>> {
     for component in path.split(|&byte| byte == b'/') {
         match component {
             b"." | b"" => {}
-            b".." => anyhow::bail!("Parent directory in archive path"),
+            b".." => crate::diagnostic::bail!("Parent directory in archive path"),
             part => {
                 if !normalized.is_empty() {
                     normalized.push(b'/');

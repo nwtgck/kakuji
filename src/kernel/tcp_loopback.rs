@@ -24,6 +24,7 @@ use crate::host::egress::INCOMING_ID;
 
 #[path = "tcp_options.rs"]
 mod options;
+pub(super) use options::LingerWait;
 use options::{Closing, TransportOptions};
 
 pub(super) type SharedNetwork = Rc<RefCell<Network>>;
@@ -36,12 +37,15 @@ const MAX_TCP_SOCKETS: usize = 256;
 const FIRST_EPHEMERAL_PORT: u16 = 49152;
 
 pub(super) struct Network {
+    pub(super) route_ports: super::netlink::Ports,
+    pub(super) tun: super::tun::Devices,
     pub(super) egress: Option<Egress>,
     interface: Interface,
     device: Loopback,
     sockets: SocketSet<'static>,
     closing: Vec<Closing>,
-    resets: BTreeSet<SocketHandle>,
+    resets: BTreeMap<SocketHandle, i32>,
+    abort_on_data: BTreeSet<SocketHandle>,
     ports: BTreeMap<(u16, Scope), Port>,
     listeners: BTreeMap<u64, Listener>,
     next_listener: u64,
@@ -68,10 +72,25 @@ struct Listener {
     revision: u64,
 }
 
+fn receive_end(error: tcp::RecvError) -> Result<usize, i32> {
+    match error {
+        tcp::RecvError::Finished => Ok(0),
+        tcp::RecvError::InvalidState => Err(104), // ECONNRESET
+    }
+}
+
 fn vacant<T>(table: &BTreeMap<(u16, Scope), T>, port: u16, scope: Scope) -> bool {
     !table
         .range((port, Scope::V4)..=(port, Scope::Dual))
         .any(|(&(_, existing), _)| scope.conflicts(existing))
+}
+
+fn reset_errno(socket: &tcp::Socket<'_>) -> i32 {
+    match socket.state() {
+        State::SynSent => 111,  // ECONNREFUSED
+        State::CloseWait => 32, // EPIPE after peer FIN
+        _ => 104,               // ECONNRESET
+    }
 }
 
 impl Network {
@@ -89,11 +108,14 @@ impl Network {
         });
         Self {
             egress,
+            tun: super::tun::Devices::default(),
+            route_ports: super::netlink::Ports::default(),
             interface,
             device,
             sockets: SocketSet::new(Vec::new()),
             closing: Vec::new(),
-            resets: BTreeSet::new(),
+            resets: BTreeMap::new(),
+            abort_on_data: BTreeSet::new(),
             ports: BTreeMap::new(),
             listeners: BTreeMap::new(),
             next_listener: 0,
@@ -170,33 +192,27 @@ impl Network {
 
     pub(super) fn next_deadline(&mut self) -> Option<HostInstant> {
         let now = Instant::from_millis(self.start.elapsed().as_millis() as i64);
-        let transport = self
-            .interface
+        self.interface
             .poll_at(now, &self.sockets)
             .and_then(|deadline| {
                 self.start
                     .checked_add(Duration::from_millis(deadline.total_millis().max(0) as u64))
-            });
-        self.closing
-            .iter()
-            .filter_map(|entry| entry.deadline)
-            .chain(transport)
-            .min()
+            })
     }
 
     pub(super) fn poll(&mut self) {
-        if !self.closing.is_empty() {
-            self.expire_linger();
-        }
         let now = Instant::from_millis(self.start.elapsed().as_millis() as i64);
         while self
             .interface
             .poll(now, &mut self.device, &mut self.sockets)
             != PollResult::None
         {}
-        self.closing.retain(|entry| {
+        self.closing.retain_mut(|entry| {
             let handle = entry.handle;
             let state = self.sockets.get::<tcp::Socket>(handle).state();
+            if !options::awaiting_fin_ack(state) {
+                entry.waiting = None;
+            }
             if matches!(state, State::Closed | State::TimeWait) {
                 self.sockets.remove(handle);
                 false
@@ -204,6 +220,24 @@ impl Network {
                 true
             }
         });
+    }
+
+    // Linux resets a connection on new data in FIN_WAIT with receive
+    // shutdown. Abort before loopback delivery to preserve older unread data.
+    fn check_shutdown_peer(&mut self, sender: SocketHandle) {
+        let socket = self.sockets.get::<tcp::Socket>(sender);
+        let Some(&receiver) = self.abort_on_data.iter().find(|&&handle| {
+            let peer = self.sockets.get::<tcp::Socket>(handle);
+            matches!(peer.state(), State::FinWait1 | State::FinWait2)
+                && peer.local_endpoint() == socket.remote_endpoint()
+                && peer.remote_endpoint() == socket.local_endpoint()
+        }) else {
+            return;
+        };
+        self.abort_on_data.remove(&receiver);
+        self.resets.insert(receiver, 104);
+        self.resets.insert(sender, reset_errno(socket));
+        self.sockets.get_mut::<tcp::Socket>(receiver).abort();
     }
 
     fn add_socket(&mut self, options: TransportOptions) -> Result<SocketHandle, i32> {
@@ -290,16 +324,13 @@ impl Network {
             addr: scope.loopback().map(IpAddress::from),
             port,
         };
-        if self
-            .sockets
-            .get_mut::<tcp::Socket>(handle)
-            .listen(endpoint)
-            .is_err()
-        {
-            self.sockets.remove(handle);
-            return Err(22); // EINVAL
+        match self.sockets.get_mut::<tcp::Socket>(handle).listen(endpoint) {
+            Ok(()) => Ok(handle),
+            Err(tcp::ListenError::InvalidState | tcp::ListenError::Unaddressable) => {
+                self.sockets.remove(handle);
+                Err(22) // EINVAL
+            }
         }
-        Ok(handle)
     }
 
     fn prepare_incoming(&mut self, peer: SocketAddr) -> Result<(), i32> {
@@ -368,6 +399,7 @@ pub(super) struct TcpSocket {
     pub(super) inet: Inet,
     network: SharedNetwork,
     endpoint: Cell<Endpoint>,
+    read_shutdown: Cell<bool>,
     pub(super) nonblocking: Cell<bool>,
     no_delay: Cell<bool>,
     options: Cell<TransportOptions>,
@@ -403,6 +435,7 @@ impl TcpSocket {
             inet,
             network,
             endpoint: Cell::new(Endpoint::Unbound),
+            read_shutdown: Cell::new(false),
             nonblocking: Cell::new(nonblocking),
             no_delay: Cell::new(false),
             options: Cell::default(),
@@ -417,9 +450,9 @@ impl TcpSocket {
 
     pub(super) fn socket_error(&self) -> u32 {
         if let Endpoint::Stream { handle, .. } = self.endpoint.get()
-            && self.network.borrow_mut().resets.remove(&handle)
+            && let Some(errno) = self.network.borrow_mut().resets.remove(&handle)
         {
-            return 104; // ECONNRESET
+            return errno as u32;
         }
         if let Endpoint::Remote {
             id,
@@ -701,14 +734,18 @@ impl TcpSocket {
                 let Network {
                     interface, sockets, ..
                 } = &mut *network;
-                if sockets
-                    .get_mut::<tcp::Socket>(handle)
-                    .connect(interface.context(), peer, local)
-                    .is_err()
-                {
-                    sockets.remove(handle);
-                    return Err(22); // EINVAL
+                match sockets.get_mut::<tcp::Socket>(handle).connect(
+                    interface.context(),
+                    peer,
+                    local,
+                ) {
+                    Ok(()) => {}
+                    Err(tcp::ConnectError::InvalidState | tcp::ConnectError::Unaddressable) => {
+                        sockets.remove(handle);
+                        return Err(22); // EINVAL
+                    }
                 }
+                self.read_shutdown.set(false);
                 self.endpoint.set(Endpoint::Stream {
                     handle,
                     local,
@@ -942,6 +979,55 @@ impl TcpSocket {
         }
     }
 
+    pub(super) fn shutdown(&self, how: u32) -> Result<(), i32> {
+        if how > 2 {
+            return Err(22); // EINVAL
+        }
+        if let Endpoint::Remote { id, .. } = self.endpoint.get() {
+            let mut network = self.network.borrow_mut();
+            let stream = network.egress.as_mut().expect("network broker").stream(id);
+            if stream.connected().is_err() {
+                return Err(107); // ENOTCONN
+            }
+            if how != 1 {
+                stream.shutdown_read();
+            }
+            if how != 0 {
+                stream.shutdown_write();
+            }
+            return Ok(());
+        }
+        if matches!(self.endpoint.get(), Endpoint::Listener(..)) {
+            return Err(107);
+        }
+        // Linux records receive shutdown even on a fresh TCP socket that
+        // returns ENOTCONN. A subsequent connect starts with a clean state.
+        if how != 1 {
+            self.read_shutdown.set(true);
+        }
+        let Endpoint::Stream {
+            handle,
+            connecting: false,
+            ..
+        } = self.endpoint.get()
+        else {
+            return Err(107);
+        };
+        let mut network = self.network.borrow_mut();
+        let socket = network.sockets.get_mut::<tcp::Socket>(handle);
+        if matches!(socket.state(), State::Closed | State::TimeWait) {
+            return Err(107);
+        }
+        if how != 0 {
+            socket.close();
+        }
+        if self.read_shutdown.get() && matches!(socket.state(), State::FinWait1 | State::FinWait2) {
+            network.abort_on_data.insert(handle);
+        }
+        network.poll();
+        Ok(())
+    }
+
     pub(super) fn shutdown_write(&self) {
         if let Endpoint::Remote { id, .. } = self.endpoint.get() {
             self.network
@@ -976,8 +1062,8 @@ impl TcpSocket {
         };
         let mut network = self.network.borrow_mut();
         network.poll();
-        if network.resets.remove(&handle) {
-            return Err(104);
+        if let Some(errno) = network.resets.remove(&handle) {
+            return Err(errno);
         }
         let connection = network.sockets.get_mut::<tcp::Socket>(handle);
         if data.is_empty() {
@@ -989,17 +1075,23 @@ impl TcpSocket {
         if !connection.can_send() {
             return Err(WOULD_BLOCK);
         }
-        let count = connection.send_slice(data).map_err(|_| 32)?;
+        let count = match connection.send_slice(data) {
+            Ok(count) => count,
+            Err(tcp::SendError::InvalidState) => return Err(32), // EPIPE
+        };
+        if count > 0 && !network.abort_on_data.is_empty() {
+            network.check_shutdown_peer(handle);
+        }
         network.poll();
         Ok(count)
     }
 
-    pub(super) fn peek_all(
+    pub(super) fn peek_all<E>(
         &self,
         count: usize,
         nonblocking: bool,
-        store: impl FnOnce(&[u8]) -> anyhow::Result<usize>,
-    ) -> anyhow::Result<Result<usize, i32>> {
+        store: impl FnOnce(&[u8]) -> Result<usize, E>,
+    ) -> Result<Result<usize, i32>, E> {
         // The broker can only supply its next chunk after consumption.
         let Endpoint::Stream { handle, .. } = self.endpoint.get() else {
             return self.receive(count, true, store);
@@ -1011,6 +1103,7 @@ impl TcpSocket {
         let available = target.min(socket.recv_queue());
         if available < target
             && (!nonblocking || available == 0)
+            && !self.read_shutdown.get()
             && matches!(
                 socket.state(),
                 State::Established | State::FinWait1 | State::FinWait2
@@ -1019,22 +1112,24 @@ impl TcpSocket {
             return Ok(Err(WOULD_BLOCK));
         }
         if available == 0 {
-            return Ok(if network.resets.remove(&handle) {
-                Err(104)
+            return Ok(if let Some(errno) = network.resets.remove(&handle) {
+                Err(errno)
             } else {
                 Ok(0)
             });
         }
-        let Ok(prefix) = socket.peek(available) else {
-            return Ok(Err(104));
+        let prefix = match socket.peek(available) {
+            Ok(prefix) => prefix,
+            Err(error) => return Ok(receive_end(error)),
         };
         let copied = if prefix.len() == available {
             store(prefix)?
         } else {
             // Only a prefix wrapping around the TCP receive ring needs a copy.
             let mut data = vec![0; available];
-            let Ok(n) = socket.peek_slice(&mut data) else {
-                return Ok(Err(104));
+            let n = match socket.peek_slice(&mut data) {
+                Ok(n) => n,
+                Err(error) => return Ok(receive_end(error)),
             };
             store(&data[..n])?
         };
@@ -1044,12 +1139,12 @@ impl TcpSocket {
         })
     }
 
-    pub(super) fn receive(
+    pub(super) fn receive<E>(
         &self,
         count: usize,
         peek: bool,
-        store: impl FnOnce(&[u8]) -> anyhow::Result<usize>,
-    ) -> anyhow::Result<Result<usize, i32>> {
+        store: impl FnOnce(&[u8]) -> Result<usize, E>,
+    ) -> Result<Result<usize, i32>, E> {
         if let Endpoint::Remote { id, .. } = self.endpoint.get() {
             return self
                 .network
@@ -1070,10 +1165,10 @@ impl TcpSocket {
             return Ok(Ok(0));
         }
         if !connection.can_recv() {
-            return Ok(if connection.may_recv() {
+            return Ok(if connection.may_recv() && !self.read_shutdown.get() {
                 Err(WOULD_BLOCK)
-            } else if network.resets.remove(&handle) {
-                Err(104)
+            } else if let Some(errno) = network.resets.remove(&handle) {
+                Err(errno)
             } else {
                 Ok(0)
             });
@@ -1094,7 +1189,7 @@ impl TcpSocket {
                 0 => Ok(Err(14)), // EFAULT
                 count => Ok(Ok(count)),
             },
-            Err(_) => Ok(Err(104)), // ECONNRESET
+            Err(error) => Ok(receive_end(error)),
         }
     }
 
@@ -1121,7 +1216,14 @@ impl TcpSocket {
         network.poll();
         let revisions = edge.then(|| self.revisions.get_or_init(Default::default));
         let handle = match endpoint {
-            Endpoint::Unbound | Endpoint::Bound(_) => return (0, [0; 2]),
+            Endpoint::Unbound | Endpoint::Bound(_) => {
+                let read = if self.read_shutdown.get() {
+                    READABLE | POLLRDHUP
+                } else {
+                    0
+                };
+                return (WRITABLE | POLLHUP | read, [0; 2]);
+            }
             Endpoint::Listener(_, id) => {
                 let Network {
                     listeners, sockets, ..
@@ -1165,23 +1267,36 @@ impl TcpSocket {
                 connecting: true, ..
             } if socket.state() == State::SynSent => 0,
             Endpoint::Stream { .. } => {
-                let read = if socket.can_recv() || !socket.may_recv() {
+                // tcp_poll reports peer FIN even with unread bytes. A send
+                // after SHUT_WR completes immediately with EPIPE.
+                let read_closed = self.read_shutdown.get()
+                    || !matches!(
+                        socket.state(),
+                        State::Established | State::FinWait1 | State::FinWait2
+                    );
+                let write_closed = !socket.may_send();
+                let read = if read_closed {
+                    READABLE | POLLRDHUP
+                } else if socket.can_recv() {
                     READABLE
                 } else {
                     0
                 };
-                let write = if socket.can_send() { WRITABLE } else { 0 };
-                let closed = if !socket.may_recv() { POLLRDHUP } else { 0 };
-                let hangup = if socket.state() == State::Closed {
+                let write = if write_closed || socket.can_send() {
+                    WRITABLE
+                } else {
+                    0
+                };
+                let hangup = if read_closed && write_closed {
                     POLLHUP
                 } else {
                     0
                 };
-                read | write | closed | hangup
+                read | write | hangup
             }
             _ => unreachable!("Unbound socket has no poll state"),
         };
-        let reset = if network.resets.contains(&handle) {
+        let reset = if network.resets.contains_key(&handle) {
             POLLERR
         } else {
             0
@@ -1232,6 +1347,39 @@ impl Drop for TcpSocket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_finished_receive_is_eof_not_a_reset() {
+        assert_eq!(receive_end(tcp::RecvError::Finished), Ok(0));
+        assert_eq!(receive_end(tcp::RecvError::InvalidState), Err(104));
+    }
+
+    #[test]
+    fn failed_forward_preserves_tcp_input_for_a_retry() {
+        let network = Rc::new(RefCell::new(Network::new(None)));
+        let listener = TcpSocket::new(network.clone(), false);
+        listener.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        listener.listen(1).unwrap();
+        let peer = TcpSocket::new(network, false);
+        peer.connect_local(listener.local_addr()).unwrap();
+        let connection = listener.accept(false).unwrap();
+        assert_eq!(peer.send(b"forward"), Ok(7));
+        assert_eq!(
+            connection.receive(7, false, |_| Err(WOULD_BLOCK)),
+            Err(WOULD_BLOCK)
+        );
+        assert_eq!(
+            connection.receive(7, false, |data| {
+                assert_eq!(data, b"forward");
+                Ok::<_, i32>(data.len())
+            }),
+            Ok(Ok(7))
+        );
+        assert_eq!(
+            connection.receive(7, false, |_| Ok::<_, i32>(0)),
+            Ok(Err(WOULD_BLOCK))
+        );
+    }
 
     #[test]
     fn sharing_a_tcp_port_requires_the_same_socket_owner() {

@@ -123,6 +123,7 @@ impl UdpSocket {
         if !local.ip().is_unspecified()
             && !local.ip().is_loopback()
             && !(self.inet.family == Family::V4 && local.ip() == PROXY_ADDRESS)
+            && !matches!(local,SocketAddr::V4(v4) if self.network.borrow().tun.local(*v4.ip()))
         {
             return Err(99); // EADDRNOTAVAIL
         }
@@ -159,7 +160,10 @@ impl UdpSocket {
         };
         let loopback = *peer.ip() == Ipv4Addr::LOCALHOST
             || (*peer.ip() == LOOPBACK_BROADCAST && self.broadcast.get());
+        let link = self.network.borrow().tun.route(*peer.ip());
         let allowed = loopback
+            || link.is_some()
+            || self.network.borrow().tun.local(*peer.ip())
             || self.network.borrow().egress.as_ref().is_some_and(|egress| {
                 peer == dns::ENDPOINT && egress.allows_dns() || incoming_id(peer).is_some()
             });
@@ -168,7 +172,11 @@ impl UdpSocket {
             return Err(13); // EACCES
         }
         if self.queue.bound.get().is_none() {
-            let ip = if peer == dns::ENDPOINT {
+            let ip = if let Some(link) = link {
+                link.address.get().ok_or(99)?
+            } else if self.network.borrow().tun.local(*peer.ip()) {
+                *peer.ip()
+            } else if peer == dns::ENDPOINT {
                 PROXY_ADDRESS
             } else {
                 Ipv4Addr::LOCALHOST
@@ -262,6 +270,13 @@ impl UdpSocket {
         if self.inet.family == Family::V4
             && let SocketAddr::V4(v4) = peer
         {
+            if let Some(link) = network.tun.route(*v4.ip()) {
+                if !local.ip().is_unspecified() && local.ip() != link.address.get().ok_or(99)? {
+                    return Err(101);
+                }
+                link.send_udp(local.port(), v4, data, ttl)?;
+                return Ok(written);
+            }
             if *v4.ip() == LOOPBACK_BROADCAST {
                 let source = (Ipv4Addr::LOCALHOST, local.port()).into();
                 network.deliver_local_udp(peer, source, data.to_vec(), ttl);
@@ -303,12 +318,12 @@ impl UdpSocket {
         Ok(written)
     }
 
-    pub(super) fn receive(
+    pub(super) fn receive<E>(
         &self,
         count: usize,
         peek: bool,
-        store: impl FnOnce(&[u8]) -> anyhow::Result<usize>,
-    ) -> anyhow::Result<Result<(usize, usize, SocketAddr, u8), i32>> {
+        store: impl FnOnce(&[u8]) -> Result<usize, E>,
+    ) -> Result<Result<(usize, usize, SocketAddr, u8), i32>, E> {
         if let Some(error) = self.take_error() {
             return Ok(Err(error));
         }
@@ -318,17 +333,17 @@ impl UdpSocket {
         };
         let data = &payload[..payload.len().min(count)];
         let copied = store(data)?;
-        if copied == 0 && !data.is_empty() {
-            return Ok(Err(14)); // EFAULT
-        }
+        let fault = copied != data.len();
         let result = (copied, payload.len(), self.inet.name(*peer), *ttl);
+        // Linux dequeues the datagram before copying it to the caller.
+        // MSG_PEEK retains it even if the destination faults halfway through.
         if !peek {
             self.queue
                 .used
                 .set(self.queue.used.get() - payload.len() - DATAGRAM_OVERHEAD);
             messages.pop_front();
         }
-        Ok(Ok(result))
+        Ok(if fault { Err(14) } else { Ok(result) }) // EFAULT
     }
 
     pub(super) fn poll_state(&self) -> (u64, [u64; 2]) {

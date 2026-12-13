@@ -1,8 +1,9 @@
+use crate::error::{BuildError, BuildResult, ensure};
 use std::fmt::Write as _;
 use std::io::BufRead;
 use std::path::Path;
 
-use anyhow::{Context as _, ensure};
+use anyhow::Context as _;
 use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
 
 use super::ir::{Address, Operand};
@@ -36,9 +37,10 @@ impl Layout {
         names: &[&'static str],
         work: &Path,
         unit: &str,
-    ) -> anyhow::Result<Self> {
+    ) -> BuildResult<Self> {
         let (mut layout, source) = Self::from_ir(super::open_ir(input)?, names)
-            .with_context(|| format!("Reading type definitions from {}", input.display()))?;
+            .with_context(|| format!("Reading type definitions from {}", input.display()))
+            .map_err(BuildError::Anyhow)?;
         let ir = work.join(format!("{unit}-layout.ll"));
         let object = work.join(format!("{unit}-layout.o"));
         std::fs::write(&ir, source)?;
@@ -47,7 +49,7 @@ impl Layout {
         Ok(layout)
     }
 
-    pub fn from_ir(reader: impl BufRead, names: &[&'static str]) -> anyhow::Result<(Self, String)> {
+    pub fn from_ir(reader: impl BufRead, names: &[&'static str]) -> BuildResult<(Self, String)> {
         let mut source = String::new();
         let mut structures = Vec::new();
         let mut private_globals = Vec::new();
@@ -80,7 +82,8 @@ impl Layout {
                 continue;
             };
             let fields = super::syntax::structure_fields(definition)
-                .with_context(|| format!("Reading fields of {name}"))?;
+                .with_context(|| format!("Reading fields of {name}"))
+                .map_err(BuildError::Anyhow)?;
             structures.push(Structure {
                 ir_name,
                 constant: ir_name
@@ -148,7 +151,7 @@ impl Layout {
             .map(|(name, value)| (name.as_str(), value.as_str()))
     }
 
-    pub fn read_constants(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
+    pub fn read_constants(&mut self, bytes: &[u8]) -> BuildResult<()> {
         let object = object::File::parse(bytes)?;
         ensure!(
             object.architecture() == object::Architecture::Aarch64,
@@ -158,15 +161,21 @@ impl Layout {
             object.is_little_endian(),
             "Expected little-endian layout constants"
         );
-        let read_constant = |name: &str| -> anyhow::Result<u64> {
+        let read_constant = |name: &str| -> BuildResult<u64> {
             let symbol = object
                 .symbol_by_name(name)
-                .with_context(|| format!("Missing layout constant: {name}"))?;
-            let section = object
-                .section_by_index(symbol.section_index().context("Missing layout section")?)?;
+                .with_context(|| format!("Missing layout constant: {name}"))
+                .map_err(BuildError::Anyhow)?;
+            let section = object.section_by_index(
+                symbol
+                    .section_index()
+                    .context("Missing layout section")
+                    .map_err(BuildError::Anyhow)?,
+            )?;
             let bytes = section
                 .data_range(symbol.address(), 8)?
-                .context("Truncated layout constant")?;
+                .context("Truncated layout constant")
+                .map_err(BuildError::Anyhow)?;
             Ok(u64::from_le_bytes(bytes.try_into()?))
         };
         for structure in &mut self.structures {
@@ -200,19 +209,21 @@ impl Layout {
         Ok(())
     }
 
-    fn structure(&self, name: &str) -> anyhow::Result<&Structure> {
+    fn structure(&self, name: &str) -> BuildResult<&Structure> {
         self.structures
             .iter()
             .find(|structure| structure.ir_name == name)
             .with_context(|| format!("Unknown structure: {name}"))
+            .map_err(BuildError::Anyhow)
     }
 
-    pub fn size(&self, name: &str) -> anyhow::Result<u64> {
+    pub fn size(&self, name: &str) -> BuildResult<u64> {
         if name.starts_with('[') {
             let (count, element) = super::ir::array_type(name)?;
             return count
                 .checked_mul(self.size(element)?)
-                .context("IR array size overflow");
+                .context("IR array size overflow")
+                .map_err(BuildError::Anyhow);
         }
         if name.starts_with('%') {
             return Ok(self.structure(name)?.size);
@@ -220,19 +231,23 @@ impl Layout {
         super::ir::scalar_size(name)
     }
 
-    pub fn address(&self, arguments: &str) -> anyhow::Result<Address> {
+    pub fn address(&self, arguments: &str) -> BuildResult<Address> {
         let arguments = arguments.strip_prefix("inbounds ").unwrap_or(arguments);
         let arguments = arguments
             .strip_prefix('(')
             .and_then(|inner| inner.strip_suffix(')'))
             .unwrap_or(arguments);
         let mut arguments = arguments.split(", ");
-        let mut element = arguments.next().context("Missing address type")?;
+        let mut element = arguments
+            .next()
+            .context("Missing address type")
+            .map_err(BuildError::Anyhow)?;
         let stride = self.size(element)?;
         let base = arguments
             .next()
             .and_then(|term| term.strip_prefix("ptr "))
-            .context("Missing address base")?;
+            .context("Missing address base")
+            .map_err(BuildError::Anyhow)?;
         let base = if base == "@memblock" {
             Operand::Memblock
         } else {
@@ -241,7 +256,8 @@ impl Layout {
         let index: Operand = arguments
             .next()
             .and_then(|term| term.strip_prefix("i64 "))
-            .context("Missing address index")?
+            .context("Missing address index")
+            .map_err(BuildError::Anyhow)?
             .parse()?;
         let (mut offset, mut dynamic) = match index {
             Operand::Bits(value) => (value.wrapping_mul(stride), None),
@@ -251,7 +267,8 @@ impl Layout {
             let (delta, next) = if element.starts_with('[') {
                 let index: Operand = field
                     .strip_prefix("i64 ")
-                    .context("Unsupported array field index type")?
+                    .context("Unsupported array field index type")
+                    .map_err(BuildError::Anyhow)?
                     .parse()?;
                 let (length, child) = super::ir::array_type(element)?;
                 let stride = self.size(child)?;
@@ -260,7 +277,8 @@ impl Layout {
                         ensure!(value < length, "Array field index out of bounds");
                         value
                             .checked_mul(stride)
-                            .context("Array field offset overflow")?
+                            .context("Array field offset overflow")
+                            .map_err(BuildError::Anyhow)?
                     }
                     value => {
                         ensure!(dynamic.is_none(), "Multiple dynamic indices in one address");
@@ -273,13 +291,15 @@ impl Layout {
                 let structure = self.structure(element)?;
                 let field = field
                     .strip_prefix("i32 ")
-                    .context("Unsupported field index type")?
+                    .context("Unsupported field index type")
+                    .map_err(BuildError::Anyhow)?
                     .parse::<usize>()?;
                 (
                     *structure
                         .offsets
                         .get(field)
-                        .context("Field index out of bounds")?,
+                        .context("Field index out of bounds")
+                        .map_err(BuildError::Anyhow)?,
                     structure.fields[field].as_str(),
                 )
             };

@@ -19,6 +19,8 @@ Options:
           Keep guest streams separate even when all three use the same terminal
       --memory <SIZE>
           Limit guest RAM (bytes, K, M, or G)
+      --host-cpus <COUNT>
+          Limit how many host processes can execute guest instructions at once. The guest CPU count stays the same [default: 1]
       --process-limit <COUNT>
           Maximum number of guest processes, including init. Defaults to 24
       --control <ENDPOINT>

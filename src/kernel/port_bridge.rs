@@ -1,3 +1,4 @@
+use crate::kernel::{KernelError, KernelResult};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::{Duration, Instant};
 
@@ -25,7 +26,7 @@ struct Connection {
 }
 
 impl PortBridge {
-    pub(super) fn pump(&mut self, network: &SharedNetwork) -> anyhow::Result<bool> {
+    pub(super) fn pump(&mut self, network: &SharedNetwork) -> bool {
         let accepted = network
             .borrow_mut()
             .egress
@@ -56,11 +57,10 @@ impl PortBridge {
                 .as_mut()
                 .expect("port broker")
                 .take_incoming(id);
-            let result = connection.service(&mut stream);
+            let (moved, finished) = connection.service(&mut stream);
             let mut network_ref = network.borrow_mut();
             let broker = network_ref.egress.as_mut().expect("port broker");
             broker.put_incoming(id, stream);
-            let (moved, finished) = result?;
             if finished {
                 broker.close(id);
             }
@@ -72,7 +72,7 @@ impl PortBridge {
                 index += 1;
             }
         }
-        Ok(progress)
+        progress
     }
 
     pub(super) fn next_deadline(&self) -> Option<Instant> {
@@ -82,7 +82,7 @@ impl PortBridge {
             .min()
     }
 
-    pub(super) fn finish(&mut self, network: &SharedNetwork) -> anyhow::Result<()> {
+    pub(super) fn finish(&mut self, network: &SharedNetwork) -> KernelResult<()> {
         let deadline = Instant::now() + Duration::from_secs(2);
         for connection in &mut self.connections {
             connection.host_ended = true;
@@ -93,8 +93,12 @@ impl PortBridge {
             .any(|connection| connection.connecting.is_none() && !connection.guest_ended)
             && Instant::now() < deadline
         {
-            let progressed = network.borrow_mut().pump_egress()?.unwrap_or(false);
-            if self.pump(network)? || progressed {
+            let progressed = network
+                .borrow_mut()
+                .pump_egress()
+                .map_err(|e| KernelError::Io(e).context("Draining forwarded connections"))?
+                .unwrap_or(false);
+            if self.pump(network) || progressed {
                 continue;
             }
             let network = network.borrow();
@@ -107,7 +111,7 @@ impl PortBridge {
             };
             match poll(&mut [PollFd::from_borrowed_fd(fd, flags)], Some(&timeout)) {
                 Ok(_) | Err(rustix::io::Errno::INTR) => {}
-                Err(error) => return Err(error.into()),
+                Err(e) => return Err(KernelError::Os(e).context("Polling the network broker")),
             }
         }
         Ok(())
@@ -115,15 +119,15 @@ impl PortBridge {
 }
 
 impl Connection {
-    fn service(&mut self, stream: &mut Stream) -> anyhow::Result<(bool, bool)> {
+    fn service(&mut self, stream: &mut Stream) -> (bool, bool) {
         if stream.connected().is_err() {
-            return Ok((false, true));
+            return (false, true);
         }
         let mut progress = false;
         if let Some((retry, deadline)) = self.connecting {
             let now = Instant::now();
             if now < retry {
-                return Ok((false, false));
+                return (false, false);
             }
             match self.socket.connect_local(self.target) {
                 Ok(()) => {
@@ -132,9 +136,9 @@ impl Connection {
                 }
                 Err(111 | 114 | 115) if now < deadline => {
                     self.connecting = Some((now + CONNECT_RETRY, deadline));
-                    return Ok((false, false));
+                    return (false, false);
                 }
-                Err(_) => return Ok((false, true)),
+                Err(_) => return (false, true),
             }
         }
         if !self.host_ended
@@ -146,7 +150,7 @@ impl Connection {
                     progress |= count != 0;
                 }
                 Err(WOULD_BLOCK) => {}
-                Err(_) => return Ok((false, true)),
+                Err(_) => return (false, true),
             }
         }
         if !self.host_ended && stream.read_ended() {
@@ -155,11 +159,12 @@ impl Connection {
             progress = true;
         }
         if !self.guest_ended && stream.can_write() {
-            match self.socket.receive(MAX_PAYLOAD, false, |data| {
-                stream
-                    .send(data)
-                    .map_err(|error| std::io::Error::from_raw_os_error(error).into())
-            })? {
+            // A failed send must leave the TCP input unconsumed. Both ends
+            // return socket errnos and affect only this forwarded connection.
+            let result = self
+                .socket
+                .receive(MAX_PAYLOAD, false, |data| stream.send(data));
+            match result.flatten() {
                 Ok(0) => {
                     stream.shutdown_write();
                     self.guest_ended = true;
@@ -167,9 +172,9 @@ impl Connection {
                 }
                 Ok(_) => progress = true,
                 Err(WOULD_BLOCK) => {}
-                Err(_) => return Ok((false, true)),
+                Err(_) => return (false, true),
             }
         }
-        Ok((progress, self.host_ended && self.guest_ended))
+        (progress, self.host_ended && self.guest_ended)
     }
 }

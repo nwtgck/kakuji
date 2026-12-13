@@ -1,9 +1,11 @@
+use crate::cli::CliResult;
+use crate::diagnostic::ensure;
 use std::ffi::OsString;
 use std::io::{self, IsTerminal as _};
 use std::path::PathBuf;
+use std::str::FromStr as _;
 
-use anyhow::ensure;
-use clap::{Args, ValueEnum};
+use clap::{Args, ValueEnum, builder::TypedValueParser as _, error::ErrorKind};
 
 use crate::host::process::{self, RunOptions};
 use crate::image::registry::ImageReference;
@@ -19,7 +21,24 @@ enum PullPolicy {
     Never,
 }
 
+// Docker stops interpreting launcher options at IMAGE. Capture the whole tail
+// as one positional so even a leading --help belongs to the entrypoint.
+// Show the image and the optional command separately in the help.
+const USAGE: &str = "kakuji container run [OPTIONS] <IMAGE> [COMMAND]...";
+
 #[derive(Args)]
+#[command(
+    override_usage = USAGE,
+    help_template = "{about-with-newline}
+{usage-heading} {usage}
+
+Arguments:
+  <IMAGE>       Image name with an optional tag or digest
+  [COMMAND]...  Replace the image's Cmd
+
+Options:
+{options}"
+)]
 pub(super) struct RunArgs {
     /// Keep standard input open.
     #[arg(short, long)]
@@ -45,15 +64,37 @@ pub(super) struct RunArgs {
     /// Bind a host path into the guest. Defaults to read-write.
     #[arg(short = 'v', long, value_name = "HOST_PATH:GUEST_PATH[:ro|rw]")]
     volume: Vec<OsString>,
-    /// Image name with an optional tag or digest.
-    #[arg(value_name = "IMAGE")]
-    image: ImageReference,
-    /// Replace the image's Cmd.
-    #[arg(trailing_var_arg = true, value_name = "COMMAND", num_args = 1..)]
-    pub(super) command: Vec<OsString>,
+    #[arg(trailing_var_arg = true, required = true, value_name = "IMAGE", num_args = 1..)]
+    pub(super) image_and_command: Vec<OsString>,
 }
 
-pub(super) fn run(args: RunArgs) -> anyhow::Result<u8> {
+pub(super) fn split_command(
+    args: &[OsString],
+) -> clap::error::Result<(ImageReference, &[OsString])> {
+    let (image, command) = args
+        .split_first()
+        .ok_or_else(|| clap::Error::raw(ErrorKind::MissingRequiredArgument, "Missing image"))?;
+    // Use clap's normal validation and exit status for the image name only.
+    let image = ImageReference::from_str.parse_ref(
+        &clap::Command::new("run").override_usage(USAGE),
+        Some(&clap::Arg::new("IMAGE").required(true)),
+        image,
+    )?;
+    let command = match command {
+        [separator, rest @ ..] if separator == "--" => rest,
+        _ => command,
+    };
+    Ok((image, command))
+}
+
+pub(super) fn run(args: RunArgs) -> CliResult<u8> {
+    let (image, command) = match split_command(&args.image_and_command) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            error.print()?;
+            return Ok(u8::try_from(error.exit_code())?);
+        }
+    };
     let Platform::LinuxArm64 = args.platform;
     let env = super::env_file::read(&args.env_file)?.arguments(args.env)?;
     ensure!(
@@ -64,7 +105,7 @@ pub(super) fn run(args: RunArgs) -> anyhow::Result<u8> {
         .volume
         .into_iter()
         .map(super::super::mount::volume)
-        .collect::<anyhow::Result<_>>()?;
+        .collect::<CliResult<_>>()?;
     let mounts = crate::host::mount::Sources::prepare(bindings)?;
     let executable = process::current_executable()?;
     let fetch = match args.pull {
@@ -72,19 +113,20 @@ pub(super) fn run(args: RunArgs) -> anyhow::Result<u8> {
         PullPolicy::Always => Fetch::Refresh,
         PullPolicy::Never => Fetch::LocalOnly,
     };
-    let path = fetch.resolve(&executable, &args.image)?;
+    let path = fetch.resolve(&executable, &image)?;
     let cpu = process::Cpu::Rust { memory: None };
     let process_limit = cpu.default_process_limit(false);
     process::run_worker(
         &executable,
         &path,
-        &args.command,
+        command,
         RunOptions {
             env,
             mounts,
             tty: args.tty,
             stdin: args.interactive,
             cpu,
+            host_cpus: 1,
             gui: None,
             control: None,
             event_log: None,
@@ -96,4 +138,5 @@ pub(super) fn run(args: RunArgs) -> anyhow::Result<u8> {
             process_limit,
         },
     )
+    .map_err(crate::cli::CliError::Host)
 }

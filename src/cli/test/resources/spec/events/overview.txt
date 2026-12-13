@@ -4,10 +4,13 @@ Event subscriptions observe the whole guest, including additional commands, inde
 
 Event names
   syscall.unsupported
+  syscall.aborted
+  socket.unsupported_family
   socket.unsupported_option
   network.denied
   cpu.unsupported_instruction
   cpu.memory_fault
+  cpu.breakpoint
 
 Methods
   events.subscribe    Create or replace this connection's subscription.

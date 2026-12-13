@@ -18,7 +18,7 @@ fn check(word: u32, regs: Registers, cpus: &mut [Interpreter; 2]) -> anyhow::Res
     let mut pc = CODE;
     let mut retired = 42;
     let mut remaining = 1;
-    let expected = reference.step(&op, CODE, retired);
+    let expected = reference.step(&op, CODE);
     let result = fast
         .run_compact::<false>(&line, &mut pc, &mut retired, &mut remaining)
         .map(|()| pc);
@@ -113,7 +113,7 @@ fn compact_steps_match_the_full_interpreter_at_operand_boundaries() -> anyhow::R
 #[test]
 fn packed_line_state_preserves_faults_targets_and_budgets() {
     use super::super::USER_END;
-    const COUNT: u32 = 0xd53b_e041; // mrs x1, cntvct_el0
+    const FREQUENCY: u32 = 0xd53b_e001; // mrs x1, cntfrq_el0
     const ADD: u32 = 0x9100_0400; // add x0, x0, #1
     let mut fast = Interpreter::new();
     let mut reference = Interpreter::new();
@@ -130,7 +130,7 @@ fn packed_line_state_preserves_faults_targets_and_budgets() {
                 0xf940_006a, // ldr x10, [x3]
                 0xb5ff_ffc0, // cbnz x0, #-8
             ] {
-                let words = [ADD, COUNT, last];
+                let words = [ADD, FREQUENCY, last];
                 let entry = start + slot * 4;
                 let mut line = Instructions::empty();
                 for (i, word) in words.iter().take((64 - slot) as usize).enumerate() {
@@ -161,7 +161,7 @@ fn packed_line_state_preserves_faults_targets_and_budgets() {
                                 else {
                                     break;
                                 };
-                                match reference.step(&decode(*word), expected_pc, expected_count) {
+                                match reference.step(&decode(*word), expected_pc) {
                                     Err(stop) => {
                                         expected = Err(stop);
                                         break;
@@ -219,7 +219,7 @@ fn packed_state_survives_repeated_budget_rollover() -> anyhow::Result<()> {
                 for (dst, inst) in
                     page[at..]
                         .chunks_exact_mut(4)
-                        .zip([0x91000400u32, 0xd53be041, 0x17fffffe])
+                        .zip([0x91000400u32, 0x91000421, 0x17fffffe])
                 {
                     dst.copy_from_slice(&inst.to_le_bytes());
                 }
@@ -232,7 +232,7 @@ fn packed_state_survives_repeated_budget_rollover() -> anyhow::Result<()> {
                     assert_eq!(event.instructions, total);
                     assert_eq!(event.pc, base + at as u64 + 4 * (total % 3));
                     assert_eq!(event.registers[0], total.div_ceil(3));
-                    assert_eq!(event.registers[1], 1 + ((total - 2) / 3) * 3);
+                    assert_eq!(event.registers[1], (total + 1) / 3);
                 }
             }
         }

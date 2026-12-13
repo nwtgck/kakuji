@@ -236,3 +236,91 @@ else:
     assert!(output.stderr.is_empty(), "{output:?}");
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn direct_file_attribute_calls_reject_at_fdcwd() -> anyhow::Result<()> {
+    let script = r#"
+import ctypes, errno, os, stat
+libc = ctypes.CDLL(None, use_errno=True)
+os.mkdir('/tmp/attributes', 0o700)
+os.chdir('/tmp/attributes')
+for call, args in [(libc.fchmod, (0o750,)), (libc.fchown, (-1, -1))]:
+    assert call(-100, *args) == -1
+    assert ctypes.get_errno() == errno.EBADF
+    assert stat.S_IMODE(os.stat('.').st_mode) == 0o700
+# AT_FDCWD still selects the working directory with AT_EMPTY_PATH.
+assert libc.syscall(452, -100, b'', 0o750, 0x1000) == 0
+assert stat.S_IMODE(os.stat('.').st_mode) == 0o750
+assert libc.fchownat(-100, b'', -1, -1, 0x1000) == 0
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn inotify_distinguishes_fifo_io_from_directory_events() -> anyhow::Result<()> {
+    let script = r#"
+import ctypes, os, struct
+libc = ctypes.CDLL(None)
+os.chdir('/tmp')
+os.mkfifo('src')
+os.mkfifo('dst')
+watch = libc.inotify_init1(os.O_NONBLOCK)
+access, modify, close_write, close_read, opened, directory = 1, 2, 8, 16, 32, 0x40000000
+src, dst, parent = (libc.inotify_add_watch(watch, name, 0x3b)
+                    for name in (b'src', b'dst', b'.'))
+assert min(src, dst, parent) > 0
+
+def expect(*expected):
+    try:
+        data = os.read(watch, 4096)
+    except BlockingIOError:
+        data = b''
+    events = []
+    while data:
+        wd, mask, _, n = struct.unpack_from('iIII', data)
+        events.append((wd, mask, data[16:16+n].rstrip(b'\0')))
+        data = data[16+n:]
+    assert events == list(expected), events
+
+a = os.open('src', os.O_RDWR | os.O_NONBLOCK)
+b = os.open('dst', os.O_RDWR | os.O_NONBLOCK)
+expect((parent, opened, b'src'), (src, opened, b''),
+       (parent, opened, b'dst'), (dst, opened, b''))
+alias = os.dup(a)
+os.close(alias)
+assert os.write(a, b'') == 0
+expect()
+assert os.write(a, b'ab') == 2
+expect((src, modify, b''))
+assert libc.tee(a, b, 1, 0) == 1
+expect((src, access, b''), (dst, modify, b''))
+assert os.splice(a, b, 1) == 1
+expect((dst, modify, b''), (src, access, b''))
+assert os.read(a, 1) == b'b' and os.read(b, 2) == b'aa'
+expect((src, access, b''), (dst, access, b''))
+os.close(a)
+os.close(b)
+expect((parent, close_write, b'src'), (src, close_write, b''),
+       (parent, close_write, b'dst'), (dst, close_write, b''))
+os.listdir('.')
+expect((parent, directory | opened, b''), (parent, directory | access, b''),
+       (parent, directory | close_read, b''))
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}

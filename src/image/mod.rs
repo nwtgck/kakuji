@@ -1,3 +1,6 @@
+mod error;
+use crate::diagnostic::ensure;
+pub(crate) use error::{ImageError, ImageResult};
 mod archive;
 mod data;
 mod launch;
@@ -9,15 +12,15 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read as _, Seek as _, Write};
 
-use anyhow::{Context as _, ensure};
+use anyhow::Context as _;
 
 use archive::Image;
 pub(crate) use archive::MAX_ARCHIVE_BYTES;
-pub(crate) use data::{Device, FileData};
+pub(crate) use data::{Device, FileData, FileReadError};
 pub(crate) use launch::Launch;
 pub(crate) use rootfs::{Content, ImageNode, ImageRootfs};
 
-fn regular_file_size(file: &File) -> anyhow::Result<u64> {
+fn regular_file_size(file: &File) -> ImageResult<u64> {
     let metadata = rustix::fs::fstat(file)?;
     ensure!(
         rustix::fs::FileType::from_raw_mode(metadata.st_mode) == rustix::fs::FileType::RegularFile,
@@ -26,11 +29,12 @@ fn regular_file_size(file: &File) -> anyhow::Result<u64> {
     Ok(u64::try_from(metadata.st_size)?)
 }
 
-fn has_prepared_signature(file: &mut File) -> anyhow::Result<bool> {
+fn has_prepared_signature(file: &mut File) -> ImageResult<bool> {
     let mut prefix = [0; prepared::MAGIC.len()];
     file.rewind()?;
     file.read_exact(&mut prefix)
-        .context("Reading image signature")?;
+        .context("Reading image signature")
+        .map_err(ImageError::Anyhow)?;
     if !prefix.starts_with(&prepared::MAGIC[..7]) {
         return Ok(false);
     }
@@ -45,24 +49,27 @@ pub(crate) fn load(
     mut file: File,
     spool: File,
     command: Option<Vec<OsString>>,
-) -> anyhow::Result<(Launch, ImageRootfs)> {
+) -> ImageResult<(Launch, ImageRootfs)> {
     let size = regular_file_size(&file)?;
     let (config, rootfs) = if has_prepared_signature(&mut file)? {
-        prepared::read(file, size).context("Reading the prepared Kakuji image")?
+        prepared::read(file, size)
+            .context("Reading the prepared Kakuji image")
+            .map_err(ImageError::Anyhow)?
     } else {
         Image::open(file)?
             .extract(spool)
-            .context("Reading the Docker image")?
+            .context("Reading the Docker image")
+            .map_err(ImageError::Anyhow)?
     };
     Ok((config.launch(command)?, rootfs))
 }
 
-pub(crate) fn prepare(file: File, spool: File, output: impl Write) -> anyhow::Result<()> {
+pub(crate) fn prepare(file: File, spool: File, output: impl Write) -> ImageResult<()> {
     let (config, rootfs) = Image::open(file)?.extract(spool)?;
     prepared::write(config, rootfs, output)
 }
 
-pub(crate) fn copy_prepared(mut file: File, mut output: impl Write) -> anyhow::Result<()> {
+pub(crate) fn copy_prepared(mut file: File, mut output: impl Write) -> ImageResult<()> {
     let size = regular_file_size(&file)?;
     ensure!(
         has_prepared_signature(&mut file)?,

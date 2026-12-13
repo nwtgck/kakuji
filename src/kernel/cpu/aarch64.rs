@@ -1,10 +1,12 @@
+use crate::diagnostic::Required as _;
+use crate::diagnostic::ensure;
+use crate::kernel::{KernelError, KernelResult};
 mod compact;
 mod pages;
 
 use std::ops::Range;
 use std::rc::Rc;
 
-use anyhow::{Context as _, ensure};
 use compact::{Cursor, Instructions};
 use pages::{Contents, Page, Pages};
 
@@ -12,11 +14,13 @@ use crate::guest::memory_budget::Page as ManagedPage;
 use crate::guest::shared_memory::{MemoryPage, SharedPage};
 
 use super::super::address_space::USER_END;
+#[cfg(test)]
+use super::READ;
 use super::decode::{
     Address, Atomic, AtomicMode, Binary, Branch, DataReg, LaneTransfer, Logic, Move, Op, Operand,
     Reg, SystemReg, Transfer, Unary, VectorTransfer, Width, decode, rotate, sign_extend,
 };
-use super::{Access, CpuEvent, EXECUTE, Engine, PAGE, READ, Registers, Stop, WRITE};
+use super::{Access, CpuEvent, EXECUTE, Engine, GuestMonotonic, PAGE, Registers, Stop, WRITE};
 
 const INITIAL_LINE_CACHE_SIZE: usize = 1024;
 const MAX_LINE_CACHE_SIZE: usize = 4096;
@@ -66,9 +70,18 @@ struct CachedLine {
     // The low bit of an aligned line address is free to tag writable code.
     base_and_flags: u64,
     ops: Rc<Instructions>,
+    // An executable file page may change through a writable alias, even
+    // when this mapping is read-only.
+    shared: Option<(Rc<MemoryPage>, u64)>,
 }
 
 impl CachedLine {
+    fn current(&self) -> bool {
+        self.shared
+            .as_ref()
+            .is_none_or(|(page, revision)| page.write_revision() == *revision)
+    }
+
     fn base(&self) -> u64 {
         self.base_and_flags & !MUTABLE_CODE
     }
@@ -102,6 +115,7 @@ impl Reservation {
 
 pub(super) struct Interpreter {
     regs: Registers,
+    clock: GuestMonotonic,
     retired: u64,
     awaiting_result: bool,
     reservation: Option<Reservation>,
@@ -113,9 +127,26 @@ pub(super) struct Interpreter {
 }
 
 impl Interpreter {
+    pub(super) fn swap_memory(&mut self, next: &mut Self) {
+        // A context switch clears the exclusive monitor, including when
+        // the next process uses the same virtual addresses.
+        self.reservation = None;
+        next.reservation = None;
+        std::mem::swap(&mut self.pages, &mut next.pages);
+        std::mem::swap(&mut self.lines, &mut next.lines);
+        std::mem::swap(&mut self.line_evictions, &mut next.line_evictions);
+        std::mem::swap(&mut self.code_generation, &mut next.code_generation);
+    }
+
+    #[cfg(test)]
     pub(super) fn new() -> Self {
+        Self::with_clock(GuestMonotonic::default())
+    }
+
+    pub(super) fn with_clock(clock: GuestMonotonic) -> Self {
         Self {
             regs: Registers::new(0, 0),
+            clock,
             retired: 0,
             awaiting_result: false,
             reservation: None,
@@ -127,15 +158,15 @@ impl Interpreter {
         }
     }
 
-    pub(super) fn with_limit(bytes: u64) -> Self {
+    pub(super) fn with_limit(bytes: u64, clock: GuestMonotonic) -> Self {
         let pages = usize::try_from(bytes / PAGE as u64).unwrap_or(usize::MAX);
         Self {
             mapping_limit: pages.saturating_mul(2),
-            ..Self::new()
+            ..Self::with_clock(clock)
         }
     }
 
-    fn map(&mut self, base: u64, permissions: u64, contents: Contents) -> anyhow::Result<()> {
+    fn map(&mut self, base: u64, permissions: u64, contents: Contents) -> KernelResult<()> {
         ensure!(
             base < USER_END && base & PAGE_MASK == 0 && permissions <= 7,
             "Invalid CPU page"
@@ -154,7 +185,7 @@ impl Interpreter {
         self.pages.insert(
             base,
             Page {
-                permissions: cpu_permissions(permissions),
+                permissions,
                 contents,
             },
         );
@@ -203,6 +234,7 @@ impl Interpreter {
         if let Some(line) = &self.lines[slot]
             && line.base() == line_start(pc)
             && line.ops.ready(pc)
+            && line.current()
         {
             return Ok((line.ops.clone(), line.base_and_flags & MUTABLE_CODE != 0));
         }
@@ -228,23 +260,22 @@ impl Interpreter {
         }
         let previous = self.lines[slot].take();
         let page = self.page(pc, Access::Execute)?;
-        let shared = matches!(page.contents, Contents::Shared(_));
-        let may_change = shared || page.permissions & WRITE != 0;
+        let shared = match &page.contents {
+            Contents::Shared(page) => Some((page.clone(), page.write_revision())),
+            _ => None,
+        };
+        let may_change = shared.is_some() || page.permissions & WRITE != 0;
         // Execution has released its copy before asking for the next line.
         // Reuse the allocation on collision and decode only missing words on a hit.
-        let reuse = previous.as_ref().is_some_and(|line| line.base() == start) && !shared;
+        let reuse = previous
+            .as_ref()
+            .is_some_and(|line| line.base() == start && line.current());
         let mut ops = previous.map_or_else(|| Rc::new(Instructions::empty()), |line| line.ops);
         let decoded = Rc::get_mut(&mut ops).expect("execution released the cache line");
         if !reuse {
             decoded.clear();
         }
-        // A shared alias can change the next instruction without invalidating
-        // this interpreter's cache, so fetch one word and never install it.
-        let count = if shared {
-            1
-        } else {
-            LINE_WORDS - word_index(pc)
-        };
+        let count = LINE_WORDS - word_index(pc);
         page.with_bytes(|data| {
             for (index, bytes) in data[(pc & PAGE_MASK) as usize..]
                 .chunks_exact(4)
@@ -262,23 +293,17 @@ impl Interpreter {
                 }
             }
         });
-        if !shared {
-            self.lines[slot] = Some(CachedLine {
-                base_and_flags: start | u64::from(may_change),
-                ops: ops.clone(),
-            });
-        }
+        self.lines[slot] = Some(CachedLine {
+            base_and_flags: start | u64::from(may_change),
+            ops: ops.clone(),
+            shared,
+        });
         Ok((ops, may_change))
     }
 
     #[inline(never)]
-    fn run_mutable_line(
-        &mut self,
-        line: &Instructions,
-        origin: u64,
-        cursor: &mut Cursor,
-    ) -> Result<u64, Stop> {
-        self.dispatch::<true>(line, origin, cursor)
+    fn run_mutable_line(&mut self, line: &Instructions, cursor: &mut Cursor) -> Result<u64, Stop> {
+        self.dispatch::<true>(line, cursor)
     }
 
     fn value(&self, reg: Reg, width: Width) -> u64 {
@@ -450,6 +475,11 @@ impl Interpreter {
         {
             page.prepare_write().map_err(|_| Stop::OutOfMemory)?;
             page.write(offset, data);
+            if matches!(page.contents, Contents::Shared(_)) {
+                // A store through a non-executable alias may have replaced
+                // the next instruction in the line being executed.
+                self.code_generation = self.code_generation.wrapping_add(1);
+            }
             return Ok(());
         }
         self.store_slow(address, data)
@@ -486,6 +516,7 @@ impl Interpreter {
             self.reservation = None;
         }
         page.write(offset, &data[..first]);
+        let mut shared = matches!(page.contents, Contents::Shared(_));
         let mut modified_code = (page.permissions & EXECUTE != 0).then_some(base);
         let mut end = base + PAGE as u64;
         if first != data.len() {
@@ -494,6 +525,7 @@ impl Interpreter {
                 .get(base + PAGE as u64)
                 .expect("validated second page");
             page.write(0, &data[first..]);
+            shared |= matches!(page.contents, Contents::Shared(_));
             if page.permissions & EXECUTE != 0 {
                 modified_code = modified_code.or(Some(end));
                 end += PAGE as u64;
@@ -501,6 +533,8 @@ impl Interpreter {
         }
         if let Some(start) = modified_code {
             self.invalidate_code(start..end);
+        } else if shared {
+            self.code_generation = self.code_generation.wrapping_add(1);
         }
         Ok(())
     }
@@ -754,7 +788,7 @@ impl Interpreter {
         Ok(())
     }
 
-    fn system(&mut self, gpr: Reg, system: SystemReg, read: bool, retired: u64) {
+    fn system(&mut self, gpr: Reg, system: SystemReg, read: bool) {
         if read {
             let value = match system {
                 SystemReg::Tls => self.regs.tpidr_el0,
@@ -764,8 +798,8 @@ impl Interpreter {
                 SystemReg::FpStatus => u64::from(self.regs.fpsr),
                 SystemReg::BlockZeroId => 4,
                 SystemReg::CacheType => 0x8444_c004,
-                SystemReg::CounterFrequency => 1_000_000_000,
-                SystemReg::VirtualCounter => retired,
+                SystemReg::CounterFrequency => GuestMonotonic::HZ,
+                SystemReg::VirtualCounter => self.clock.ticks(),
             };
             self.set(gpr, Width::Double, value);
         } else {
@@ -781,7 +815,7 @@ impl Interpreter {
     }
 
     #[inline(never)]
-    fn step(&mut self, op: &Op, pc: u64, retired: u64) -> Result<u64, Stop> {
+    fn step(&mut self, op: &Op, pc: u64) -> Result<u64, Stop> {
         let mut next = pc.wrapping_add(4);
         match *op {
             Op::Hint => {}
@@ -998,7 +1032,7 @@ impl Interpreter {
                 };
                 self.set(dst, width, result);
             }
-            Op::System { gpr, system, read } => self.system(gpr, system, read, retired),
+            Op::System { gpr, system, read } => self.system(gpr, system, read),
         }
         Ok(next)
     }
@@ -1066,16 +1100,23 @@ fn scalar_from_bytes(bytes: &[u8]) -> u64 {
     }
 }
 
-fn cpu_permissions(permissions: u64) -> u64 {
-    if permissions & WRITE != 0 {
-        permissions | READ
-    } else {
-        permissions
-    }
-}
-
 impl Engine for Interpreter {
-    fn reset(&mut self, registers: &Registers) -> anyhow::Result<()> {
+    fn interpreter(&mut self) -> Option<&mut Self> {
+        Some(self)
+    }
+
+    fn slice_start(&self) -> Option<(&Registers, GuestMonotonic)> {
+        (!self.awaiting_result && self.reservation.is_none()).then_some((&self.regs, self.clock))
+    }
+
+    fn accept_slice(&mut self, registers: Registers, retired: u64) -> KernelResult<()> {
+        ensure!(self.slice_start().is_some(), "Unfinished CPU operation");
+        self.regs = registers;
+        self.retired = retired;
+        Ok(())
+    }
+
+    fn reset(&mut self, registers: &Registers) -> KernelResult<()> {
         self.regs = registers.clone();
         self.retired = 0;
         self.awaiting_result = false;
@@ -1086,7 +1127,7 @@ impl Engine for Interpreter {
         Ok(())
     }
 
-    fn run(&mut self, budget: u64) -> anyhow::Result<CpuEvent> {
+    fn run(&mut self, budget: u64) -> KernelResult<CpuEvent> {
         ensure!(
             budget > 0 && !self.awaiting_result,
             "Invalid Rust CPU resume"
@@ -1100,7 +1141,7 @@ impl Engine for Interpreter {
         while remaining > 0 {
             let batch = remaining.min(Cursor::LIMIT);
             // Bias the tick count so the same bit marks a full or partial
-            // batch. Restore the guest-visible count modulo 2^64.
+            // batch. Restore the retired instruction count modulo 2^64.
             let mut count = Cursor::LIMIT - batch;
             let origin = retired.wrapping_sub(count);
             loop {
@@ -1110,9 +1151,9 @@ impl Engine for Interpreter {
                 };
                 let mut ip = Cursor::new(pc, count);
                 let result = if may_change {
-                    self.run_mutable_line(&line, origin, &mut ip)
+                    self.run_mutable_line(&line, &mut ip)
                 } else {
-                    self.dispatch::<false>(&line, origin, &mut ip)
+                    self.dispatch::<false>(&line, &mut ip)
                 };
                 count = ip.count();
                 match result {
@@ -1138,7 +1179,7 @@ impl Engine for Interpreter {
         Ok(self.event(Stop::Budget, pc, retired))
     }
 
-    fn save_registers(&mut self) -> anyhow::Result<Registers> {
+    fn save_registers(&mut self) -> KernelResult<Registers> {
         Ok(self.regs.clone())
     }
 
@@ -1146,14 +1187,14 @@ impl Engine for Interpreter {
         &mut self,
         registers: &Registers,
         awaiting_result: bool,
-    ) -> anyhow::Result<()> {
+    ) -> KernelResult<()> {
         self.regs = registers.clone();
         self.awaiting_result = awaiting_result;
         self.reservation = None;
         Ok(())
     }
 
-    fn map_page(&mut self, base: u64, permissions: u64, bytes: [u8; PAGE]) -> anyhow::Result<()> {
+    fn map_page(&mut self, base: u64, permissions: u64, bytes: [u8; PAGE]) -> KernelResult<()> {
         self.map(base, permissions, Contents::Private(Box::new(bytes)))
     }
 
@@ -1162,7 +1203,7 @@ impl Engine for Interpreter {
         base: u64,
         permissions: u64,
         page: Rc<ManagedPage>,
-    ) -> anyhow::Result<()> {
+    ) -> KernelResult<()> {
         self.map(base, permissions, Contents::Managed(page))
     }
 
@@ -1173,31 +1214,34 @@ impl Engine for Interpreter {
         }
     }
 
-    fn map_shared(&mut self, base: u64, permissions: u64, page: &SharedPage) -> anyhow::Result<()> {
+    fn map_shared(&mut self, base: u64, permissions: u64, page: &SharedPage) -> KernelResult<()> {
         let page = page
             .contents()
-            .context("Rust CPU requires in-memory shared pages")?;
+            .or_invariant("Rust CPU requires in-memory shared pages")?;
         self.map(base, permissions, Contents::Shared(page.clone()))
     }
 
-    fn read_page(&mut self, base: u64) -> anyhow::Result<[u8; PAGE]> {
+    fn read_page(&mut self, base: u64) -> KernelResult<[u8; PAGE]> {
         Ok(self
             .pages
             .get(base)
-            .context("Missing CPU page")?
+            .or_invariant("Missing CPU page")?
             .with_bytes(|bytes| *bytes))
     }
 
-    fn write_page(&mut self, base: u64, offset: usize, bytes: &[u8]) -> anyhow::Result<()> {
+    fn write_page(&mut self, base: u64, offset: usize, bytes: &[u8]) -> KernelResult<()> {
         ensure!(
             offset < PAGE && bytes.len() <= PAGE - offset,
             "Invalid CPU page write"
         );
-        self.store(base + offset as u64, bytes)
-            .map_err(|stop| anyhow::anyhow!("Writing CPU page: {stop:?}"))
+        self.store(base + offset as u64, bytes).map_err(|stop| {
+            KernelError::Diagnostic(crate::diagnostic::DiagnosticError::new(format!(
+                "Writing CPU page: {stop:?}"
+            )))
+        })
     }
 
-    fn unmap(&mut self, range: Range<u64>) -> anyhow::Result<()> {
+    fn unmap(&mut self, range: Range<u64>) -> KernelResult<()> {
         self.reservation = None;
         if self.pages.remove_range(range.clone()) {
             self.invalidate_code(range);
@@ -1205,18 +1249,15 @@ impl Engine for Interpreter {
         Ok(())
     }
 
-    fn protect(&mut self, range: Range<u64>, permissions: u64) -> anyhow::Result<()> {
+    fn protect(&mut self, range: Range<u64>, permissions: u64) -> KernelResult<()> {
         self.reservation = None;
-        if self
-            .pages
-            .protect(range.clone(), cpu_permissions(permissions))
-        {
+        if self.pages.protect(range.clone(), permissions) {
             self.invalidate_code(range);
         }
         Ok(())
     }
 
-    fn syscall_result(&mut self, value: u64) -> anyhow::Result<()> {
+    fn syscall_result(&mut self, value: u64) -> KernelResult<()> {
         ensure!(self.awaiting_result, "No Rust CPU syscall to resume");
         self.regs.x[0] = value;
         self.awaiting_result = false;
@@ -1224,7 +1265,7 @@ impl Engine for Interpreter {
         Ok(())
     }
 
-    fn finish(&mut self) -> anyhow::Result<()> {
+    fn finish(&mut self) -> KernelResult<()> {
         Ok(())
     }
 }

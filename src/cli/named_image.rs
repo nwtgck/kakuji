@@ -1,16 +1,20 @@
+use crate::cli::{CliError, CliResult};
+use crate::diagnostic::ensure;
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, ensure};
+use anyhow::Context as _;
 use clap::ValueEnum;
 
 use crate::host::process;
 use crate::image::registry::{ImageReference, ImageStore};
 
-pub(super) fn pull(image: &ImageReference, progress: &mut dyn io::Write) -> anyhow::Result<String> {
+pub(super) fn pull(image: &ImageReference, progress: &mut dyn io::Write) -> CliResult<String> {
     let executable = process::current_executable()?;
-    ImageStore::open()?.pull(&executable, image, progress)
+    ImageStore::open()?
+        .pull(&executable, image, progress)
+        .map_err(CliError::Image)
 }
 
 // `run --image` and `prepare --image` share Kakuji's CLI. Docker-compatible
@@ -23,8 +27,11 @@ pub(super) enum PullPolicy {
 }
 
 impl PullPolicy {
-    pub(super) fn resolve_name(self, executable: &Path, name: &OsStr) -> anyhow::Result<PathBuf> {
-        let name = name.to_str().context("Expected a UTF-8 image name")?;
+    pub(super) fn resolve_name(self, executable: &Path, name: &OsStr) -> CliResult<PathBuf> {
+        let name = name
+            .to_str()
+            .context("Expected a UTF-8 image name")
+            .map_err(CliError::Anyhow)?;
         let fetch = match self {
             Self::Missing => Fetch::IfMissing,
             Self::Always => Fetch::Refresh,
@@ -41,11 +48,7 @@ pub(super) enum Fetch {
 }
 
 impl Fetch {
-    pub(super) fn resolve(
-        self,
-        executable: &Path,
-        image: &ImageReference,
-    ) -> anyhow::Result<PathBuf> {
+    pub(super) fn resolve(self, executable: &Path, image: &ImageReference) -> CliResult<PathBuf> {
         let store = ImageStore::open()?;
         let path = store.path(image);
         if self.should_pull(image, &path)? {
@@ -54,7 +57,7 @@ impl Fetch {
         Ok(path)
     }
 
-    fn should_pull(self, image: &ImageReference, path: &Path) -> anyhow::Result<bool> {
+    fn should_pull(self, image: &ImageReference, path: &Path) -> CliResult<bool> {
         match self {
             Self::Refresh => Ok(true),
             Self::IfMissing => Ok(!path.try_exists()?),

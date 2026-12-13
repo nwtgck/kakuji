@@ -1,10 +1,12 @@
 use super::generated::numbers::*;
+use super::tmpfs_syscalls::DirectoryError;
 use super::{
     AT_FDCWD, ActivePath, O_PATH, PAGE, S_IFDIR, S_IFMT, S_IFREG, SyscallContext, UserString, io,
     read_u32, read_u64,
 };
 use crate::kernel::credentials::{FileIdentity, READ, WRITE};
 use crate::kernel::tmpfs::{XATTR_CREATE, XATTR_REPLACE};
+use crate::kernel::{KernelError, KernelResult};
 
 const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 const AT_EMPTY_PATH: u64 = 0x1000;
@@ -84,20 +86,21 @@ fn check_access(
     Ok(())
 }
 
-impl SyscallContext<'_, '_> {
+impl<'a, 'image> SyscallContext<'a, 'image> {
     pub(super) fn xattr_call(
         &mut self,
+        peers: super::Peers<'_, 'a, 'image>,
         memory: &[u8],
         call: u64,
         regs: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         use Operation::*;
         let op = match call {
             SYS_SETXATTR | SYS_LSETXATTR | SYS_FSETXATTR | SYS_SETXATTRAT => Set,
             SYS_GETXATTR | SYS_LGETXATTR | SYS_FGETXATTR | SYS_GETXATTRAT => Get,
             SYS_LISTXATTR | SYS_LLISTXATTR | SYS_FLISTXATTR | SYS_LISTXATTRAT => List,
             SYS_REMOVEXATTR | SYS_LREMOVEXATTR | SYS_FREMOVEXATTR | SYS_REMOVEXATTRAT => Remove,
-            _ => anyhow::bail!("Unexpected extended attribute syscall"),
+            _ => crate::diagnostic::bail!("Unexpected extended attribute syscall"),
         };
         let first = read_u64(memory, regs)?;
         let at = matches!(
@@ -210,9 +213,10 @@ impl SyscallContext<'_, '_> {
             return Ok(errno(EBADF));
         }
         let follow = at_flags & AT_SYMLINK_NOFOLLOW == 0;
-        let mut path = match self.lookup_guest_path(dfd, &path, follow)? {
+        let mut path = match self.lookup_guest_path(peers, memory, dfd, &path, follow) {
             Ok(path) => path,
-            Err(error) => return Ok(errno(error)),
+            Err(DirectoryError::Guest(error)) => return Ok(errno(error)),
+            Err(DirectoryError::InvalidState(error)) => return Err(KernelError::Diagnostic(error)),
         };
         if matches!(op, Set | Remove) {
             path.temporary = match path.writable_node(self.task.rootfs) {

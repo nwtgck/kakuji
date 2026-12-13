@@ -1,29 +1,25 @@
+use crate::diagnostic::Required as _;
+use crate::diagnostic::{DiagnosticError, ensure};
+use crate::guest::memory::KernelMemoryError;
+use crate::kernel::KernelResult;
 use std::collections::VecDeque;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-use anyhow::{Context as _, ensure};
+use std::time::{Duration, Instant};
 
 use super::super::{CpuEvent, Registers};
 use super::{
-    PollWait, SyscallContext, fork, futex, read_u32, read_u64, signal, write_u32, write_u64,
+    PollWait, SyscallContext, arch, fork, futex, read_u32, read_u64, signal, write_u32, write_u64,
 };
-use crate::kernel::futex_wait::{SharedFutexKey, SharedFutexWait};
+use crate::kernel::futex_wait::FutexWait;
 
-const CLONE_VM: u64 = 0x100;
-const CLONE_FS: u64 = 0x200;
-const CLONE_FILES: u64 = 0x400;
-const CLONE_SIGHAND: u64 = 0x800;
-pub(super) const CLONE_THREAD: u64 = 0x10000;
-const CLONE_SYSVSEM: u64 = 0x40000;
-const CLONE_SETTLS: u64 = 0x80000;
-pub(super) const CLONE_PARENT_SETTID: u64 = 0x100000;
-pub(super) const CLONE_CHILD_CLEARTID: u64 = 0x200000;
-const CLONE_DETACHED: u64 = 0x400000;
-pub(super) const CLONE_CHILD_SETTID: u64 = 0x1000000;
+use super::process_syscalls::{
+    CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_FILES, CLONE_SETTLS, CLONE_SYSVSEM,
+};
+
 const SS_DISABLE: u32 = 2;
 
 #[derive(Default)]
 struct ThreadAttributes {
+    personality: u32,
     clear_child_tid: u64,
     robust_list: u64,
     blocked: u64,
@@ -35,8 +31,9 @@ struct ThreadAttributes {
 impl ThreadAttributes {
     // Translated syscalls use a task_struct in the process's kernel workspace.
     // Swap the per-thread fields that these syscalls access.
-    fn read(memory: &[u8], task: u64) -> anyhow::Result<Self> {
+    fn read(memory: &[u8], task: u64) -> Result<Self, KernelMemoryError> {
         Ok(Self {
+            personality: read_u32(memory, task + arch::TASK_STRUCT_FIELD_50 as u64)? as u32,
             clear_child_tid: read_u64(memory, task + fork::TASK_STRUCT_FIELD_70 as u64)?,
             robust_list: read_u64(memory, task + futex::TASK_STRUCT_FIELD_124 as u64)?,
             blocked: read_u64(memory, task + signal::TASK_STRUCT_FIELD_95 as u64)?,
@@ -46,7 +43,12 @@ impl ThreadAttributes {
         })
     }
 
-    fn write(self, memory: &mut [u8], task: u64) -> anyhow::Result<()> {
+    fn write(self, memory: &mut [u8], task: u64) -> Result<(), KernelMemoryError> {
+        write_u32(
+            memory,
+            task + arch::TASK_STRUCT_FIELD_50 as u64,
+            self.personality,
+        )?;
         write_u64(
             memory,
             task + fork::TASK_STRUCT_FIELD_70 as u64,
@@ -82,6 +84,8 @@ impl ThreadAttributes {
 }
 
 struct ThreadStart {
+    file_table: u32,
+    share_undo: bool,
     tid: u64,
     stack: u64,
     tls: Option<u64>,
@@ -90,25 +94,25 @@ struct ThreadStart {
     runnable: bool,
 }
 
-pub(in super::super) struct FutexWait {
-    address: u64,
-    bitset: u32,
-    deadline: Option<Instant>,
-    shared: Option<SharedFutexWait>,
-}
-
 pub(in super::super) enum ThreadStop {
     // A preempted thread rotates immediately instead of continuing its syscall run.
     Ready { preempted: bool },
     Retry(Box<CpuEvent>, PollWait),
     Futex(FutexWait),
+    Vfork(u64),
+    Linger(super::LingerWait),
     Complete(u64),
 }
 
 impl ThreadStop {
+    pub(in super::super) fn parked(&self) -> bool {
+        matches!(self, Self::Futex(_) | Self::Vfork(_))
+    }
+
     pub(super) fn state(&self) -> ThreadState {
         match self {
-            Self::Retry(..) | Self::Futex(_) => ThreadState::Sleeping,
+            Self::Retry(..) | Self::Linger(_) | Self::Vfork(_) => ThreadState::Sleeping,
+            Self::Futex(_) => ThreadState::Futex,
             Self::Ready { .. } | Self::Complete(_) => ThreadState::Running,
         }
     }
@@ -116,19 +120,23 @@ impl ThreadStop {
     pub(in super::super) fn wait(&self) -> PollWait {
         match self {
             Self::Futex(wait) => PollWait {
-                deadline: wait.deadline,
+                deadline: wait.deadline(),
                 ..PollWait::default()
             },
             Self::Retry(_, wait) => *wait,
+            Self::Linger(wait) => PollWait {
+                deadline: Some(wait.deadline),
+                ..PollWait::default()
+            },
             _ => PollWait::default(),
         }
     }
 
     pub(in super::super) fn expire(&mut self, now: Instant) {
         if let Self::Futex(wait) = self {
-            if wait.shared.as_ref().is_some_and(SharedFutexWait::woken) {
-                *self = Self::Complete(0);
-            } else if wait.deadline.is_some_and(|deadline| now >= deadline) {
+            if let Some(index) = wait.woken_index() {
+                *self = Self::Complete(u64::from(index));
+            } else if wait.deadline().is_some_and(|deadline| now >= deadline) {
                 *self = Self::Complete(-110i64 as u64);
             }
         }
@@ -141,7 +149,7 @@ struct SuspendedThread {
     attributes: ThreadAttributes,
     stop: ThreadStop,
     controls: ThreadControls,
-    cpu_time: Duration,
+    user_time: Duration,
     system_time: Duration,
 }
 
@@ -149,6 +157,7 @@ pub(super) const TASK_COMM_LEN: usize = 16;
 
 #[derive(Clone, Copy, Default)]
 pub(in super::super) struct ThreadControls {
+    pub(super) file_table: u32,
     pub(super) name: [u8; TASK_COMM_LEN],
     pub(in super::super) started: Duration,
     pub(in super::super) no_new_privileges: bool,
@@ -160,6 +169,7 @@ pub(in super::super) struct ThreadControls {
 pub(super) enum ThreadState {
     Running,
     Sleeping,
+    Futex,
     Stopped,
     Zombie,
 }
@@ -169,7 +179,7 @@ pub(super) struct ThreadInfo {
     pub(super) tid: u64,
     pub(super) controls: ThreadControls,
     pub(super) state: ThreadState,
-    pub(super) cpu_time: Duration,
+    pub(super) user_time: Duration,
     pub(super) system_time: Duration,
 }
 
@@ -187,13 +197,13 @@ pub(in super::super) struct Threads {
     starting: Option<ThreadStart>,
     suspended: VecDeque<SuspendedThread>,
     exited_leader: Option<Box<ThreadInfo>>,
-    waiting: Option<FutexWait>,
+    pub(super) waiting: Option<FutexWait>,
     pub(in super::super) controls: ThreadControls,
-    // CPU clocks hold totals. Keep the measured syscall portion separate
-    // for resource usage and procfs, including across thread switches.
-    pub(in super::super) cpu_time: Duration,
+    // Keep user and system time separate across thread switches. CPU clocks
+    // need their sum, while resource usage and procfs report both values.
+    pub(in super::super) user_time: Duration,
     pub(in super::super) system_time: Duration,
-    pub(in super::super) process_cpu_time: Duration,
+    pub(in super::super) process_user_time: Duration,
     pub(in super::super) process_system_time: Duration,
 }
 
@@ -207,24 +217,70 @@ impl Threads {
             exited_leader: None,
             waiting: None,
             controls: ThreadControls::default(),
-            cpu_time: Duration::ZERO,
+            user_time: Duration::ZERO,
             system_time: Duration::ZERO,
-            process_cpu_time: Duration::ZERO,
+            process_user_time: Duration::ZERO,
             process_system_time: Duration::ZERO,
         }
+    }
+
+    // Account for each slice once. Only clock queries and finite CPU
+    // limits need the sum of time in user and kernel code.
+    pub(super) fn process_cpu_time(&self) -> Duration {
+        self.process_user_time + self.process_system_time
     }
 
     pub(in super::super) fn tid(&self) -> u64 {
         self.tid
     }
 
-    pub(super) fn recipient(&self, owner: u64, blocked: u64, bit: u64) -> Option<u64> {
-        if (owner == 0 || owner == self.tid) && blocked & bit == 0 {
+    pub(super) fn shares_files(&self) -> bool {
+        self.suspended
+            .iter()
+            .any(|thread| thread.controls.file_table == self.controls.file_table)
+    }
+
+    pub(super) fn file_table(&self, tid: u64) -> Option<u32> {
+        if tid == self.tid {
+            return Some(self.controls.file_table);
+        }
+        self.suspended
+            .iter()
+            .find(|t| t.tid == tid)
+            .map(|t| t.controls.file_table)
+    }
+
+    pub(in super::super) fn finish_vfork(&mut self, active: &mut ThreadStop, pid: u64) {
+        // A sibling may have exec'd while the child was running. In that
+        // case the original caller no longer exists and nobody is waiting.
+        for stop in std::iter::once(active).chain(self.suspended.iter_mut().map(|t| &mut t.stop)) {
+            if matches!(stop, ThreadStop::Vfork(child) if *child == pid) {
+                *stop = ThreadStop::Complete(pid);
+                break;
+            }
+        }
+    }
+
+    pub(super) fn recipient(
+        &self,
+        active: &ThreadStop,
+        owner: u64,
+        blocked: u64,
+        bit: u64,
+    ) -> Option<u64> {
+        if !matches!(active, ThreadStop::Vfork(_))
+            && (owner == 0 || owner == self.tid)
+            && blocked & bit == 0
+        {
             return Some(self.tid);
         }
         self.suspended
             .iter()
-            .find(|t| (owner == 0 || owner == t.tid) && t.attributes.blocked & bit == 0)
+            .find(|t| {
+                !matches!(t.stop, ThreadStop::Vfork(_))
+                    && (owner == 0 || owner == t.tid)
+                    && t.attributes.blocked & bit == 0
+            })
             .map(|t| t.tid)
     }
 
@@ -232,12 +288,18 @@ impl Threads {
         self.starting.is_some() && self.token == token
     }
 
-    pub(super) fn starting_tid(&self) -> anyhow::Result<u64> {
-        Ok(self.starting.as_ref().context("Missing guest thread")?.tid)
+    pub(super) fn starting_tid(&self) -> Result<u64, DiagnosticError> {
+        self.starting
+            .as_ref()
+            .map(|thread| thread.tid)
+            .or_invariant("Missing guest thread")
     }
 
-    pub(super) fn start(&mut self) -> anyhow::Result<()> {
-        let thread = self.starting.as_mut().context("Missing guest thread")?;
+    pub(super) fn start(&mut self) -> Result<(), DiagnosticError> {
+        let thread = self
+            .starting
+            .as_mut()
+            .or_invariant("Missing guest thread")?;
         ensure!(!thread.runnable, "Guest thread already started");
         thread.runnable = true;
         Ok(())
@@ -254,8 +316,14 @@ impl Threads {
             .count()
     }
 
-    pub(super) fn ids(&self) -> impl Iterator<Item = u64> + '_ {
+    pub(in super::super) fn ids(&self) -> impl Iterator<Item = u64> + '_ {
         std::iter::once(self.tid).chain(self.suspended.iter().map(|thread| thread.tid))
+    }
+
+    pub(super) fn suspended_robust_lists(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.suspended
+            .iter()
+            .map(|thread| (thread.tid, thread.attributes.robust_list))
     }
 
     pub(super) fn info(&self, tid: u64) -> Option<ThreadInfo> {
@@ -264,7 +332,7 @@ impl Threads {
                 tid,
                 controls: self.controls,
                 state: ThreadState::Running,
-                cpu_time: self.cpu_time,
+                user_time: self.user_time,
                 system_time: self.system_time,
             });
         }
@@ -275,7 +343,7 @@ impl Threads {
                 tid,
                 controls: thread.controls,
                 state: thread.stop.state(),
-                cpu_time: thread.cpu_time,
+                user_time: thread.user_time,
                 system_time: thread.system_time,
             })
             .or_else(|| {
@@ -297,9 +365,7 @@ impl Threads {
     }
 
     pub(in super::super) fn has_runnable(&self) -> bool {
-        self.suspended
-            .iter()
-            .any(|thread| !matches!(thread.stop, ThreadStop::Futex(_)))
+        self.suspended.iter().any(|thread| !thread.stop.parked())
     }
 
     pub(in super::super) fn take_wait(&mut self) -> Option<FutexWait> {
@@ -316,28 +382,9 @@ impl Threads {
         let mut count = 0;
         for thread in &mut self.suspended {
             thread.stop.expire(now);
-            count += usize::from(!matches!(thread.stop, ThreadStop::Futex(_)));
+            count += usize::from(!thread.stop.parked());
         }
         count
-    }
-
-    pub(super) fn wake(&mut self, address: u64, bitset: u32, count: usize) -> u64 {
-        self.expire_and_count_runnable(Instant::now());
-        let mut woken = 0;
-        for thread in &mut self.suspended {
-            if woken == count {
-                break;
-            }
-            if let ThreadStop::Futex(wait) = &thread.stop
-                && wait.shared.is_none()
-                && wait.address == address
-                && wait.bitset & bitset != 0
-            {
-                thread.stop = ThreadStop::Complete(0);
-                woken += 1;
-            }
-        }
-        woken as u64
     }
 }
 
@@ -347,19 +394,7 @@ impl SyscallContext<'_, '_> {
         memory: &[u8],
         request: u64,
         flags: u64,
-        signal: u64,
-    ) -> anyhow::Result<u64> {
-        const SHARED: u64 = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
-        const OPTIONAL: u64 = CLONE_SYSVSEM
-            | CLONE_SETTLS
-            | CLONE_PARENT_SETTID
-            | CLONE_CHILD_CLEARTID
-            | CLONE_DETACHED
-            | CLONE_CHILD_SETTID;
-        ensure!(
-            flags & !OPTIONAL == SHARED && signal == 0,
-            "Unsupported guest thread clone flags {flags:#x} or exit signal {signal}"
-        );
+    ) -> KernelResult<u64> {
         ensure!(
             self.threads.starting.is_none(),
             "Guest thread creation already in progress"
@@ -375,6 +410,10 @@ impl SyscallContext<'_, '_> {
         };
         let child_tid = read_u64(memory, request + fork::KERNEL_CLONE_ARGS_FIELD_2 as u64)?;
         let attributes = ThreadAttributes {
+            personality: read_u32(
+                memory,
+                self.task.current_task + arch::TASK_STRUCT_FIELD_50 as u64,
+            )? as u32,
             blocked: read_u64(
                 memory,
                 self.task.current_task + signal::TASK_STRUCT_FIELD_95 as u64,
@@ -387,9 +426,22 @@ impl SyscallContext<'_, '_> {
             alt_stack_flags: SS_DISABLE,
             ..ThreadAttributes::default()
         };
+        let file_table = if flags & CLONE_FILES != 0 {
+            self.threads.controls.file_table
+        } else {
+            match self.copy_file_table(None) {
+                Ok(id) => id,
+                Err(super::descriptors::CopyTableError::Guest(code)) => {
+                    return Ok(-i64::from(code) as u64);
+                }
+                Err(super::descriptors::CopyTableError::Invalid(error)) => return Err(error.into()),
+            }
+        };
         let tid = self.next_pid.get();
         self.next_pid.set(tid + 1);
         self.threads.starting = Some(ThreadStart {
+            file_table,
+            share_undo: flags & CLONE_SYSVSEM != 0,
             tid,
             stack,
             tls,
@@ -404,7 +456,7 @@ impl SyscallContext<'_, '_> {
         Ok(self.threads.token)
     }
 
-    pub(in super::super) fn install_thread(&mut self, result: u64) -> anyhow::Result<()> {
+    pub(in super::super) fn install_thread(&mut self, result: u64) -> KernelResult<()> {
         let Some(thread) = self.threads.starting.take() else {
             return Ok(());
         };
@@ -427,19 +479,28 @@ impl SyscallContext<'_, '_> {
                 &(thread.tid as u32).to_le_bytes(),
             )?;
         }
+        if thread.share_undo {
+            self.share_thread_undo(thread.tid);
+        }
         self.threads.suspended.push_back(SuspendedThread {
             tid: thread.tid,
             registers,
             attributes: thread.attributes,
             stop: ThreadStop::Ready { preempted: false },
             controls: ThreadControls {
+                file_table: thread.file_table,
                 parent_death_signal: 0,
                 started: self.clocks.elapsed(),
                 ..self.threads.controls
             },
-            cpu_time: Duration::ZERO,
+            user_time: Duration::ZERO,
             system_time: Duration::ZERO,
         });
+        self.task
+            .rootfs
+            .jobs
+            .borrow_mut()
+            .start_thread(self.task.pid, thread.tid);
         Ok(())
     }
 
@@ -448,12 +509,12 @@ impl SyscallContext<'_, '_> {
         memory: &mut [u8],
         stop: &mut ThreadStop,
         exiting: bool,
-    ) -> anyhow::Result<bool> {
+    ) -> KernelResult<bool> {
         let next = self
             .threads
             .suspended
             .iter()
-            .position(|thread| !matches!(thread.stop, ThreadStop::Futex(_)));
+            .position(|thread| !thread.stop.parked());
         let next = if exiting { next.or(Some(0)) } else { next };
         let Some(index) = next else { return Ok(false) };
         self.activate_thread(memory, stop, index, exiting)?;
@@ -467,14 +528,14 @@ impl SyscallContext<'_, '_> {
         memory: &mut [u8],
         stop: &mut ThreadStop,
         tid: u64,
-    ) -> anyhow::Result<()> {
+    ) -> KernelResult<()> {
         if self.threads.tid != tid {
             let index = self
                 .threads
                 .suspended
                 .iter()
                 .position(|t| t.tid == tid)
-                .context("Missing signal recipient")?;
+                .or_invariant("Missing signal recipient")?;
             self.activate_thread(memory, stop, index, false)?;
         }
         Ok(())
@@ -486,18 +547,19 @@ impl SyscallContext<'_, '_> {
         stop: &mut ThreadStop,
         index: usize,
         exiting: bool,
-    ) -> anyhow::Result<()> {
+    ) -> KernelResult<()> {
         let thread = self
             .threads
             .suspended
             .remove(index)
-            .context("Missing suspended guest thread")?;
+            .or_invariant("Missing suspended guest thread")?;
         if exiting {
+            self.semaphores.exit(self.threads.tid);
             self.task
                 .rootfs
                 .jobs
                 .borrow_mut()
-                .drop_thread_signals(self.task.pid, self.threads.tid);
+                .exit_thread(self.task.pid, self.threads.tid);
         }
         let task = self.task.current_task;
         let previous = std::mem::replace(stop, thread.stop);
@@ -508,7 +570,7 @@ impl SyscallContext<'_, '_> {
                 tid: self.task.pid,
                 controls: self.threads.controls,
                 state: ThreadState::Zombie,
-                cpu_time: self.threads.cpu_time,
+                user_time: self.threads.user_time,
                 system_time: self.threads.system_time,
             }));
         } else if !exiting {
@@ -518,14 +580,20 @@ impl SyscallContext<'_, '_> {
                 attributes,
                 stop: previous,
                 controls: self.threads.controls,
-                cpu_time: self.threads.cpu_time,
+                user_time: self.threads.user_time,
                 system_time: self.threads.system_time,
             });
         }
         thread.attributes.write(memory, task)?;
+        if thread.controls.file_table != self.threads.controls.file_table {
+            self.switch_file_table(
+                thread.controls.file_table,
+                exiting && !self.threads.shares_files(),
+            )?;
+        }
         self.threads.tid = thread.tid;
         self.threads.controls = thread.controls;
-        self.threads.cpu_time = thread.cpu_time;
+        self.threads.user_time = thread.user_time;
         self.threads.system_time = thread.system_time;
         self.cpu.restore_registers(
             &thread.registers,
@@ -534,87 +602,30 @@ impl SyscallContext<'_, '_> {
         Ok(())
     }
 
-    pub(in super::super) fn clear_thread_tid(&mut self, memory: &[u8]) -> anyhow::Result<()> {
+    pub(in super::super) fn clear_thread_tid(&mut self, memory: &[u8]) -> KernelResult<()> {
         let address = read_u64(
             memory,
             self.task.current_task + fork::TASK_STRUCT_FIELD_70 as u64,
         )?;
-        if address != 0 {
-            self.cpu
-                .user_write(&mut self.task.user, address, &0u32.to_le_bytes())?;
-            self.wake_futex_waiters(address, u32::MAX, 1, true);
+        self.clear_tid(address)
+    }
+
+    pub(in super::super) fn clear_sibling_tids(&mut self) -> KernelResult<()> {
+        // During exec the caller still holds the old mm while its siblings
+        // exit. Their clear_child_tid words can be shared with other processes.
+        for index in 0..self.threads.suspended.len() {
+            self.clear_tid(self.threads.suspended[index].attributes.clear_child_tid)?;
         }
         Ok(())
     }
 
-    pub(super) fn wait_on_futex(
-        &mut self,
-        address: u64,
-        expected: u32,
-        bitset: u32,
-        timeout: Option<u64>,
-        realtime: bool,
-        shared: bool,
-    ) -> anyhow::Result<u64> {
-        if address % 4 != 0 || bitset == 0 {
-            return Ok(-22i64 as u64);
+    fn clear_tid(&mut self, address: u64) -> KernelResult<()> {
+        if address != 0 {
+            self.cpu
+                .user_write(&mut self.task.user, address, &0u32.to_le_bytes())?;
+            self.wake_futex(address, 1);
         }
-        let Some(data) = self.cpu.user_read(&self.task.user, address, 4)? else {
-            return Ok(-14i64 as u64);
-        };
-        if data != expected.to_le_bytes() {
-            return Ok(-11i64 as u64);
-        }
-        let deadline = if let Some(nanos) = timeout {
-            let now = Instant::now();
-            let clock = if realtime {
-                SystemTime::now().duration_since(UNIX_EPOCH)?
-            } else {
-                self.clocks.elapsed()
-            };
-            let remaining = Duration::from_nanos(nanos).saturating_sub(clock);
-            if remaining.is_zero() {
-                return Ok(-110i64 as u64);
-            }
-            now.checked_add(remaining)
-        } else {
-            None
-        };
-        let shared = self.shared_futex_key(address, shared).map(|key| {
-            self.task
-                .rootfs
-                .shared_futexes
-                .register(key, bitset, deadline)
-        });
-        self.threads.waiting = Some(FutexWait {
-            address,
-            bitset,
-            deadline,
-            shared,
-        });
-        Ok(0)
-    }
-
-    pub(super) fn wake_futex_waiters(
-        &mut self,
-        address: u64,
-        bitset: u32,
-        count: usize,
-        shared: bool,
-    ) -> u64 {
-        if let Some(key) = self.shared_futex_key(address, shared) {
-            self.task.rootfs.shared_futexes.wake(key, bitset, count)
-        } else {
-            self.threads.wake(address, bitset, count)
-        }
-    }
-
-    fn shared_futex_key(&self, address: u64, shared: bool) -> Option<SharedFutexKey> {
-        if !shared {
-            return None;
-        }
-        let (node, offset) = self.task.user.shared_mapping(address)?;
-        Some((node.metadata().inode, offset))
+        Ok(())
     }
 }
 
@@ -622,6 +633,11 @@ impl SyscallContext<'_, '_> {
 fn a_scheduler_scan_only_counts_ready_threads_and_due_futexes() -> anyhow::Result<()> {
     use super::CpuProbe;
 
+    let table = std::rc::Rc::new(crate::kernel::futex_wait::Futexes::default());
+    let key = crate::kernel::futex_wait::FutexKey::Private {
+        space: 1,
+        address: 16,
+    };
     let mut cpu = CpuProbe::rust_with_limit(64 * 1024 * 1024);
     cpu.boot(0, 0)?;
     let mut threads = Threads::new(1, 0);
@@ -635,14 +651,9 @@ fn a_scheduler_scan_only_counts_ready_threads_and_due_futexes() -> anyhow::Resul
             tid,
             registers: cpu.save_registers()?,
             attributes: ThreadAttributes::default(),
-            stop: ThreadStop::Futex(FutexWait {
-                address: 16,
-                bitset: u32::MAX,
-                deadline,
-                shared: None,
-            }),
+            stop: ThreadStop::Futex(table.register(key, u32::MAX, deadline)),
             controls: ThreadControls::default(),
-            cpu_time: Duration::ZERO,
+            user_time: Duration::ZERO,
             system_time: Duration::ZERO,
         });
     }

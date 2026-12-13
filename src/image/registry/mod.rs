@@ -1,3 +1,5 @@
+use crate::diagnostic::ensure;
+use crate::image::{ImageError, ImageResult};
 mod client;
 mod reference;
 
@@ -5,7 +7,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, ensure};
+use anyhow::Context as _;
 use sha2::{Digest as _, Sha256};
 
 pub(crate) use reference::ImageReference;
@@ -15,9 +17,11 @@ pub(crate) struct ImageStore {
 }
 
 impl ImageStore {
-    pub(crate) fn open() -> anyhow::Result<Self> {
+    pub(crate) fn open() -> ImageResult<Self> {
         Ok(Self {
-            directory: crate::host::data_dir::persistent()?.join("images"),
+            directory: crate::host::data_dir::persistent()
+                .map_err(ImageError::Host)?
+                .join("images"),
         })
     }
 
@@ -31,7 +35,7 @@ impl ImageStore {
         executable: &Path,
         reference: &ImageReference,
         progress: &mut dyn Write,
-    ) -> anyhow::Result<String> {
+    ) -> ImageResult<String> {
         self.pull_from(
             executable,
             reference,
@@ -46,11 +50,13 @@ impl ImageStore {
         reference: &ImageReference,
         registry: &client::Registry<'_>,
         progress: &mut dyn Write,
-    ) -> anyhow::Result<String> {
+    ) -> ImageResult<String> {
         fs::create_dir_all(&self.directory)
-            .with_context(|| format!("Creating {}", self.directory.display()))?;
+            .with_context(|| format!("Creating {}", self.directory.display()))
+            .map_err(ImageError::Anyhow)?;
         let mut staged = tempfile::NamedTempFile::new_in(&self.directory)
-            .context("Creating a temporary image archive")?;
+            .context("Creating a temporary image archive")
+            .map_err(ImageError::Anyhow)?;
         let _ = writeln!(progress, "Pulling {reference}");
         let digest = registry.download(reference, staged.as_file_mut(), progress)?;
         // Prepare once on pull so later runs can read file ranges directly.
@@ -59,7 +65,8 @@ impl ImageStore {
             executable,
             crate::host::process::PrepareSource::Tar(staged.path().to_owned()),
             crate::host::process::PrepareOutput::Path(self.path(reference)),
-        )?;
+        )
+        .map_err(ImageError::Host)?;
         ensure!(status == 0, "Image preparation failed with status {status}");
         Ok(digest)
     }

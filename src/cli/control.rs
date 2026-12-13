@@ -1,3 +1,4 @@
+use crate::cli::CliResult;
 use std::io::{self, Write as _};
 
 use clap::{Args, Subcommand};
@@ -24,13 +25,15 @@ enum Command {
     },
 }
 
-pub(super) fn render(args: ControlArgs) -> anyhow::Result<String> {
+pub(super) fn render(args: ControlArgs) -> CliResult<String> {
     match args.command {
-        Command::Spec { path, all, json } => crate::control::wire::spec(&path, all, json),
+        Command::Spec { path, all, json } => {
+            crate::control::wire::spec(&path, all, json).map_err(crate::cli::CliError::Control)
+        }
     }
 }
 
-pub(super) fn dispatch(args: ControlArgs) -> anyhow::Result<u8> {
+pub(super) fn dispatch(args: ControlArgs) -> CliResult<u8> {
     let text = render(args)?;
     io::stdout().lock().write_all(text.as_bytes())?;
     Ok(0)

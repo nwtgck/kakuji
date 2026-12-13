@@ -1,3 +1,6 @@
+use super::Iovec;
+use super::tmpfs_syscalls::DirectoryError;
+use crate::kernel::{KernelError, KernelResult};
 use std::rc::Rc;
 
 use super::super::unix_socket::{Ancillary, Credentials, Received, SocketKind, UnixSocket};
@@ -6,8 +9,8 @@ use super::generated::numbers::{
     SYS_GETSOCKOPT, SYS_LISTEN, SYS_SENDMSG, SYS_SENDTO, SYS_SETSOCKOPT, SYS_SHUTDOWN,
 };
 use super::socket_syscalls::{
-    EFAULT, MSG_DONTWAIT, MSG_MORE, MSG_NOSIGNAL, MSG_PEEK, SOCK_DGRAM, SOCK_FLAGS, SOCK_STREAM,
-    errno,
+    AddressError, EFAULT, MSG_DONTWAIT, MSG_MORE, MSG_NOSIGNAL, MSG_PEEK, SOCK_DGRAM, SOCK_FLAGS,
+    SOCK_STREAM, SOCKADDR_STORAGE, address_result, errno,
 };
 use super::{AT_FDCWD, O_NONBLOCK, Socket, SyscallContext, entry, read_u32, read_u64};
 use crate::kernel::credentials::WRITE;
@@ -39,10 +42,36 @@ const MSGHDR_SIZE: usize = 56;
 const CMSG_HEADER_SIZE: usize = 16;
 const MAX_CONTROL_BYTES: u64 = 64 * 1024;
 const SCM_MAX_FD: usize = 253;
+// Both process creation and control exec enforce this bound before
+// allocating a PID. Guest credentials always fit in a Linux pid_t.
+const _: () = assert!(super::PID_MAX <= i32::MAX as u64);
 
-pub(super) struct Iovec {
-    pub(super) address: u64,
-    pub(super) len: u64,
+#[derive(Debug, thiserror::Error)]
+pub(super) enum MessageError {
+    #[error("Invalid socket message length")]
+    InvalidLength,
+    #[error("Too many socket message vectors")]
+    TooManyVectors,
+    #[error("Inaccessible socket message")]
+    Fault,
+    #[error(transparent)]
+    Internal(crate::kernel::KernelError),
+}
+
+#[derive(Debug, thiserror::Error)]
+enum AncillaryError {
+    #[error("Invalid socket control message")]
+    Invalid,
+    #[error("Bad file descriptor in SCM_RIGHTS")]
+    BadDescriptor,
+    #[error("Unauthorized SCM_CREDENTIALS")]
+    Forbidden,
+}
+
+#[derive(Default)]
+struct ParsedControl {
+    credentials: Option<Credentials>,
+    files: Vec<u64>,
 }
 
 pub(super) struct Message {
@@ -60,7 +89,7 @@ impl<'image> SyscallContext<'_, 'image> {
         memory: &mut [u8],
         flags: u32,
         protocol: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         if protocol != 0 {
             return Ok(errno(93));
         }
@@ -74,7 +103,7 @@ impl<'image> SyscallContext<'_, 'image> {
         };
         let (uid, gid) = self.task.credentials.effective();
         let cred = Credentials {
-            pid: self.task.pid.try_into()?,
+            pid: self.task.pid as u32,
             uid,
             gid,
         };
@@ -82,7 +111,7 @@ impl<'image> SyscallContext<'_, 'image> {
         self.install_socket(memory, fd, Socket::Unix(socket), flags)
     }
 
-    pub(super) fn socketpair(&mut self, memory: &mut [u8], regs: u64) -> anyhow::Result<u64> {
+    pub(super) fn socketpair(&mut self, memory: &mut [u8], regs: u64) -> KernelResult<u64> {
         let domain = read_u64(memory, regs + entry::PT_REGS_FIELD_1 as u64)?;
         let flags = read_u32(memory, regs + 8)? as u32;
         let protocol = read_u32(memory, regs + 16)?;
@@ -110,7 +139,7 @@ impl<'image> SyscallContext<'_, 'image> {
         }
         let (uid, gid) = self.task.credentials.effective();
         let peer = Credentials {
-            pid: self.task.pid.try_into()?,
+            pid: self.task.pid as u32,
             uid,
             gid,
         };
@@ -127,7 +156,7 @@ impl<'image> SyscallContext<'_, 'image> {
         handle: &Rc<Socket<'image>>,
         call: u64,
         regs: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         let second = read_u64(memory, regs + 8)?;
         let third = read_u64(memory, regs + 16)?;
         match call {
@@ -139,20 +168,24 @@ impl<'image> SyscallContext<'_, 'image> {
                 Ok(errno(95))
             }
             SYS_BIND | SYS_CONNECT => {
-                let name = match self.unix_path(second, third)? {
+                let name = match self.unix_path(second, third as u32) {
                     Ok(name) => name,
-                    Err(error) => return Ok(errno(error)),
+                    Err(AddressError::Guest(error)) => return Ok(errno(error)),
+                    Err(AddressError::Internal(error)) => return Err(error),
                 };
-                let path = match self.path_at(AT_FDCWD, &name)? {
+                let path = match self.lookup_at(AT_FDCWD, &name) {
                     Ok(path) => path,
-                    Err(error) => return Ok(errno(error)),
+                    Err(DirectoryError::Guest(error)) => return Ok(errno(error)),
+                    Err(DirectoryError::InvalidState(error)) => {
+                        return Err(KernelError::Diagnostic(error));
+                    }
                 };
                 let identity = self.task.credentials.file_identity(false);
                 let rootfs = self.task.rootfs;
                 let path = if call == SYS_CONNECT {
-                    rootfs.resolve(&path, true, identity)
+                    rootfs.resolve_at(&path.name, true, identity, path.start)
                 } else {
-                    rootfs.resolve_entry(&path, identity)
+                    rootfs.resolve_entry_at(&path.name, identity, path.start)
                 };
                 let path = match path {
                     Ok(GuestPath::Temporary(path)) => path,
@@ -214,10 +247,11 @@ impl<'image> SyscallContext<'_, 'image> {
                     }
                 };
                 if second != 0 {
-                    let result =
-                        self.store_unix_name(second, third, peer.peer_name().unwrap_or_default())?;
-                    if result != 0 {
-                        return Ok(result);
+                    match self.store_unix_name(second, third, peer.peer_name().unwrap_or_default())
+                    {
+                        Ok(()) => {}
+                        Err(AddressError::Guest(error)) => return Ok(errno(error)),
+                        Err(AddressError::Internal(error)) => return Err(error),
                     }
                 }
                 self.install_socket(memory, fd, Socket::Unix(peer), flags)
@@ -242,9 +276,11 @@ impl<'image> SyscallContext<'_, 'image> {
                 }
                 self.unix_send(socket, second, third, flags)
             }
-            SYS_GETSOCKNAME => self.store_unix_name(second, third, socket.local_name()),
+            SYS_GETSOCKNAME => {
+                address_result(self.store_unix_name(second, third, socket.local_name()))
+            }
             SYS_GETPEERNAME => match socket.peer_name() {
-                Ok(name) => self.store_unix_name(second, third, name),
+                Ok(name) => address_result(self.store_unix_name(second, third, name)),
                 Err(error) => Ok(errno(error)),
             },
             SYS_GETSOCKOPT => {
@@ -263,11 +299,11 @@ impl<'image> SyscallContext<'_, 'image> {
                     SO_PEERCRED => {
                         // The peer credentials belong to the creator of the socketpair.
                         let credentials = socket.peer_credentials().bytes();
-                        return self.store_socket_value(address, length, &credentials, false);
+                        return self.store_socket_option(address, length, &credentials);
                     }
                     _ => return Ok(errno(92)),
                 };
-                self.store_socket_value(address, length, &value.to_le_bytes(), false)
+                self.store_socket_option(address, length, &value.to_le_bytes())
             }
             SYS_SETSOCKOPT => {
                 if second != SOL_SOCKET || !matches!(third, SO_PASSCRED | SO_REUSEADDR) {
@@ -292,57 +328,33 @@ impl<'image> SyscallContext<'_, 'image> {
         }
     }
 
-    fn unix_path(&mut self, address: u64, length: u64) -> anyhow::Result<Result<Vec<u8>, i32>> {
+    fn unix_path(&mut self, address: u64, length: u32) -> Result<Vec<u8>, AddressError> {
+        let bytes = self.load_sockaddr(address, length)?;
         if !(3..=110).contains(&length) {
-            return Ok(Err(22));
+            return Err(AddressError::Guest(22));
         }
-        let Some(bytes) = self
-            .cpu
-            .user_read(&self.task.user, address, length as usize)?
-        else {
-            return Ok(Err(EFAULT));
-        };
         if bytes[..2] != AF_UNIX.to_le_bytes() || bytes[2] == 0 {
-            return Ok(Err(97));
+            return Err(AddressError::Guest(97));
         }
         let path = bytes[2..]
             .split(|&byte| byte == 0)
             .next()
             .unwrap_or_default();
-        Ok(Ok(path.to_vec()))
+        Ok(path.to_vec())
     }
 
-    fn store_unix_name(&mut self, address: u64, length: u64, name: &[u8]) -> anyhow::Result<u64> {
+    fn store_unix_name(
+        &mut self,
+        address: u64,
+        length: u64,
+        name: &[u8],
+    ) -> Result<(), AddressError> {
         let mut bytes = AF_UNIX.to_le_bytes().to_vec();
         if !name.is_empty() {
             bytes.extend_from_slice(name);
             bytes.push(0);
         }
-        self.store_socket_value(address, length, &bytes, true)
-    }
-
-    pub(super) fn store_socket_value(
-        &mut self,
-        address: u64,
-        length: u64,
-        value: &[u8],
-        report_full_size: bool,
-    ) -> anyhow::Result<u64> {
-        let Some(size) = self.cpu.user_read(&self.task.user, length, 4)? else {
-            return Ok(errno(EFAULT));
-        };
-        let size = read_u32(&size, 0)?;
-        if (size as i32) < 0 {
-            return Ok(errno(22));
-        }
-        let count = value.len().min(size as usize);
-        let size = if report_full_size { value.len() } else { count };
-        if self.store_user(address, &value[..count])? != 0
-            || self.store_user(length, &(size as u32).to_le_bytes())? != 0
-        {
-            return Ok(errno(EFAULT));
-        }
-        Ok(0)
+        self.store_sockaddr(address, length, &bytes)
     }
 
     pub(super) fn unix_send(
@@ -351,66 +363,83 @@ impl<'image> SyscallContext<'_, 'image> {
         address: u64,
         count: u64,
         flags: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         if flags & !SEND_FLAGS != 0 {
             return Ok(errno(95));
         }
-        let sender = self.message_credentials()?;
+        let sender = self.message_credentials();
         let sent = socket.send(count, sender, Ancillary::default(), |count| {
             self.cpu.user_read(&self.task.user, address, count)
         })?;
         Ok(self.socket_result(socket.nonblocking.get(), sent, flags))
     }
 
-    pub(super) fn message_credentials(&self) -> anyhow::Result<Credentials> {
-        Ok(Credentials {
-            pid: self.task.pid.try_into()?,
+    pub(super) fn message_credentials(&self) -> Credentials {
+        Credentials {
+            pid: self.task.pid as u32,
             uid: self.task.credentials.user.real,
             gid: self.task.credentials.group.real,
-        })
+        }
     }
 
-    pub(super) fn load_message(&mut self, address: u64) -> anyhow::Result<Result<Message, i32>> {
-        let Some(header) = self.cpu.user_read(&self.task.user, address, MSGHDR_SIZE)? else {
-            return Ok(Err(EFAULT));
+    pub(super) fn load_message(&mut self, address: u64) -> Result<Message, MessageError> {
+        let header = match self.cpu.user_read(&self.task.user, address, MSGHDR_SIZE) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Err(MessageError::Fault),
+            Err(error) => return Err(MessageError::Internal(error)),
         };
-        let iov_count = read_u64(&header, 24)?;
-        if iov_count > UIO_MAXIOV {
-            return Ok(Err(90)); // EMSGSIZE
+        // user_read returns the full arm64 msghdr or no data. Its length field
+        // occupies only four bytes; the following four are alignment padding.
+        let words = header.as_chunks::<8>().0;
+        let name = u64::from_le_bytes(words[0]);
+        let name_len = if name == 0 {
+            0
+        } else {
+            i32::from_le_bytes(header.as_chunks::<4>().0[2])
+        };
+        // Linux copy_msghdr_from_user checks the name before dequeueing data.
+        if name_len < 0 {
+            return Err(MessageError::InvalidLength);
         }
-        let vector_address = read_u64(&header, 16)?;
-        let Some(iovecs) = self.cpu.user_read(
+        let vector_address = u64::from_le_bytes(words[2]);
+        let iov_count = u64::from_le_bytes(words[3]);
+        if iov_count > UIO_MAXIOV {
+            return Err(MessageError::TooManyVectors);
+        }
+        let iovecs = match self.cpu.user_read(
             &self.task.user,
             vector_address,
             iov_count as usize * IOVEC_SIZE,
-        )?
-        else {
-            return Ok(Err(EFAULT));
+        ) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Err(MessageError::Fault),
+            Err(error) => return Err(MessageError::Internal(error)),
         };
         let mut vectors = Vec::with_capacity(iov_count as usize);
         let mut len = 0u64;
-        for value in iovecs.chunks_exact(IOVEC_SIZE) {
-            let size = read_u64(value, 8)?;
+        for value in iovecs.as_chunks::<IOVEC_SIZE>().0 {
+            let fields = value.as_chunks::<8>().0;
+            let size = u64::from_le_bytes(fields[1]);
             let Some(total) = len
                 .checked_add(size)
                 .filter(|&total| total <= i64::MAX as u64)
             else {
-                return Ok(Err(22));
+                return Err(MessageError::InvalidLength);
             };
             len = total;
             vectors.push(Iovec {
-                address: read_u64(value, 0)?,
+                address: u64::from_le_bytes(fields[0]),
                 len: size,
             });
         }
-        Ok(Ok(Message {
-            name: read_u64(&header, 0)?,
-            name_len: read_u32(&header, 8)?,
-            control: read_u64(&header, 32)?,
-            control_len: read_u64(&header, 40)?,
+        Ok(Message {
+            name,
+            name_len: u64::from((name_len as u32).min(SOCKADDR_STORAGE)),
+            control: u64::from_le_bytes(words[4]),
+            control_len: u64::from_le_bytes(words[5]),
             vectors,
             len,
-        }))
+        })
     }
 
     fn unix_sendmsg(
@@ -419,13 +448,16 @@ impl<'image> SyscallContext<'_, 'image> {
         socket: &UnixSocket<'image>,
         address: u64,
         flags: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         if flags & !SEND_FLAGS != 0 {
             return Ok(errno(95));
         }
-        let message = match self.load_message(address)? {
+        let message = match self.load_message(address) {
             Ok(message) => message,
-            Err(error) => return Ok(errno(error)),
+            Err(MessageError::InvalidLength) => return Ok(errno(22)),
+            Err(MessageError::TooManyVectors) => return Ok(errno(90)),
+            Err(MessageError::Fault) => return Ok(errno(EFAULT)),
+            Err(MessageError::Internal(error)) => return Err(error),
         };
         if message.name != 0 && message.name_len != 0 {
             match socket.kind() {
@@ -434,45 +466,8 @@ impl<'image> SyscallContext<'_, 'image> {
                 _ => {}
             }
         }
-        let ancillary = match self.read_ancillary(memory, &message)? {
-            Ok(ancillary) => ancillary,
-            Err(error) => return Ok(errno(error)),
-        };
-        let passed_socket = ancillary
-            .files
-            .iter()
-            .any(|file| matches!(file.socket.as_deref(), Some(Socket::Unix(_))));
-        let sender = self.message_credentials()?;
-        let sent = socket.send(message.len, sender, ancillary, |count| {
-            let mut bytes = Vec::with_capacity(count);
-            for vector in &message.vectors {
-                if bytes.len() == count {
-                    break;
-                }
-                let size = vector.len.min((count - bytes.len()) as u64) as usize;
-                let Some(part) = self.cpu.user_read(&self.task.user, vector.address, size)? else {
-                    return Ok(None);
-                };
-                bytes.extend_from_slice(&part);
-            }
-            Ok(Some(bytes))
-        })?;
-        if sent.is_ok() && passed_socket {
-            self.unix_sockets.passed_sockets();
-        }
-        Ok(self.socket_result(socket.nonblocking.get(), sent, flags))
-    }
-
-    fn read_ancillary(
-        &mut self,
-        memory: &[u8],
-        message: &Message,
-    ) -> anyhow::Result<Result<Ancillary<'image>, i32>> {
-        if message.control_len == 0 {
-            return Ok(Ok(Ancillary::default()));
-        }
         if message.control_len > MAX_CONTROL_BYTES {
-            return Ok(Err(105)); // ENOBUFS
+            return Ok(errno(105)); // ENOBUFS
         }
         let Some(bytes) = self.cpu.user_read(
             &self.task.user,
@@ -480,62 +475,92 @@ impl<'image> SyscallContext<'_, 'image> {
             message.control_len as usize,
         )?
         else {
-            return Ok(Err(EFAULT));
+            return Ok(errno(EFAULT));
         };
-        let mut descriptors = Vec::new();
-        let mut credentials = None;
-        let mut control = bytes.as_slice();
-        while control.len() >= CMSG_HEADER_SIZE {
-            let size = read_u64(control, 0)?;
+        let parsed = match self.parse_ancillary(&bytes) {
+            Ok(parsed) => parsed,
+            Err(AncillaryError::Invalid) => return Ok(errno(22)),
+            Err(AncillaryError::BadDescriptor) => return Ok(errno(9)),
+            Err(AncillaryError::Forbidden) => return Ok(errno(1)),
+        };
+        // Do not attach shared file state before checking the entire message.
+        let mut ancillary = Ancillary {
+            credentials: parsed.credentials,
+            files: Vec::with_capacity(parsed.files.len()),
+        };
+        for file in parsed.files {
+            ancillary.files.push(self.describe_file(memory, file)?);
+        }
+        let passed_socket = ancillary
+            .files
+            .iter()
+            .any(|file| matches!(file.socket.as_deref(), Some(Socket::Unix(_))));
+        let sender = self.message_credentials();
+        let sent = socket.send(message.len, sender, ancillary, |count| {
+            self.load_vectors(&message.vectors, 0, count)
+        })?;
+        if sent.is_ok() && passed_socket {
+            self.unix_sockets.passed_sockets();
+        }
+        Ok(self.socket_result(socket.nonblocking.get(), sent, flags))
+    }
+
+    fn parse_ancillary(&self, mut control: &[u8]) -> Result<ParsedControl, AncillaryError> {
+        let mut parsed = ParsedControl::default();
+        while let Some((header, _)) = control.split_first_chunk::<CMSG_HEADER_SIZE>() {
+            let size = u64::from_le_bytes(header.as_chunks::<8>().0[0]);
             if size < CMSG_HEADER_SIZE as u64 || size > control.len() as u64 {
-                return Ok(Err(22)); // EINVAL
+                return Err(AncillaryError::Invalid);
             }
             let size = size as usize;
-            if read_u32(control, 8)? == SOL_SOCKET {
+            let words = header.as_chunks::<4>().0;
+            if u64::from(u32::from_le_bytes(words[2])) == SOL_SOCKET {
                 let body = &control[CMSG_HEADER_SIZE..size];
-                match read_u32(control, 12)? as u32 {
+                match u32::from_le_bytes(words[3]) {
                     SCM_RIGHTS => {
-                        let rights = body.chunks_exact(4);
-                        if descriptors.len() + rights.len() > SCM_MAX_FD {
-                            return Ok(Err(22));
+                        let rights = body.as_chunks::<4>().0;
+                        if parsed.files.len() + rights.len() > SCM_MAX_FD {
+                            return Err(AncillaryError::Invalid);
                         }
-                        for fd in rights {
-                            descriptors.push(read_u32(fd, 0)? as u32);
+                        // Linux checks each descriptor before reading the next
+                        // control message. A later bad header cannot mask EBADF.
+                        for &bytes in rights {
+                            let Some(file) = self
+                                .descriptor_file(u32::from_le_bytes(bytes))
+                                .filter(|file| Some(*file) != self.control_file)
+                            else {
+                                return Err(AncillaryError::BadDescriptor);
+                            };
+                            parsed.files.push(file);
                         }
                     }
                     SCM_CREDENTIALS => {
-                        if body.len() != 12 {
-                            return Ok(Err(22)); // EINVAL
-                        }
-                        let pid = read_u32(body, 0)?;
-                        let uid = read_u32(body, 4)? as u32;
-                        let gid = read_u32(body, 8)? as u32;
+                        let ([pid, uid, gid], []) = body.as_chunks::<4>() else {
+                            return Err(AncillaryError::Invalid);
+                        };
+                        let pid = u32::from_le_bytes(*pid);
+                        let uid = u32::from_le_bytes(*uid);
+                        let gid = u32::from_le_bytes(*gid);
                         if uid == u32::MAX || gid == u32::MAX {
-                            return Ok(Err(22));
+                            return Err(AncillaryError::Invalid);
                         }
                         // Guest capability sets are empty. Linux permits the
                         // sender's thread group and its real, effective or saved IDs.
                         let ids = &self.task.credentials;
-                        if pid != self.task.pid
+                        if u64::from(pid) != self.task.pid
                             || !ids.user.contains(uid)
                             || !ids.group.contains(gid)
                         {
-                            return Ok(Err(1)); // EPERM
+                            return Err(AncillaryError::Forbidden);
                         }
-                        credentials = Some(Credentials {
-                            pid: pid as u32,
-                            uid,
-                            gid,
-                        });
+                        parsed.credentials = Some(Credentials { pid, uid, gid });
                     }
-                    _ => return Ok(Err(95)), // EOPNOTSUPP
+                    _ => return Err(AncillaryError::Invalid),
                 }
             }
             control = control.get(size.next_multiple_of(8)..).unwrap_or(&[]);
         }
-        Ok(self
-            .transfer_files(memory, &descriptors)?
-            .map(|files| Ancillary { credentials, files }))
+        Ok(parsed)
     }
 
     pub(super) fn finish_unix_message(
@@ -545,7 +570,7 @@ impl<'image> SyscallContext<'_, 'image> {
         message: Message,
         flags: u64,
         result: Received<'image>,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         let truncated = result.packet_size.is_some_and(|len| len > result.copied);
         let mut returned_flags = (flags & MSG_CMSG_CLOEXEC) as u32;
         if truncated {
@@ -573,7 +598,7 @@ impl<'image> SyscallContext<'_, 'image> {
             let fit = limit.saturating_sub(control.len() + CMSG_HEADER_SIZE) / 4;
             descriptors.extend(
                 self.available_fds(0, self.fd_limit(memory)?)
-                    .take(fit.min(result.files.len())),
+                    .take(fit.min(result.files.len()).min(self.available_slots())),
             );
             if !descriptors.is_empty() {
                 let bytes: Vec<_> = descriptors.iter().flat_map(|fd| fd.to_le_bytes()).collect();

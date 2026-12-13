@@ -1,3 +1,4 @@
+use crate::cli::CliResult;
 use std::io::{self, Write};
 
 use clap::Args;
@@ -20,7 +21,7 @@ pub(super) struct PullArgs {
     quiet: bool,
 }
 
-pub(super) fn pull(args: PullArgs) -> anyhow::Result<u8> {
+pub(super) fn pull(args: PullArgs) -> CliResult<u8> {
     let Platform::LinuxArm64 = args.platform;
     let (mut stderr, mut sink) = (io::stderr(), io::sink());
     let progress: &mut dyn Write = if args.quiet { &mut sink } else { &mut stderr };

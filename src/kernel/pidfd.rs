@@ -1,10 +1,10 @@
 //! Process descriptors refer to a guest job, independently of its CPU slot.
+use crate::diagnostic::ensure;
+use crate::kernel::KernelResult;
 use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::kernel::job_control::JobState;
-
-use anyhow::ensure;
 
 use super::{
     EventFile, O_CLOEXEC, O_NONBLOCK, SyscallContext, entry, read_u32, read_u64,
@@ -42,7 +42,7 @@ impl SyscallContext<'_, '_> {
         }
     }
 
-    fn install_pidfd(&mut self, memory: &mut [u8], pid: u64, flags: u32) -> anyhow::Result<u64> {
+    fn install_pidfd(&mut self, memory: &mut [u8], pid: u64, flags: u32) -> KernelResult<u64> {
         let Some(state) = self.task.rootfs.jobs.borrow().exit_state(pid) else {
             return Ok(errno(3)); // ESRCH
         };
@@ -58,7 +58,7 @@ impl SyscallContext<'_, '_> {
         )
     }
 
-    pub(super) fn pidfd_open(&mut self, memory: &mut [u8], regs: u64) -> anyhow::Result<u64> {
+    pub(super) fn pidfd_open(&mut self, memory: &mut [u8], regs: u64) -> KernelResult<u64> {
         let pid = read_u32(memory, regs + entry::PT_REGS_FIELD_1 as u64)? as i32;
         let flags = read_u32(memory, regs + 8)? as u32;
         if pid <= 0 || flags & !O_NONBLOCK != 0 {
@@ -74,7 +74,7 @@ impl SyscallContext<'_, '_> {
         memory: &mut [u8],
         pid: u64,
         expected: u32,
-    ) -> anyhow::Result<()> {
+    ) -> KernelResult<()> {
         let fd = self.install_pidfd(memory, pid, 0)?;
         ensure!(
             fd == u64::from(expected),
@@ -83,7 +83,7 @@ impl SyscallContext<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn pidfd_send_signal(&self, memory: &[u8], regs: u64) -> anyhow::Result<u64> {
+    pub(super) fn pidfd_send_signal(&self, memory: &[u8], regs: u64) -> KernelResult<u64> {
         let fd = read_u32(memory, regs + entry::PT_REGS_FIELD_1 as u64)? as u32;
         let signal = read_u32(memory, regs + 8)?;
         let info = read_u64(memory, regs + 16)?;
@@ -117,7 +117,7 @@ impl SyscallContext<'_, '_> {
         Ok(result.map_or_else(errno, |()| 0))
     }
 
-    pub(super) fn pidfd_info(&mut self, fd: u32, cmd: u32, address: u64) -> anyhow::Result<u64> {
+    pub(super) fn pidfd_info(&mut self, fd: u32, cmd: u32, address: u64) -> KernelResult<u64> {
         // Linux PIDFD_GET_INFO is extensible. The first published version
         // was 64 bytes. Never allocate a buffer sized by the guest.
         const PID: u64 = 1;

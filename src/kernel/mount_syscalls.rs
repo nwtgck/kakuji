@@ -1,13 +1,10 @@
 use super::generated::numbers::SYS_MOUNT;
+use super::tmpfs_syscalls::ReadPathError;
 use super::{AT_FDCWD, SyscallContext, read_u64};
+use crate::kernel::{KernelError, KernelResult};
 
 impl SyscallContext<'_, '_> {
-    pub(super) fn mount_call(
-        &mut self,
-        memory: &[u8],
-        regs: u64,
-        call: u64,
-    ) -> anyhow::Result<u64> {
+    pub(super) fn mount_call(&mut self, memory: &[u8], regs: u64, call: u64) -> KernelResult<u64> {
         const MS_BIND: u64 = 4096;
         const MS_SILENT: u64 = 32768;
         const UMOUNT_NOFOLLOW: u64 = 8;
@@ -26,25 +23,41 @@ impl SyscallContext<'_, '_> {
             if flags & !MS_SILENT != MS_BIND {
                 return Ok(-95i64 as u64); // EOPNOTSUPP
             }
-            let source = match self.load_at_path(AT_FDCWD, first)? {
+            let source = match self.load_at_path(AT_FDCWD, first) {
                 Ok(path) => path,
-                Err(error) => return Ok(-i64::from(error) as u64),
+                Err(ReadPathError::Guest(error)) => return Ok(-i64::from(error) as u64),
+                Err(ReadPathError::InvalidState(error)) => {
+                    return Err(KernelError::Diagnostic(error));
+                }
+                Err(ReadPathError::Cpu(error)) => return Err(error),
             };
-            let target = match self.load_at_path(AT_FDCWD, second)? {
+            let target = match self.load_at_path(AT_FDCWD, second) {
                 Ok(path) => path,
-                Err(error) => return Ok(-i64::from(error) as u64),
+                Err(ReadPathError::Guest(error)) => return Ok(-i64::from(error) as u64),
+                Err(ReadPathError::InvalidState(error)) => {
+                    return Err(KernelError::Diagnostic(error));
+                }
+                Err(ReadPathError::Cpu(error)) => return Err(error),
             };
-            rootfs.bind_mount(&source, &target, self.task.credentials.file_identity(false))
+            rootfs.bind_mount(
+                &source.name,
+                &target.name,
+                self.task.credentials.file_identity(false),
+            )
         } else {
             if second & !UMOUNT_NOFOLLOW != 0 {
                 return Ok(-22i64 as u64); // EINVAL
             }
-            let target = match self.load_at_path(AT_FDCWD, first)? {
+            let target = match self.load_at_path(AT_FDCWD, first) {
                 Ok(path) => path,
-                Err(error) => return Ok(-i64::from(error) as u64),
+                Err(ReadPathError::Guest(error)) => return Ok(-i64::from(error) as u64),
+                Err(ReadPathError::InvalidState(error)) => {
+                    return Err(KernelError::Diagnostic(error));
+                }
+                Err(ReadPathError::Cpu(error)) => return Err(error),
             };
             rootfs.unmount(
-                &target,
+                &target.name,
                 second & UMOUNT_NOFOLLOW == 0,
                 self.task.credentials.file_identity(false),
             )

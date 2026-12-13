@@ -152,6 +152,145 @@ print('sharing-ok')
 
 #[test]
 #[ignore = "requires a linux/arm64 Python image tar"]
+fn sleeping_locks_keep_the_original_range_and_description() -> anyhow::Result<()> {
+    let script = r#"
+import tempfile, threading
+
+def check(command, whence, reuse):
+    with tempfile.TemporaryDirectory() as directory:
+        path = directory + '/data'
+        owner = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        waiting = os.open(path, os.O_RDWR)
+        alias = os.dup(waiting)
+        replacement = os.open(directory + '/other', os.O_CREAT | os.O_RDWR, 0o600)
+        lock(owner, SET, W, 0, 1)
+        started = threading.Event()
+        finished = threading.Event()
+        result = []
+        def wait():
+            started.set()
+            try:
+                lock(waiting, command, W, 0, 1, whence)
+                result.append(0)
+            except OSError as e:
+                result.append(e.errno)
+            finally:
+                finished.set()
+        thread = threading.Thread(target=wait)
+        thread.start()
+        started.wait()
+        assert not finished.wait(0.05)
+        if reuse:
+            os.dup2(replacement, waiting)
+        elif whence == os.SEEK_CUR:
+            os.lseek(alias, 128, os.SEEK_SET)
+        else:
+            os.ftruncate(alias, 128)
+        early = finished.wait(0.03)
+        lock(owner, SET, U)
+        thread.join(2)
+        assert not early and not thread.is_alive(), (command, whence, reuse, result)
+        if reuse and command == fcntl.F_SETLKW:
+            assert result == [errno.EBADF] and lock(owner, GET, W)[0] == U
+        else:
+            assert result == [0], result
+            assert lock(owner, GET, W)[:4] == (W, 0, 0, 1)
+        for fd in (owner, waiting, alias, replacement):
+            os.close(fd)
+
+for command in (WAIT, fcntl.F_SETLKW):
+    check(command, os.SEEK_CUR, False)
+    check(command, os.SEEK_END, False)
+    check(command, os.SEEK_SET, True)
+print('wait-ok')
+"#;
+    let script = [LOCKS, script].concat();
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", &script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"wait-ok\n");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn file_mappings_keep_the_open_description_until_the_last_unmap() -> anyhow::Result<()> {
+    let script = r#"
+import ctypes, mmap, select, tempfile
+
+libc = ctypes.CDLL(None, use_errno=True)
+libc.mmap.restype = ctypes.c_void_p
+def busy(fd):
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return
+    raise AssertionError('flock lost its owner')
+
+with tempfile.TemporaryDirectory() as directory:
+    path = directory + '/file'
+    for flags in (mmap.MAP_SHARED, mmap.MAP_PRIVATE):
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        other = os.open(path, os.O_RDWR)
+        os.ftruncate(fd, 8192)
+        watch = libc.inotify_init1(os.O_NONBLOCK)
+        assert watch >= 0 and libc.inotify_add_watch(watch, os.fsencode(path), 8) >= 0
+        # Call mmap directly so the Python wrapper cannot hold a duplicate fd.
+        ptr = libc.mmap(None, 8192, mmap.PROT_READ, flags, fd, 0)
+        assert ptr != ctypes.c_void_p(-1).value
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        lock(fd, SET, W, 0, 1)
+        lock(fd, fcntl.F_SETLK, W, 1, 1)
+        busy(other)
+        assert lock(other, GET, W, 1, 1)[0] == W
+        os.close(fd)
+        assert lock(other, GET, W, 1, 1)[0] == U
+        for offset in (0, 4096):
+            busy(other)
+            assert lock(other, GET, W, 0, 1)[0] == W
+            assert not select.select([watch], [], [], 0)[0]
+            assert libc.munmap(ctypes.c_void_p(ptr + offset), 4096) == 0
+        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert lock(other, GET, W)[0] == U
+        assert struct.unpack('iIII', os.read(watch, 256))[1] == 8
+        os.close(watch)
+        os.close(other)
+    for name in (directory, '/etc'):
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY)
+        other = os.open(name, os.O_RDONLY | os.O_DIRECTORY)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        busy(other)
+        os.close(fd)
+        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.close(other)
+    fd = os.open(path, os.O_PATH)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as e:
+        assert e.errno == errno.EBADF
+    else:
+        raise AssertionError('flock accepted O_PATH')
+    os.close(fd)
+print('mappings-ok')
+"#;
+    let script = [LOCKS, script].concat();
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", &script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"mappings-ok\n");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
 fn separate_opens_of_a_mounted_file_share_guest_locks() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     fs::create_dir(temp.path().join("data"))?;
@@ -192,5 +331,53 @@ print('mounts-ok')
     assert_eq!(output.stdout, b"mounts-ok\n");
     assert!(output.stderr.is_empty(), "{output:?}");
     assert_eq!(fs::read(temp.path().join("data/renamed"))?, b"original");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn proc_locks_and_fdinfo_track_ranges_owners_and_release() -> anyhow::Result<()> {
+    let script = r#"
+path = '/tmp/lock-info'
+fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+same = os.dup(fd)
+other = os.open(path, os.O_RDWR)
+st = os.fstat(fd)
+key = '%02x:%02x:%d' % (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino)
+pid = str(os.getpid())
+def rows(stream):
+    stream.seek(0)
+    return sorted(tuple(line.split()[-7:]) for line in stream if key in line)
+def by_fd(n):
+    with open('/proc/self/fdinfo/%d' % n) as f:
+        return rows(f)
+with open('/proc/locks') as table:
+    assert rows(table) == []
+    lock(fd, fcntl.F_SETLK, W, 2, 3)
+    lock(other, SET, R, 9, 0)
+    fcntl.flock(fd, fcntl.LOCK_SH)
+    posix = ('POSIX', 'ADVISORY', 'WRITE', pid, key, '2', '4')
+    ofd = ('OFDLCK', 'ADVISORY', 'READ', '-1', key, '9', 'EOF')
+    shared = ('FLOCK', 'ADVISORY', 'READ', pid, key, '0', 'EOF')
+    assert rows(table) == [shared, ofd, posix], rows(table)
+    assert by_fd(fd) == by_fd(same) == [shared, posix], by_fd(fd)
+    assert by_fd(other) == [ofd], by_fd(other)
+    os.close(same)
+    assert rows(table) == [shared, ofd] and by_fd(fd) == [shared]
+    fcntl.flock(fd, fcntl.LOCK_UN)
+    assert rows(table) == [ofd]
+    os.close(other)
+    assert rows(table) == []
+os.close(fd)
+os.unlink(path)
+"#;
+    let script = [LOCKS, script].concat();
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", &script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
     Ok(())
 }

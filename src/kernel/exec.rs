@@ -1,5 +1,9 @@
+use crate::diagnostic::Required as _;
+use crate::diagnostic::{DiagnosticError, bail, ensure};
+use crate::guest::memory::KernelMemoryError;
 use crate::guest::memory::{move_bytes, read_c_string, read_u64, write_u32, write_u64};
-use anyhow::{Context as _, bail, ensure};
+use crate::kernel::FileSlotError;
+use crate::kernel::{KernelError, KernelResult};
 
 use super::address_space::PAGE;
 use super::{
@@ -15,13 +19,31 @@ pub(super) enum ExecEntry {
     Child,
 }
 
+pub(super) enum ExecFile {
+    Program,
+    ScriptInterpreter,
+    DynamicLinker,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum CommitCredentialsError {
+    #[error(transparent)]
+    Memory(#[from] KernelMemoryError),
+    #[error(transparent)]
+    MissingGuard(#[from] DiagnosticError),
+}
+
 impl ElfLoader<'_> {
-    pub(super) fn set_parent(&self, memory: &mut [u8], parent: u64) -> anyhow::Result<()> {
-        Ok(write_u64(
+    pub(super) fn set_parent(
+        &self,
+        memory: &mut [u8],
+        parent: u64,
+    ) -> Result<(), KernelMemoryError> {
+        write_u64(
             memory,
             self.current_task + exec::TASK_STRUCT_FIELD_59 as u64,
             parent,
-        )?)
+        )
     }
 
     pub(super) fn exec_command(
@@ -33,7 +55,7 @@ impl ElfLoader<'_> {
         argv: &[&[u8]],
         env: &[&[u8]],
         entry: ExecEntry,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         ensure!(
             exec::TASK_STRUCT_SIZE == translated::TASK_STRUCT_SIZE
                 && exec::LINUX_BINPRM_SIZE == translated::LINUX_BINPRM_SIZE,
@@ -98,6 +120,25 @@ impl ElfLoader<'_> {
         ]);
         exec::__register_binfmt(memory, symbols, self, elf, 0)?;
         exec::__register_binfmt(memory, symbols, self, script, 0)?;
+        // Linux copies argv and envp to the new user stack. Release their
+        // kernel copies on every exit, including a rejected image or I/O error.
+        let end = self.arena.end;
+        let result = self.exec_with_arguments(memory, symbols, path, argv, env, entry);
+        memory[self.arena.end..end].fill(0);
+        self.arena.end = end;
+        self.exec_argument_pages.clear();
+        result
+    }
+
+    fn exec_with_arguments(
+        &mut self,
+        memory: &mut [u8],
+        symbols: &mut Symbols,
+        path: &[u8],
+        argv: &[&[u8]],
+        env: &[&[u8]],
+        entry: ExecEntry,
+    ) -> KernelResult<u64> {
         let path = self.write_exec_string(memory, path)?;
         symbols.0.insert("exec_name", path);
         let args = self.write_exec_vector(memory, argv)?;
@@ -128,13 +169,13 @@ impl ElfLoader<'_> {
         Ok(result)
     }
 
-    fn write_exec_vector(&mut self, memory: &mut [u8], values: &[&[u8]]) -> anyhow::Result<u64> {
+    fn write_exec_vector(&mut self, memory: &mut [u8], values: &[&[u8]]) -> KernelResult<u64> {
         let slots = values
             .len()
             .checked_add(1)
             .and_then(|count| count.checked_mul(8))
-            .context("Guest exec argument list is too large")?;
-        let args = self.arena.allocate(slots)?;
+            .or_invariant("Guest exec argument list is too large")?;
+        let args = self.arena.exec_scratch(slots, 8)?;
         for (index, value) in values.iter().enumerate() {
             let pointer = self.write_exec_string(memory, value)?;
             write_u64(memory, args + index as u64 * 8, pointer)?;
@@ -148,7 +189,7 @@ impl ElfLoader<'_> {
         memory: &[u8],
         format: u64,
         arguments: &[u64],
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         let format = read_c_string(memory, format)?;
         let format = match format {
             [1, b'0'..=b'7', message @ ..] => message,
@@ -169,28 +210,30 @@ impl ElfLoader<'_> {
         Ok(printed as u64)
     }
 
-    fn write_exec_string(&mut self, memory: &mut [u8], text: &[u8]) -> anyhow::Result<u64> {
+    fn write_exec_string(&mut self, memory: &mut [u8], text: &[u8]) -> KernelResult<u64> {
         ensure!(!text.contains(&0), "Embedded NUL in guest exec string");
         let size = text
             .len()
             .checked_add(1)
-            .context("Guest exec string is too large")?;
-        let address = self.arena.allocate(size)?;
+            .or_invariant("Guest exec string is too large")?;
+        let address = self.arena.exec_scratch(size, 1)?;
         let bytes = destination(memory, address, size)?;
         bytes[..text.len()].copy_from_slice(text);
         bytes[text.len()] = 0;
         Ok(address)
     }
 
-    pub(super) fn move_exec_argument_pages(&mut self, memory: &mut [u8]) -> anyhow::Result<()> {
-        for (address, page) in std::mem::take(&mut self.exec_argument_pages) {
+    pub(super) fn move_exec_argument_pages(&mut self, memory: &mut [u8]) -> KernelResult<u64> {
+        for (&address, &page) in &self.exec_argument_pages {
             let bytes = destination(memory, page, PAGE)?;
-            ensure!(
-                self.user.write(address, bytes) == 0,
-                "Linux exec argument page lies outside the guest stack"
-            );
+            // get_arg_page checked the range and setup_arg_pages mapped the
+            // writable stack. Charging the new page can still fail.
+            if self.user.write(address, bytes)? != 0 {
+                return Ok(-12i64 as u64); // ENOMEM
+            }
         }
-        Ok(())
+        self.exec_argument_pages.clear();
+        Ok(0)
     }
 
     pub(super) fn load_binary(
@@ -199,7 +242,7 @@ impl ElfLoader<'_> {
         symbols: &Symbols,
         target: u64,
         bprm: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         ensure!(bprm == self.bprm, "Invalid Linux binary format arguments");
         if target == symbols.address("exec_load_binary")? {
             return load_elf_binary(memory, symbols, self, bprm);
@@ -215,35 +258,63 @@ impl ElfLoader<'_> {
         &mut self,
         memory: &mut [u8],
         name: u64,
-        update_executable: bool,
-    ) -> anyhow::Result<u64> {
+        kind: ExecFile,
+    ) -> KernelResult<u64> {
         let path = read_c_string(memory, name)?;
-        let (path, source, readable) = match self
-            .rootfs
-            .executable(path, self.credentials.file_identity(false))
+        let identity = self.credentials.file_identity(false);
+        let executable = if matches!(kind, ExecFile::Program)
+            && let Some(text) = &self.program.text
         {
-            Ok(executable) => executable,
-            Err(error) => return Ok(-i64::from(error) as u64),
+            if !text.node.allows(identity, super::credentials::EXECUTE) {
+                return Ok(-13i64 as u64);
+            }
+            super::initramfs::Executable {
+                path: self.program.path(self.rootfs).into_owned(),
+                binding: text.binding.clone(),
+                source: FileSource::Temporary(text.node.clone()),
+                readable: text.node.allows(identity, super::credentials::READ),
+            }
+        } else {
+            match self.rootfs.executable(path, identity) {
+                Ok(executable) => executable,
+                Err(error) => return Ok(-i64::from(error) as u64),
+            }
         };
         // An execute-only program or interpreter also restricts the new image.
-        self.user.dump_restricted |= !readable;
-        if update_executable {
-            self.executable_path = path;
+        self.user.dump_restricted |= !executable.readable;
+        let binding = executable.binding.clone();
+        if matches!(kind, ExecFile::Program | ExecFile::ScriptInterpreter) {
+            let text = match &executable.source {
+                FileSource::Image(_) => None,
+                FileSource::Temporary(node) => Some(super::tmpfs::TextFile::new(
+                    node.clone(),
+                    executable.binding,
+                )),
+            };
+            self.program = std::rc::Rc::new(super::GuestProgram {
+                path: executable.path,
+                text,
+            });
         }
-        match source {
-            FileSource::Image(data) => self.open(memory, data),
-            FileSource::Temporary(node) => {
-                let file = self.open(memory, FileData::Bytes(b""))?;
-                self.files
-                    .get_mut(&file)
-                    .context("Missing open file")?
-                    .temporary = Some(node);
-                Ok(file)
-            }
-        }
+        let (data, temporary) = match executable.source {
+            FileSource::Image(data) => (data, None),
+            FileSource::Temporary(node) => (FileData::Bytes(b""), Some(node)),
+        };
+        let (file, handle) = match self.open(memory, data) {
+            Ok(pair) => pair,
+            Err(FileSlotError::Full) => return Ok(-23i64 as u64),
+            Err(FileSlotError::Occupied(error)) => return Err(KernelError::Diagnostic(error)),
+            Err(FileSlotError::Memory(error)) => return Err(KernelError::Memory(error)),
+        };
+        handle.temporary = temporary;
+        handle.binding = binding;
+        Ok(file)
     }
 
-    pub(super) fn commit_exec_credentials(&mut self, memory: &mut [u8]) -> anyhow::Result<()> {
+    pub(super) fn commit_exec_credentials(
+        &mut self,
+        memory: &mut [u8],
+    ) -> Result<(), CommitCredentialsError> {
         let field = self.bprm + exec::LINUX_BINPRM_FIELD_12 as u64;
         let cred = read_u64(memory, field)?;
         if cred != 0 {
@@ -282,7 +353,7 @@ impl ElfLoader<'_> {
         symbols: &Symbols,
         call: &str,
         args: &[u64],
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         match (call, args) {
             (
                 "mutex_lock_interruptible"
@@ -359,7 +430,7 @@ impl ElfLoader<'_> {
                     fd as i32 == -100 && name == symbols.address("exec_name")?,
                     "Invalid guest exec file lookup"
                 );
-                let file = self.open_exec_file(memory, name, true)?;
+                let file = self.open_exec_file(memory, name, ExecFile::Program)?;
                 if (file as i64) < 0 {
                     return Ok(file);
                 }
@@ -384,20 +455,26 @@ impl ElfLoader<'_> {
                 return Ok(self.bprm);
             }
             ("strnlen", &[start, limit]) => {
-                let bytes = memory
-                    .get(usize::try_from(start)?..)
-                    .context("Invalid guest exec string pointer")?;
-                let limit = usize::try_from(limit)?;
-                return Ok(bytes
-                    .iter()
-                    .take(limit)
-                    .position(|&byte| byte == 0)
-                    .unwrap_or(limit) as u64);
+                let Some(bytes) = usize::try_from(start).ok().and_then(|i| memory.get(i..)) else {
+                    return Err(crate::kernel::KernelError::Memory(KernelMemoryError(start)));
+                };
+                let count = usize::try_from(limit).unwrap_or(usize::MAX);
+                if let Some(length) = bytes.iter().take(count).position(|&byte| byte == 0) {
+                    return Ok(length as u64);
+                }
+                if limit > bytes.len() as u64 {
+                    return Err(crate::kernel::KernelError::Memory(KernelMemoryError(
+                        memory.len() as u64,
+                    )));
+                }
+                return Ok(limit);
             }
-            ("open_exec", &[name]) => return self.open_exec_file(memory, name, true),
+            ("open_exec", &[name]) => {
+                return self.open_exec_file(memory, name, ExecFile::ScriptInterpreter);
+            }
             ("kstrdup", &[start, _]) => {
                 let len = read_c_string(memory, start)?.len() + 1;
-                let copy = self.arena.allocate(len)?;
+                let copy = self.arena.exec_scratch(len, 16)?;
                 move_bytes(memory, copy, start, len as u64)?;
                 self.allocations.insert(copy);
                 return Ok(copy);
@@ -429,7 +506,7 @@ impl ElfLoader<'_> {
                         if write == 0 {
                             return Ok(0);
                         }
-                        *entry.insert(self.arena.allocate_aligned(PAGE, PAGE)?)
+                        *entry.insert(self.arena.exec_scratch(PAGE, PAGE)?)
                     }
                 };
                 return Ok((page + ARM64_PAGE_ADDRESS_BIAS) >> 6);

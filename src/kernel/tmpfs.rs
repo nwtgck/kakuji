@@ -1,3 +1,7 @@
+mod access;
+mod allocation;
+pub(super) use access::{OpenNode, TextFile};
+pub(super) use allocation::AllocationMode;
 mod image;
 mod mounted;
 pub(super) use image::ImageFile;
@@ -14,7 +18,7 @@ use crate::guest::shared_memory::{PAGE_SIZE, SharedMemory, SharedPage};
 use super::credentials::{EXECUTE, FileIdentity, WRITE};
 use super::initramfs::{DirectoryEntry, FileMetadata, Filesystem};
 use super::inotify;
-use super::run::{FileState, Pipe};
+use super::run::Pipe;
 
 const DIRECTORY: u16 = 0o040000;
 const REGULAR: u16 = 0o100000;
@@ -52,6 +56,7 @@ const ENODATA: i32 = 61;
 
 struct Allocation {
     notifications: inotify::Notifications,
+    shrinks: RefCell<Vec<FileShrink>>,
     bytes: Cell<usize>,
     xattr_bytes: Cell<usize>,
     nodes: Cell<usize>,
@@ -59,10 +64,12 @@ struct Allocation {
     limit: Cell<usize>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum LockKind {
-    Read,
-    Write,
+// Consume these before resuming any guest task. Even an immediate extension
+// of the same file must not resurrect discarded private pages.
+#[derive(Clone, Copy)]
+pub(super) struct FileShrink {
+    pub(super) key: (u32, u64),
+    pub(super) size: u64,
 }
 
 // Only the direct parent and basename change on rename. A watch on an
@@ -91,6 +98,9 @@ impl std::ops::Deref for TempNode {
 
 pub(super) struct TempInode {
     mounted: Option<Box<mounted::Mounted>>,
+    // As in Linux i_writecount, writers are positive and executors negative.
+    write_count: Cell<isize>,
+    mapped_private: Cell<bool>,
     filesystem: Filesystem,
     ever_named: Cell<bool>,
     linkable: Cell<bool>,
@@ -106,7 +116,6 @@ pub(super) struct TempInode {
     link: Option<Vec<u8>>,
     pipe: RefCell<Weak<RefCell<Pipe>>>,
     allocation: Rc<Allocation>,
-    flocks: RefCell<Vec<(Weak<FileState>, LockKind)>>,
     memfd: Option<Memfd>,
 }
 
@@ -167,10 +176,18 @@ impl FileContents {
     }
 }
 
+// A newly preallocated shmem page counts towards st_blocks but is a
+// hole to SEEK_DATA and mincore until initialized.
+struct FilePage {
+    page: Rc<SharedPage>,
+    reserved: bool,
+}
+
 struct SharedFile {
     lower: Option<Box<ImageFile>>,
+    holes: Vec<std::ops::Range<usize>>,
     memory: Rc<SharedMemory>,
-    pages: BTreeMap<usize, Rc<SharedPage>>,
+    pages: BTreeMap<usize, FilePage>,
     len: usize,
 }
 
@@ -178,6 +195,7 @@ impl SharedFile {
     fn from_bytes(memory: &Rc<SharedMemory>, bytes: &[u8]) -> Result<Self, i32> {
         let mut file = Self {
             lower: None,
+            holes: Vec::new(),
             memory: memory.clone(),
             pages: BTreeMap::new(),
             len: bytes.len(),
@@ -196,20 +214,26 @@ impl SharedFile {
         self.lower.as_ref().map_or(0, |source| source.len)
     }
 
-    fn new_page(&self, index: usize) -> Result<Rc<SharedPage>, i32> {
-        let page = self
+    fn new_page(&self, index: usize) -> Result<FilePage, i32> {
+        let mut page = self
             .memory
             .allocate()
             .map_err(|error| error.raw_os_error())?;
         let offset = index * PAGE_SIZE;
         if let Some(lower) = &self.lower
-            && offset < lower.len
+            && self.image_page(index)
         {
             let mut data = [0; PAGE_SIZE];
             lower.read(offset, &mut data)?;
-            page.write(0, &data).map_err(|_| EIO)?;
+            Rc::get_mut(&mut page)
+                .ok_or(EIO)?
+                .load_image(&data)
+                .map_err(|_| EIO)?;
         }
-        Ok(page)
+        Ok(FilePage {
+            page,
+            reserved: false,
+        })
     }
 
     fn allocate_page(&mut self, index: usize) -> Result<&Rc<SharedPage>, i32> {
@@ -217,47 +241,72 @@ impl SharedFile {
             let page = self.new_page(index)?;
             self.pages.insert(index, page);
         }
-        self.pages.get(&index).ok_or(EIO)
+        let entry = self.pages.get_mut(&index).ok_or(EIO)?;
+        entry.reserved = false;
+        Ok(&entry.page)
     }
 
-    fn read_at(&self, mut offset: usize, mut output: &mut [u8]) -> Result<(), i32> {
+    fn read_at(&self, mut offset: usize, mut output: &mut [u8]) -> Result<usize, i32> {
         if self.pages.is_empty()
+            && self.holes.is_empty()
             && let Some(lower) = &self.lower
         {
-            return lower.read(offset, output);
+            match lower.read(offset, output) {
+                Ok(()) => return Ok(output.len()),
+                // Keep a single read on the fast path. On a late error,
+                // retry page by page to identify the readable prefix.
+                Err(EIO) if output.len() > PAGE_SIZE - offset % PAGE_SIZE => {}
+                Err(error) => return Err(error),
+            }
         }
+        let mut copied = 0;
         while !output.is_empty() {
             let page_offset = offset % PAGE_SIZE;
             let count = output.len().min(PAGE_SIZE - page_offset);
             let chunk = &mut output[..count];
-            if let Some(page) = self.pages.get(&(offset / PAGE_SIZE)) {
-                page.read(page_offset, chunk).map_err(|_| EIO)?;
-            } else if let Some(lower) = &self.lower {
-                lower.read(offset, chunk)?;
+            let result = if let Some(entry) = self.pages.get(&(offset / PAGE_SIZE)) {
+                entry.page.read(page_offset, chunk).map_err(|_| EIO)
+            } else if let Some(lower) = &self.lower
+                && self.image_page(offset / PAGE_SIZE)
+            {
+                lower.read(offset, chunk)
             } else {
                 chunk.fill(0);
+                Ok(())
+            };
+            if let Err(error) = result {
+                return if copied == 0 { Err(error) } else { Ok(copied) };
             }
+            copied += count;
             offset += count;
             output = &mut output[count..];
         }
-        Ok(())
+        Ok(copied)
+    }
+
+    fn missing_pages(&self, pages: std::ops::Range<usize>) -> Result<Vec<(usize, FilePage)>, i32> {
+        let mut missing = Vec::new();
+        for index in pages {
+            if !self.pages.contains_key(&index) {
+                missing.push((index, self.new_page(index)?));
+            }
+        }
+        Ok(missing)
     }
 
     fn write_at(&mut self, mut offset: usize, mut input: &[u8]) -> Result<(), i32> {
         let end = offset + input.len();
-        let mut missing = BTreeMap::new();
-        for index in offset / PAGE_SIZE..end.div_ceil(PAGE_SIZE) {
-            if !self.pages.contains_key(&index) {
-                missing.insert(index, self.new_page(index)?);
-            }
-        }
-        self.pages.append(&mut missing);
+        let missing = self.missing_pages(offset / PAGE_SIZE..end.div_ceil(PAGE_SIZE))?;
+        self.pages.extend(missing);
         while !input.is_empty() {
             let page_offset = offset % PAGE_SIZE;
             let count = input.len().min(PAGE_SIZE - page_offset);
-            self.pages[&(offset / PAGE_SIZE)]
+            let entry = self.pages.get_mut(&(offset / PAGE_SIZE)).ok_or(EIO)?;
+            entry
+                .page
                 .write(page_offset, &input[..count])
                 .map_err(|_| EIO)?;
+            entry.reserved = false;
             offset += count;
             input = &input[count..];
         }
@@ -269,9 +318,12 @@ impl SharedFile {
         if len < self.len {
             let tail = len % PAGE_SIZE;
             if tail != 0
-                && let Some(page) = self.pages.get(&(len / PAGE_SIZE))
+                && let Some(entry) = self.pages.get(&(len / PAGE_SIZE))
             {
-                page.write(tail, &[0; PAGE_SIZE][tail..]).map_err(|_| EIO)?;
+                entry
+                    .page
+                    .write(tail, &[0; PAGE_SIZE][tail..])
+                    .map_err(|_| EIO)?;
             }
             // A later extension must expose zeros, not discarded lower bytes.
             if let Some(lower) = &mut self.lower {
@@ -300,6 +352,8 @@ impl TempNode {
         let now = wall_time();
         let shared = Rc::new(TempInode {
             mounted: None,
+            write_count: Cell::new(0),
+            mapped_private: Cell::new(false),
             filesystem,
             inode,
             ever_named: Cell::new(false),
@@ -315,7 +369,6 @@ impl TempNode {
             link: None,
             pipe: RefCell::default(),
             allocation,
-            flocks: RefCell::default(),
             memfd: None,
         });
         Self::entry(shared)
@@ -366,7 +419,13 @@ impl TempNode {
             return;
         }
         self.notify_parent(event, 0);
-        notifications.send(self.inode, self.event_mask(event), 0, &[], false);
+        self.notify_inode(event);
+    }
+
+    pub(super) fn notify_inode(&self, event: u32) {
+        self.allocation
+            .notifications
+            .send(self.inode, self.event_mask(event), 0, &[], false);
     }
 
     fn unlink(&self, now: Timespec) {
@@ -400,8 +459,29 @@ impl TempNode {
         );
     }
 
+    pub(super) fn unlinked_directory(&self) -> bool {
+        self.is_directory() && self.links.get() == 0
+    }
+
+    pub(super) fn former_parent(&self) -> Option<Rc<TempNode>> {
+        self.location.borrow().as_ref()?.parent.upgrade()
+    }
+
     pub(super) fn is_directory(&self) -> bool {
         self.mode.get() & TYPE_MASK == DIRECTORY
+    }
+
+    pub(super) fn can_read_nowait(&self) -> bool {
+        self.mounted.is_none()
+            && self
+                .bytes
+                .as_ref()
+                .is_some_and(|bytes| match &*bytes.borrow() {
+                    FileContents::Inline(_) => true,
+                    FileContents::Shared(file) => {
+                        file.lower.is_none() && file.memory.is_memory_backed()
+                    }
+                })
     }
 
     pub(super) fn is_file(&self) -> bool {
@@ -453,38 +533,18 @@ impl TempNode {
         Some(Rc::new(WritableMapping(self.clone())))
     }
 
-    pub(super) fn pipe(&self) -> Rc<RefCell<Pipe>> {
+    pub(super) fn pipe(self: &Rc<Self>) -> Rc<RefCell<Pipe>> {
         let mut slot = self.pipe.borrow_mut();
         if let Some(pipe) = slot.upgrade() {
             return pipe;
         }
-        let pipe = Rc::default();
+        let pipe = Rc::new(RefCell::new(Pipe::fifo(self.clone())));
         *slot = Rc::downgrade(&pipe);
         pipe
     }
 
-    pub(super) fn flock(&self, owner: &Rc<FileState>, kind: Option<LockKind>) -> Result<(), i32> {
-        let mut locks = self.flocks.borrow_mut();
-        let owner = Rc::downgrade(owner);
-        if locks
-            .iter()
-            .any(|(entry, held)| entry.ptr_eq(&owner) && Some(*held) == kind)
-        {
-            return Ok(());
-        }
-        locks.retain(|(entry, _)| entry.strong_count() != 0 && !entry.ptr_eq(&owner));
-        if let Some(kind) = kind {
-            if locks
-                .iter()
-                .any(|(_, held)| *held == LockKind::Write || kind == LockKind::Write)
-            {
-                return Err(11);
-            }
-            locks.push((owner, kind));
-        }
-        Ok(())
-    }
-
+    // For a host mount this is the pathname lookup snapshot. Operations on
+    // open descriptors that depend on the size must call content_size().
     pub(super) fn metadata(&self) -> FileMetadata {
         let data = self.bytes.as_ref().map(RefCell::borrow);
         FileMetadata {
@@ -498,7 +558,7 @@ impl TempNode {
             modified: self.modified.get(),
             changed: self.changed.get(),
             size: if let Some(mount) = &self.mounted {
-                mount.size()
+                mount.size
             } else {
                 data.as_deref().map_or_else(
                     || self.link.as_ref().map_or(0, |link| link.len() as u64),
@@ -507,24 +567,21 @@ impl TempNode {
             },
             allocated_blocks: match data.as_deref() {
                 Some(FileContents::Shared(file)) => {
-                    let lower = file.lower_len().div_ceil(PAGE_SIZE);
-                    let extra = if lower == 0 {
-                        file.pages.len()
-                    } else {
-                        file.pages.range(lower..).count()
-                    };
-                    Some((lower + extra) as u64 * (PAGE_SIZE / 512) as u64)
+                    Some(file.allocated_pages() as u64 * (PAGE_SIZE / 512) as u64)
                 }
                 _ => None,
             },
         }
     }
 
-    pub(super) fn seek_extent(&self, offset: u64, seek_data: bool) -> Option<u64> {
+    pub(super) fn content_size(&self) -> Result<u64, i32> {
         if let Some(mount) = &self.mounted {
-            let size = mount.size();
-            return (offset < size).then_some(if seek_data { offset } else { size });
+            return mount.size();
         }
+        Ok(self.metadata().size)
+    }
+
+    pub(super) fn seek_extent(&self, offset: u64, seek_data: bool) -> Option<u64> {
         let data = self.bytes.as_ref()?.borrow();
         let size = data.len() as u64;
         if offset >= size {
@@ -533,24 +590,8 @@ impl TempNode {
         let FileContents::Shared(file) = &*data else {
             return Some(if seek_data { offset } else { size });
         };
-        // Written zeros are data. A hole has no page, so skip it via the index.
-        let page = offset as usize / PAGE_SIZE;
-        let lower = file.lower_len().div_ceil(PAGE_SIZE);
-        if seek_data && page < lower {
-            return Some(offset);
-        }
-        let mut allocated = file.pages.range(page.max(lower)..).map(|(&index, _)| index);
-        if seek_data {
-            return Some(offset.max((allocated.next()? * PAGE_SIZE) as u64));
-        }
-        let mut hole = page.max(lower);
-        for index in allocated {
-            if index != hole {
-                break;
-            }
-            hole += 1;
-        }
-        Some((hole.saturating_mul(PAGE_SIZE) as u64).clamp(offset, size))
+        file.seek(offset as usize, seek_data)
+            .map(|position| position as u64)
     }
 
     pub(super) fn allows(&self, identity: FileIdentity<'_>, access: u16) -> bool {
@@ -560,6 +601,11 @@ impl TempNode {
     fn record_modification(&self, now: Timespec) {
         self.modified.set(now);
         self.changed.set(now);
+    }
+
+    pub(super) fn mapped_write(&self) {
+        // Stores through mmap change timestamps without an IN_MODIFY event.
+        self.record_modification(wall_time());
     }
 
     pub(super) fn set_times(&self, access: Option<Timespec>, modification: Option<Timespec>) {
@@ -683,8 +729,9 @@ impl TempNode {
         {
             return Err(EPERM);
         }
-        if (uid, gid) != old && !self.is_directory() {
-            self.mode.set(self.mode.get() & !0o6000);
+        // Linux applies the setid rules even for a successful no-op chown.
+        if !self.is_directory() {
+            self.drop_setid(identity);
         }
         self.owner.set((uid, gid));
         self.changed.set(wall_time());
@@ -703,7 +750,7 @@ impl TempNode {
             FileContents::Inline(data) => {
                 output[..count].copy_from_slice(&data[start..start + count]);
             }
-            FileContents::Shared(data) => data.read_at(start, &mut output[..count])?,
+            FileContents::Shared(data) => return data.read_at(start, &mut output[..count]),
         }
         Ok(count)
     }
@@ -727,7 +774,25 @@ impl TempNode {
         Ok(size.saturating_add(room as u64).saturating_sub(offset))
     }
 
-    pub(super) fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<(), i32> {
+    fn drop_setid(&self, identity: FileIdentity<'_>) {
+        let mode = self.mode.get();
+        if mode & 0o6000 == 0 {
+            return;
+        }
+        // As in setattr_should_drop_sgid, a non-executable group bit may
+        // survive if the caller belongs to the file's group.
+        let clear_group =
+            mode & 0o010 != 0 || (identity.uid != 0 && !identity.in_group(self.owner.get().1));
+        self.mode
+            .set(mode & if clear_group { !0o6000 } else { !0o4000 });
+    }
+
+    pub(super) fn write_at(
+        &self,
+        identity: FileIdentity<'_>,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<usize, i32> {
         if let Some(mount) = &self.mounted {
             return mount.opened.get().ok_or(9)?.write(offset, bytes);
         }
@@ -750,25 +815,59 @@ impl TempNode {
         }
         self.account_resize(old_charge, data.writable_len());
         if !bytes.is_empty() {
+            if identity.uid != 0 {
+                self.drop_setid(identity);
+            }
             self.record_modification(wall_time());
             self.notify(inotify::MODIFY);
         }
-        Ok(())
+        Ok(bytes.len())
     }
 
-    pub(super) fn truncate(&self, size: u64) -> Result<(), i32> {
-        self.truncate_inner(size, true)
+    pub(super) fn truncate(&self, identity: FileIdentity<'_>, size: u64) -> Result<(), i32> {
+        self.truncate_inner(identity, size, true)
     }
 
-    pub(super) fn truncate_by_path(&self, size: u64) -> Result<(), i32> {
+    pub(super) fn truncate_by_path(
+        &self,
+        identity: FileIdentity<'_>,
+        size: u64,
+    ) -> Result<(), i32> {
         // Unlike ftruncate and O_TRUNC, vfs_truncate does not explicitly
         // request mtime and ctime updates when the size stays the same.
-        self.truncate_inner(size, false)
+        self.truncate_inner(identity, size, false)
     }
 
-    fn truncate_inner(&self, size: u64, touch_unchanged: bool) -> Result<(), i32> {
+    pub(super) fn mark_private_mapping(&self) {
+        self.mapped_private.set(true);
+    }
+
+    fn file_shrunk(&self, size: u64) {
+        // Separately opened host files have distinct TempInodes.
+        if self.mapped_private.get() || self.mounted.is_some() {
+            self.allocation.shrinks.borrow_mut().push(FileShrink {
+                key: self.lock_key(),
+                size,
+            });
+        }
+    }
+
+    fn truncate_inner(
+        &self,
+        identity: FileIdentity<'_>,
+        size: u64,
+        touch_unchanged: bool,
+    ) -> Result<(), i32> {
+        if self.text_busy() {
+            return Err(26); // ETXTBSY
+        }
         if let Some(mount) = &self.mounted {
-            return mount.truncate(size);
+            let old = mount.size()?;
+            mount.truncate(size)?;
+            if size < old {
+                self.file_shrunk(size);
+            }
+            return Ok(());
         }
         let size = usize::try_from(size).map_err(|_| ENOSPC)?;
         let mut data = self.bytes.as_ref().ok_or(EISDIR)?.borrow_mut();
@@ -784,6 +883,12 @@ impl TempNode {
             FileContents::Shared(data) => data.truncate(size)?,
         }
         self.account_resize(old_charge, data.writable_len());
+        if size < old {
+            self.file_shrunk(size as u64);
+        }
+        if identity.uid != 0 {
+            self.drop_setid(identity);
+        }
         if size != old || touch_unchanged {
             self.record_modification(wall_time());
         }
@@ -821,6 +926,33 @@ impl TempNode {
         Ok(())
     }
 
+    pub(super) fn past_end(&self, offset: u64) -> bool {
+        self.bytes
+            .as_ref()
+            .is_some_and(|data| offset >= data.borrow().len() as u64)
+    }
+
+    pub(super) fn page_cached(&self, offset: u64) -> bool {
+        self.bytes
+            .as_ref()
+            .is_some_and(|bytes| match &*bytes.borrow() {
+                FileContents::Inline(bytes) => offset < bytes.len() as u64,
+                FileContents::Shared(file) => {
+                    offset < file.len as u64
+                        && file
+                            .pages
+                            .get(&(offset as usize / PAGE_SIZE))
+                            .is_some_and(|entry| !entry.reserved)
+                }
+            })
+    }
+
+    pub(super) fn has_page_backing(&self) -> bool {
+        self.bytes
+            .as_ref()
+            .is_some_and(|data| matches!(*data.borrow(), FileContents::Shared(_)))
+    }
+
     pub(super) fn shared_page(&self, offset: u64) -> Result<Rc<SharedPage>, i32> {
         let mut contents = self.bytes.as_ref().ok_or(EFAULT)?.borrow_mut();
         let FileContents::Shared(data) = &mut *contents else {
@@ -844,7 +976,11 @@ impl TempNode {
         if offset >= data.len as u64 {
             return Err(EFAULT);
         }
-        data.read_at(offset as usize, output)
+        match data.read_at(offset as usize, output) {
+            Ok(PAGE_SIZE) => Ok(()),
+            Ok(_) => Err(EIO),
+            Err(error) => Err(error),
+        }
     }
 
     pub(super) fn has_shared_page(&self, offset: u64, page: &Rc<SharedPage>) -> bool {
@@ -854,7 +990,7 @@ impl TempNode {
                 FileContents::Shared(data) => data
                     .pages
                     .get(&(offset as usize / PAGE_SIZE))
-                    .is_some_and(|current| Rc::ptr_eq(current, page)),
+                    .is_some_and(|current| Rc::ptr_eq(&current.page, page)),
                 FileContents::Inline(_) => false,
             })
     }
@@ -967,6 +1103,7 @@ impl Default for TmpFs {
     fn default() -> Self {
         let allocation = Rc::new(Allocation {
             notifications: inotify::Notifications::default(),
+            shrinks: RefCell::default(),
             bytes: Cell::new(0),
             xattr_bytes: Cell::new(0),
             nodes: Cell::new(0),
@@ -1002,6 +1139,10 @@ impl Default for TmpFs {
 }
 
 impl TmpFs {
+    pub(super) fn take_shrinks(&self) -> Vec<FileShrink> {
+        self.allocation.shrinks.take()
+    }
+
     // Linux shmem_default_max_inodes uses half the guest's RAM pages on
     // arm64. The quota is a limit, no inode storage is preallocated.
     fn node_limit(&self) -> usize {
@@ -1056,7 +1197,7 @@ impl TmpFs {
     ) -> Result<Rc<TempNode>, i32> {
         let node = self.anonymous_file(owner)?;
         node.share(memory)?;
-        node.truncate(size)?;
+        node.truncate(FileIdentity::ROOT, size)?;
         Ok(Rc::new(node))
     }
 
@@ -1422,12 +1563,14 @@ impl TmpFs {
         {
             return Err(ENOTEMPTY);
         }
+        let Some(node) = self.detach(&directory_parent, &path.path) else {
+            return Err(ENOENT);
+        };
         let now = wall_time();
         directory_parent.record_modification(now);
         if directory {
             directory_parent.links.set(directory_parent.links.get() - 1);
         }
-        self.detach(&directory_parent, &path.path).ok_or(ENOENT)?;
         node.notify_parent(inotify::DELETE, 0);
         node.unlink(now);
         Ok(())
@@ -1575,6 +1718,32 @@ impl TmpFs {
         Ok(parent.clone())
     }
 
+    // Reconstruct a view from the open inode. In particular, a rename must
+    // not redirect an existing descriptor to a replacement at its old path.
+    pub(super) fn directory_path(&self, node: &Rc<TempNode>) -> Option<TempPath> {
+        let absolute = self.absolute_path(node, false)?;
+        Some(Self::directory_entry(
+            node,
+            absolute.strip_prefix(b"/")?.to_vec(),
+        ))
+    }
+
+    pub(super) fn directory_entry(node: &Rc<TempNode>, path: Vec<u8>) -> TempPath {
+        TempPath {
+            binding: Default::default(),
+            path,
+            mount: match node.filesystem {
+                Filesystem::Temporary => TEMPORARY_MOUNT,
+                Filesystem::Shared => SHARED_MOUNT,
+                _ => b"",
+            },
+            trailing_slash: false,
+            node: Some(node.clone()),
+            image_parent: None,
+            host: node.mounted.as_ref().map(|m| m.entry.clone()),
+        }
+    }
+
     pub(super) fn directory(
         &self,
         path: &TempPath,
@@ -1644,7 +1813,7 @@ fn xattr_charges_are_atomic_and_released_with_the_inode() -> Result<(), i32> {
     let limit = XATTR_ENTRY_COST + name.len() + 3;
     fs.allocation.limit.set(limit);
     file.change_xattr(name.clone(), Some(b"abc".to_vec()), 0)?;
-    assert_eq!(file.write_at(0, b"a"), Err(ENOSPC));
+    assert_eq!(file.write_at(FileIdentity::ROOT, 0, b"a"), Err(ENOSPC));
     let before = file.metadata().changed;
     assert_eq!(
         file.change_xattr(name.clone(), Some(vec![0; 4]), 0),
@@ -1741,14 +1910,14 @@ fn tmpfs_tracks_content_and_directory_changes_separately() -> Result<(), i32> {
     root.record_modification(old);
     file.set_times(Some(old), Some(old));
     file.changed.set(old);
-    file.truncate_by_path(0)?;
+    file.truncate_by_path(FileIdentity::ROOT, 0)?;
     assert_eq!(file.metadata().modified, old);
     assert_eq!(file.metadata().changed, old);
-    file.truncate(0)?;
+    file.truncate(FileIdentity::ROOT, 0)?;
     assert_ne!(file.metadata().modified, old);
     assert_eq!(file.metadata().modified, file.metadata().changed);
     file.record_modification(old);
-    file.write_at(0, b"a")?;
+    file.write_at(FileIdentity::ROOT, 0, b"a")?;
     assert_ne!(file.metadata().modified, old);
     assert_eq!(file.metadata().modified, file.metadata().changed);
     assert_eq!(root.metadata().modified, old);
@@ -1764,6 +1933,22 @@ fn tmpfs_tracks_content_and_directory_changes_separately() -> Result<(), i32> {
     assert_eq!(file.metadata().modified, old);
     assert_eq!(root.metadata().modified, file.metadata().changed);
     assert_eq!(root.metadata().changed, root.metadata().modified);
+
+    let links = root.metadata().links;
+    path.node = None;
+    path.node = Some(fs.create(&path, 0o700, NodeKind::Directory, identity)?);
+    assert_eq!(root.metadata().links, links + 1);
+    fs.remove(&path, true, identity)?;
+    root.record_modification(old);
+    // Reusing a resolved path must not commit metadata for a failed removal.
+    assert_eq!(fs.remove(&path, true, identity), Err(ENOENT));
+    assert_eq!(root.metadata().links, links);
+    assert_eq!(root.metadata().modified, old);
+    assert_eq!(root.metadata().changed, old);
+    path.node = None;
+    path.node = Some(fs.create(&path, 0o700, NodeKind::Directory, identity)?);
+    fs.remove(&path, true, identity)?;
+    assert_eq!(root.metadata().links, links);
     Ok(())
 }
 
@@ -1783,8 +1968,8 @@ fn sparse_extents_follow_allocations_and_truncation() -> Result<(), i32> {
     assert_eq!(file.seek_extent(13, false), Some(13));
     assert_eq!(budget.used(), 0);
 
-    file.write_at(3 * page - 1, &[0, 0])?;
-    file.write_at(size - 1, b"x")?;
+    file.write_at(FileIdentity::ROOT, 3 * page - 1, &[0, 0])?;
+    file.write_at(FileIdentity::ROOT, size - 1, b"x")?;
     assert_eq!(file.metadata().allocated_blocks, Some(3 * page / 512));
     assert_eq!(file.seek_extent(0, true), Some(2 * page));
     assert_eq!(file.seek_extent(2 * page + 1, true), Some(2 * page + 1));
@@ -1795,10 +1980,10 @@ fn sparse_extents_follow_allocations_and_truncation() -> Result<(), i32> {
     assert_eq!(file.seek_extent(size, false), None);
     assert_eq!(budget.used(), 3 * page);
 
-    file.truncate(2 * page + 5)?;
+    file.truncate(FileIdentity::ROOT, 2 * page + 5)?;
     assert_eq!(file.metadata().allocated_blocks, Some(page / 512));
     assert_eq!(file.seek_extent(2 * page, false), Some(2 * page + 5));
-    file.truncate(0)?;
+    file.truncate(FileIdentity::ROOT, 0)?;
     assert_eq!(file.metadata().allocated_blocks, Some(0));
     assert_eq!(budget.used(), 0);
     Ok(())
@@ -1828,7 +2013,7 @@ fn hard_links_share_one_quota_charge_until_the_last_descriptor_closes() -> Resul
         node: None,
     };
     let file = fs.create(&source, 0o600, NodeKind::File, identity)?;
-    file.write_at(0, &[1; PAGE_SIZE])?;
+    file.write_at(FileIdentity::ROOT, 0, &[1; PAGE_SIZE])?;
     let charged = fs.space();
     assert_eq!(charged.1 + 1, before.1);
     assert_eq!(charged.3 + 1, before.3);

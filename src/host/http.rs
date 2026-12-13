@@ -123,8 +123,7 @@ impl Connection {
         Ok(bytes)
     }
 
-    /// After reading the request, treat input EOF (including a half-close) as
-    /// a cancellation hint for long-lived streams.
+    /// The client can close its write side and still expect a response.
     pub(crate) fn disconnected(&self) -> io::Result<bool> {
         self.reader.get_ref().disconnected()
     }

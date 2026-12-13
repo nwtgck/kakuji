@@ -7,15 +7,110 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::io::Errno;
 
 // Linux AArch64 poll bits used by the guest. Host flags use their own ABI.
 pub(crate) const POLLIN: u64 = 0x0001;
 pub(crate) const POLLPRI: u64 = 0x0002;
+pub(crate) const POLLOUT: u64 = 0x0004;
 pub(crate) const POLLERR: u64 = 0x0008;
 pub(crate) const POLLHUP: u64 = 0x0010;
 const POLLNVAL: u64 = 0x0020;
 pub(crate) const POLLRDNORM: u64 = 0x0040;
 pub(crate) const POLLRDBAND: u64 = 0x0080;
+pub(crate) const POLLWRNORM: u64 = 0x0100;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Output {
+    Stdout,
+    Stderr,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum OutputError {
+    #[error("Guest output is not ready")]
+    WouldBlock,
+    #[error("Guest output pipe is closed")]
+    BrokenPipe,
+    #[error(transparent)]
+    Stream(Errno),
+}
+
+impl Output {
+    fn fd(self) -> BorrowedFd<'static> {
+        match self {
+            Self::Stdout => rustix::stdio::stdout(),
+            Self::Stderr => rustix::stdio::stderr(),
+        }
+    }
+
+    pub(crate) fn interest(self) -> (BorrowedFd<'static>, PollFlags) {
+        (self.fd(), PollFlags::OUT)
+    }
+
+    fn readiness(self) -> Result<PollFlags, Errno> {
+        let mut fd = [PollFd::from_borrowed_fd(self.fd(), PollFlags::OUT)];
+        loop {
+            match poll(&mut fd, Some(&Timespec::default())) {
+                Ok(_) => return Ok(fd[0].revents()),
+                Err(Errno::INTR) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    pub(crate) fn events(self) -> u64 {
+        let flags = match self.readiness() {
+            Ok(flags) => flags,
+            Err(_) => return POLLERR,
+        };
+        let mut events = 0;
+        if flags.contains(PollFlags::OUT) {
+            events |= POLLOUT | POLLWRNORM;
+        }
+        if flags.intersects(PollFlags::ERR | PollFlags::NVAL) {
+            events |= POLLERR;
+        }
+        if flags.contains(PollFlags::HUP) {
+            events |= POLLHUP;
+        }
+        events
+    }
+
+    pub(crate) fn write(
+        self,
+        bytes: &[u8],
+        streams: Option<&GuestInput>,
+    ) -> Result<usize, OutputError> {
+        use rustix::pipe::PIPE_BUF;
+        let nonblocking = streams.is_some_and(|s| {
+            let [out, err] = s.modes.nonblocking_output;
+            match self {
+                Self::Stdout => out,
+                Self::Stderr => err,
+            }
+        });
+        loop {
+            // A nonblocking pipe can accept a short write in its last page
+            // even when poll does not report space for a whole PIPE_BUF.
+            // Otherwise check readiness and bound each blocking write.
+            if !nonblocking && !bytes.is_empty() {
+                match self.readiness() {
+                    Ok(flags) if flags.is_empty() => return Err(OutputError::WouldBlock),
+                    Ok(_) => {} // Let write report EPIPE after a hangup.
+                    Err(error) => return Err(OutputError::Stream(error)),
+                }
+            }
+            match rustix::io::write(self.fd(), &bytes[..bytes.len().min(PIPE_BUF)]) {
+                Ok(n) => return Ok(n),
+                Err(Errno::INTR) => continue,
+                Err(Errno::AGAIN) => return Err(OutputError::WouldBlock),
+                Err(Errno::PIPE) => return Err(OutputError::BrokenPipe),
+                Err(error) => return Err(OutputError::Stream(error)),
+            }
+        }
+    }
+}
 
 const INPUT_FLAGS: [(u64, PollFlags); 4] = [
     (POLLIN, PollFlags::IN),
@@ -47,18 +142,74 @@ fn guest_stdin_events(host_events: PollFlags) -> u64 {
 #[error("The launcher closed its connection to the worker")]
 pub(crate) struct LauncherClosed;
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum TerminalSignalError {
+    #[error("Polling terminal signals")]
+    Poll(#[source] Errno),
+    #[error("Reading terminal signals")]
+    Read(#[source] Errno),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum WaitError {
+    #[error(transparent)]
+    LauncherClosed(LauncherClosed),
+    #[error("Polling worker descriptors")]
+    Poll(#[source] Errno),
+    #[error("Checking the idle launcher connection")]
+    Probe(#[source] Errno),
+    #[error("Polling the launcher connection failed ({0:?})")]
+    UnexpectedEvents(PollFlags),
+    #[error("Unexpected launcher data while the guest is idle")]
+    UnexpectedData,
+}
+
+// An error on a redirected descriptor belongs to the guest read. Only
+// the caller can classify a failure of its copy operation.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum InputError<E> {
+    #[error("Guest input is not ready")]
+    WouldBlock,
+    #[error("Invalid guest input buffer")]
+    Fault,
+    #[error(transparent)]
+    Stream(Errno),
+    #[error(transparent)]
+    Copy(E),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct StreamModes {
+    pub(crate) readable_input: bool,
+    pub(crate) nonblocking_output: [bool; 2],
+}
+
+#[cfg(test)]
+const BLOCKING_STREAMS: StreamModes = StreamModes {
+    readable_input: true,
+    nonblocking_output: [false; 2],
+};
+
+pub(crate) struct RegularInput {
+    pub(crate) file: Arc<File>,
+    pub(crate) position: u64,
+    pub(crate) readable: bool,
+}
+
 #[derive(Clone)]
 pub(crate) struct GuestInput {
     file: Rc<RefCell<BufReader<Arc<File>>>>,
+    modes: StreamModes,
     pub(crate) tty: bool,
     control_open: Rc<Cell<bool>>,
     signals: Option<Rc<File>>,
 }
 
 impl GuestInput {
-    pub(crate) fn new(input: File, tty: bool, signals: Option<File>) -> Self {
+    pub(crate) fn new(input: File, tty: bool, signals: Option<File>, modes: StreamModes) -> Self {
         Self {
             file: Rc::new(RefCell::new(BufReader::new(Arc::new(input)))),
+            modes,
             tty,
             control_open: Rc::new(Cell::new(tty)),
             signals: signals.map(Rc::new),
@@ -73,32 +224,54 @@ impl GuestInput {
             .is_ok_and(|metadata| metadata.file_type().is_char_device())
     }
 
-    pub(crate) fn regular_file(&self) -> Option<(Arc<File>, u64)> {
+    pub(crate) fn regular_file(&self) -> Option<RegularInput> {
         let mut file = self.file.borrow().get_ref().clone();
         if !file.metadata().ok()?.is_file() {
             return None;
         }
         let position = file.stream_position().ok()?;
-        Some((file, position))
+        Some(RegularInput {
+            file,
+            position,
+            readable: self.modes.readable_input,
+        })
     }
 
-    pub(crate) fn read(
+    pub(crate) fn try_read<E>(
         &self,
         count: usize,
-        copy_to_guest: impl FnOnce(&[u8]) -> anyhow::Result<usize>,
-    ) -> anyhow::Result<Option<usize>> {
-        let mut input = self.file.borrow_mut();
+        copy_to_guest: impl FnOnce(&[u8]) -> Result<usize, E>,
+    ) -> Result<usize, InputError<E>> {
         if count == 0 {
-            return Ok(Some(0));
+            return Ok(0);
         }
-        let bytes = input.fill_buf()?;
+        // A blocking host read would suspend every guest task.
+        match self.poll_for(PollFlags::IN, Some(&Timespec::default())) {
+            Ok(0) => return Err(InputError::WouldBlock),
+            Ok(_) => {}
+            Err(error) => return Err(InputError::Stream(error)),
+        }
+        let mut input = self.file.borrow_mut();
+        let bytes = loop {
+            match input.fill_buf() {
+                Ok(bytes) => break bytes,
+                Err(error) => match Errno::from_io_error(&error).unwrap_or(Errno::IO) {
+                    Errno::INTR => continue,
+                    Errno::AGAIN => return Err(InputError::WouldBlock),
+                    error => return Err(InputError::Stream(error)),
+                },
+            }
+        };
         let bytes = &bytes[..bytes.len().min(count)];
         if bytes.is_empty() {
-            return Ok(Some(0));
+            return Ok(0);
         }
-        let copied = copy_to_guest(bytes)?;
+        let copied = copy_to_guest(bytes).map_err(InputError::Copy)?;
+        if copied == 0 {
+            return Err(InputError::Fault);
+        }
         input.consume(copied);
-        Ok((copied != 0).then_some(copied))
+        Ok(copied)
     }
 
     pub(crate) fn supports_epoll(&self) -> bool {
@@ -122,7 +295,7 @@ impl GuestInput {
         &self,
         interest: PollFlags,
         timeout: Option<&Timespec>,
-    ) -> anyhow::Result<u64> {
+    ) -> rustix::io::Result<u64> {
         let input = self.file.borrow();
         let read = interest & (PollFlags::IN | PollFlags::RDNORM);
         if !read.is_empty() && !input.buffer().is_empty() {
@@ -132,12 +305,15 @@ impl GuestInput {
         match poll(&mut fd, timeout) {
             Ok(_) => {}
             Err(rustix::io::Errno::INTR) => return Ok(0),
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(error),
         }
         Ok(guest_stdin_events(fd[0].revents()))
     }
 
-    pub(crate) fn read_terminal_signals(&self, output: &mut [u8]) -> anyhow::Result<usize> {
+    pub(crate) fn read_terminal_signals(
+        &self,
+        output: &mut [u8],
+    ) -> Result<usize, TerminalSignalError> {
         if !self.control_open.get() {
             return Ok(0);
         }
@@ -147,10 +323,16 @@ impl GuestInput {
             .as_deref()
             .map_or_else(|| stdin.as_fd(), |file| file.as_fd());
         let mut fd = [PollFd::new(&control, PollFlags::IN)];
-        if poll(&mut fd, Some(&Timespec::default()))? == 0 {
-            return Ok(0);
+        match poll(&mut fd, Some(&Timespec::default())) {
+            Ok(0) | Err(Errno::INTR) => return Ok(0),
+            Ok(_) => {}
+            Err(e) => return Err(TerminalSignalError::Poll(e)),
         }
-        let count = rustix::io::read(&control, output)?;
+        let count = match rustix::io::read(&control, output) {
+            Ok(n) => n,
+            Err(Errno::INTR | Errno::AGAIN) => return Ok(0),
+            Err(e) => return Err(TerminalSignalError::Read(e)),
+        };
         if count == 0 {
             self.control_open.set(false);
         }
@@ -162,11 +344,11 @@ impl GuestInput {
     pub(crate) fn wait_for_io(
         &self,
         interest: PollFlags,
-        idle_listener: bool,
+        allow_idle: bool,
         timeout: Option<&Timespec>,
-        extra: [Option<(BorrowedFd<'_>, PollFlags)>; 2],
+        extra: [Option<(BorrowedFd<'_>, PollFlags)>; 4],
         execution: Option<PollFd<'_>>,
-    ) -> anyhow::Result<Option<bool>> {
+    ) -> Result<Option<bool>, WaitError> {
         let stdin = std::io::stdin();
         let control = self
             .signals
@@ -176,7 +358,7 @@ impl GuestInput {
         if interest.intersects(PollFlags::IN | PollFlags::RDNORM) && !input.buffer().is_empty() {
             return Ok(Some(true));
         }
-        let mut fds = std::array::from_fn::<_, 5, _>(|_| PollFd::new(&control, PollFlags::empty()));
+        let mut fds = std::array::from_fn::<_, 7, _>(|_| PollFd::new(&control, PollFlags::empty()));
         let mut count = 0;
         if self.control_open.get() {
             fds[count] = PollFd::new(&control, PollFlags::IN);
@@ -194,10 +376,9 @@ impl GuestInput {
             fds[count] = fd;
             count += 1;
         }
-        // A standalone server can legitimately wait with no guest clients
-        // or published ports. Sleep on the launcher connection in this case
-        // only. Guest stdin may already be at EOF and must not wake the wait.
-        let launcher_only = count == 0 && idle_listener;
+        // A standalone listener or IPC operation may wait indefinitely.
+        // Guest stdin can already be at EOF, so watch the launcher instead.
+        let launcher_only = count == 0 && allow_idle;
         if launcher_only {
             fds[0] = PollFd::new(&control, PollFlags::IN);
             count = 1;
@@ -208,23 +389,25 @@ impl GuestInput {
             Ok(0) => Ok(Some(false)),
             Ok(_) if launcher_only => {
                 let events = fds[0].revents();
-                anyhow::ensure!(
-                    events.intersects(PollFlags::IN | PollFlags::HUP)
-                        && !events.intersects(PollFlags::ERR | PollFlags::NVAL),
-                    "Polling the launcher connection failed ({events:?})"
-                );
+                if !events.intersects(PollFlags::IN | PollFlags::HUP)
+                    || events.intersects(PollFlags::ERR | PollFlags::NVAL)
+                {
+                    return Err(WaitError::UnexpectedEvents(events));
+                }
                 // A closed stream can report readable EOF, with or without HUP.
                 if events.contains(PollFlags::IN) {
-                    anyhow::ensure!(
-                        rustix::io::read(&control, &mut [0u8])? == 0,
-                        "Unexpected launcher data while the guest listener is idle"
-                    );
+                    match rustix::io::read(&control, &mut [0u8]) {
+                        Ok(0) => {}
+                        Ok(_) => return Err(WaitError::UnexpectedData),
+                        Err(Errno::INTR | Errno::AGAIN) => return Ok(Some(true)),
+                        Err(e) => return Err(WaitError::Probe(e)),
+                    }
                 }
-                Err(LauncherClosed.into())
+                Err(WaitError::LauncherClosed(LauncherClosed))
             }
             Ok(_) => Ok(Some(true)),
             Err(rustix::io::Errno::INTR) => Ok(Some(true)),
-            Err(error) => Err(error.into()),
+            Err(e) => Err(WaitError::Poll(e)),
         }
     }
 }
@@ -232,8 +415,72 @@ impl GuestInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::convert::Infallible;
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn input_failures_preserve_unconsumed_bytes() -> anyhow::Result<()> {
+        let (writer, reader) = UnixStream::pair()?;
+        let input = GuestInput::new(
+            File::from(OwnedFd::from(reader)),
+            false,
+            None,
+            super::BLOCKING_STREAMS,
+        );
+        assert_eq!(input.try_read::<Infallible>(0, |_| unreachable!())?, 0);
+        assert!(matches!(
+            input.try_read::<Infallible>(1, |_| unreachable!()),
+            Err(InputError::WouldBlock)
+        ));
+        rustix::io::write(&writer, b"ab")?;
+        assert!(matches!(
+            input.try_read::<Infallible>(2, |_| Ok(0)),
+            Err(InputError::Fault)
+        ));
+        assert!(matches!(
+            input.try_read(2, |_| Err(Errno::FAULT)),
+            Err(InputError::Copy(Errno::FAULT))
+        ));
+        assert_eq!(
+            input.try_read::<Infallible>(2, |bytes| {
+                assert_eq!(bytes, b"ab");
+                Ok(1)
+            })?,
+            1
+        );
+        drop(writer);
+        assert_eq!(
+            input.try_read::<Infallible>(2, |bytes| {
+                assert_eq!(bytes, b"b");
+                Ok(1)
+            })?,
+            1
+        );
+        assert_eq!(input.try_read::<Infallible>(1, |_| unreachable!())?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_signals_remain_separate_from_input_until_disconnect() -> anyhow::Result<()> {
+        let (launcher, worker) = UnixStream::pair()?;
+        let input = GuestInput::new(
+            File::open("/dev/null")?,
+            true,
+            Some(File::from(OwnedFd::from(worker))),
+            super::BLOCKING_STREAMS,
+        );
+        let mut bytes = [0; 4];
+        assert_eq!(input.read_terminal_signals(&mut bytes)?, 0);
+        rustix::io::write(&launcher, &[2, 3])?;
+        assert_eq!(input.read_terminal_signals(&mut bytes)?, 2);
+        assert_eq!(bytes[..2], [2, 3]);
+        drop(launcher);
+        assert_eq!(input.read_terminal_signals(&mut bytes)?, 0);
+        assert!(!input.control_open.get());
+        assert_eq!(input.read_terminal_signals(&mut bytes)?, 0);
+        Ok(())
+    }
 
     #[test]
     fn idle_listener_watches_launcher_even_when_guest_stdin_is_closed() -> anyhow::Result<()> {
@@ -242,13 +489,14 @@ mod tests {
             File::open("/dev/null")?,
             false,
             Some(File::from(OwnedFd::from(worker))),
+            super::BLOCKING_STREAMS,
         );
         let probe = |listener| {
             input.wait_for_io(
                 PollFlags::empty(),
                 listener,
                 Some(&Timespec::default()),
-                [None, None],
+                [None; 4],
                 None,
             )
         };
@@ -256,7 +504,7 @@ mod tests {
         assert_eq!(probe(false)?, None);
         assert_eq!(probe(true)?, Some(false));
         drop(launcher);
-        assert!(probe(true).unwrap_err().is::<LauncherClosed>());
+        assert!(matches!(probe(true), Err(WaitError::LauncherClosed(_))));
         assert_eq!(probe(false)?, None);
         Ok(())
     }
@@ -268,6 +516,7 @@ mod tests {
             File::open("/dev/null")?,
             false,
             Some(File::from(OwnedFd::from(worker))),
+            super::BLOCKING_STREAMS,
         );
         rustix::io::write(&launcher, b"x")?;
         let error = input
@@ -275,11 +524,11 @@ mod tests {
                 PollFlags::empty(),
                 true,
                 Some(&Timespec::default()),
-                [None, None],
+                [None; 4],
                 None,
             )
             .unwrap_err();
-        assert!(error.to_string().contains("Unexpected launcher data"));
+        assert!(matches!(error, WaitError::UnexpectedData));
         Ok(())
     }
 }

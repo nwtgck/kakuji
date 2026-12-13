@@ -2,6 +2,18 @@ use super::*;
 use crate::control::wire::Fd;
 
 #[test]
+fn an_id_lost_after_validation_is_a_decoder_failure() {
+    assert!(matches!(
+        decode_call(Format::Json, Method::Inspect, None, Value::Map(Vec::new())),
+        Err(CallError::MissingId)
+    ));
+    assert!(matches!(
+        http_call("/unregistered", Format::Json, b"{}"),
+        Err(HttpCallError::Schema)
+    ));
+}
+
+#[test]
 fn outgoing_data_reuses_the_payload_allocation() -> anyhow::Result<()> {
     for (format, byte) in [(Format::Cbor, 0xff), (Format::Json, b'x')] {
         let bytes = vec![byte; CHUNK];

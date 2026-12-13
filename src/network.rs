@@ -1,3 +1,4 @@
+use crate::host::HostResult;
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::str::FromStr;
@@ -154,10 +155,10 @@ impl NetworkPolicy {
         self.all || !self.rules.is_empty()
     }
 
-    pub(crate) fn validate_forwards(&self) -> anyhow::Result<()> {
+    pub(crate) fn validate_forwards(&self) -> HostResult<()> {
         for (index, rule) in self.forwards.iter().enumerate() {
             if rule.direction == Direction::ToHost {
-                anyhow::ensure!(
+                crate::diagnostic::ensure!(
                     !self.forwards[..index]
                         .iter()
                         .any(|previous| previous.direction == Direction::ToHost

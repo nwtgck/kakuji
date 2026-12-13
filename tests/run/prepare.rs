@@ -1,5 +1,8 @@
 use std::fs::{self, File};
+use std::io::Read as _;
 use std::process::Command;
+
+use anyhow::Context as _;
 
 use super::KAKUJI_BIN;
 
@@ -35,10 +38,74 @@ fn prepared_bytes_match_on_pipes_and_files() -> anyhow::Result<()> {
     assert!(pipe.status.success(), "{pipe:?}");
     assert!(pipe.stderr.is_empty());
     assert!(pipe.stdout.starts_with(b"KAKUJI\0"));
+    fs::write(&named, b"old output")?;
     let file = prepare.arg("-o").arg(&named).output()?;
     assert!(file.status.success(), "{file:?}");
     assert!(file.stdout.is_empty() && file.stderr.is_empty());
     assert_eq!(fs::read(named)?, pipe.stdout);
+    Ok(())
+}
+
+#[test]
+fn prepare_preserves_input_even_through_aliases_and_redirection() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("image");
+    let alias = dir.path().join("alias");
+    let bytes = archive()?;
+    fs::write(&input, &bytes)?;
+    fs::hard_link(&input, &alias)?;
+    for target in [&input, &alias] {
+        let result = Command::new(KAKUJI_BIN)
+            .arg("prepare")
+            .arg(&input)
+            .arg("-o")
+            .arg(target)
+            .output()?;
+        assert!(!result.status.success());
+        assert!(String::from_utf8(result.stderr)?.contains("different file"));
+        assert_eq!(fs::read(target)?, bytes);
+    }
+    let redirected = Command::new(KAKUJI_BIN)
+        .args(["prepare", "-o"])
+        .arg(&input)
+        .stdin(File::open(&input)?)
+        .output()?;
+    assert!(!redirected.status.success());
+    let appended = Command::new(KAKUJI_BIN)
+        .arg("prepare")
+        .arg(&input)
+        .stdout(File::options().append(true).open(&alias)?)
+        .output()?;
+    assert!(!appended.status.success());
+    assert_eq!(fs::read(input)?, bytes);
+    assert_eq!(fs::read(alias)?, bytes);
+    Ok(())
+}
+
+#[test]
+fn prepare_explains_how_to_save_binary_output_on_a_terminal() -> anyhow::Result<()> {
+    let pair = portable_pty::native_pty_system().openpty(Default::default())?;
+    let mut reader = pair.master.try_clone_reader()?;
+    let path = pair.master.tty_name().context("Missing PTY path")?;
+    let tty = File::from(rustix::fs::open(
+        path,
+        rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::NOCTTY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )?);
+    let status = Command::new(KAKUJI_BIN)
+        .arg("prepare")
+        .stdin(std::process::Stdio::null())
+        .stdout(tty.try_clone()?)
+        .stderr(tty)
+        .status()?;
+    assert!(!status.success());
+    drop(pair.slave);
+    let mut message = String::new();
+    reader.read_to_string(&mut message)?;
+    assert!(
+        message.contains("-o") && message.contains("redirect"),
+        "{message:?}"
+    );
     Ok(())
 }
 

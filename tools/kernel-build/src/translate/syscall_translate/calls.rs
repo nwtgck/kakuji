@@ -1,6 +1,7 @@
+use crate::error::{BuildError, BuildResult, bail, ensure};
 use std::io::Write;
 
-use anyhow::{Context as _, bail, ensure};
+use anyhow::Context as _;
 
 use super::super::emit_address;
 use super::super::ir::{Address, Call, Operand};
@@ -10,13 +11,48 @@ pub(in crate::translate) fn emit_call(
     output: &mut impl Write,
     caller: &str,
     call: &Call,
-) -> anyhow::Result<()> {
+) -> BuildResult<()> {
     let callee = call.target.as_str();
     let args = call.arguments.iter().map(emit_address).collect::<Vec<_>>();
+    let uts_writer = matches!(
+        caller,
+        "__arm64_sys_sethostname" | "__arm64_sys_setdomainname"
+    );
     let expression = match (callee, args.as_slice(), &call.result) {
+        ("read_sanitised_ftr_reg", [_], Some(_)) if caller == "__arm64_sys_arm64_personality" => {
+            // Linux tests ID_AA64PFR0_EL1.EL0 for AArch32 availability.
+            // The guest only implements AArch64 at EL0.
+            ensure!(
+                matches!(call.arguments[0], Address::Direct(Operand::Bits(0x180400))),
+                "Unexpected CPU feature register in arm64_personality"
+            );
+            "1u64".to_string()
+        }
+        ("thread_group_cputime_adjusted", [task, user, system], None)
+            if caller == "__arm64_sys_times" =>
+        {
+            format!("loader.thread_group_cputime(memory, {task}, {user}, {system})?")
+        }
+        ("ns_capable", [_, capability], Some(_)) if uts_writer => {
+            format!("loader.can_set_uts_name({capability})?")
+        }
+        // A single scheduler owns each guest's UTS namespace. The generated
+        // setter runs to completion before another guest task can read it.
+        // Kakuji has no entropy pool or UTS sysctl watchers to notify.
+        ("down_write" | "up_write" | "uts_proc_notify", [_], None)
+        | ("add_device_randomness", [_, _], None)
+            if uts_writer =>
+        {
+            return Ok(());
+        }
+        (_, [_, _, _, _], Some(_)) if call.indirect && caller == "__arm64_sys_mprotect" => {
+            super::operations::expression("vm_ops_mprotect", &args)?
+                .context("Missing mprotect callback")
+                .map_err(BuildError::Anyhow)?
+        }
         (_, [regs], Some(_)) if call.indirect && caller == "do_el0_svc" => {
             format!(
-                "super::dispatch(memory, symbols, loader, {}, {regs})?",
+                "super::dispatch(memory, symbols, loader, peers, {}, {regs})?",
                 call.target
             )
         }
@@ -52,14 +88,8 @@ pub(in crate::translate) fn emit_call(
         }
         (_, [file, offset, whence], Some(_)) if call.indirect && caller == "__arm64_sys_lseek" => {
             format!(
-                "loader.seek_file(memory, symbols, {}, {file}, {offset}, {whence})?",
+                "loader.seek_file(peers, memory, symbols, {}, {file}, {offset}, {whence})?",
                 call.target
-            )
-        }
-        (_, [_, _, _, _], Some(_)) if call.indirect && caller == "__arm64_sys_mprotect" => {
-            format!(
-                "loader.vm_call(memory, \"vm_ops_mprotect\", &[{}])?",
-                args.join(", ")
             )
         }
         (_, [clock, output], Some(_))
@@ -77,7 +107,7 @@ pub(in crate::translate) fn emit_call(
         }
         (_, [_, _, _, _, _, _], Some(_)) if call.indirect && caller == "vfs_copy_file_range" => {
             // No guest filesystem advertises a private copy or remap method.
-            r#"Err::<u64, _>(anyhow::anyhow!("Unexpected filesystem copy operation"))?"#.to_owned()
+            r#"Err::<u64, _>(crate::diagnostic::DiagnosticError::new("Unexpected filesystem copy operation".into()))?"#.to_owned()
         }
         (
             "do_splice"
@@ -139,54 +169,20 @@ pub(in crate::translate) fn emit_call(
             );
             format!("move_bytes(memory, {dst}, {source}, {size})?")
         }
-        (
-            "down_write_killable"
-            | "up_write"
-            | "__mm_reset_vma_seqcounts"
-            | "mas_find"
-            | "mas_prev"
-            | "do_vmi_align_munmap"
-            | "do_brk_flags"
-            | "__mm_populate"
-            | "__get_unmapped_area"
-            | "capable"
-            | "syscall_trace_enter"
-            | "syscall_trace_exit"
-            | "__task_pid_nr_ns",
-            args,
-            _,
-        ) => {
-            format!(
-                "loader.syscall_call(memory, symbols, {callee:?}, &[{}])?",
-                args.join(", ")
-            )
+        ("filename_lookup", [dfd, name, flags, path, _], Some(_)) => {
+            ensure!(
+                matches!(call.arguments[4], Address::Direct(Operand::Bits(0))),
+                "Unsupported filename lookup root"
+            );
+            format!("loader.filename_lookup(peers, memory, {dfd}, {name}, {flags}, {path})?")
         }
-        (
-            "mmap_region"
-            | "mas_pause"
-            | "mtree_load"
-            | "mlock_future_ok"
-            | "may_expand_vm"
-            | "vma_is_shmem"
-            | "mt_find"
-            | "can_do_mlock"
-            | "memfd_check_seals_mmap"
-            | "mprotect_fixup"
-            | "tlb_gather_mmu"
-            | "tlb_finish_mmu",
-            args,
-            _,
-        ) => {
-            format!(
-                "loader.vm_call(memory, {callee:?}, &[{}])?",
-                args.join(", ")
-            )
+        ("do_file_open", [dfd, name, flags], Some(_)) => {
+            format!("loader.open_guest_file(peers, memory, {dfd}, {name}, {flags})?")
         }
         (
             "getname_flags"
             | "getname_uflags"
             | "__getname_maybe_null"
-            | "filename_lookup"
             | "path_put"
             | "touch_atime"
             | "vfs_truncate"
@@ -210,7 +206,6 @@ pub(in crate::translate) fn emit_call(
             | "__mnt_is_readonly"
             | "get_unused_fd_flags"
             | "put_unused_fd"
-            | "do_file_open"
             | "fd_install",
             args,
             _,
@@ -247,7 +242,7 @@ pub(in crate::translate) fn emit_call(
             )
         }
         ("iterate_dir", [file, context], Some(_)) => {
-            format!("loader.iterate_dir(memory, symbols, {file}, {context})?")
+            format!("loader.iterate_dir(peers, memory, symbols, {file}, {context})?")
         }
         (
             "poll_select_set_timeout"
@@ -369,6 +364,21 @@ pub(in crate::translate) fn emit_call(
                 args.join(", ")
             )
         }
+        ("__kmalloc_noprof", [size, _], Some(_)) if caller == "__arm64_sys_futex_waitv" => {
+            format!("loader.wait_vector({size})")
+        }
+        ("kfree", [_], None) if caller == "__arm64_sys_futex_waitv" => return Ok(()),
+        ("hrtimer_cancel", [_], Some(_)) if caller == "__arm64_sys_futex_waitv" => {
+            // The vector and timer occupy reusable scratch space. Scheduling
+            // keeps only guest keys and the deadline after the syscall.
+            "0u64".to_owned()
+        }
+        ("futex_setup_timer", [time, timer, clock, _], _) if caller == "futex2_setup_timeout" => {
+            format!("loader.wait_timer(memory, {time}, {timer}, {clock})?")
+        }
+        ("futex_wait_multiple", [vector, count, timer], Some(_)) => {
+            format!("loader.wait_multiple(memory, {vector}, {count}, {timer})?")
+        }
         (
             "futex_wait"
             | "futex_wake"
@@ -396,6 +406,13 @@ pub(in crate::translate) fn emit_call(
             )
         }
         _ => {
+            // Caller-specific translations (notably mas_find in mremap)
+            // take precedence over a generic kernel operation.
+            if !call.indirect
+                && let Some(expression) = super::operations::expression(callee, &args)?
+            {
+                return emit_result(output, call, &expression);
+            }
             let unit = UNITS
                 .iter()
                 .find(|unit| {
@@ -403,22 +420,25 @@ pub(in crate::translate) fn emit_call(
                         .iter()
                         .any(|spec| spec.name == callee && spec.params.len() == args.len())
                 })
-                .with_context(|| format!("Unsupported ARM64 syscall call: {callee}"))?;
+                .with_context(|| format!("Unsupported ARM64 syscall call: {callee}"))
+                .map_err(BuildError::Anyhow)?;
             let arguments = if args.is_empty() {
                 String::new()
             } else {
                 format!(", {}", args.join(", "))
             };
+            let peers = if super::uses_peers(callee) {
+                ", peers"
+            } else {
+                ""
+            };
             format!(
-                "super::{}::{callee}(memory, symbols, loader{arguments})?",
+                "super::{}::{callee}(memory, symbols, loader{peers}{arguments})?",
                 unit.name
             )
         }
     };
-    match &call.result {
-        Some(result) => writeln!(output, "                {result} = {expression};")?,
-        None => writeln!(output, "                {expression};")?,
-    }
+    emit_result(output, call, &expression)?;
     // Linux blocks inside do_wait. Our scheduler retries the syscall from
     // entry, so a suspended wait must not reach the user-space copyout yet.
     if callee == "do_wait" {
@@ -426,6 +446,14 @@ pub(in crate::translate) fn emit_call(
             output,
             "                if loader.waiting {{ return Ok(0); }}"
         )?;
+    }
+    Ok(())
+}
+
+fn emit_result(output: &mut impl Write, call: &Call, expression: &str) -> BuildResult<()> {
+    match &call.result {
+        Some(result) => writeln!(output, "                {result} = {expression};")?,
+        None => writeln!(output, "                {expression};")?,
     }
     Ok(())
 }

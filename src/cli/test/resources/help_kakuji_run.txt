@@ -21,6 +21,8 @@ Options:
           Use kwemu for comparison with the default Rust interpreter
       --memory <SIZE>
           Limit guest RAM (bytes, K, M, or G)
+      --host-cpus <COUNT>
+          Limit how many host processes can execute guest instructions at once. The guest CPU count stays the same [default: 1]
       --process-limit <COUNT>
           Maximum number of guest processes, including init. Defaults to 24. With kwemu, the default is 8 unless a GUI is requested
       --control <ENDPOINT>

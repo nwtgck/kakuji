@@ -1,1 +1,4 @@
-- For binary output and stdio protocols, call `cli::output::reserve_stdout()` before starting threads or workers. Pass the returned writer explicitly, as `PrepareOutput::Stream` does in `src/cli/prepare.rs`. Send diagnostics to stderr.
+- For binary or protocol stdout, call `cli::output::reserve_stdout()` before starting threads or workers. Pass the writer explicitly (`PrepareOutput::Stream`). Send diagnostics to stderr.
+- Omit `Result` if no failure reaches the caller. Otherwise use a narrow error type like `PageError` and prefer an exhaustive `match` so new variants require a decision. Tests may return `anyhow::Result`.
+- Scrutinize `?` like a panic. Use it only if every failure, including any future variant, should end the enclosing operation here. A guest errno must not abort the guest.
+- For diagnostics only, use `#[error(transparent)] Anyhow(anyhow::Error)` without `#[from]`. Convert explicitly with `.map_err(MyError::Anyhow)?`.

@@ -1,3 +1,4 @@
+use crate::cli::CliResult;
 mod env_file;
 mod pull;
 mod run;
@@ -18,7 +19,7 @@ enum Command {
     Run(run::RunArgs),
 }
 
-pub(super) fn dispatch(args: ContainerArgs) -> anyhow::Result<u8> {
+pub(super) fn dispatch(args: ContainerArgs) -> CliResult<u8> {
     match args.command {
         Command::Pull(args) => pull::pull(args),
         Command::Run(args) => run::run(args),
@@ -63,9 +64,53 @@ mod tests {
             let Command::Run(args) = args.command else {
                 panic!("Expected container run");
             };
-            assert_eq!(args.command, ["ls", "-l"]);
+            let (image, command) = run::split_command(&args.image_and_command)?;
+            assert_eq!(image.to_string(), "docker.io/library/alpine:3");
+            assert_eq!(command, ["ls", "-l"]);
         }
         Ok(())
+    }
+
+    #[test]
+    fn image_ends_container_run_options() -> anyhow::Result<()> {
+        for name in ["container", "cont"] {
+            for (tail, expected) in [
+                (vec![], vec![]),
+                (vec!["--help"], vec!["--help"]),
+                (vec!["--tty"], vec!["--tty"]),
+                (vec!["--opt=val"], vec!["--opt=val"]),
+                (vec!["--", "--help"], vec!["--help"]),
+                (vec!["-v", "--", "x"], vec!["-v", "--", "x"]),
+                (vec!["-e", "1+2"], vec!["-e", "1+2"]),
+                (vec!["--pull=always"], vec!["--pull=always"]),
+                (vec!["--", "--", "-h"], vec!["--", "-h"]),
+            ] {
+                let cli = Cli::try_parse_from(
+                    ["kakuji", name, "run", "--pull=never", "alpine:3"]
+                        .into_iter()
+                        .chain(tail),
+                )?;
+                let TopCommand::Container(args) = cli.command else {
+                    panic!("Expected container");
+                };
+                let Command::Run(args) = args.command else {
+                    panic!("Expected container run");
+                };
+                let (_, command) = run::split_command(&args.image_and_command)?;
+                assert_eq!(command, expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn container_run_reports_invalid_images_as_cli_errors() {
+        let Err(error) = run::split_command(&["./invalid".into(), "--help".into()]) else {
+            panic!("Expected invalid image");
+        };
+        assert_eq!(error.kind(), ErrorKind::ValueValidation);
+        assert_eq!(error.exit_code(), 2);
+        assert!(error.to_string().contains("<IMAGE>"));
     }
 
     #[test]

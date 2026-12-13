@@ -1,6 +1,6 @@
 use super::*;
 
-fn one(format: Format, frame: &[u8]) -> anyhow::Result<Message> {
+fn one(format: Format, frame: &[u8]) -> crate::control::ControlResult<Message> {
     let (message, used) = decode(format, frame)?.expect("Complete message");
     assert_eq!(used, frame.len());
     Ok(message)
@@ -104,7 +104,7 @@ fn messages_round_trip() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn json(frame: &str) -> anyhow::Result<Message> {
+fn json(frame: &str) -> crate::control::ControlResult<Message> {
     one(Format::Json, format!("{frame}\n").as_bytes())
 }
 
@@ -224,8 +224,15 @@ fn json_errors_keep_the_request_id() -> anyhow::Result<()> {
             Some(8),
             -32602,
         ),
+        (
+            r#"{"jsonrpc":"2.0","id":9,"method":"exec","params":{"argv":[{"base64":"!"}]}}"#,
+            Some(9),
+            -32602,
+        ),
     ] {
-        let error = json(frame).unwrap_err().downcast::<RequestError>()?;
+        let Err(crate::control::ControlError::Request(error)) = json(frame) else {
+            panic!("Expected a request error for {frame}");
+        };
         assert_eq!((error.id, error.code), (id, code), "{frame}");
     }
     Ok(())
@@ -419,17 +426,17 @@ fn invalid_message_does_not_consume_the_next_one() -> anyhow::Result<()> {
             let len = frame.len();
             let next = Message::Inspect { id: 1 };
             frame.extend(encode(format, next.clone())?);
-            let error = decode(format, &frame)
-                .unwrap_err()
-                .downcast::<RequestError>()?;
+            let Err(crate::control::ControlError::Request(error)) = decode(format, &frame) else {
+                panic!("Expected a request error");
+            };
             assert_eq!(error.reply, reply);
             assert_eq!(error.consumed, Some(len));
             assert_eq!(one(format, &frame[len..])?, next);
         }
     }
-    let error = decode(Format::Cbor, &[0xff])
-        .unwrap_err()
-        .downcast::<RequestError>()?;
+    let Err(crate::control::ControlError::Request(error)) = decode(Format::Cbor, &[0xff]) else {
+        panic!("Expected a request error");
+    };
     assert_eq!(error.consumed, None);
     Ok(())
 }
@@ -447,9 +454,9 @@ fn malformed_cbor_map_waits_for_its_boundary() -> anyhow::Result<()> {
     let used = input.len();
     let next = Message::Inspect { id: 41 };
     input.extend(encode(Format::Cbor, next.clone())?);
-    let err = decode(Format::Cbor, &input)
-        .unwrap_err()
-        .downcast::<RequestError>()?;
+    let Err(crate::control::ControlError::Request(err)) = decode(Format::Cbor, &input) else {
+        panic!("Expected a request error");
+    };
     assert_eq!(err.consumed, Some(used));
     assert_eq!(one(Format::Cbor, &input[used..])?, next);
     Ok(())

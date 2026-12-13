@@ -1,5 +1,8 @@
+use super::tmpfs_syscalls::DirectoryError;
+use crate::diagnostic::Required as _;
+use crate::diagnostic::{bail, ensure};
 use crate::guest::memory::{read_u32, read_u64, write_u32, write_u64};
-use anyhow::{Context as _, bail, ensure};
+use crate::kernel::{KernelError, KernelResult};
 
 use super::super::super::address_space::PAGE;
 use super::{
@@ -17,7 +20,7 @@ impl GuestCwd {
         task: &mut ElfLoader<'_>,
         memory: &mut [u8],
         mount: u64,
-    ) -> anyhow::Result<Self> {
+    ) -> KernelResult<Self> {
         ensure!(
             cwd::TASK_STRUCT_SIZE == translated::TASK_STRUCT_SIZE
                 && cwd::THREAD_INFO_FIELD_1 == limit::THREAD_INFO_FIELD_1,
@@ -47,12 +50,21 @@ impl GuestCwd {
 }
 
 impl SyscallContext<'_, '_> {
+    pub(in crate::kernel::run) fn publish_proc_links(&self) {
+        self.task.rootfs.jobs.borrow_mut().publish_proc_links(
+            self.task.pid,
+            &self.working_directory,
+            &self.task.program,
+            self.task.user.dump_restricted,
+        );
+    }
+
     pub(super) fn change_directory(
         &mut self,
         memory: &[u8],
         regs: u64,
         fd: bool,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         let argument = read_u64(memory, regs)?;
         let identity = self.task.credentials.file_identity(false);
         let directory = if fd {
@@ -78,7 +90,7 @@ impl SyscallContext<'_, '_> {
                     handle
                         .directory_path
                         .clone()
-                        .context("Missing directory path")?,
+                        .or_invariant("Missing directory path")?,
                     handle.binding.clone(),
                 )
             }
@@ -88,16 +100,28 @@ impl SyscallContext<'_, '_> {
                 UserString::Fault => return Ok(-14i64 as u64),
                 UserString::TooLong => return Ok(-36i64 as u64),
             };
-            let path = match self.path_at(AT_FDCWD, &name)? {
+            let lookup = match self.lookup_at_follow(AT_FDCWD, &name, true) {
                 Ok(path) => path,
-                Err(error) => return Ok(-i64::from(error) as u64),
+                Err(DirectoryError::Guest(error)) => return Ok(-i64::from(error) as u64),
+                Err(DirectoryError::InvalidState(error)) => {
+                    return Err(KernelError::Diagnostic(error));
+                }
             };
-            match self.task.rootfs.working_directory(&path, identity) {
-                Ok(directory) => directory,
-                Err(error) => return Ok(-i64::from(error) as u64),
+            if let Some(dir) = self.proc_directory(&lookup.name, true) {
+                WorkingDirectory::Image(dir.path(), Default::default())
+            } else {
+                match self
+                    .task
+                    .rootfs
+                    .working_directory_at(&lookup.name, identity, lookup.start)
+                {
+                    Ok(directory) => directory,
+                    Err(error) => return Ok(-i64::from(error) as u64),
+                }
             }
         };
-        self.working_directory = directory;
+        self.working_directory = directory.into();
+        self.publish_proc_links();
         Ok(0)
     }
 
@@ -106,7 +130,7 @@ impl SyscallContext<'_, '_> {
         memory: &mut [u8],
         call: &str,
         args: &[u64],
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         match (call, args) {
             ("__kmalloc_cache_noprof", &[_, _, size]) => {
                 ensure!(
@@ -134,7 +158,7 @@ impl SyscallContext<'_, '_> {
                 let directory = self
                     .working_directory
                     .path(self.task.rootfs)
-                    .context("Missing guest working directory")?;
+                    .or_invariant("Missing guest working directory")?;
                 let size = directory.len() as u64;
                 if size > length {
                     // Linux marks its prepend buffer as overflowed with a negative length.
@@ -145,7 +169,7 @@ impl SyscallContext<'_, '_> {
                 crate::kernel::destination(memory, start, directory.len())?
                     .copy_from_slice(&directory);
                 write_u64(memory, pointer_field, start)?;
-                write_u32(memory, length_field, u32::try_from(length - size)?)?;
+                write_u32(memory, length_field, (length - size) as u32)?;
                 Ok(0)
             }
             ("kfree", &[buffer]) => {

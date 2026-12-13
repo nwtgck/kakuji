@@ -1,3 +1,4 @@
+use crate::cli::CliResult;
 use std::io;
 
 use clap::Args;
@@ -12,7 +13,7 @@ pub(super) struct PullArgs {
     image: ImageReference,
 }
 
-pub(super) fn pull(args: PullArgs) -> anyhow::Result<u8> {
+pub(super) fn pull(args: PullArgs) -> CliResult<u8> {
     named_image::pull(&args.image, &mut io::stderr())?;
     println!("{}", args.image);
     Ok(0)

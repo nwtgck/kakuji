@@ -29,11 +29,13 @@ kakuji run ./app.tar python3
 kakuji run ./app.tar -- ls -la
 ```
 
-Both `kakuji run` and `kakuji container run` use the Rust AArch64 interpreter by default. Guest instruction support is incomplete. To compare behavior on Linux AArch64, builds with the `kwemu` feature provide `kakuji run --use-kwemu ./app.tar`. This diagnostic option requires the `kakuji-cpu` helper and cannot be combined with `--memory`.
+Both `kakuji run` and `kakuji container run` use the Rust AArch64 interpreter by default. Guest instruction support is incomplete. To compare behavior on Linux AArch64, builds with the `kwemu` feature provide `kakuji run --use-kwemu ./app.tar`. This diagnostic option requires the `kakuji-cpu` helper and cannot be combined with `--memory` or `--host-cpus`.
 
 By default the Rust interpreter gives each guest a quarter of the host's RAM, capped at 4 GiB. On Linux this accounts for visible cgroup v2 memory limits. If the host limit cannot be determined, the default is 1 GiB. Use `kakuji run --memory 4G ./app.tar` to set a specific guest-wide limit. Page memory is allocated on demand. The guest reports the limit through `/proc/meminfo` and `sysinfo()`.
 
 Each guest has one virtual CPU, CPU 0. Linux CPU counts, affinity and topology files report that CPU.
+
+Use `kakuji run --host-cpus 4 ./app.tar -- make -j4` to let up to four host processes execute guest instructions at once. The default is 1. Extra workers start on demand and handle independent stretches of computation in separate guest processes. Threads in the same guest process still take turns on one virtual CPU. System calls, shared memory operations and page faults run in the main worker. Workloads with frequent transitions can see little benefit or run more slowly. This option leaves the guest CPU count unchanged and does not limit host threads used for I/O.
 
 The Rust interpreter allows up to 24 guest processes by default, including init. It initializes process slots on demand. Use `kakuji run --process-limit 8 ./app.tar` to set a lower limit. The diagnostic `kwemu` backend starts one helper per slot and defaults to 8 slots, or 24 with `--gui`.
 
@@ -116,6 +118,8 @@ kakuji run -e MODE=dev --env LABEL= --env LANG ./app.tar python3
 kakuji container run --env-file ./app.env -e MODE=dev python:3.14-slim
 ```
 
+Kakuji supplies missing `HOME`, `HOSTNAME` and `PATH` values and sets `TERM=xterm` for a terminal if the image omits it. The default `HOME` comes from the guest account in `/etc/passwd` and falls back to `/`.
+
 Both commands accept repeated `-e` or `--env` options. Use `NAME=value` to set a variable, `NAME=` for an empty value, or `NAME` to inherit the host value. If the host has no such variable, a bare name removes it from the guest. The last option for each name wins.
 
 Only `container run` accepts Docker-style `--env-file` options. Files are read in order before explicit options. Each line contains `NAME=value` or a host variable name. Missing host names, blank lines and lines starting with `#` are skipped. Quotes and dollar signs in values are literal.
@@ -135,11 +139,36 @@ The short form `./data=/data` means `host:./data=guest:/data`. Guest destination
 
 Kakuji opens shared files on demand. Symlinks inside a share resolve in the guest namespace. Share only paths you intend to expose to the guest. Host shares do not support special files, hard link creation, changes of ownership, or shared memory mappings.
 
-Inside a guest running as root, `mount --bind` can give a guest directory a second name. The mount exists only in that guest. It cannot overlap a host share. Recursive and stacked bind mounts are unsupported.
+### Mount a directory inside the guest
+
+You can run `mount --bind` as root inside the guest without elevated privileges on the host. Both paths refer to the same guest directory until you unmount it. This example prints `hello` and leaves the host filesystem unchanged.
 
 ```sh
-kakuji run ./app.tar -- sh -c 'mkdir /view && mount --bind /var /view && ls /view && umount /view'
+kakuji run ./app.tar -- sh -ec '
+  mkdir /data /view
+  mount --bind /data /view
+  echo hello > /data/message
+  cat /view/message
+  umount /view
+'
 ```
+
+Guest bind mounts cannot overlap a host share. Recursive and stacked bind mounts are unsupported.
+
+### Create a virtual network interface inside a guest
+
+Kakuji provides `/dev/net/tun` in each guest. Guest root can create TUN and TAP interfaces without root privileges on the host or access to a host TUN/TAP device. For example, use Alpine's BusyBox tools to create a TAP interface, assign it an address, inspect it and remove it. The interface and its routes belong to this guest alone.
+
+```sh
+kakuji run --image alpine:3 -- sh -ec '
+  tunctl -t tap0
+  ifconfig tap0 192.0.2.1 netmask 255.255.255.0 up
+  ip addr show
+  tunctl -d tap0
+'
+```
+
+Guest programs can exchange IPv4 UDP datagrams through TUN and Ethernet frames carrying ARP and IPv4 UDP through TAP. Use Linux interface ioctls to configure a link. Netlink supports listing guest links and addresses with `ip link show` and `ip addr show`. Changing links through Netlink, TCP and IPv6 over these interfaces, and bridging to a host network are unsupported.
 
 ### Guest event log
 
@@ -151,13 +180,16 @@ kakuji run --event-log ./events.jsonl --allow-net example.com:443 ./app.tar bash
 
 Each line includes the elapsed microseconds since guest initialization (`elapsed_us`), the guest `pid` and `tid`, and one of these events.
 
-- `syscall.unsupported` records an `ENOSYS` result with the AArch64 syscall number and its name when known. For `prctl`, `operation` identifies the requested operation. Programs sometimes probe a feature and successfully fall back.
+- `syscall.unsupported` records an `ENOSYS` result with the AArch64 syscall number and its name when known. For an unsupported `prctl` operation, it records `EINVAL` and the requested `operation`. Invalid arguments to a supported operation do not trigger this event. Programs sometimes probe a feature and successfully fall back.
+- `syscall.aborted` records the guest program counter, syscall number and name when an internal error interrupts syscall handling and ends the guest run. The guest receives no errno. See stderr for the diagnostic.
+- `socket.unsupported_family` records `EAFNOSUPPORT` when `socket` requests an unsupported address family. It includes the numeric family, socket type with flags, and protocol.
 - `socket.unsupported_option` records `ENOPROTOOPT` for `getsockopt` or `setsockopt`, including the socket protocol, numeric socket level and option number. The option value is never logged.
 - `network.denied` records the protocol, destination, port when applicable, and reason. The built-in resolver can report a denied name. If networking is disabled and the guest cannot reach its own DNS server, the destination may be that server's IP address.
 - `cpu.unsupported_instruction` records the guest program counter and instruction word in hexadecimal when the CPU reports an illegal instruction. The word may itself be invalid.
-- `cpu.memory_fault` records the guest program counter, address, access type and signal code when a guest memory access causes `SIGSEGV`. Normal demand paging produces no event.
+- `cpu.memory_fault` records the guest program counter, address, access type and signal code when a guest memory access causes `SIGSEGV` or `SIGBUS`. Normal demand paging produces no event.
+- `cpu.breakpoint` records the guest program counter and instruction word when an AArch64 `BRK` instruction triggers `SIGTRAP`.
 
-For both CPU events, `action` is `handler` when Kakuji transfers control to the guest signal handler or `terminate` when the fault ends that process. A program can handle a fault and continue. An unhandled illegal instruction or invalid memory access in the main command normally gives exit status 132 or 139, respectively.
+For CPU events, `action` is `handler` when Kakuji transfers control to the guest signal handler or `terminate` when the fault ends that process. A program can handle a fault and continue. An unhandled illegal instruction or invalid memory access in the main command normally gives exit status 132 or 139, respectively.
 
 The log can contain guest addresses, hostnames and IP addresses. Kakuji omits command text, environment variables and packet contents. Repeated events produce separate lines. A write failure stops logging and produces a warning while the guest continues.
 
@@ -173,7 +205,7 @@ kakuji run --profile ./profile.jsonl --event-log ./events.jsonl ./app.tar bash
 - `profile.sample` gives cumulative totals roughly once a second while the guest runs, including while it waits for input. `profile.finish` adds the guest exit code, or `null` if the worker encountered an error.
 - `stdio.input` marks a successful guest read from standard input or the terminal. `stdio.output` marks the first guest write to standard output, standard error or the terminal, and the first such write after input. `since_input_us` measures time since the latest read. No stream contents are recorded. Host terminal echo is excluded. A guest line editor or background job can produce the first write before a command finishes.
 
-All durations are wall time in microseconds. `setup_us` covers image loading and initialization. `cpu_us` covers the guest interpreter and page faults. It includes `page_fault_us`, the time spent resolving the `page_faults` reported by the guest CPU. `instructions` counts retired guest instructions across processes and threads. `syscall_us` covers syscall handling, `idle_us` measures scheduler waits, and `other_us` includes scheduling, process setup and diagnostic overhead.
+All durations are wall time in microseconds. `setup_us` covers image loading and initialization. `cpu_us` covers the guest interpreter and page faults. It includes `page_fault_us`, the time spent resolving the `page_faults` reported by the guest CPU. `instructions` counts retired guest instructions across processes and threads. With multiple CPU workers, `cpu_us` counts overlapping execution once. `parallel_attempts` counts the individual instruction slices tried in parallel, and `parallel_commits` counts those completed without a retry. Discarded attempts add time but no retired instructions. `syscall_us` covers syscall handling, `idle_us` measures scheduler waits, and `other_us` includes scheduling, process setup and diagnostic overhead.
 
 Each syscall row counts new calls and retries separately. Its `time_us` includes the work of retries and excludes time spent asleep in the scheduler. Out-of-table syscall numbers share a single row with a null number. Profiling adds measurement overhead and is off by default.
 

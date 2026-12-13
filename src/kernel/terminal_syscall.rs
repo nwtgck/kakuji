@@ -1,13 +1,15 @@
+use crate::diagnostic::Required as _;
+use crate::kernel::KernelResult;
 use std::io;
 use std::rc::Rc;
 
-use anyhow::{Context as _, ensure};
 use rustix::termios::{self, OptionalActions, SpecialCodeIndex};
 
 use super::{
     FMODE_ATOMIC_POS, FMODE_CAN_READ, FMODE_CAN_WRITE, FMODE_LSEEK, FMODE_PREAD, FMODE_READ,
     FMODE_STREAM, FMODE_WRITE, FileData, GuestInput, O_NONBLOCK, S_IFCHR, S_IFREG, Stream,
-    SyscallContext, entry, io as kernel_io, read_u32, read_u64, write_u16, write_u32, write_u64,
+    SyscallContext, entry, io as kernel_io, read_u32, read_u64, stream_errno, write_u16, write_u32,
+    write_u64,
 };
 
 #[cfg(any(target_os = "macos", test))]
@@ -31,7 +33,7 @@ impl SyscallContext<'_, '_> {
         &mut self,
         memory: &mut [u8],
         stdin: GuestInput,
-    ) -> anyhow::Result<()> {
+    ) -> KernelResult<()> {
         if stdin.tty || stdin.character_device() {
             for (&file, stream) in &mut self.stream_files {
                 if stdin.tty {
@@ -50,58 +52,74 @@ impl SyscallContext<'_, '_> {
                     .task
                     .files
                     .get_mut(&file)
-                    .context("Missing guest character device")?;
+                    .or_invariant("Missing guest character device")?;
                 let metadata = handle
                     .metadata
                     .as_mut()
-                    .context("Missing guest character device metadata")?;
+                    .or_invariant("Missing guest character device metadata")?;
                 metadata.filesystem = crate::kernel::initramfs::Filesystem::DevPts;
                 metadata.mode = S_IFCHR | 0o600;
                 write_u16(memory, handle.inode, metadata.mode)?;
             }
-        } else if let Some((input, position)) = stdin.regular_file() {
+        } else if let Some(input) = stdin.regular_file() {
             // Adopt the existing open file description, including a nonzero
             // starting position. Pipes and PTYs retain their buffered reads.
-            let file = self.descriptor_file(0).context("Missing guest stdin")?;
+            let file = self
+                .descriptor_file(0)
+                .or_invariant("Missing guest stdin")?;
             self.stream_files.remove(&file);
             let handle = self
                 .task
                 .files
                 .get_mut(&file)
-                .context("Missing guest input file")?;
+                .or_invariant("Missing guest input file")?;
             let metadata = handle
                 .metadata
                 .as_mut()
-                .context("Missing guest input metadata")?;
-            handle.data = FileData::Input(input);
+                .or_invariant("Missing guest input metadata")?;
+            handle.data = FileData::Input(input.file);
             metadata.filesystem = crate::kernel::initramfs::Filesystem::Image;
-            metadata.mode = S_IFREG | 0o400;
-            metadata.size = handle.data.len();
+            metadata.mode = S_IFREG | if input.readable { 0o400 } else { 0 };
+            // The descriptor's live size is queried on fstat and seek.
             write_u16(memory, handle.inode, metadata.mode)?;
-            write_u32(
-                memory,
-                file + kernel_io::FILE_FIELD_1 as u64,
-                FMODE_READ | FMODE_CAN_READ | FMODE_PREAD | FMODE_LSEEK | FMODE_ATOMIC_POS,
-            )?;
+            // Positioned I/O is supported even when the access check will
+            // return EBADF. Never grant write access through host stdin.
+            let mut mode = FMODE_PREAD | FMODE_LSEEK | FMODE_ATOMIC_POS;
+            if input.readable {
+                mode |= FMODE_READ | FMODE_CAN_READ;
+            } else {
+                write_u32(memory, file + kernel_io::FILE_FIELD_6 as u64, 1)?; // O_WRONLY
+            }
+            write_u32(memory, file + kernel_io::FILE_FIELD_1 as u64, mode)?;
             write_u64(
                 memory,
                 file + kernel_io::FILE_FIELD_2 as u64,
                 self.task.file_ops,
             )?;
-            write_u64(memory, file + kernel_io::FILE_FIELD_12 as u64, position)?;
+            write_u64(
+                memory,
+                file + kernel_io::FILE_FIELD_12 as u64,
+                input.position,
+            )?;
             self.file_state(memory, file)?.sync_input.set(true);
         }
         self.stdin = Some(stdin);
         Ok(())
     }
 
-    pub(super) fn ioctl(&mut self, memory: &mut [u8], regs: u64) -> anyhow::Result<u64> {
+    pub(super) fn ioctl(&mut self, memory: &mut [u8], regs: u64) -> KernelResult<u64> {
         let fd = read_u64(memory, regs + entry::PT_REGS_FIELD_1 as u64)? as u32;
         let command = read_u64(memory, regs + 8)? as u32;
         let Some(file) = self.descriptor_file(fd) else {
             return Ok(-9i64 as u64);
         };
         let address = read_u64(memory, regs + 16)?;
+        if (matches!(self.event_files.get(&file), Some(super::EventFile::Tun(_)))
+            && !matches!(command, FIONBIO | FIOASYNC))
+            || (self.sockets.contains_key(&file) && super::tun_syscalls::interface_command(command))
+        {
+            return self.interface_ioctl(file, command, address);
+        }
         if command != FIONBIO
             && let Some(super::EventFile::Pty(end)) = self.event_files.get(&file).cloned()
         {
@@ -154,7 +172,7 @@ impl SyscallContext<'_, '_> {
                 // already read from it but not yet consumed by the guest.
                 let pending = match rustix::io::ioctl_fionread(io::stdout()) {
                     Ok(pending) => pending,
-                    Err(error) => return Ok((-i64::from(error.raw_os_error())) as u64),
+                    Err(error) => return Ok(stream_errno(error)),
                 };
                 let count = pending.saturating_add(stdin.buffered_len() as u64);
                 let count = i32::try_from(count).unwrap_or(i32::MAX);
@@ -199,11 +217,11 @@ impl SyscallContext<'_, '_> {
             }
             TCGETS => match guest_termios() {
                 Ok(bytes) => self.write_ioctl_result(address, &bytes),
-                Err(error) => Ok((-i64::from(error.raw_os_error())) as u64),
+                Err(error) => Ok(stream_errno(error)),
             },
             TIOCGWINSZ => match guest_winsize() {
                 Ok(bytes) => self.write_ioctl_result(address, &bytes),
-                Err(error) => Ok((-i64::from(error.raw_os_error())) as u64),
+                Err(error) => Ok(stream_errno(error)),
             },
             TCSETS | TCSETSW | TCSETSF => {
                 let Some(bytes) = self.cpu.user_read(&self.task.user, address, TERMIOS_SIZE)?
@@ -215,14 +233,13 @@ impl SyscallContext<'_, '_> {
                     TCSETSW => OptionalActions::Drain,
                     _ => OptionalActions::Flush,
                 };
-                Ok(set_guest_termios(&bytes, actions)?
-                    .map_or_else(|error| (-i64::from(error.raw_os_error())) as u64, |_| 0))
+                Ok(set_guest_termios(&bytes, actions).map_or_else(stream_errno, |()| 0))
             }
             _ => Ok(-25i64 as u64),
         }
     }
 
-    pub(super) fn write_ioctl_result(&mut self, address: u64, bytes: &[u8]) -> anyhow::Result<u64> {
+    pub(super) fn write_ioctl_result(&mut self, address: u64, bytes: &[u8]) -> KernelResult<u64> {
         Ok(if self.store_user(address, bytes)? == 0 {
             0
         } else {
@@ -296,22 +313,14 @@ fn guest_termios() -> rustix::io::Result<[u8; TERMIOS_SIZE]> {
     Ok(bytes)
 }
 
-fn set_guest_termios(
-    bytes: &[u8],
-    actions: OptionalActions,
-) -> anyhow::Result<rustix::io::Result<()>> {
-    ensure!(bytes.len() == TERMIOS_SIZE, "Invalid guest termios size");
-    let stdout = io::stdout();
-    let mut termios = match termios::tcgetattr(&stdout) {
-        Ok(termios) => termios,
-        Err(error) => return Ok(Err(error)),
+fn set_guest_termios(bytes: &[u8], actions: OptionalActions) -> rustix::io::Result<()> {
+    let Ok(bytes) = <&[u8; TERMIOS_SIZE]>::try_from(bytes) else {
+        return Err(rustix::io::Errno::FAULT);
     };
-    let flags = [
-        read_u32(bytes, 0)? as u32,
-        read_u32(bytes, 4)? as u32,
-        read_u32(bytes, 8)? as u32,
-        read_u32(bytes, 12)? as u32,
-    ];
+    let stdout = io::stdout();
+    let mut termios = termios::tcgetattr(&stdout)?;
+    let (words, _) = bytes.as_chunks::<4>();
+    let flags: [u32; 4] = std::array::from_fn(|i| u32::from_le_bytes(words[i]));
     #[cfg(target_os = "linux")]
     {
         termios.input_modes = termios::InputModes::from_bits_retain(flags[0]);
@@ -320,14 +329,20 @@ fn set_guest_termios(
         termios.local_modes = termios::LocalModes::from_bits_retain(flags[3]);
     }
     #[cfg(target_os = "macos")]
-    if let Err(error) = macos::apply_linux_flags(&mut termios, flags) {
-        return Ok(Err(error));
-    }
+    macos::apply_linux_flags(&mut termios, flags)?;
     // The worker retains the host PTY's line discipline.
     for (&byte, code) in bytes[17..].iter().zip(SPECIAL_CODES) {
         if let Some(code) = code {
             termios.special_codes[code] = byte;
         }
     }
-    Ok(termios::tcsetattr(stdout, actions, &termios))
+    termios::tcsetattr(stdout, actions, &termios)
+}
+
+#[test]
+fn a_short_termios_copy_is_a_guest_fault() {
+    let result = set_guest_termios(&[0; TERMIOS_SIZE - 1], OptionalActions::Now);
+    assert_eq!(result, Err(rustix::io::Errno::FAULT));
+    assert_eq!(result.map_or_else(stream_errno, |()| 0), -14i64 as u64);
+    assert_eq!(stream_errno(rustix::io::Errno::NOTTY), -25i64 as u64);
 }

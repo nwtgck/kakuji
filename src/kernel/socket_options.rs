@@ -1,6 +1,7 @@
 //! Socket options for guest sockets. No option grants permission to
 //! forward traffic or modifies host socket settings.
 use super::{EFAULT, Family, SYS_GETSOCKOPT, Socket, SyscallContext, errno, read_u64};
+use crate::kernel::KernelResult;
 
 const SOL_SOCKET: u64 = 1;
 const SO_BROADCAST: u64 = 6;
@@ -45,7 +46,7 @@ impl SyscallContext<'_, '_> {
         regs: u64,
         level: u64,
         key: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         let address = read_u64(memory, regs + 24)?;
         let len = read_u64(memory, regs + 32)?;
         if call == SYS_GETSOCKOPT {
@@ -55,7 +56,7 @@ impl SyscallContext<'_, '_> {
                     let mut data = [0; 8];
                     data[..4].copy_from_slice(&u32::from(on).to_le_bytes());
                     data[4..].copy_from_slice(&seconds.to_le_bytes());
-                    return self.store_socket_value(address, len, &data, false);
+                    return self.store_socket_option(address, len, &data);
                 }
                 (Socket::Tcp(tcp), SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => {
                     tcp.buffer(key == SO_RCVBUF) as u32
@@ -66,6 +67,9 @@ impl SyscallContext<'_, '_> {
                 (Socket::Unix(unix), SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => {
                     unix.buffer(key == SO_RCVBUF) as u32
                 }
+                (Socket::Route(route), SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => {
+                    route.buffers[usize::from(key == SO_RCVBUF)].get() as u32
+                }
                 (_, SOL_IPV6, IPV6_V6ONLY) => {
                     u32::from(socket.inet().is_some_and(|inet| inet.only_v6()))
                 }
@@ -75,7 +79,7 @@ impl SyscallContext<'_, '_> {
                 (Socket::Tcp(tcp), SOL_IP, IP_TTL) => u32::from(tcp.ttl()),
                 _ => return Ok(errno(92)),
             };
-            return self.store_socket_value(address, len, &value.to_le_bytes(), false);
+            return self.store_socket_option(address, len, &value.to_le_bytes());
         }
         let len = len as i32;
         let size = match (level, key) {
@@ -94,11 +98,12 @@ impl SyscallContext<'_, '_> {
         };
         let mut option = [0; 8];
         option[..size as usize].copy_from_slice(&bytes);
-        let value = u32::from_le_bytes(option[..4].try_into()?);
+        let (words, _) = option.as_chunks::<4>();
+        let value = u32::from_le_bytes(words[0]);
         match (socket, level, key) {
             (Socket::Tcp(tcp), SOL_SOCKET, SO_LINGER) => {
                 let seconds = if value != 0 {
-                    u32::from_le_bytes(option[4..].try_into()?)
+                    u32::from_le_bytes(words[1])
                 } else {
                     tcp.linger.get().1
                 };
@@ -113,6 +118,10 @@ impl SyscallContext<'_, '_> {
             (Socket::Udp(udp), SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => {
                 let receive = key == SO_RCVBUF;
                 udp.set_buffer(receive, buffer_size(value, receive));
+            }
+            (Socket::Route(route), SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => {
+                let receive = key == SO_RCVBUF;
+                route.buffers[usize::from(receive)].set(buffer_size(value, receive));
             }
             (Socket::Unix(unix), SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => {
                 let receive = key == SO_RCVBUF;

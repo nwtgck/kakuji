@@ -1,3 +1,4 @@
+use crate::kernel::{KernelError, KernelResult};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::time::{Duration, Instant};
@@ -47,8 +48,13 @@ impl GuiBridge {
         }
     }
 
-    pub(super) fn pump(&mut self) -> anyhow::Result<bool> {
-        let mut progress = self.channel.has_pending() && self.channel.flush_pending()?;
+    pub(super) fn pump(&mut self) -> KernelResult<bool> {
+        // A viewer disconnect arrives as a Close packet. An I/O error here
+        // means the worker has lost its only channel to the GUI service.
+        let channel_error =
+            |e| KernelError::Io(e).context("Exchanging GUI packets with the launcher");
+        let mut progress =
+            self.channel.has_pending() && self.channel.flush_pending().map_err(channel_error)?;
         let mut packet_buffer = [0; PACKET_CAPACITY];
         for _ in 0..PUMP_BUDGET {
             let mut moved = false;
@@ -56,13 +62,16 @@ impl GuiBridge {
                 .connection
                 .as_ref()
                 .is_none_or(|active| active.input.is_empty())
-                && let Some(packet) = self.channel.try_receive(&mut packet_buffer)?
+                && let Some(packet) = self
+                    .channel
+                    .try_receive(&mut packet_buffer)
+                    .map_err(channel_error)?
             {
                 self.receive(packet);
                 moved = true;
             }
             if let Some(active) = &mut self.connection {
-                moved |= active.service()?;
+                moved |= active.service();
                 let reply = match active.output {
                     Output::Empty => None,
                     Output::Bytes(length) => {
@@ -72,7 +81,7 @@ impl GuiBridge {
                     Output::Close => Some(Packet::Close(active.id)),
                 };
                 if let Some(reply) = reply
-                    && self.channel.try_send(reply)?
+                    && self.channel.try_send(reply).map_err(channel_error)?
                 {
                     if active.output == Output::Close {
                         self.connection = None;
@@ -153,27 +162,27 @@ impl GuiBridge {
 }
 
 impl Connection {
-    fn service(&mut self) -> anyhow::Result<bool> {
+    fn service(&mut self) -> bool {
         if let Some((retry, deadline)) = self.connecting {
             let now = Instant::now();
             if now < retry {
-                return Ok(false);
+                return false;
             }
             let target = SocketAddrV4::new(Ipv4Addr::LOCALHOST, GUEST_GUI_PORT);
             match self.socket.connect_local(target) {
                 Ok(()) => self.connecting = None,
                 Err(111 | 114 | 115) if now < deadline => {
                     self.connecting = Some((now + CONNECT_RETRY, deadline));
-                    return Ok(false);
+                    return false;
                 }
                 Err(_) => {
                     self.fail();
-                    return Ok(true);
+                    return true;
                 }
             }
         }
         if self.output == Output::Close {
-            return Ok(false);
+            return false;
         }
         let mut progress = false;
         if !self.input.is_empty() {
@@ -185,7 +194,7 @@ impl Connection {
                 Err(WOULD_BLOCK) => {}
                 Err(_) => {
                     self.fail();
-                    return Ok(true);
+                    return true;
                 }
             }
         }
@@ -195,10 +204,10 @@ impl Connection {
             progress = true;
         }
         if !self.read_closed && self.output == Output::Empty {
-            let received = self.socket.receive(MAX_PAYLOAD, false, |bytes| {
+            let Ok(received) = self.socket.receive(MAX_PAYLOAD, false, |bytes| {
                 self.output_buffer[..bytes.len()].copy_from_slice(bytes);
-                Ok(bytes.len())
-            })?;
+                Ok::<_, std::convert::Infallible>(bytes.len())
+            });
             match received {
                 Ok(0) => {
                     self.read_closed = true;
@@ -212,11 +221,11 @@ impl Connection {
                 Err(WOULD_BLOCK) => {}
                 Err(_) => {
                     self.fail();
-                    return Ok(true);
+                    return true;
                 }
             }
         }
-        Ok(progress)
+        progress
     }
 
     fn fail(&mut self) {

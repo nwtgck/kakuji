@@ -69,6 +69,8 @@ pub(crate) struct Profile {
     setup: Option<Duration>,
     cpu: Duration,
     instructions: u64,
+    parallel_attempts: u64,
+    parallel_commits: u64,
     page_faults: u64,
     page_fault_time: Duration,
     idle: Duration,
@@ -91,6 +93,8 @@ impl Profile {
             setup: None,
             cpu: Duration::ZERO,
             instructions: 0,
+            parallel_attempts: 0,
+            parallel_commits: 0,
             page_faults: 0,
             page_fault_time: Duration::ZERO,
             idle: Duration::ZERO,
@@ -119,6 +123,20 @@ impl Profile {
     pub(super) fn cpu(&mut self, elapsed: Duration, instructions: u64) {
         self.cpu += elapsed;
         self.instructions += instructions;
+    }
+
+    pub(super) fn parallel(
+        &mut self,
+        elapsed: Duration,
+        instructions: u64,
+        attempts: u64,
+        commits: u64,
+    ) {
+        // Count wall time once for all overlapping work. Discarded attempts
+        // consume time but do not retire any guest instructions.
+        self.cpu(elapsed, instructions);
+        self.parallel_attempts += attempts;
+        self.parallel_commits += commits;
     }
 
     pub(super) fn idle(&mut self, elapsed: Duration) {
@@ -188,6 +206,7 @@ impl Profile {
         self.log.record(json!({
             "event":event, "elapsed_us":micros(elapsed), "exit_code":status,
             "setup_us":micros(setup), "cpu_us":micros(self.cpu),
+            "parallel_attempts":self.parallel_attempts, "parallel_commits":self.parallel_commits,
             "instructions":self.instructions, "page_faults":self.page_faults,
             "page_fault_us":micros(self.page_fault_time),
             "syscall_us":micros(self.syscall), "idle_us":micros(self.idle),

@@ -1,10 +1,10 @@
+use crate::diagnostic::ensure;
+use crate::host::HostResult;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::Command;
-
-use anyhow::ensure;
 
 const WORKER_MODE: &str = "KAKUJI_INTERNAL_WORKER";
 const PARENT_PID: &str = "KAKUJI_PARENT_PID";
@@ -19,18 +19,18 @@ pub(crate) struct GuestEnv(Vec<u8>);
 const MAX_ENV_BYTES: usize = 2 * 1024 * 1024;
 
 impl GuestEnv {
-    pub(crate) fn arguments(mut self, entries: Vec<OsString>) -> anyhow::Result<Self> {
+    pub(crate) fn arguments(mut self, entries: Vec<OsString>) -> HostResult<Self> {
         for entry in entries {
             self.push(&entry, false)?;
         }
         Ok(self)
     }
 
-    pub(crate) fn file_entry(&mut self, entry: &str) -> anyhow::Result<()> {
+    pub(crate) fn file_entry(&mut self, entry: &str) -> HostResult<()> {
         self.push(OsStr::new(entry), true)
     }
 
-    fn push(&mut self, entry: &OsStr, from_file: bool) -> anyhow::Result<()> {
+    fn push(&mut self, entry: &OsStr, from_file: bool) -> HostResult<()> {
         let bytes = entry.as_encoded_bytes();
         ensure!(
             !bytes.is_empty() && bytes[0] != b'=',
@@ -62,13 +62,13 @@ impl GuestEnv {
         Ok(())
     }
 
-    pub(super) fn send(self, mut writer: impl Write) -> anyhow::Result<()> {
+    pub(super) fn send(self, mut writer: impl Write) -> HostResult<()> {
         writer.write_all(&u32::try_from(self.0.len())?.to_le_bytes())?;
         writer.write_all(&self.0)?;
         Ok(())
     }
 
-    pub(super) fn receive(mut reader: impl Read) -> anyhow::Result<Self> {
+    pub(super) fn receive(mut reader: impl Read) -> HostResult<Self> {
         let mut len = [0; 4];
         reader.read_exact(&mut len)?;
         let len = u32::from_le_bytes(len) as usize;
@@ -111,6 +111,18 @@ pub(super) fn clear_for_child(command: &mut Command) {
 
 pub(super) fn set_worker_mode(command: &mut Command, tty: bool) {
     command.env(WORKER_MODE, if tty { "2" } else { "1" });
+    // Only the Rust worker needs these switches. Never copy host
+    // environment values into the guest or the diagnostic CPU helper.
+    for name in ["RUST_BACKTRACE", "RUST_LIB_BACKTRACE"] {
+        if let Some(value) = env::var_os(name) {
+            let level = match value.to_str() {
+                Some("0") => "0",
+                Some("full") => "full",
+                _ => "1",
+            };
+            command.env(name, level);
+        }
+    }
 }
 
 pub(super) fn worker_mode() -> Option<bool> {

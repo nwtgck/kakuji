@@ -12,6 +12,136 @@ const CODE: u64 = 0x1_0000;
 const DATA: u64 = 0x3_0000;
 
 #[test]
+fn virtual_counter_keeps_guest_time_across_reset_and_parallel_slices() -> anyhow::Result<()> {
+    use super::parallel::{Window, parallel_worker};
+    use crate::image::FileData;
+    use crate::kernel::FileSource;
+    use crate::kernel::address_space::{AddressSpace, MAP_FIXED, MAP_PRIVATE};
+    use std::io::{Seek as _, SeekFrom};
+
+    let clock = super::GuestMonotonic::default();
+    let page = text_page(&[
+        0xd53b_e000, // mrs x0, cntfrq_el0
+        0xd53b_e041, // mrs x1, cntvct_el0
+        0x1400_0000, // b .
+    ]);
+    let mut vm = AddressSpace::default();
+    vm.map(
+        CODE,
+        PAGE as u64,
+        READ | EXECUTE,
+        MAP_FIXED | MAP_PRIVATE,
+        Some((FileSource::Image(FileData::Bytes(&page)), 0)),
+    )?;
+    let mut cpu = super::CpuProbe::rust(PAGE as u64, clock);
+    std::thread::sleep(Duration::from_millis(3));
+    for parallel in [false, true, false] {
+        let before = clock.ticks();
+        cpu.boot(CODE, DATA)?;
+        assert!(cpu.resolve_page(&mut vm, CODE, Access::Execute)?);
+        if parallel {
+            let mut window = Window::default();
+            let mut slice = window.snapshot(&mut cpu, &vm)?.expect("executable page");
+            let mut stream = tempfile::tempfile()?;
+            slice.send(&mut stream)?;
+            let response = stream.stream_position()?;
+            stream.rewind()?;
+            parallel_worker(&mut stream)?;
+            stream.seek(SeekFrom::Start(response))?;
+            let result = slice.receive(&mut stream)?;
+            assert!(window.finish(&mut cpu, &slice, result)?.is_some());
+        } else {
+            assert_eq!(cpu.run()?.stop, Stop::Budget);
+        }
+        let after = clock.ticks();
+        let registers = cpu.save_registers()?;
+        assert_eq!(registers.x[0], 1_000_000_000);
+        assert!((before..=after).contains(&registers.x[1]));
+        assert_eq!(cpu.retired, super::SLICE);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_page_past_eof_is_handled_by_the_accessing_operation() -> anyhow::Result<()> {
+    file_page_fault(crate::image::FileData::Bytes(b""))
+}
+
+#[test]
+fn an_unreadable_image_page_is_handled_by_the_accessing_operation() -> anyhow::Result<()> {
+    let file = std::cell::RefCell::new(tempfile::tempfile()?);
+    file_page_fault(crate::image::FileData::File {
+        source: &file,
+        offset: 0,
+        len: PAGE as u64,
+    })
+}
+
+fn file_page_fault(data: crate::image::FileData<'_>) -> anyhow::Result<()> {
+    use crate::guest::memory_budget::MemoryBudget;
+    use crate::kernel::FileSource;
+    use crate::kernel::address_space::{AddressSpace, MAP_FIXED, MAP_PRIVATE};
+
+    let limit = 32 * PAGE as u64;
+    let budget = MemoryBudget::new(limit);
+    let mut vm = AddressSpace::with_budget(Some(budget.clone()));
+    let mut cpu = super::CpuProbe::rust_with_limit(limit);
+    cpu.boot(CODE, DATA)?;
+    vm.map(
+        CODE,
+        PAGE as u64,
+        READ | EXECUTE,
+        MAP_FIXED | MAP_PRIVATE,
+        Some((FileSource::Image(data), 0)),
+    )?;
+    cpu.populate(&mut vm, CODE..CODE + PAGE as u64)?;
+    assert!(!cpu.page_resident(CODE));
+    assert!(cpu.user_read(&vm, CODE, 1)?.is_none());
+    let event = cpu.run_to_event(&mut vm, true, &mut ())?;
+    assert_eq!(
+        event.stop,
+        Stop::FileAccess {
+            address: CODE,
+            access: Access::Execute
+        }
+    );
+    assert_eq!(budget.used(), 0);
+    Ok(())
+}
+
+#[test]
+fn only_a_full_guest_budget_turns_allocation_failure_into_guest_oom() -> anyhow::Result<()> {
+    use crate::guest::memory_budget::MemoryBudget;
+    use crate::kernel::address_space::{AddressSpace, MAP_FIXED, MAP_PRIVATE, PageError};
+
+    let size = PAGE as u64;
+    let budget = MemoryBudget::new(size);
+    let mut vm = AddressSpace::with_budget(Some(budget.clone()));
+    let mut cpu = super::CpuProbe::rust_with_limit(size);
+    cpu.boot(CODE, DATA)?;
+    vm.map(CODE, size, READ | EXECUTE, MAP_FIXED | MAP_PRIVATE, None)?;
+    let oom = || std::io::Error::from(std::io::ErrorKind::OutOfMemory);
+    assert!(matches!(
+        vm.allocation_error(oom()),
+        PageError::Allocation(_)
+    ));
+    let held = budget.allocate(&[0; PAGE])?;
+    assert!(matches!(vm.allocation_error(oom()), PageError::OutOfMemory));
+    assert!(matches!(
+        vm.allocation_error(std::io::ErrorKind::Other.into()),
+        PageError::Allocation(_)
+    ));
+    assert_eq!(
+        cpu.run_to_event(&mut vm, true, &mut ())?.stop,
+        Stop::OutOfMemory
+    );
+    assert!(!cpu.page_resident(CODE));
+    drop(held);
+    assert!(cpu.resolve_page(&mut vm, CODE, Access::Execute)?);
+    Ok(())
+}
+
+#[test]
 fn remapping_private_pages_needs_no_spare_memory_and_releases_the_target() -> anyhow::Result<()> {
     use crate::guest::memory_budget::MemoryBudget;
     use crate::kernel::address_space::{AddressSpace, MAP_FIXED, MAP_PRIVATE};
@@ -30,13 +160,14 @@ fn remapping_private_pages_needs_no_spare_memory_and_releases_the_target() -> an
             MAP_FIXED | MAP_PRIVATE,
             None,
         )?;
-        assert!(cpu.resolve_page(&vm, range.start, Access::Write)?);
+        assert!(cpu.resolve_page(&mut vm, range.start, Access::Write)?);
     }
     assert_eq!(cpu.user_write(&mut vm, DATA, b"new")?, 0);
     assert_eq!(cpu.user_write(&mut vm, CODE, b"old")?, 0);
     assert_eq!(budget.used(), budget.capacity());
     let original = cpu.engine.managed_page(DATA).expect("resident source page");
-    vm.move_mapping(source.clone(), target.clone(), false)?;
+    vm.move_mapping(source.clone(), target.clone(), false)
+        .expect("move mapping test pages");
     cpu.move_pages(&vm, source, target.clone())?;
     assert_eq!(budget.used(), size);
     assert!(std::rc::Rc::ptr_eq(
@@ -53,6 +184,107 @@ fn remapping_private_pages_needs_no_spare_memory_and_releases_the_target() -> an
     vm.unmap(CODE, 3 * size)?;
     cpu.invalidate_pages(target)?;
     assert_eq!(budget.used(), 0);
+    Ok(())
+}
+
+#[test]
+fn bringing_in_a_kernel_write_preserves_data_without_a_second_page() -> anyhow::Result<()> {
+    use crate::guest::memory_budget::MemoryBudget;
+    use crate::kernel::address_space::{AddressSpace, MAP_FIXED, MAP_PRIVATE};
+
+    let size = PAGE as u64;
+    let budget = MemoryBudget::new(size);
+    let mut vm = AddressSpace::with_budget(Some(budget.clone()));
+    let mut cpu = super::CpuProbe::rust_with_limit(size);
+    let range = DATA..DATA + size;
+    vm.map(DATA, size, READ | WRITE, MAP_FIXED | MAP_PRIVATE, None)?;
+    // A read into a fresh guest buffer is first handled by AddressSpace.
+    assert_eq!(cpu.user_write(&mut vm, DATA, b"buf")?, 0);
+    vm.protect(range.clone(), READ).expect("protect test pages");
+    assert!(cpu.resolve_page(&mut vm, DATA, Access::Read)?);
+    assert_eq!(cpu.user_read(&vm, DATA, 3)?.as_deref(), Some(&b"buf"[..]));
+    let child = cpu.fork_memory(&vm, 3)?;
+    assert_eq!(&child.materialize(DATA)?[..3], b"buf");
+    drop(child);
+
+    vm.protect(range.clone(), READ | WRITE)
+        .expect("protect test pages");
+    cpu.protect_pages(range, READ | WRITE)?;
+    assert_eq!(cpu.user_write(&mut vm, DATA, b"new")?, 0);
+    assert_eq!(budget.used(), size);
+    assert_eq!(budget.released_pages(), 0);
+    Ok(())
+}
+
+#[test]
+fn fork_only_copies_while_another_address_space_uses_the_page() -> anyhow::Result<()> {
+    use crate::guest::memory_budget::MemoryBudget;
+    use crate::kernel::address_space::{AddressSpace, MAP_FIXED, MAP_PRIVATE};
+
+    let size = PAGE as u64;
+    let budget = MemoryBudget::new(2 * size);
+    let mut vm = AddressSpace::with_budget(Some(budget.clone()));
+    let mut cpu = super::CpuProbe::rust_with_limit(2 * size);
+    vm.map(DATA, size, READ | WRITE, MAP_FIXED | MAP_PRIVATE, None)?;
+    assert!(cpu.resolve_page(&mut vm, DATA, Access::Write)?);
+    assert_eq!(cpu.user_write(&mut vm, DATA, b"one")?, 0);
+    let mut child = cpu.fork_memory(&vm, 3)?;
+    assert_eq!(budget.used(), size);
+    assert_eq!(cpu.user_write(&mut vm, DATA, b"two")?, 0);
+    assert_eq!(budget.used(), 2 * size);
+    let mut other = super::CpuProbe::rust_with_limit(2 * size);
+    assert!(other.resolve_page(&mut child, DATA, Access::Read)?);
+    assert_eq!(
+        other.user_read(&child, DATA, 3)?.as_deref(),
+        Some(&b"one"[..])
+    );
+    assert_eq!(other.user_write(&mut child, DATA, b"kid")?, 0);
+    assert_eq!(cpu.user_read(&vm, DATA, 3)?.as_deref(), Some(&b"two"[..]));
+    drop((other, child));
+    assert_eq!(budget.used(), size);
+
+    drop(cpu.fork_memory(&vm, 4)?);
+    assert_eq!(cpu.user_write(&mut vm, DATA, b"end")?, 0);
+    assert_eq!(budget.used(), size);
+    assert_eq!(budget.released_pages(), 1);
+    Ok(())
+}
+
+#[test]
+fn resuming_vfork_reuses_unchanged_pages_and_retains_child_writes() -> anyhow::Result<()> {
+    use crate::guest::memory_budget::MemoryBudget;
+    use crate::kernel::address_space::{AddressSpace, MAP_FIXED, MAP_PRIVATE};
+
+    let size = PAGE as u64;
+    let budget = MemoryBudget::new(3 * size);
+    let mut vm = AddressSpace::with_budget(Some(budget.clone()));
+    let mut cpu = super::CpuProbe::rust_with_limit(3 * size);
+    vm.map(DATA, 2 * size, READ | WRITE, MAP_FIXED | MAP_PRIVATE, None)?;
+    for page in [DATA, DATA + size] {
+        assert!(cpu.resolve_page(&mut vm, page, Access::Write)?);
+        assert_eq!(cpu.user_write(&mut vm, page, b"old")?, 0);
+    }
+    cpu.snapshot_memory(&mut vm)?;
+    let mut child = vm.clone();
+    let mut other = super::CpuProbe::rust_with_limit(3 * size);
+    assert!(other.resolve_page(&mut child, DATA, Access::Write)?);
+    assert_eq!(other.user_write(&mut child, DATA, b"new")?, 0);
+    other.snapshot_memory(&mut child)?;
+    cpu.resume_vfork(&vm, &mut child)?;
+    drop((vm, other));
+
+    assert_eq!(budget.used(), 2 * size);
+    assert_eq!(
+        cpu.user_read(&child, DATA, 3)?.as_deref(),
+        Some(&b"new"[..])
+    );
+    assert_eq!(
+        cpu.user_read(&child, DATA + size, 3)?.as_deref(),
+        Some(&b"old"[..])
+    );
+    assert_eq!(cpu.user_write(&mut child, DATA + size, b"end")?, 0);
+    assert_eq!(budget.used(), 2 * size);
+    assert_eq!(budget.released_pages(), 1);
     Ok(())
 }
 
@@ -609,7 +841,7 @@ fn rust_engine_matches_kwemu_on_arithmetic_memory_and_syscalls() -> anyhow::Resu
         assert_eq!(memory, expected_memory);
         assert_eq!(count, expected_count);
     }
-    reference.finish()
+    Ok(reference.finish()?)
 }
 
 #[test]
@@ -1003,7 +1235,7 @@ fn compare_cpu_throughput() -> anyhow::Result<()> {
         baselines[3].as_secs_f64() * 1000.0,
         samples[3].as_secs_f64() * 1000.0,
     );
-    reference.finish()
+    Ok(reference.finish()?)
 }
 
 #[test]
@@ -1098,5 +1330,30 @@ fn rust_pair_respects_the_memory_budget_and_copy_on_write() -> anyhow::Result<()
     assert_eq!(budget.used(), PAGE as u64);
     drop(original);
     assert_eq!(budget.used(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_store_to_a_shared_alias_replaces_the_next_instruction() -> anyhow::Result<()> {
+    let page = SharedMemory::in_memory().allocate()?;
+    page.write(
+        0,
+        &text_page(&[
+            0xb900_0041, // str w1, [x2]
+            0xd280_0020, // mov x0, #1
+            0xd400_0001, // svc #0
+        ]),
+    )?;
+    let mut registers = Registers::new(CODE, 0);
+    registers.x[1] = 0xd280_0060; // mov x0, #3
+    registers.x[2] = DATA + 4;
+    let mut engine = aarch64::Interpreter::new();
+    engine.reset(&registers)?;
+    engine.map_shared(CODE, READ | EXECUTE, &page)?;
+    engine.map_shared(DATA, READ | WRITE, &page)?;
+    let event = engine.run(3)?;
+    assert_eq!(event.stop, Stop::Syscall);
+    assert_eq!(event.instructions, 3);
+    assert_eq!(event.registers[0], 3);
     Ok(())
 }

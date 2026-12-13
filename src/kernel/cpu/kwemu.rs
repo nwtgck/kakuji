@@ -1,10 +1,13 @@
+use crate::diagnostic::{bail, ensure};
+use crate::kernel::{KernelError, KernelResult};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::ops::Range;
 #[cfg(test)]
 use std::path::Path;
 
-use anyhow::{Context as _, bail, ensure};
+#[cfg(test)]
+use anyhow::Context as _;
 
 use crate::guest::shared_memory::SharedPage;
 use crate::host::process::CpuPipes;
@@ -32,53 +35,59 @@ impl Kwemu {
 
     #[cfg(test)]
     pub(super) fn start(helper: &Path) -> anyhow::Result<Self> {
-        let shared_memory = crate::host::process::new_shared_memory()?;
-        let (child, pipes, _) = crate::host::process::start_cpu(helper, &shared_memory)?;
+        let shared_memory =
+            crate::host::process::new_shared_memory().context("Creating test shared memory")?;
+        let (child, pipes, _) =
+            crate::host::process::start_cpu(helper, &shared_memory).context("Starting test CPU")?;
         Ok(Self {
             child: Some(child),
             ..Self::new(pipes)
         })
     }
 
-    fn queue(&mut self, command: u8, words: &[u64], bytes: &[u8]) -> anyhow::Result<()> {
+    fn queue(&mut self, command: u8, words: &[u64], bytes: &[u8]) -> std::io::Result<()> {
         self.input.write_all(&[command])?;
         for value in words {
             self.input.write_all(&value.to_le_bytes())?;
         }
-        Ok(self.input.write_all(bytes)?)
+        self.input.write_all(bytes)
     }
 
-    fn request(&mut self, command: u8, words: &[u64], bytes: &[u8]) -> anyhow::Result<()> {
-        self.queue(command, words, bytes)?;
-        Ok(self.input.flush()?)
+    fn request(&mut self, command: u8, words: &[u64], bytes: &[u8]) -> KernelResult<()> {
+        // After a partial command the instruction stream cannot be resumed.
+        self.queue(command, words, bytes)
+            .and_then(|()| self.input.flush())
+            .map_err(|e| KernelError::Io(e).context("Sending kwemu command"))
     }
 
-    fn receive_words<const N: usize>(&mut self) -> anyhow::Result<[u64; N]> {
+    fn receive_words<const N: usize>(&mut self) -> KernelResult<[u64; N]> {
         let mut response = [0; N];
         for word in &mut response {
             let mut bytes = [0; 8];
             self.output
                 .read_exact(&mut bytes)
-                .context("Reading kwemu response")?;
+                .map_err(|e| KernelError::Io(e).context("Reading kwemu response"))?;
             *word = u64::from_le_bytes(bytes);
         }
         Ok(response)
     }
 
-    fn receive_page(&mut self, base: u64, bytes: &mut [u8; PAGE]) -> anyhow::Result<()> {
+    fn receive_page(&mut self, base: u64, bytes: &mut [u8; PAGE]) -> KernelResult<()> {
         let [present] = self.receive_words()?;
         ensure!(present == 1, "Missing kwemu page {base:#x}");
-        Ok(self.output.read_exact(bytes)?)
+        self.output
+            .read_exact(bytes)
+            .map_err(|e| KernelError::Io(e).context("Reading kwemu page"))
     }
 }
 
 impl Engine for Kwemu {
-    fn reset(&mut self, registers: &Registers) -> anyhow::Result<()> {
+    fn reset(&mut self, registers: &Registers) -> KernelResult<()> {
         ensure!(registers.x[0] == 0, "kwemu reset requires zero in x0");
         self.request(b'F', &[0], &encode(registers))
     }
 
-    fn run(&mut self, budget: u64) -> anyhow::Result<CpuEvent> {
+    fn run(&mut self, budget: u64) -> KernelResult<CpuEvent> {
         self.request(b'R', &[budget], &[])?;
         let [kind, access, address, word, instructions, pc, sp] = self.receive_words()?;
         let registers = self.receive_words()?;
@@ -94,8 +103,9 @@ impl Engine for Kwemu {
                     _ => bail!("Invalid kwemu access type {access}"),
                 },
             },
-            3 => Stop::Illegal(u32::try_from(word)?),
-            4 => Stop::Breakpoint(u32::try_from(word)?),
+            3 | 4 if word > u64::from(u32::MAX) => bail!("Invalid kwemu instruction {word:#x}"),
+            3 => Stop::Illegal(word as u32),
+            4 => Stop::Breakpoint(word as u32),
             5 => Stop::Misaligned(address),
             6 => Stop::Interrupt,
             _ => bail!("Invalid kwemu stop reason {kind}"),
@@ -109,10 +119,12 @@ impl Engine for Kwemu {
         })
     }
 
-    fn save_registers(&mut self) -> anyhow::Result<Registers> {
+    fn save_registers(&mut self) -> KernelResult<Registers> {
         self.request(b'G', &[], &[])?;
         let mut bytes = [0; SNAPSHOT_BYTES];
-        self.output.read_exact(&mut bytes)?;
+        self.output
+            .read_exact(&mut bytes)
+            .map_err(|e| KernelError::Io(e).context("Reading kwemu registers"))?;
         Ok(decode(&bytes))
     }
 
@@ -120,15 +132,15 @@ impl Engine for Kwemu {
         &mut self,
         registers: &Registers,
         awaiting_result: bool,
-    ) -> anyhow::Result<()> {
+    ) -> KernelResult<()> {
         self.request(b'L', &[u64::from(awaiting_result)], &encode(registers))
     }
 
-    fn map_page(&mut self, base: u64, permissions: u64, bytes: [u8; PAGE]) -> anyhow::Result<()> {
+    fn map_page(&mut self, base: u64, permissions: u64, bytes: [u8; PAGE]) -> KernelResult<()> {
         self.request(b'M', &[base, permissions], &bytes)
     }
 
-    fn map_shared(&mut self, base: u64, permissions: u64, page: &SharedPage) -> anyhow::Result<()> {
+    fn map_shared(&mut self, base: u64, permissions: u64, page: &SharedPage) -> KernelResult<()> {
         ensure!(
             page.contents().is_none(),
             "kwemu requires file-backed shared memory"
@@ -136,50 +148,51 @@ impl Engine for Kwemu {
         self.request(b'A', &[base, permissions, page.offset()], &[])
     }
 
-    fn read_page(&mut self, base: u64) -> anyhow::Result<[u8; PAGE]> {
+    fn read_page(&mut self, base: u64) -> KernelResult<[u8; PAGE]> {
         self.request(b'P', &[base], &[])?;
         let mut bytes = [0; PAGE];
         self.receive_page(base, &mut bytes)?;
         Ok(bytes)
     }
 
-    fn read_pages(&mut self, addresses: &[u64], pages: &mut [[u8; PAGE]]) -> anyhow::Result<()> {
+    fn read_pages(&mut self, addresses: &[u64], pages: &mut [[u8; PAGE]]) -> KernelResult<()> {
         // The worker writes replies in request order. Send all addresses before
         // reading replies so multiple pages share the pipe round trip.
-        for address in addresses {
-            self.input.write_all(b"P")?;
-            self.input.write_all(&address.to_le_bytes())?;
-        }
-        self.input.flush()?;
+        addresses
+            .iter()
+            .try_for_each(|&address| self.queue(b'P', &[address], &[]))
+            .and_then(|()| self.input.flush())
+            .map_err(|e| KernelError::Io(e).context("Requesting kwemu pages"))?;
         for (&address, page) in addresses.iter().zip(pages) {
             self.receive_page(address, page)?;
         }
         Ok(())
     }
 
-    fn write_page(&mut self, base: u64, offset: usize, bytes: &[u8]) -> anyhow::Result<()> {
+    fn write_page(&mut self, base: u64, offset: usize, bytes: &[u8]) -> KernelResult<()> {
         self.request(b'W', &[base, offset as u64, bytes.len() as u64], bytes)
     }
 
-    fn unmap(&mut self, range: Range<u64>) -> anyhow::Result<()> {
+    fn unmap(&mut self, range: Range<u64>) -> KernelResult<()> {
         self.request(b'U', &[range.start, range.end], &[])
     }
 
-    fn protect(&mut self, range: Range<u64>, permissions: u64) -> anyhow::Result<()> {
+    fn protect(&mut self, range: Range<u64>, permissions: u64) -> KernelResult<()> {
         self.request(b'T', &[range.start, range.end, permissions], &[])
     }
 
-    fn syscall_result(&mut self, value: u64) -> anyhow::Result<()> {
+    fn syscall_result(&mut self, value: u64) -> KernelResult<()> {
         // Results only update this CPU's registers. The next request flushes
         // the result ahead of any command that can observe it.
         self.queue(b'S', &[value], &[])
+            .map_err(|e| KernelError::Io(e).context("Sending kwemu syscall result"))
     }
 
-    fn finish(&mut self) -> anyhow::Result<()> {
+    fn finish(&mut self) -> KernelResult<()> {
         self.request(b'Q', &[], &[])?;
         #[cfg(test)]
         if let Some(child) = &mut self.child {
-            let status = child.wait()?;
+            let status = child.wait().map_err(KernelError::Io)?;
             ensure!(status.success(), "kwemu exited with {status}");
         }
         Ok(())

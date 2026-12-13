@@ -12,6 +12,50 @@ fn python(script: &str) -> anyhow::Result<()> {
 }
 
 #[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn blocked_alarm_restarts_only_after_process_signal_dequeue() -> anyhow::Result<()> {
+    python(
+        r#"
+import ctypes, os, signal, threading, time
+alarm = signal.SIGALRM
+timer = signal.ITIMER_REAL
+signal.pthread_sigmask(signal.SIG_BLOCK, {alarm})
+libc = ctypes.CDLL(None)
+mask = ctypes.create_string_buffer(128)
+assert libc.sigemptyset(mask) == libc.sigaddset(mask, alarm) == 0
+fd = libc.signalfd(-1, mask, os.O_NONBLOCK)
+assert fd >= 0
+for how in ['wait', 'fd', 'disarm', 'replace']:
+    signal.setitimer(timer, 0.002, 10)
+    time.sleep(0.025)
+    assert alarm in signal.sigpending()
+    assert signal.getitimer(timer) == (0, 10)
+    if how == 'wait':
+        signal.pthread_kill(threading.get_ident(), alarm)
+        assert signal.sigtimedwait({alarm}, 0).si_signo == alarm
+        assert signal.getitimer(timer) == (0, 10)
+    if how == 'disarm':
+        signal.setitimer(timer, 0)
+    if how == 'replace':
+        signal.setitimer(timer, 100, 30)
+    if how == 'fd':
+        assert int.from_bytes(os.read(fd, 128)[:4], 'little') == alarm
+    else:
+        assert signal.sigtimedwait({alarm}, 0).si_signo == alarm
+    left, interval = signal.getitimer(timer)
+    if how == 'disarm':
+        assert (left, interval) == (0, 0)
+    elif how == 'replace':
+        assert 30 < left <= 100 and interval == 30
+    else:
+        assert 0 < left <= 10 and interval == 10
+    signal.setitimer(timer, 0)
+os.close(fd)
+"#,
+    )
+}
+
+#[test]
 #[ignore = "requires a linux/arm64 Python 3.13+ image tar"]
 fn timerfd_expirations_are_shared_across_readers_and_epoll() -> anyhow::Result<()> {
     python(
@@ -210,14 +254,54 @@ def work():
     end = get(resource.RUSAGE_THREAD)
     stats.append((end.ru_utime - start.ru_utime, end.ru_stime - start.ru_stime))
 
-signal.setitimer(signal.ITIMER_PROF, 60)
-worker = threading.Thread(target=work)
-worker.start()
-worker.join()
-assert signal.setitimer(signal.ITIMER_PROF, 0)[0] > 0
-user, system = stats[0]
-assert user > 0 and system > 0
-assert get(resource.RUSAGE_SELF).ru_stime >= system
+for seconds in (0, 60, 0):
+    signal.setitimer(signal.ITIMER_PROF, seconds)
+    before = get(resource.RUSAGE_SELF)
+    start = time.process_time()
+    worker = threading.Thread(target=work)
+    worker.start()
+    worker.join()
+    elapsed = time.process_time() - start
+    after = get(resource.RUSAGE_SELF)
+    remaining = signal.setitimer(signal.ITIMER_PROF, 0)[0]
+    assert (remaining > 0) == bool(seconds)
+    user, system = stats.pop()
+    assert user > 0 and system > 0
+    assert after.ru_stime - before.ru_stime + 0.000001 >= system
+    assert elapsed + 0.000002 >= user + system
+"#,
+    )
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn select_and_poll_report_remaining_time_on_expiry_and_interrupt() -> anyhow::Result<()> {
+    python(
+        r#"
+import ctypes, errno, mmap, os, signal
+libc = ctypes.CDLL(None, use_errno=True)
+received = []
+signal.signal(signal.SIGALRM, lambda sig, frame: received.append(sig))
+signal.siginterrupt(signal.SIGALRM, False)
+page = mmap.mmap(-1, 4096)
+timeout = (ctypes.c_long * 2).from_buffer(page)
+address = ctypes.c_void_p(ctypes.addressof(timeout))
+def wait(number):
+    if number == 72:
+        return libc.syscall(number, 0, None, None, None, timeout, None)
+    return libc.syscall(number, None, 0, timeout, None, 8)
+for number in (72, 73):  # pselect6, ppoll
+    timeout[:] = 0, 2_000_000
+    assert wait(number) == 0 and tuple(timeout) == (0, 0)
+    timeout[:] = 0, 2_000_000
+    assert libc.mprotect(address, len(page), mmap.PROT_READ) == 0
+    assert wait(number) == 0 and tuple(timeout) == (0, 2_000_000)
+    assert libc.mprotect(address, len(page), mmap.PROT_READ | mmap.PROT_WRITE) == 0
+    timeout[:] = 2, 0
+    signal.setitimer(signal.ITIMER_REAL, 0.05)
+    assert wait(number) == -1 and ctypes.get_errno() == errno.EINTR
+    assert received.pop() == signal.SIGALRM
+    assert (0, 0) < tuple(timeout) < (2, 0), tuple(timeout)
 "#,
     )
 }

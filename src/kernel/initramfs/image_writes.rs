@@ -215,7 +215,7 @@ fn existing_hard_links_are_imported_once() -> anyhow::Result<()> {
     let b = open(b"/b")?;
     assert_eq!(a.metadata().links, 2);
     assert_eq!(a.lock_key(), b.lock_key());
-    a.write_at(0, b"yes")
+    a.write_at(FileIdentity::ROOT, 0, b"yes")
         .map_err(std::io::Error::from_raw_os_error)?;
     let mut data = [0; 3];
     b.read_at(0, &mut data)

@@ -7,8 +7,8 @@ use std::rc::{Rc, Weak};
 pub(super) const ACCESS: u32 = 1;
 pub(super) const MODIFY: u32 = 2;
 pub(super) const ATTRIB: u32 = 4;
-const CLOSE_WRITE: u32 = 8;
-const CLOSE_NOWRITE: u32 = 16;
+pub(super) const CLOSE_WRITE: u32 = 8;
+pub(super) const CLOSE_NOWRITE: u32 = 16;
 pub(super) const OPEN: u32 = 32;
 pub(super) const MOVED_FROM: u32 = 64;
 pub(super) const MOVED_TO: u32 = 128;
@@ -232,29 +232,6 @@ impl State {
         self.revision = self.revision.wrapping_add(1);
         self.bytes += record.len();
         self.queue.push_back(record);
-    }
-}
-
-// Duplicated or inherited descriptors share the last-close notification.
-pub(super) struct OpenFile {
-    node: Rc<super::tmpfs::TempNode>,
-    write: bool,
-}
-
-impl OpenFile {
-    pub(super) fn new(node: Rc<super::tmpfs::TempNode>, write: bool) -> Rc<Self> {
-        node.notify(OPEN);
-        Rc::new(Self { node, write })
-    }
-}
-
-impl Drop for OpenFile {
-    fn drop(&mut self) {
-        self.node.notify(if self.write {
-            CLOSE_WRITE
-        } else {
-            CLOSE_NOWRITE
-        });
     }
 }
 

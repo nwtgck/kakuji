@@ -1,3 +1,4 @@
+use crate::control::{ControlError, ControlResult};
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io;
@@ -5,13 +6,12 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, anyhow};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 
 use super::Endpoint;
 use super::bridge::{self, Command, Event, Launcher, Notice, Worker};
-use super::endpoint::Listener;
+use super::endpoint::{AcceptError, Listener};
 use super::http;
 use super::session::Client;
 
@@ -28,7 +28,7 @@ pub(crate) struct Setup {
 }
 
 impl Config {
-    pub(crate) fn bind(self) -> anyhow::Result<Setup> {
+    pub(crate) fn bind(self) -> ControlResult<Setup> {
         let http = match &self {
             Self::Socket(Endpoint::HttpTcp(addr)) => Some(http::Service::new(Some(*addr))),
             Self::Socket(Endpoint::HttpUnix(_)) => Some(http::Service::new(None)),
@@ -60,7 +60,7 @@ impl Setup {
         self.server.listener.is_none()
     }
 
-    pub(crate) fn start(self) -> anyhow::Result<Running> {
+    pub(crate) fn start(self) -> ControlResult<Running> {
         let Self { worker, server } = self;
         // The isolated worker already owns its descriptor. Leaving this
         // duplicate open would prevent the launcher from observing shutdown.
@@ -69,21 +69,21 @@ impl Setup {
         let thread = thread::Builder::new()
             .name("kakuji-control".into())
             .spawn(move || server.run(rx))
-            .context("Starting control service")?;
+            .map_err(ControlError::StartService)?;
         Ok(Running { tx, thread })
     }
 }
 
 pub(crate) struct Running {
     tx: mpsc::Sender<u8>,
-    thread: thread::JoinHandle<anyhow::Result<()>>,
+    thread: thread::JoinHandle<ControlResult<()>>,
 }
 impl Running {
-    pub(crate) fn finish(self, status: u8) -> anyhow::Result<()> {
+    pub(crate) fn finish(self, status: u8) -> ControlResult<()> {
         let _ = self.tx.send(status);
-        self.thread
-            .join()
-            .map_err(|_| anyhow!("Control service stopped unexpectedly"))?
+        self.thread.join().map_err(|_| {
+            crate::diagnostic::DiagnosticError::new("Control service stopped unexpectedly".into())
+        })?
     }
 }
 
@@ -98,8 +98,18 @@ struct Server {
     cancel: VecDeque<u64>,
 }
 
+impl Client {
+    // A failed reply may already be partially written. Retire this connection
+    // and let prune cancel its streams before sending further worker commands.
+    fn deliver(&mut self, update: impl FnOnce(&mut Self) -> ControlResult<()>) {
+        if !self.disconnected && update(self).is_err() {
+            self.disconnected = true;
+        }
+    }
+}
+
 impl Server {
-    fn run(mut self, exit: mpsc::Receiver<u8>) -> anyhow::Result<()> {
+    fn run(mut self, exit: mpsc::Receiver<u8>) -> ControlResult<()> {
         let mut immediate = false;
         loop {
             let primary = self.listener.is_none();
@@ -109,8 +119,14 @@ impl Server {
             // A stdio client must have the chance to select its encoding
             // before output from the primary process is made visible.
             let awaiting = primary && self.clients[0].first;
-            if awaiting && let Ok(code) = exit.try_recv() {
-                return self.finish(code);
+            if awaiting {
+                // Before the handshake we don't poll the worker. A lost
+                // launcher must also wake a client waiting for the first frame.
+                match exit.try_recv() {
+                    Ok(code) => return self.finish(code),
+                    Err(mpsc::TryRecvError::Empty) => {}
+                    Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+                }
             }
             let mut fds = Vec::with_capacity(self.clients.len() * 2 + 2);
             let accepting = self.clients.len() < MAX_CLIENTS && self.cancel.len() < 128;
@@ -124,15 +140,17 @@ impl Server {
             }
             let base = fds.len();
             for client in &self.clients {
-                let mut interest = if client.readable() {
+                let interest = if client.readable() {
                     PollFlags::IN
                 } else {
                     PollFlags::empty()
                 };
                 #[cfg(target_os = "linux")]
-                if !client.primary {
-                    interest |= PollFlags::RDHUP;
-                }
+                let interest = if client.primary {
+                    interest
+                } else {
+                    interest | PollFlags::RDHUP
+                };
                 fds.push(PollFd::new(
                     if client.read_done {
                         &client.writer
@@ -202,7 +220,10 @@ impl Server {
                     continue;
                 }
                 if !client.disconnected {
-                    immediate |= client.process(&mut self.next_token)?;
+                    match client.process(&mut self.next_token) {
+                        Ok(more) => immediate |= more,
+                        Err(_) => client.disconnected = true,
+                    }
                 }
             }
             self.prune();
@@ -213,22 +234,33 @@ impl Server {
                 match listener.accept() {
                     Ok(file) => {
                         let client = if let Some(service) = self.http.as_mut() {
-                            service.accept(file)?
+                            match service.accept(file) {
+                                Ok(client) => Some(client),
+                                Err(
+                                    http::SetupError::Connection(_)
+                                    | http::SetupError::StreamNumber(_),
+                                ) => None,
+                            }
                         } else {
-                            Client::new(file.try_clone()?, file, false)
+                            file.try_clone()
+                                .ok()
+                                .map(|reader| Client::new(reader, file, false))
                         };
-                        self.clients.push(client);
+                        // Allocation and setup failures belong to the accepted socket.
+                        if let Some(client) = client {
+                            self.clients.push(client);
+                        }
                     }
-                    Err(error)
-                        if error.downcast_ref::<io::Error>().is_some_and(|e| {
-                            matches!(
-                                e.kind(),
-                                io::ErrorKind::WouldBlock
-                                    | io::ErrorKind::Interrupted
-                                    | io::ErrorKind::ConnectionAborted
-                            )
-                        }) => {}
-                    Err(error) => return Err(error),
+                    Err(AcceptError::NonLocal | AcceptError::Peer(_)) => {}
+                    Err(AcceptError::Listener(e))
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock
+                                | io::ErrorKind::Interrupted
+                                | io::ErrorKind::ConnectionAborted
+                                | io::ErrorKind::ConnectionReset
+                        ) => {}
+                    Err(AcceptError::Listener(error)) => return Err(error.into()),
                 }
             }
             if primary && self.clients[0].first {
@@ -242,7 +274,7 @@ impl Server {
                     false
                 }
                 Err(error) if disconnected(&error) => true,
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.into()),
             };
             if done {
                 let status = exit.recv().unwrap_or(125);
@@ -251,7 +283,7 @@ impl Server {
             match self.to_worker() {
                 Ok(more) => immediate |= more,
                 Err(error) if disconnected(&error) => immediate = true,
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.into()),
             }
         }
     }
@@ -280,15 +312,17 @@ impl Server {
         }
     }
 
-    fn from_worker(&mut self) -> anyhow::Result<bool> {
-        for count in 0..64 {
+    fn from_worker(&mut self) -> io::Result<bool> {
+        let mut received = false;
+        for _ in 0..64 {
             let Some(notice) = self.link.try_recv()? else {
-                return Ok(count > 0);
+                break;
             };
+            received = true;
             match notice {
                 Notice::FilterApplied(generation) => {
                     for client in &mut self.clients {
-                        client.filter_applied(generation)?;
+                        client.deliver(|c| c.filter_applied(generation));
                     }
                 }
                 Notice::Execution(event) => {
@@ -303,7 +337,7 @@ impl Server {
                     };
                     if let Some(client) = self.clients.iter_mut().find(|client| client.owns(token))
                     {
-                        client.event(token, event)?;
+                        client.deliver(|c| c.event(token, event));
                     }
                 }
                 Notice::Record { generation, record } => {
@@ -313,21 +347,24 @@ impl Server {
                         .and_then(super::observe::bit)
                     {
                         for client in &mut self.clients {
-                            client.observe(generation, bit, &record)?;
+                            client.deliver(|c| c.observe(generation, bit, &record));
                         }
                     }
                 }
                 Notice::Dropped { generation, count } => {
                     for client in &mut self.clients {
-                        client.missed(generation, count)?;
+                        client.deliver(|c| c.missed(generation, count));
                     }
                 }
             }
         }
-        Ok(true)
+        if received {
+            self.prune();
+        }
+        Ok(received)
     }
 
-    fn to_worker(&mut self) -> anyhow::Result<bool> {
+    fn to_worker(&mut self) -> io::Result<bool> {
         if !self.link.flush()? {
             return Ok(false);
         }
@@ -364,15 +401,15 @@ impl Server {
         Ok(more)
     }
 
-    fn finish(mut self, code: u8) -> anyhow::Result<()> {
+    fn finish(mut self, code: u8) -> ControlResult<()> {
         for client in &mut self.clients {
-            client.finish(code)?;
+            client.deliver(|c| c.finish(code));
         }
         // A socket peer that has stopped reading cannot extend the guest's
         // lifetime indefinitely. The primary stream was drained with credits.
         let end = Instant::now() + Duration::from_secs(2);
         while !self.clients.is_empty() && Instant::now() < end {
-            self.clients.retain(|c| c.writable());
+            self.clients.retain(|c| !c.disconnected && c.writable());
             if self.clients.is_empty() {
                 break;
             }
@@ -406,15 +443,11 @@ impl Server {
     }
 }
 
-fn disconnected(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<io::Error>().is_some_and(|error| {
-        matches!(
-            error.kind(),
-            io::ErrorKind::UnexpectedEof
-                | io::ErrorKind::ConnectionReset
-                | io::ErrorKind::BrokenPipe
-        )
-    })
+fn disconnected(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+    )
 }
 
 #[cfg(test)]

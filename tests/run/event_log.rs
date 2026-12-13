@@ -50,6 +50,7 @@ fn reports_enosys_and_disabled_network_without_changing_stdio_or_status() -> any
 import ctypes, errno, os, socket, sys
 libc = ctypes.CDLL(None, use_errno=True)
 assert libc.syscall(10000) == -1 and ctypes.get_errno() == errno.ENOSYS
+assert libc.socket(12345, 3, 16) == -1 and ctypes.get_errno() == errno.EAFNOSUPPORT
 with socket.socket() as client:
     for operation in (client.getsockopt, client.setsockopt):
         args = () if operation == client.getsockopt else (b'private option value',)
@@ -80,6 +81,12 @@ sys.exit(17)
         && e["number"] == 10000
         && e["name"].is_null()
         && e["errno"] == "ENOSYS"));
+    assert!(events.iter().any(|e| e["pid"] == pid
+        && e["event"] == "socket.unsupported_family"
+        && e["family"] == 12345
+        && e["socket_type"] == 3
+        && e["protocol"] == 16
+        && e["errno"] == "EAFNOSUPPORT"));
     for operation in ["getsockopt", "setsockopt"] {
         assert!(events.iter().any(|e| e["pid"] == pid
             && e["event"] == "socket.unsupported_option"
@@ -217,7 +224,7 @@ def handler(number, info, context):
 act = c.create_string_buffer(160)
 struct.pack_into('Q', act, 0, c.cast(handler, c.c_void_p).value)
 struct.pack_into('i', act, 136, 4)  # SA_SIGINFO
-for sig in (signal.SIGILL, signal.SIGSEGV):
+for sig in (signal.SIGILL, signal.SIGSEGV, signal.SIGBUS, signal.SIGTRAP):
     assert libc.sigaction(sig, act, None) == 0
 call = c.CFUNCTYPE(None, c.c_void_p)(pc)
 code[:8] = struct.pack('<II', 0, 0xd65f03c0) # undefined, ret
@@ -230,8 +237,23 @@ assert libc.mprotect(addr, mmap.PAGESIZE, 0) == 0
 call(addr)
 assert called.pop() == (signal.SIGSEGV, 2, addr, addr, pc)
 
+fd = os.memfd_create('short')
+os.ftruncate(fd, mmap.PAGESIZE)
+with mmap.mmap(fd, mmap.PAGESIZE, flags=mmap.MAP_PRIVATE) as file:
+    point = c.addressof(c.c_char.from_buffer(file)) + 8
+    file[8] = 17
+    os.ftruncate(fd, 0)
+    call(point)
+    assert called.pop() == (signal.SIGBUS, 2, point, point, pc)
+os.close(fd)
+
+code[:4] = struct.pack('<I', 0xd4200000) # brk #0
+call(None)
+number, cause, address, _, saved = called.pop()
+assert (number, cause, address, saved) == (signal.SIGTRAP, 1, pc, pc)
+
 # A synchronous fault with no usable handler terminates only its process.
-for sig, insn in [(signal.SIGILL, 0), (signal.SIGSEGV, 0xf9400000)]:
+for sig, insn in [(signal.SIGILL, 0), (signal.SIGSEGV, 0xf9400000), (signal.SIGTRAP, 0xd4200000)]:
     code[:4] = struct.pack('<I', insn)
     for state in ('block', 'ignore', 'default'):
         child = os.fork()
@@ -244,6 +266,13 @@ for sig, insn in [(signal.SIGILL, 0), (signal.SIGSEGV, 0xf9400000)]:
             os._exit(77)
         got,status = os.waitpid(child,0)
         assert got == child and os.WIFSIGNALED(status) and os.WTERMSIG(status)==sig
+
+child = os.fork()
+if not child:
+    signal.signal(signal.SIGBUS, signal.SIG_DFL)
+    c.CFUNCTYPE(None)(pc + 1)()
+    os._exit(78)
+assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == -signal.SIGBUS
 "#;
     let output = runner()
         .arg("--event-log")
@@ -257,20 +286,27 @@ for sig, insn in [(signal.SIGILL, 0), (signal.SIGSEGV, 0xf9400000)]:
         .into_iter()
         .filter(|e| e["event"].as_str().is_some_and(|s| s.starts_with("cpu.")))
         .collect::<Vec<_>>();
-    assert_eq!(faults.len(), 9, "{faults:?}");
+    assert_eq!(faults.len(), 15, "{faults:?}");
     assert_eq!(faults[0]["event"], "cpu.unsupported_instruction");
     assert_eq!(faults[1]["event"], "cpu.memory_fault");
     assert_eq!(faults[1]["code"], "SEGV_MAPERR");
     assert_eq!(faults[1]["address"], "0x8");
     assert_eq!(faults[1]["access"], "read");
     assert_eq!(faults[2]["code"], "SEGV_ACCERR");
+    assert_eq!(faults[3]["code"], "BUS_ADRERR");
+    assert_eq!(faults[3]["access"], "read");
+    assert_eq!(faults[4]["event"], "cpu.breakpoint");
+    assert_eq!(faults[4]["instruction"], "0xd4200000");
+    assert_eq!(faults[4]["pc"], faults[0]["pc"]);
+    assert_eq!(faults[14]["code"], "BUS_ADRALN");
+    assert_eq!(faults[14]["access"], "execute");
     assert!(
-        faults[..3]
+        faults[..5]
             .iter()
             .all(|e| e["action"] == "handler" && e["pid"] == faults[0]["pid"])
     );
     assert!(
-        faults[3..]
+        faults[5..]
             .iter()
             .all(|e| e["action"] == "terminate" && e["pid"] != faults[0]["pid"])
     );

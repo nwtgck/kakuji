@@ -1,15 +1,20 @@
+use crate::diagnostic::{DiagnosticError, Required as _};
+use crate::guest::memory::KernelMemoryError;
 use crate::image::FileData;
 use crate::kernel::FileSource;
-use crate::kernel::address_space::{EXECUTE, PAGE, READ, USER_END, VM_MAY_ACCESS};
-use crate::kernel::cpu::{CpuFault, Registers};
+use crate::kernel::KernelResult;
+use crate::kernel::address_space::{EXECUTE, MapError, PAGE, READ, USER_END, VM_MAY_ACCESS};
+use crate::kernel::cpu::{Access, CpuFault, CpuProbe, MemoryFault, Registers};
 use crate::kernel::job_control::{
-    SIGCHLD, SIGCONT, SIGILL, SIGKILL, SIGSEGV, SIGSTOP, SignalInfo, SignalOrigin, signal_bit,
+    SIGBUS, SIGCHLD, SIGCONT, SIGILL, SIGKILL, SIGSEGV, SIGSTOP, SIGTRAP, SIGTSTP, SIGTTIN,
+    SIGTTOU, SignalInfo, SignalOrigin, signal_bit,
 };
-use anyhow::Context as _;
 
 use super::generated::{numbers, signal};
 use super::{SyscallContext, ThreadStop, read_u32, read_u64, write_u32, write_u64};
 
+const SA_NOCLDSTOP: u64 = 1;
+const SA_NOCLDWAIT: u64 = 2;
 const SA_SIGINFO: u64 = 4;
 const SA_RESTORER: u64 = 0x0400_0000;
 const SA_ONSTACK: u64 = 0x0800_0000;
@@ -34,6 +39,8 @@ const PSTATE: u64 = PC + 8;
 const FPSIMD: u64 = UCONTEXT + 176 + 288;
 const FPSIMD_MAGIC: u32 = 0x4650_8001;
 const FPSIMD_SIZE: u32 = 528;
+const ESR: u64 = FPSIMD + FPSIMD_SIZE as u64;
+const ESR_MAGIC: u32 = 0x4553_5201;
 const UNWIND: u64 = FPSIMD + 4096;
 const FRAME_SIZE: usize = (UNWIND + 16) as usize;
 const SIGRETURN: [u8; 8] = [0x68, 0x11, 0x80, 0xd2, 1, 0, 0, 0xd4]; // mov x8, #139; svc #0
@@ -53,7 +60,12 @@ impl Signal {
         match self {
             Self::Queued(info) => info.number,
             Self::Fault(CpuFault::Illegal(_)) => SIGILL,
-            Self::Fault(CpuFault::Memory { .. }) => SIGSEGV,
+            Self::Fault(CpuFault::Breakpoint(_)) => SIGTRAP,
+            Self::Fault(CpuFault::Misaligned { .. }) => SIGBUS,
+            Self::Fault(CpuFault::Memory { cause, .. }) => match cause {
+                MemoryFault::FileAccess => SIGBUS,
+                MemoryFault::Unmapped | MemoryFault::Protection => SIGSEGV,
+            },
         }
     }
 }
@@ -69,6 +81,12 @@ impl SignalAction {
     fn ignored(&self, number: u8) -> bool {
         self.handler == 1 || self.handler == 0 && matches!(number, SIGCHLD | SIGCONT | 23 | 28)
     }
+}
+
+pub(super) struct ChildSignalPolicy {
+    pub(super) notify_exit: bool,
+    pub(super) notify_job: bool,
+    pub(super) auto_reap: bool,
 }
 
 pub(in super::super) struct ExecSignals {
@@ -87,7 +105,7 @@ impl SignalStack {
         self.flags & SS_DISABLE == 0 && sp > self.pointer && sp - self.pointer <= self.size
     }
 
-    fn read(memory: &[u8], task: u64) -> anyhow::Result<Self> {
+    fn read(memory: &[u8], task: u64) -> Result<Self, KernelMemoryError> {
         Ok(Self {
             pointer: read_u64(memory, task + signal::TASK_STRUCT_FIELD_99 as u64)?,
             size: read_u64(memory, task + signal::TASK_STRUCT_FIELD_100 as u64)?,
@@ -95,7 +113,7 @@ impl SignalStack {
         })
     }
 
-    fn write(self, memory: &mut [u8], task: u64) -> anyhow::Result<()> {
+    fn write(self, memory: &mut [u8], task: u64) -> Result<(), KernelMemoryError> {
         write_u64(
             memory,
             task + signal::TASK_STRUCT_FIELD_99 as u64,
@@ -131,7 +149,7 @@ impl ThreadSignal {
         tid: u64,
         number: u64,
         info: u64,
-    ) -> anyhow::Result<Self> {
+    ) -> Result<Self, KernelMemoryError> {
         let fields = info + signal::ANON_12_FIELD_3 as u64;
         Ok(Self {
             tgid,
@@ -143,7 +161,6 @@ impl ThreadSignal {
                 origin: SignalOrigin::Sender {
                     pid: read_u32(memory, fields)? as u32,
                     uid: read_u32(memory, fields + signal::ANON_16_FIELD_1 as u64)? as u32,
-                    status: 0,
                 },
             },
         })
@@ -162,7 +179,6 @@ impl SyscallContext<'_, '_> {
                 origin: SignalOrigin::Sender {
                     pid: self.task.pid as u32,
                     uid: self.task.credentials.user.real,
-                    status: 0,
                 },
             },
         );
@@ -171,11 +187,11 @@ impl SyscallContext<'_, '_> {
     pub(in super::super) fn finish_thread_signal(
         &mut self,
         peers: &[Option<super::super::Process<'_, '_>>],
-    ) -> anyhow::Result<u64> {
+    ) -> Result<u64, DiagnosticError> {
         let request = self
             .thread_signal
             .take()
-            .context("Missing translated thread signal")?;
+            .or_invariant("Missing translated thread signal")?;
         let lookup = |ctx: &SyscallContext<'_, '_>| {
             let pid = ctx.task.pid;
             ((request.tgid == 0 || request.tgid == pid)
@@ -217,12 +233,13 @@ impl SyscallContext<'_, '_> {
         memory: &mut [u8],
         blocked: u64,
         address: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         let interested = !read_u64(memory, blocked)?;
         let Some(info) = self.task.rootfs.jobs.borrow_mut().take_pending_signal(
             self.task.pid,
             self.threads.tid(),
             interested,
+            &mut self.alarm,
         ) else {
             return Ok(0);
         };
@@ -235,7 +252,7 @@ impl SyscallContext<'_, '_> {
         &mut self,
         memory: &mut [u8],
         timeout: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> Result<u64, KernelMemoryError> {
         use std::time::{Duration, Instant};
         // Let the translated function restore the original mask, then
         // resume this syscall on the cooperative scheduler's next wakeup.
@@ -254,7 +271,7 @@ impl SyscallContext<'_, '_> {
         Ok(0)
     }
 
-    pub(super) fn signal_pending(&mut self, memory: &[u8], regs: u64) -> anyhow::Result<u64> {
+    pub(super) fn signal_pending(&mut self, memory: &[u8], regs: u64) -> KernelResult<u64> {
         let address = read_u64(memory, regs)?;
         let size = read_u64(memory, regs + 8)?;
         if size > 8 {
@@ -294,7 +311,7 @@ impl SyscallContext<'_, '_> {
         memory: &mut [u8],
         address: u64,
         size: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         if self.poll_wait.restore_signal_mask.is_some() {
             return Ok(0);
         }
@@ -310,7 +327,10 @@ impl SyscallContext<'_, '_> {
         Ok(0)
     }
 
-    pub(in super::super) fn has_unblocked_signal(&self, memory: &[u8]) -> anyhow::Result<bool> {
+    pub(in super::super) fn has_unblocked_signal(
+        &self,
+        memory: &[u8],
+    ) -> Result<bool, KernelMemoryError> {
         let mask = read_u64(memory, self.blocked_offset())?;
         Ok(self
             .task
@@ -325,16 +345,12 @@ impl SyscallContext<'_, '_> {
         &self,
         memory: &mut [u8],
         mask: u64,
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), KernelMemoryError> {
         write_u64(memory, self.blocked_offset(), mask)?;
         Ok(())
     }
 
-    pub(super) fn suspend_for_signal(
-        &mut self,
-        memory: &mut [u8],
-        regs: u64,
-    ) -> anyhow::Result<u64> {
+    pub(super) fn suspend_for_signal(&mut self, memory: &mut [u8], regs: u64) -> KernelResult<u64> {
         let address = read_u64(memory, regs)?;
         let size = read_u64(memory, regs + 8)?;
         let result = self.install_wait_mask(memory, address, size)?;
@@ -345,7 +361,33 @@ impl SyscallContext<'_, '_> {
         Ok(-4i64 as u64) // EINTR once a signal runs its handler
     }
 
-    fn signal_action(&self, memory: &[u8], number: u8) -> anyhow::Result<SignalAction> {
+    pub(super) fn child_signal_policy(
+        &self,
+        memory: &[u8],
+    ) -> Result<ChildSignalPolicy, KernelMemoryError> {
+        let action = self.signal_action(memory, SIGCHLD)?;
+        // SIG_DFL and SIG_IGN both ignore delivery, but only an explicit
+        // SIG_IGN suppresses the notification and requests automatic reaping.
+        let ignore = action.handler == 1;
+        Ok(ChildSignalPolicy {
+            notify_exit: !ignore,
+            notify_job: !ignore && action.flags & SA_NOCLDSTOP == 0,
+            auto_reap: ignore || action.flags & SA_NOCLDWAIT != 0,
+        })
+    }
+
+    pub(super) fn job_signal_ignored(
+        &self,
+        memory: &[u8],
+        number: u8,
+    ) -> Result<bool, KernelMemoryError> {
+        Ok(
+            read_u64(memory, self.blocked_offset())? & signal_bit(number) != 0
+                || self.signal_action(memory, number)?.ignored(number),
+        )
+    }
+
+    fn signal_action(&self, memory: &[u8], number: u8) -> Result<SignalAction, KernelMemoryError> {
         let offset = self.action_offset(number);
         Ok(SignalAction {
             handler: read_u64(memory, offset)?,
@@ -361,7 +403,7 @@ impl SyscallContext<'_, '_> {
         &self,
         memory: &[u8],
         fault: CpuFault,
-    ) -> anyhow::Result<Delivery> {
+    ) -> Result<Delivery, KernelMemoryError> {
         let info = Signal::Fault(fault);
         let number = info.number();
         let action = self.signal_action(memory, number)?;
@@ -372,7 +414,11 @@ impl SyscallContext<'_, '_> {
         Ok(Delivery::Handler(info, action))
     }
 
-    pub(super) fn resume_timer_signals(&self, memory: &[u8], number: u8) -> anyhow::Result<()> {
+    pub(super) fn resume_timer_signals(
+        &self,
+        memory: &[u8],
+        number: u8,
+    ) -> Result<(), KernelMemoryError> {
         if !self.signal_action(memory, number)?.ignored(number) {
             self.task
                 .rootfs
@@ -388,21 +434,25 @@ impl SyscallContext<'_, '_> {
         memory: &mut [u8],
         stopped: bool,
         stop: &mut ThreadStop,
-    ) -> anyhow::Result<Option<Delivery>> {
+    ) -> KernelResult<Option<Delivery>> {
         let blocked = read_u64(memory, self.blocked_offset())?;
         loop {
             let pending = self.task.rootfs.jobs.borrow_mut().take_signal(
                 self.task.pid,
                 stopped,
+                &mut self.alarm,
                 |owner, number| {
                     self.threads
-                        .recipient(owner, blocked, signal_bit(number) & !UNBLOCKABLE)
+                        .recipient(stop, owner, blocked, signal_bit(number) & !UNBLOCKABLE)
                 },
             );
             let Some((tid, mut info)) = pending else {
                 return Ok(None);
             };
             let number = info.number;
+            if stopped && number == SIGCONT {
+                return Ok(Some(Delivery::Default(SIGCONT)));
+            }
             let action = self.signal_action(memory, number)?;
             if matches!(info.origin, SignalOrigin::Timer { .. }) {
                 self.task.rootfs.jobs.borrow_mut().finish_timer_signal(
@@ -411,7 +461,7 @@ impl SyscallContext<'_, '_> {
                     action.ignored(number),
                 );
             }
-            if matches!(number, SIGKILL | SIGSTOP) || number == SIGCONT && stopped {
+            if matches!(number, SIGKILL | SIGSTOP) {
                 return Ok(Some(Delivery::Default(number)));
             }
             if action.handler > 1 {
@@ -419,6 +469,16 @@ impl SyscallContext<'_, '_> {
                 return Ok(Some(Delivery::Handler(Signal::Queued(info), action)));
             }
             if self.task.pid != 1 && !action.ignored(number) {
+                if matches!(number, SIGTSTP | SIGTTIN | SIGTTOU)
+                    && self
+                        .task
+                        .rootfs
+                        .jobs
+                        .borrow()
+                        .group_is_orphaned(self.task.pid)?
+                {
+                    continue;
+                }
                 return Ok(Some(Delivery::Default(number)));
             }
         }
@@ -428,16 +488,29 @@ impl SyscallContext<'_, '_> {
         &self,
         parent: &Self,
         memory: &mut [u8],
-    ) -> anyhow::Result<()> {
+        reset_altstack: bool,
+    ) -> Result<(), KernelMemoryError> {
         let first = parent.action_offset(1) as usize;
         let last = first + 64 * signal::K_SIGACTION_SIZE;
         memory.copy_within(first..last, self.action_offset(1) as usize);
         let blocked = read_u64(memory, parent.blocked_offset())?;
         write_u64(memory, self.blocked_offset(), blocked)?;
-        SignalStack::read(memory, parent.task.current_task)?.write(memory, self.task.current_task)
+        let stack = if reset_altstack {
+            SignalStack {
+                pointer: 0,
+                size: 0,
+                flags: SS_DISABLE,
+            }
+        } else {
+            SignalStack::read(memory, parent.task.current_task)?
+        };
+        stack.write(memory, self.task.current_task)
     }
 
-    pub(in super::super) fn exec_signals(&self, memory: &[u8]) -> anyhow::Result<ExecSignals> {
+    pub(in super::super) fn exec_signals(
+        &self,
+        memory: &[u8],
+    ) -> Result<ExecSignals, KernelMemoryError> {
         let mut ignored = 0;
         for number in 1..=64 {
             if read_u64(memory, self.action_offset(number))? == 1 {
@@ -454,7 +527,7 @@ impl SyscallContext<'_, '_> {
         &self,
         memory: &mut [u8],
         signals: ExecSignals,
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), KernelMemoryError> {
         write_u64(memory, self.blocked_offset(), signals.mask)?;
         for number in 1..=64 {
             if signal_bit(number) & signals.ignored != 0 {
@@ -470,28 +543,57 @@ impl SyscallContext<'_, '_> {
         stop: &mut ThreadStop,
         info: Signal,
         action: SignalAction,
-    ) -> anyhow::Result<bool> {
+    ) -> KernelResult<bool> {
         let number = info.number();
         let mut saved = self.cpu.save_registers()?;
         let restore_signal_mask = match stop {
-            ThreadStop::Retry(_, wait) => wait.restore_signal_mask,
+            ThreadStop::Retry(_, wait) => {
+                self.release_blocked_files()?;
+                wait.restore_signal_mask
+            }
             _ => None,
         };
         match std::mem::replace(stop, ThreadStop::Ready { preempted: false }) {
             ThreadStop::Ready { .. } => {}
             ThreadStop::Complete(value) => saved.x[0] = value,
+            ThreadStop::Vfork(_) => crate::diagnostic::bail!("Signal delivered to a vfork waiter"),
+            // A signal shortens SO_LINGER without restarting the completed close.
+            ThreadStop::Linger(_) => saved.x[0] = 0,
+            ThreadStop::Retry(_, _) if let Some(result) = self.interrupt_semaphore() => {
+                saved.x[0] = result;
+            }
+            // System V message operations never restart. A direct delivery
+            // may already have completed before the signal was dispatched.
+            ThreadStop::Retry(_, _) if let Some(result) = self.interrupt_message()? => {
+                saved.x[0] = result;
+            }
+            // A restarted write must not send the same prefix twice.
+            ThreadStop::Retry(_, _) if let Some(result) = self.interrupt_pipe_write() => {
+                saved.x[0] = result;
+            }
             // An interrupted MSG_WAITALL must return bytes already copied,
             // even with SA_RESTART. Restarting would lose the consumed prefix.
             ThreadStop::Retry(_, _) if let Some(result) = self.interrupt_receive(memory)? => {
                 saved.x[0] = result;
             }
+            ThreadStop::Retry(event, wait)
+                if matches!(event.syscall(), numbers::SYS_PSELECT6 | numbers::SYS_PPOLL) =>
+            {
+                let pointer = if event.syscall() == numbers::SYS_PPOLL {
+                    event.registers[2]
+                } else {
+                    event.registers[4]
+                };
+                self.finish_poll_timeout(pointer, wait.deadline)?;
+                saved.x[0] = -4i64 as u64; // EINTR
+            }
             ThreadStop::Retry(event, _)
                 if action.flags & SA_RESTART != 0 && restartable(event.syscall()) =>
             {
-                saved.pc = saved
-                    .pc
-                    .checked_sub(4)
-                    .context("Invalid guest syscall PC")?;
+                let Some(pc) = saved.pc.checked_sub(4) else {
+                    return Ok(false);
+                };
+                saved.pc = pc;
             }
             ThreadStop::Retry(event, wait)
                 if matches!(
@@ -535,10 +637,10 @@ impl SyscallContext<'_, '_> {
             && stack.flags & SS_DISABLE == 0
             && !stack.contains(saved.sp);
         let top = if alternate {
-            stack
-                .pointer
-                .checked_add(stack.size)
-                .context("Invalid guest signal stack range")?
+            let Some(top) = stack.pointer.checked_add(stack.size) else {
+                return Ok(false);
+            };
+            top
         } else {
             saved.sp
         };
@@ -549,14 +651,24 @@ impl SyscallContext<'_, '_> {
             return Ok(false);
         }
         let blocked = read_u64(memory, self.blocked_offset())?;
-        let frame = signal_frame(&saved, &stack, restore_signal_mask.unwrap_or(blocked), info)?;
+        let frame = signal_frame(
+            self.cpu,
+            &saved,
+            &stack,
+            restore_signal_mask.unwrap_or(blocked),
+            info,
+        )?;
         if self.store_user(base, &frame)? != 0 {
             return Ok(false);
         }
         let restorer = if action.flags & SA_RESTORER != 0 {
             action.restorer
         } else {
-            self.signal_trampoline()?
+            match self.signal_trampoline() {
+                Ok(address) => address,
+                // An unmappable restorer fails delivery for this task only.
+                Err(MapError::Invalid | MapError::Exists | MapError::Limit) => return Ok(false),
+            }
         };
         if action.flags & SA_RESETHAND != 0 {
             write_u64(memory, self.action_offset(number), 0)?;
@@ -592,7 +704,7 @@ impl SyscallContext<'_, '_> {
         Ok(true)
     }
 
-    fn signal_trampoline(&mut self) -> anyhow::Result<u64> {
+    fn signal_trampoline(&mut self) -> Result<u64, MapError> {
         if let Some(address) = self.signal_trampoline {
             if self
                 .task
@@ -608,6 +720,7 @@ impl SyscallContext<'_, '_> {
             range,
             READ | EXECUTE | VM_MAY_ACCESS,
             Some((FileSource::Image(FileData::Bytes(&SIGRETURN)), 0)),
+            None,
         )?;
         self.signal_trampoline = Some(address);
         Ok(address)
@@ -617,7 +730,7 @@ impl SyscallContext<'_, '_> {
         &mut self,
         memory: &mut [u8],
         frame: u64,
-    ) -> anyhow::Result<bool> {
+    ) -> KernelResult<bool> {
         if frame % 16 != 0 {
             return Ok(false);
         }
@@ -660,15 +773,27 @@ impl SyscallContext<'_, '_> {
     }
 }
 
-fn write_queued_signal(bytes: &mut [u8], info: SignalInfo) -> anyhow::Result<()> {
+fn write_queued_signal(bytes: &mut [u8], info: SignalInfo) -> Result<(), KernelMemoryError> {
     bytes.fill(0);
     write_u32(bytes, 0, u32::from(info.number))?;
     write_u32(bytes, 8, info.code as u32)?;
     match info.origin {
-        SignalOrigin::Sender { pid, uid, status } => {
+        SignalOrigin::Sender { pid, uid } => {
+            write_u32(bytes, 16, pid)?;
+            write_u32(bytes, 20, uid)?;
+        }
+        SignalOrigin::Child {
+            pid,
+            uid,
+            status,
+            user_ticks,
+            system_ticks,
+        } => {
             write_u32(bytes, 16, pid)?;
             write_u32(bytes, 20, uid)?;
             write_u32(bytes, 24, status)?;
+            write_u64(bytes, 32, user_ticks)?;
+            write_u64(bytes, 40, system_ticks)?;
         }
         SignalOrigin::Timer { id, overrun, value } => {
             write_u32(bytes, 16, id)?;
@@ -679,29 +804,72 @@ fn write_queued_signal(bytes: &mut [u8], info: SignalInfo) -> anyhow::Result<()>
     Ok(())
 }
 
+// Model the faulting guest page as a level-3 leaf. A missing translation
+// differs from an access rejected by an already installed page. For addresses
+// outside userspace Linux reports a level-0 translation fault.
+fn abort_syndrome(access: Access, address: u64, resident: bool) -> u64 {
+    let class = match access {
+        Access::Execute => 0x20,              // instruction abort from EL0
+        Access::Read | Access::Write => 0x24, // data abort from EL0
+    };
+    let status = if address >= USER_END {
+        0x04
+    } else if resident {
+        0x0f
+    } else {
+        0x07
+    };
+    (class << 26) | (1 << 25) | (u64::from(access == Access::Write) << 6) | status
+}
+
 fn signal_frame(
+    cpu: &CpuProbe,
     regs: &Registers,
     stack: &SignalStack,
     blocked: u64,
     info: Signal,
-) -> anyhow::Result<[u8; FRAME_SIZE]> {
+) -> Result<[u8; FRAME_SIZE], KernelMemoryError> {
     let mut bytes = [0; FRAME_SIZE];
     write_u32(&mut bytes, 0, u32::from(info.number()))?;
     match info {
         Signal::Queued(info) => {
             write_queued_signal(&mut bytes[..signal::KERNEL_SIGINFO_SIZE], info)?
         }
-        Signal::Fault(CpuFault::Illegal(_)) => {
-            write_u32(&mut bytes, 8, 1)?; // ILL_ILLOPC
+        Signal::Fault(CpuFault::Illegal(_) | CpuFault::Breakpoint(_)) => {
+            write_u32(&mut bytes, 8, 1)?; // ILL_ILLOPC or TRAP_BRKPT
             write_u64(&mut bytes, 16, regs.pc)?; // si_addr
         }
-        Signal::Fault(CpuFault::Memory {
-            address, mapped, ..
+        Signal::Fault(CpuFault::Misaligned {
+            address,
+            instruction,
         }) => {
-            let code = if mapped { 2 } else { 1 }; // SEGV_ACCERR or SEGV_MAPERR
+            write_u32(&mut bytes, 8, 1)?; // BUS_ADRALN
+            write_u64(&mut bytes, 16, address)?;
+            if !instruction {
+                write_u64(&mut bytes, FAULT_ADDRESS, address)?;
+            }
+        }
+        Signal::Fault(CpuFault::Memory {
+            address,
+            cause,
+            access,
+        }) => {
+            let code = match cause {
+                MemoryFault::Unmapped => 1,   // SEGV_MAPERR
+                MemoryFault::Protection => 2, // SEGV_ACCERR
+                MemoryFault::FileAccess => 2, // BUS_ADRERR
+            };
             write_u32(&mut bytes, 8, code)?;
             write_u64(&mut bytes, 16, address)?; // si_addr
             write_u64(&mut bytes, FAULT_ADDRESS, address)?;
+            let resident = cpu.page_resident(address & !(PAGE as u64 - 1));
+            write_u32(&mut bytes, ESR, ESR_MAGIC)?;
+            write_u32(&mut bytes, ESR + 4, 16)?;
+            write_u64(
+                &mut bytes,
+                ESR + 8,
+                abort_syndrome(access, address, resident),
+            )?;
         }
     }
     write_u64(&mut bytes, STACK, stack.pointer)?;
@@ -738,6 +906,8 @@ fn restartable(call: u64) -> bool {
             | numbers::SYS_WRITE
             | numbers::SYS_READV
             | numbers::SYS_WRITEV
+            | numbers::SYS_FCNTL
+            | numbers::SYS_FLOCK
             | numbers::SYS_WAIT4
             | numbers::SYS_WAITID
             | numbers::SYS_ACCEPT
@@ -748,4 +918,42 @@ fn restartable(call: u64) -> bool {
             | numbers::SYS_RECVMSG
             | numbers::SYS_OPENAT
     )
+}
+
+#[test]
+fn memory_fault_frames_include_a_terminated_esr_context() -> anyhow::Result<()> {
+    let mut cpu = CpuProbe::rust_with_limit(64 * 1024 * 1024);
+    cpu.boot(0, 0)?;
+    let regs = cpu.save_registers()?;
+    let stack = SignalStack {
+        pointer: 0,
+        flags: SS_DISABLE,
+        size: 0,
+    };
+    for (access, esr) in [
+        (Access::Read, 0x9200_0007),
+        (Access::Write, 0x9200_0047),
+        (Access::Execute, 0x8200_0007),
+    ] {
+        let info = Signal::Fault(CpuFault::Memory {
+            address: 0x1234,
+            access,
+            cause: MemoryFault::Unmapped,
+        });
+        let frame = signal_frame(&cpu, &regs, &stack, 0, info)?;
+        assert_eq!(read_u64(&frame, FAULT_ADDRESS)?, 0x1234);
+        assert_eq!(read_u32(&frame, ESR)?, 0x4553_5201);
+        assert_eq!(read_u32(&frame, ESR + 4)?, 16);
+        assert_eq!(read_u64(&frame, ESR + 8)?, esr);
+        assert_eq!(read_u64(&frame, ESR + 16)?, 0);
+    }
+    assert_eq!(abort_syndrome(Access::Write, 0x1234, true), 0x9200_004f);
+    assert_eq!(
+        abort_syndrome(Access::Execute, USER_END, false),
+        0x8200_0004
+    );
+    let info = Signal::Fault(CpuFault::Illegal(0));
+    let frame = signal_frame(&cpu, &regs, &stack, 0, info)?;
+    assert_eq!(read_u64(&frame, ESR)?, 0);
+    Ok(())
 }

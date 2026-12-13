@@ -349,12 +349,12 @@ impl Stream {
         Ok(count)
     }
 
-    pub(super) fn receive(
+    pub(super) fn receive<E>(
         &mut self,
         count: usize,
         peek: bool,
-        store: impl FnOnce(&[u8]) -> anyhow::Result<usize>,
-    ) -> anyhow::Result<Result<usize, i32>> {
+        store: impl FnOnce(&[u8]) -> Result<usize, E>,
+    ) -> Result<Result<usize, i32>, E> {
         if count == 0 {
             return Ok(Ok(0));
         }
@@ -401,9 +401,17 @@ impl Stream {
         self.connected().is_ok() && !self.write_busy() && !self.write_closed
     }
 
+    pub(super) fn shutdown_read(&mut self) {
+        if !self.read_eof {
+            self.read_eof = true;
+            self.revision[0] = self.revision[0].wrapping_add(1);
+        }
+    }
+
     pub(super) fn shutdown_write(&mut self) {
         if !self.write_closed {
             self.write_closed = true;
+            self.revision[1] = self.revision[1].wrapping_add(1);
             self.finish_write = true;
         }
     }
@@ -429,13 +437,18 @@ impl Stream {
                 } else {
                     0
                 };
-                let write = if !self.write_busy() && !self.write_closed {
+                let write = if self.write_closed || !self.write_busy() {
                     WRITABLE
                 } else {
                     0
                 };
                 let end = if self.read_eof { POLLRDHUP } else { 0 };
-                read | write | end
+                let hangup = if self.read_eof && self.write_closed {
+                    POLLHUP
+                } else {
+                    0
+                };
+                read | write | end | hangup
             }
         };
         (flags, self.revision)

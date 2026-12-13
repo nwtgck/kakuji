@@ -11,7 +11,7 @@ fn spec(topic: &[&str]) -> anyhow::Result<String> {
     let Command::Control(args) = cli.command else {
         panic!("Expected control spec");
     };
-    control::render(args)
+    Ok(control::render(args)?)
 }
 
 #[test]

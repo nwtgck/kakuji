@@ -1,7 +1,8 @@
+use crate::error::{BuildError, BuildResult, bail, ensure};
 use std::io::{BufRead, Write};
 use std::path::Path;
 
-use anyhow::{Context as _, bail, ensure};
+use anyhow::Context as _;
 
 use super::boot_translate::decode_c_bytes;
 use super::ir::{
@@ -168,7 +169,7 @@ pub(super) fn emit_arch_instruction(
     output: &mut impl Write,
     instruction: &Instruction,
     task: &str,
-) -> anyhow::Result<()> {
+) -> BuildResult<()> {
     let operation = match instruction {
         Instruction::CompilerBarrier => {
             "std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::Release);".to_owned()
@@ -197,6 +198,11 @@ pub(super) fn emit_arch_instruction(
                 "{result} = read_u64(memory, {address})?; write_u64(memory, {address}, {result}.wrapping_add({delta}))?;"
             )
         }
+        Instruction::AtomicFetch(result, AtomicFetch::AddReturnUpdated, address, delta) => {
+            format!(
+                "{result} = read_u64(memory, {address})?.wrapping_add({delta}); write_u64(memory, {address}, {result})?;"
+            )
+        }
         Instruction::AtomicFetch(result, AtomicFetch::SubtractReturnUpdated, address, delta) => {
             format!(
                 "{result} = read_u64(memory, {address})?.wrapping_sub({delta}); write_u64(memory, {address}, {result})?;"
@@ -222,7 +228,7 @@ pub(super) fn emit_arch_instruction(
     Ok(writeln!(output, "                {operation}")?)
 }
 
-pub(super) fn emit_call(output: &mut impl Write, caller: &str, call: &Call) -> anyhow::Result<()> {
+pub(super) fn emit_call(output: &mut impl Write, caller: &str, call: &Call) -> BuildResult<()> {
     let target = call.target.as_str();
     let args = call.arguments.iter().map(emit_address).collect::<Vec<_>>();
     let expression = match (target, args.as_slice(), &call.result) {
@@ -372,7 +378,7 @@ pub(super) fn translate_exec(
     script: &Path,
     layout: &Layout,
     output: &mut impl Write,
-) -> anyhow::Result<()> {
+) -> BuildResult<()> {
     writeln!(
         output,
         "// Generated from Linux fs/exec.ll and fs/binfmt_script.ll."
@@ -399,7 +405,7 @@ pub(super) fn translate_exec(
     )
 }
 
-pub(super) fn translate_init(path: &Path, output: &mut impl Write) -> anyhow::Result<()> {
+pub(super) fn translate_init(path: &Path, output: &mut impl Write) -> BuildResult<()> {
     let (mut layout, _) = Layout::from_ir(open_ir(path)?, &[])?;
     layout.link_unit("init");
     writeln!(output, "// Generated from Linux init/main.ll.")?;
@@ -414,7 +420,8 @@ pub(super) fn translate_init(path: &Path, output: &mut impl Write) -> anyhow::Re
             let bytes = decode_c_bytes(declaration, name)?;
             let name = layout
                 .qualified_symbol(name)
-                .context("Missing init symbol namespace")?;
+                .context("Missing init symbol namespace")
+                .map_err(BuildError::Anyhow)?;
             writeln!(output, "    ({name:?}, &{bytes:?}),")?;
         }
     }
@@ -428,11 +435,7 @@ pub(super) fn translate_init(path: &Path, output: &mut impl Write) -> anyhow::Re
     )
 }
 
-pub(super) fn translate(
-    path: &Path,
-    layout: &Layout,
-    output: &mut impl Write,
-) -> anyhow::Result<()> {
+pub(super) fn translate(path: &Path, layout: &Layout, output: &mut impl Write) -> BuildResult<()> {
     writeln!(output, "// Generated from Linux fs/binfmt_elf.ll.")?;
     writeln!(
         output,
@@ -440,7 +443,7 @@ pub(super) fn translate(
     )?;
     writeln!(
         output,
-        "use crate::guest::memory::{{EarlyKernelFault, check_guest_frame, compare_guest_bytes, fill_guest_bytes, read_byte, read_u16, read_u32, read_u64, write_u32, write_u64}};"
+        "use crate::guest::memory::{{EarlyKernelError, check_guest_frame, compare_guest_bytes, fill_guest_bytes, read_byte, read_u16, read_u32, read_u64, write_u32, write_u64}};"
     )?;
     layout.emit_constants(output)?;
     writeln!(output, "pub const ELF_LITERALS: &[(&str, &[u8])] = &[")?;
@@ -455,7 +458,8 @@ pub(super) fn translate(
         {
             let name = format!(".str{name}");
             let bytes = decode_c_bytes(value, &name)
-                .with_context(|| format!("Reading ELF literal {name}"))?;
+                .with_context(|| format!("Reading ELF literal {name}"))
+                .map_err(BuildError::Anyhow)?;
             writeln!(output, "    ({name:?}, &{bytes:?}),")?;
         }
     }

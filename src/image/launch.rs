@@ -1,6 +1,8 @@
+use crate::diagnostic::ensure;
+use crate::image::{ImageError, ImageResult};
 use std::ffi::OsString;
 
-use anyhow::{Context as _, ensure};
+use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize, Serialize)]
@@ -21,7 +23,7 @@ pub(crate) struct Launch {
 }
 
 impl ImageConfig {
-    pub(crate) fn launch(self, command: Option<Vec<OsString>>) -> anyhow::Result<Launch> {
+    pub(crate) fn launch(self, command: Option<Vec<OsString>>) -> ImageResult<Launch> {
         let user = self.user.unwrap_or_default();
         ensure!(
             !user.as_bytes().contains(&0),
@@ -48,7 +50,10 @@ impl ImageConfig {
                 .map(OsString::from)
                 .collect()
         }));
-        let executable = argv.first().context("The image has no command")?;
+        let executable = argv
+            .first()
+            .context("The image has no command")
+            .map_err(ImageError::Anyhow)?;
         ensure!(!executable.is_empty(), "The image command is empty");
         let env = self.env.unwrap_or_default();
         ensure!(

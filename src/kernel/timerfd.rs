@@ -1,5 +1,6 @@
 //! Guest timer file descriptions. Like Linux fs/timerfd.c, a periodic timer
 //! stops producing wakeups after expiry until read or gettime advances it.
+use crate::kernel::KernelResult;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -7,7 +8,9 @@ use std::time::{Duration, Instant};
 use super::clock_syscalls::{CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_REALTIME, TIMER_ABSTIME};
 use super::generated::numbers::{SYS_TIMERFD_CREATE, SYS_TIMERFD_SETTIME};
 use super::socket_syscalls::errno;
-use super::{EventFile, IntervalTimer, O_CLOEXEC, O_NONBLOCK, SyscallContext, read_u32, read_u64};
+use super::{
+    EventFile, IntervalTimer, Iovec, O_CLOEXEC, O_NONBLOCK, SyscallContext, read_u32, read_u64,
+};
 
 const TFD_TIMER_CANCEL_ON_SET: u64 = 2;
 const CLOCK_REALTIME_ALARM: u64 = 8;
@@ -85,7 +88,7 @@ impl SyscallContext<'_, '_> {
         memory: &mut [u8],
         call: u64,
         regs: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         let first = read_u32(memory, regs)?;
         let second = read_u64(memory, regs + 8)?;
         if call == SYS_TIMERFD_CREATE {
@@ -112,7 +115,7 @@ impl SyscallContext<'_, '_> {
             let Some(bytes) = self.cpu.user_read(&self.task.user, input, 32)? else {
                 return Ok(errno(14));
             };
-            let Some((interval, value)) = crate::kernel::timer::read_itimerspec(&bytes)? else {
+            let Some((interval, value)) = crate::kernel::timer::read_itimerspec(&bytes) else {
                 return Ok(errno(22));
             };
             // A guest cannot change the wall clock. No guest clock_settime
@@ -135,10 +138,10 @@ impl SyscallContext<'_, '_> {
         let old = state.value(now);
         let output = if let Some((flags, interval, value)) = set {
             let origin = if flags & TIMER_ABSTIME != 0 {
-                let Some(origin) = self.clocks.time(timer.clock)? else {
-                    return Ok(errno(22));
-                };
-                origin
+                match self.clocks.time(timer.clock) {
+                    Ok(origin) => origin,
+                    Err(error) => return Ok(error.errno()),
+                }
             } else {
                 Duration::ZERO
             };
@@ -161,9 +164,9 @@ impl SyscallContext<'_, '_> {
     pub(super) fn read_timerfd(
         &mut self,
         timer: &TimerFd,
-        address: u64,
+        buffers: &[Iovec],
         count: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         if count < 8 {
             return Ok(errno(22));
         }
@@ -176,11 +179,13 @@ impl SyscallContext<'_, '_> {
             self.poll_wait.watch_timer(timer.deadline());
             return Ok(errno(11));
         }
-        Ok(if self.store_user(address, &ticks.to_le_bytes())? == 0 {
-            8
-        } else {
-            errno(14)
-        })
+        Ok(
+            if self.store_vectors(buffers, 0, &ticks.to_le_bytes())? == 8 {
+                8
+            } else {
+                errno(14)
+            },
+        )
     }
 }
 

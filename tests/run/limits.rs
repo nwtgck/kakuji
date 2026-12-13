@@ -92,6 +92,47 @@ assert resource.getrlimit(R) == (32, 64)
 
 #[test]
 #[ignore = "requires a linux/arm64 Python image tar"]
+fn long_exec_arguments_leave_room_for_the_entire_file_table() -> anyhow::Result<()> {
+    let script = r#"
+import os, sys
+fd = os.memfd_create('inherited', 0)
+assert fd == 3
+assert os.write(fd, b'preserved') == 9
+os.lseek(fd, 0, os.SEEK_SET)
+os.set_inheritable(fd, True)
+child = """
+import errno, os, resource, sys
+assert sys.argv[1] == 'a' * 120000
+resource.setrlimit(resource.RLIMIT_NOFILE, (4096, 4096))
+for expected in range(4, 4096):
+    assert os.open('/dev/null', os.O_RDONLY) == expected
+for _ in range(3):
+    try:
+        os.open('/dev/null', os.O_RDONLY)
+    except OSError as error:
+        assert error.errno == errno.EMFILE
+    else:
+        raise AssertionError('descriptor limit not enforced')
+assert os.read(3, 5) == b'prese'
+os.close(2048)
+assert os.open('/dev/null', os.O_RDONLY) == 2048
+assert os.read(3, 4) == b'rved'
+assert os.write(3, b'x') == 1
+"""
+os.execve(sys.executable, [sys.executable, '-BS', '-c', child, 'a' * 120000], {})
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-BS", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
 fn prlimit_targets_guest_threads_and_retains_zombie_limits_until_wait() -> anyhow::Result<()> {
     let script = r#"
 import ctypes as c, errno, os, resource, threading, time
@@ -300,7 +341,13 @@ assert resource.getrlimit(R) == start
 #[ignore = "requires a linux/arm64 Python image tar"]
 fn file_size_limits_clip_writes_and_signal_failed_extensions() -> anyhow::Result<()> {
     let script = r#"
-import errno, os, resource, signal
+import ctypes, errno, os, resource, signal
+libc = ctypes.CDLL(None, use_errno=True)
+libc.fallocate.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64]
+def fallocate(fd, mode, offset, length):
+    if libc.fallocate(fd, mode, offset, length) < 0:
+        raise OSError(ctypes.get_errno(), "fallocate")
+
 received = []
 signal.signal(signal.SIGXFSZ, lambda sig, _: received.append(sig))
 fd = os.open('/tmp/size', os.O_CREAT | os.O_RDWR)
@@ -338,6 +385,9 @@ fail(os.pwritev, fd, [b'xy', b'z'], 10)
 fail(os.truncate, '/tmp/size', 11)
 fail(os.ftruncate, fd, 100)
 fail(os.posix_fallocate, fd, 5, 15)
+fail(fallocate, fd, 1, 11, 4)  # KEEP_SIZE still checks the limit.
+fallocate(fd, 3, 11, 4)  # Punching holes never extends the file.
+assert not received
 append = os.open('/tmp/size', os.O_APPEND | os.O_WRONLY)
 fail(os.write, append, b'z')
 assert os.pread(fd, 20, 0) == b'aaabbbbb1a'

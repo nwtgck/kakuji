@@ -389,3 +389,281 @@ assert os.getresgid() == (0, 123, 0)
     assert!(output.stderr.is_empty(), "{output:?}");
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn statx_matches_guest_metadata_for_paths_and_open_files() -> anyhow::Result<()> {
+    let script = r#"
+import ctypes, errno, os, struct, tempfile
+libc = ctypes.CDLL(None, use_errno=True)
+basic, empty, nofollow = 0x7ff, 0x1000, 0x100
+
+def statx(fd, name, flags=0, mask=basic, error=0, bad_buffer=False):
+    buf = ctypes.create_string_buffer(b'\xa5' * 264, 264)
+    rc = libc.syscall(291, fd, name, flags, ctypes.c_uint(mask), None if bad_buffer else buf)
+    assert (rc, ctypes.get_errno() if rc else 0) == (-bool(error), error), (name, rc, ctypes.get_errno())
+    if error:
+        return
+    assert buf.raw[256:] == b'\xa5' * 8
+    return buf.raw[:256]
+
+def check(data, normal):
+    mask, block = struct.unpack_from('<II', data)
+    assert mask & basic == basic and block == normal.st_blksize
+    assert struct.unpack_from('<IIIH', data, 16) == (normal.st_nlink, normal.st_uid, normal.st_gid, normal.st_mode)
+    assert struct.unpack_from('<QQQ', data, 32) == (normal.st_ino, normal.st_size, normal.st_blocks)
+    assert struct.unpack_from('<II', data, 128) == (os.major(normal.st_rdev), os.minor(normal.st_rdev))
+    assert struct.unpack_from('<II', data, 136) == (os.major(normal.st_dev), os.minor(normal.st_dev))
+    for start, expected in ((64, normal.st_atime_ns), (96, normal.st_ctime_ns), (112, normal.st_mtime_ns)):
+        assert struct.unpack_from('<qI', data, start) == divmod(expected, 10**9)
+
+with tempfile.TemporaryDirectory() as d:
+    directory = os.open(d, os.O_PATH | os.O_DIRECTORY)
+    fd = os.open('f', os.O_CREAT | os.O_RDWR, 0o640, dir_fd=directory)
+    os.write(fd, b'statx')
+    os.symlink('f', 'link', dir_fd=directory)
+    check(statx(directory, b'f', mask=0xfff), os.fstat(fd))
+    check(statx(directory, b'link'), os.fstat(fd))
+    check(statx(directory, b'link', nofollow), os.lstat('link', dir_fd=directory))
+    check(statx(directory, b'', empty), os.fstat(directory))
+    check(statx(-100, b'.'), os.stat('.'))
+    check(statx(-100, b'/dev/null'), os.stat('/dev/null'))
+    os.unlink('f', dir_fd=directory)
+    statx(directory, b'f', error=errno.ENOENT)
+    check(statx(fd, b'', empty), os.fstat(fd))
+    check(statx(fd, None, empty), os.fstat(fd))
+    statx(fd, b'', error=errno.ENOENT)
+    statx(fd, b'', empty | 0x6000, error=errno.EINVAL)
+    statx(fd, b'', empty, mask=0x80000000, error=errno.EINVAL)
+    statx(-100, b'.', bad_buffer=True, error=errno.EFAULT)
+    os.close(fd)
+    statx(fd, b'', empty, error=errno.EBADF)
+    os.close(directory)
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn successful_changes_drop_only_applicable_setid_bits() -> anyhow::Result<()> {
+    let script = r#"
+import errno, os, stat
+os.setgid(1000)
+os.setuid(1000)
+name = '/tmp/regular'
+fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+def mode():
+    return stat.S_IMODE(os.fstat(fd).st_mode)
+for before, after in [(0o4600, 0o600), (0o2600, 0o2600), (0o6610, 0o610), (0o6600, 0o2600)]:
+    for change in (
+        lambda: os.ftruncate(fd, 1),
+        lambda: os.truncate(name, 0),
+        lambda: os.pwrite(fd, b'x', 0),
+        lambda: os.close(os.open(name, os.O_WRONLY | os.O_TRUNC)),
+        lambda: os.fchown(fd, 1000, 1000),
+        lambda: os.fchown(fd, -1, -1),
+    ):
+        os.fchmod(fd, before)
+        assert mode() == before
+        change()
+        assert mode() == after, (oct(before), oct(mode()), change.__code__.co_firstlineno)
+os.fchmod(fd, 0o4600)
+assert os.write(fd, b'') == 0
+try:
+    os.fchown(fd, 2000, -1)
+except PermissionError as exc:
+    assert exc.errno == errno.EPERM
+else:
+    raise AssertionError('unexpected owner change')
+assert mode() == 0o4600
+os.close(fd)
+os.unlink(name)
+print('setid-ok')
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"setid-ok\n");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn executable_excludes_writers_until_the_last_reference_closes() -> anyhow::Result<()> {
+    let script = r#"
+import errno, os, subprocess, sys
+
+def busy(fn, *args):
+    try:
+        fn(*args)
+    except OSError as e:
+        assert e.errno == errno.ETXTBSY, (e, args)
+    else:
+        raise AssertionError(args)
+
+os.chdir('/tmp')
+subprocess.run(['cp', '/bin/cat', 'tool'], check=True)
+os.link('tool', 'alias')
+subprocess.run(['cp', '/bin/cat', 'replacement'], check=True)
+reader = os.open('alias', os.O_RDONLY)
+with subprocess.Popen(['./tool'], stdout=subprocess.PIPE, stdin=subprocess.PIPE) as p:
+    p.stdin.write(b'running\n')
+    p.stdin.flush()
+    assert p.stdout.readline() == b'running\n'
+    busy(os.open, 'tool', os.O_WRONLY)
+    busy(os.open, 'alias', os.O_RDWR)
+    busy(os.open, 'alias', os.O_RDONLY | os.O_TRUNC)
+    busy(os.open, f'/proc/self/fd/{reader}', os.O_WRONLY)
+    busy(os.truncate, 'alias', 0)
+    os.replace('replacement', 'tool')
+    os.close(os.open('tool', os.O_WRONLY))
+    busy(os.open, 'alias', os.O_WRONLY)
+    p.stdin.close()
+assert p.returncode == 0
+os.close(reader)
+writer = os.open('alias', os.O_WRONLY)
+duplicate = os.dup(writer)
+os.close(writer)
+busy(subprocess.run, ['./alias', '/dev/null'])
+os.close(duplicate)
+subprocess.run(['./alias', '/dev/null'], check=True)
+print('ok')
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"ok\n");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn proc_exe_retains_the_executed_file_across_rename_unlink_and_exec() -> anyhow::Result<()> {
+    let script = r#"
+import errno, os, sys
+link = '/proc/self/exe'
+path = '/tmp/interpreter'
+if len(sys.argv) == 1:
+    import subprocess
+    subprocess.run(['cp', sys.executable, path], check=True)
+    os.execv(path, [path, '-S', '-c', sys.orig_argv[3], 'rename'])
+if sys.argv[1] == 'rename':
+    inode = os.stat(path).st_ino
+    assert os.readlink(link) == path
+    os.rename(path, path + '.old')
+    with open(path, 'wb') as f:
+        f.write(b'new')
+    assert os.readlink(link) == path + '.old'
+    assert os.stat(link).st_ino == inode != os.stat(path).st_ino
+    os.unlink(path + '.old')
+    os.execv(link, [path, '-S', '-c', sys.orig_argv[3], 'deleted', str(inode)])
+assert os.readlink(link) == path + '.old (deleted)', os.readlink(link)
+with open(link, 'rb') as f:
+    assert os.fstat(f.fileno()).st_ino == int(sys.argv[2])
+    assert f.read(4) == b'\x7fELF'
+try:
+    os.open(link, os.O_WRONLY)
+except OSError as e:
+    assert e.errno == errno.ETXTBSY
+else:
+    raise AssertionError('writable executable')
+print('ok')
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"ok\n");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn relative_lookup_starts_at_the_held_directory_after_chmod_or_unlink() -> anyhow::Result<()> {
+    let script = r#"
+import errno, os, tempfile
+
+def fails(code, fn, *args, **kwargs):
+    try:
+        fn(*args, **kwargs)
+    except OSError as e:
+        assert e.errno == code, (fn, args, e)
+    else:
+        raise AssertionError((fn, args))
+
+if os.getuid() == 0:
+    os.setuid(1000)
+with tempfile.TemporaryDirectory(dir='/tmp') as top:
+    sub = top + '/sub'
+    os.mkdir(sub)
+    parent = os.open(top, os.O_RDONLY | os.O_DIRECTORY)
+    fd = os.open(sub, os.O_RDONLY | os.O_DIRECTORY)
+    os.fchdir(fd)
+    with open('data', 'wb') as f:
+        f.write(b'ok')
+    os.symlink('data', 'relative')
+    os.symlink(sub + '/data', 'absolute')
+    os.fchmod(parent, 0o600)
+    for name in ('data', './data', 'relative'):
+        child = os.open(name, os.O_RDONLY, dir_fd=fd)
+        assert os.read(child, 2) == b'ok'
+        assert os.path.samestat(os.stat(name), os.fstat(child))
+        os.close(child)
+    fails(errno.EACCES, os.stat, 'absolute')
+    fails(errno.EACCES, os.stat, '../sub/data')
+    fails(errno.EACCES, os.stat, sub + '/data', dir_fd=fd)
+    os.mkdir('child', dir_fd=fd)
+    os.rename('child', 'renamed', src_dir_fd=fd, dst_dir_fd=fd)
+    os.rmdir('renamed', dir_fd=fd)
+    os.fchmod(fd, 0o600)
+    fails(errno.EACCES, os.stat, 'data')
+    fails(errno.EACCES, os.open, 'data', os.O_RDONLY, dir_fd=fd)
+    os.fchmod(fd, 0o700)
+    os.fchmod(parent, 0o700)
+    for name in ('data', 'relative', 'absolute'):
+        os.unlink(name)
+    os.rmdir(sub)
+    os.mkdir(sub)
+    with open(sub + '/new', 'wb') as f:
+        f.write(b'other')
+    fails(errno.ENOENT, os.getcwd)
+    assert os.path.samestat(os.stat('.'), os.fstat(fd))
+    assert not os.path.samestat(os.stat(sub), os.fstat(fd))
+    assert os.listdir('.') == []
+    fails(errno.ENOENT, os.open, 'new', os.O_RDONLY)
+    fails(errno.ENOENT, os.open, 'other', os.O_CREAT | os.O_RDWR, dir_fd=fd)
+    assert not os.path.exists(sub + '/other')
+    os.chdir('..')
+    assert os.path.samestat(os.stat('.'), os.fstat(parent))
+    os.close(fd)
+    os.close(parent)
+    os.chdir('/')
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}

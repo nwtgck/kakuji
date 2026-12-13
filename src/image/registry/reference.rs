@@ -1,7 +1,7 @@
+use crate::diagnostic::{bail, ensure};
+use crate::image::{ImageError, ImageResult};
 use std::fmt;
 use std::str::FromStr;
-
-use anyhow::{bail, ensure};
 
 #[derive(Clone)]
 pub(crate) struct ImageReference {
@@ -25,9 +25,9 @@ impl fmt::Display for ImageReference {
 }
 
 impl FromStr for ImageReference {
-    type Err = anyhow::Error;
+    type Err = ImageError;
 
-    fn from_str(input: &str) -> anyhow::Result<Self> {
+    fn from_str(input: &str) -> ImageResult<Self> {
         let (name, selector) = if let Some((name, digest)) = input.split_once('@') {
             digest_hex(digest)?;
             (name, digest)
@@ -59,7 +59,7 @@ impl FromStr for ImageReference {
     }
 }
 
-pub(super) fn digest_hex(digest: &str) -> anyhow::Result<&str> {
+pub(super) fn digest_hex(digest: &str) -> ImageResult<&str> {
     let Some(hex) = digest.strip_prefix("sha256:") else {
         bail!("Expected a sha256 image digest");
     };

@@ -1,6 +1,8 @@
 use super::*;
 use crate::control::bridge::{Command, Event};
-use std::io::{BufRead as _, BufReader};
+use anyhow::Context as _;
+use std::io::{BufRead, BufReader};
+use std::net::{TcpListener, TcpStream};
 use std::time::Instant;
 
 fn request(
@@ -39,12 +41,141 @@ fn command(client: &mut Client) -> anyhow::Result<Command> {
     }
 }
 
-fn status(reader: &mut BufReader<UnixStream>) -> anyhow::Result<String> {
+fn status(reader: &mut impl BufRead) -> anyhow::Result<String> {
     let mut head = String::new();
     while !head.ends_with("\r\n\r\n") {
         ensure!(reader.read_line(&mut head)? != 0, "Missing HTTP headers");
     }
     Ok(head)
+}
+
+#[test]
+fn unavailable_stream_table_returns_503_for_follow_up() -> anyhow::Result<()> {
+    let mut service = Service::new(None);
+    let shared = service.shared.clone();
+    let result = std::panic::catch_unwind(|| {
+        let _guard = shared.streams.lock().unwrap();
+        panic!("Poison the stream table");
+    });
+    assert!(result.is_err());
+    let (_client, mut response) = request(
+        &mut service,
+        "/exec/1/cancel",
+        "Content-Type: application/json",
+        b"",
+    )?;
+    assert!(status(&mut response)?.starts_with("HTTP/1.1 503 "));
+    let (_client, mut response) = request(
+        &mut service,
+        "/unknown",
+        "Content-Type: application/json",
+        b"",
+    )?;
+    assert!(status(&mut response)?.starts_with("HTTP/1.1 404 "));
+    Ok(())
+}
+
+fn frame(reader: &mut impl BufRead) -> anyhow::Result<serde_json::Value> {
+    let mut count = String::new();
+    reader.read_line(&mut count)?;
+    let mut frame = vec![0; usize::from_str_radix(count.trim(), 16)?];
+    reader.read_exact(&mut frame)?;
+    let mut end = [0; 2];
+    reader.read_exact(&mut end)?;
+    assert_eq!(&end, b"\r\n");
+    Ok(serde_json::from_slice(&frame)?)
+}
+
+fn tcp_exec(half_close: bool) -> anyhow::Result<(Service, Client, BufReader<TcpStream>)> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let address = listener.local_addr()?;
+    let mut service = Service::new(Some(address));
+    let mut peer = TcpStream::connect(address)?;
+    peer.set_read_timeout(Some(Duration::from_secs(3)))?;
+    let mut client = service.accept(File::from(OwnedFd::from(listener.accept()?.0)))?;
+    let body = r#"{"argv":["sleep","1"]}"#;
+    write!(
+        peer,
+        "POST /exec HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )?;
+    if half_close {
+        peer.shutdown(Shutdown::Write)?;
+    }
+    assert!(matches!(
+        command(&mut client)?,
+        Command::Exec { stream: 7, .. }
+    ));
+    client.event(7, Event::Started { stream: 7 })?;
+    client.write()?;
+    let mut reader = BufReader::new(peer);
+    assert!(status(&mut reader)?.starts_with("HTTP/1.1 200 "));
+    assert!(frame(&mut reader)?["result"]["stream"].is_u64());
+    assert_eq!(command(&mut client)?, Command::Eof { stream: 7 });
+    Ok((service, client, reader))
+}
+
+fn released(service: &Service, client: &mut Client) -> anyhow::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !service.threads[0].is_finished() {
+        ensure!(Instant::now() < deadline, "HTTP adapter did not exit");
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(service.shared.streams.lock().unwrap().is_empty());
+    client.read()?;
+    assert!(client.disconnected);
+    Ok(())
+}
+
+#[test]
+fn half_closed_tcp_request_receives_delayed_output_and_exit() -> anyhow::Result<()> {
+    let (service, mut client, mut reader) = tcp_exec(true)?;
+    // Wait through more than one idle check before the next guest output.
+    thread::sleep(Duration::from_millis(300));
+    for event in [
+        Event::Data {
+            stream: 7,
+            stderr: false,
+            bytes: b"after\n".to_vec(),
+        },
+        Event::Eof {
+            stream: 7,
+            stderr: false,
+        },
+        Event::Eof {
+            stream: 7,
+            stderr: true,
+        },
+        Event::Exit {
+            stream: 7,
+            code: 17,
+            signal: None,
+        },
+    ] {
+        client.event(7, event)?;
+        client.write()?;
+    }
+    assert_eq!(frame(&mut reader)?["params"]["data"], "after\n");
+    for fd in ["stdout", "stderr"] {
+        let eof = frame(&mut reader)?;
+        assert_eq!(eof["method"], "eof");
+        assert_eq!(eof["params"]["fd"], fd);
+    }
+    let exit = frame(&mut reader)?;
+    assert_eq!(exit["method"], "exit");
+    assert_eq!(exit["params"]["code"], 17);
+    let mut tail = Vec::new();
+    reader.read_to_end(&mut tail)?;
+    assert_eq!(tail, b"0\r\n\r\n");
+    released(&service, &mut client)
+}
+
+#[test]
+fn reset_tcp_client_releases_a_silent_execution() -> anyhow::Result<()> {
+    let (service, mut client, reader) = tcp_exec(false)?;
+    sockopt::set_socket_linger(reader.get_ref(), Some(Duration::ZERO))?;
+    drop(reader);
+    released(&service, &mut client)
 }
 
 #[test]
@@ -62,7 +193,14 @@ fn rejected_requests_do_not_start_commands() -> anyhow::Result<()> {
             "{}",
             406,
         ),
+        ("Content-Type: application/json", "{", 400),
+        ("Content-Type: application/cbor", "", 400),
         ("Content-Type: application/json", r#"{"argv":[]}"#, 400),
+        (
+            "Content-Type: application/json",
+            r#"{"argv":[{"base64":"!"}]}"#,
+            400,
+        ),
         (
             "Content-Type: application/json",
             r#"{"argv":["cat"],"stdin":false,"stdin":true}"#,
@@ -76,6 +214,55 @@ fn rejected_requests_do_not_start_commands() -> anyhow::Result<()> {
         assert!(!c.process(&mut next)?);
         assert!(c.pending.is_empty());
     }
+    Ok(())
+}
+
+#[test]
+fn closed_control_stream_before_a_response_returns_bad_gateway() -> anyhow::Result<()> {
+    let mut service = Service::new(None);
+    let (mut control, mut reader) = request(
+        &mut service,
+        "/exec",
+        "Content-Type: application/json",
+        br#"{"argv":["true"]}"#,
+    )?;
+    assert!(matches!(command(&mut control)?, Command::Exec { .. }));
+    drop(control);
+    assert!(status(&mut reader)?.starts_with("HTTP/1.1 502 "));
+    Ok(())
+}
+
+#[test]
+fn failed_continue_response_cancels_the_claimed_input() -> anyhow::Result<()> {
+    let mut service = Service::new(None);
+    let (mut control, mut reader) = request(
+        &mut service,
+        "/exec",
+        "Content-Type: application/json",
+        br#"{"argv":["cat"],"stdin":true}"#,
+    )?;
+    assert!(matches!(
+        command(&mut control)?,
+        Command::Exec { stream: 7, .. }
+    ));
+    control.event(7, Event::Started { stream: 7 })?;
+    control.write()?;
+    assert!(status(&mut reader)?.starts_with("HTTP/1.1 200 "));
+    let stream = frame(&mut reader)?["result"]["stream"]
+        .as_u64()
+        .context("Expected stream number")?;
+    // The upload connection fails before it can receive 100 Continue.
+    // The original /exec connection is still reading and needs a result.
+    let (mut upload, file) = UnixStream::pair()?;
+    upload.shutdown(Shutdown::Read)?;
+    write!(
+        upload,
+        "POST /exec/{stream}/stdin HTTP/1.1\r\nHost: localhost\r\n\
+         Content-Type: application/octet-stream\r\nExpect: 100-continue\r\n\
+         Content-Length: 1\r\n\r\n"
+    )?;
+    let _client = service.accept(File::from(OwnedFd::from(file)))?;
+    assert_eq!(command(&mut control)?, Command::Cancel { stream: 7 });
     Ok(())
 }
 
@@ -96,11 +283,7 @@ fn separate_http_requests_share_one_execution() -> anyhow::Result<()> {
     control.write()?;
     let head = status(&mut reader)?;
     assert!(head.starts_with("HTTP/1.1 200 ") && head.contains("application/x-ndjson"));
-    let mut count = String::new();
-    reader.read_line(&mut count)?;
-    let mut frame = vec![0; usize::from_str_radix(count.trim(), 16)?];
-    reader.read_exact(&mut frame)?;
-    let stream = serde_json::from_slice::<serde_json::Value>(&frame)?["result"]["stream"]
+    let stream = frame(&mut reader)?["result"]["stream"]
         .as_u64()
         .context("Expected stream number")?;
     let input = format!("/exec/{stream}/stdin");

@@ -5,8 +5,12 @@ use super::{
     SyscallContext, destination, entry, io, read_u32, read_u64, socket_syscalls::errno,
     tmpfs_syscalls::O_APPEND, write_u64,
 };
+use crate::diagnostic::bail;
+use crate::diagnostic::{DiagnosticError, Required as _};
+use crate::guest::memory::KernelMemoryError;
+use crate::image::FileReadError;
+use crate::kernel::KernelResult;
 use crate::kernel::{FileSource, inotify};
-use anyhow::{Context as _, bail};
 
 const SPLICE_F_NONBLOCK: u64 = 2;
 const SPLICE_F_ALL: u64 = 0xf;
@@ -23,7 +27,12 @@ pub(super) struct Scratch {
     position: u64,
 }
 
-fn prepare_mapping(memory: &mut [u8], file: u64, inode: u64, sb: u64) -> anyhow::Result<()> {
+fn prepare_mapping(
+    memory: &mut [u8],
+    file: u64,
+    inode: u64,
+    sb: u64,
+) -> Result<(), KernelMemoryError> {
     write_u64(memory, inode + io::INODE_FIELD_6 as u64, sb)?;
     // generic_write_check_limits only accesses mapping->host, the
     // first pointer of address_space, which is the file's inode.
@@ -31,37 +40,34 @@ fn prepare_mapping(memory: &mut [u8], file: u64, inode: u64, sb: u64) -> anyhow:
         memory,
         file + io::FILE_FIELD_3 as u64,
         file + io::FILE_FIELD_5 as u64,
-    )?;
-    Ok(())
+    )
+}
+
+impl Scratch {
+    // Reserve the two translated superblocks before reporting file capacity.
+    // The first write must still work when the descriptor table is full.
+    pub(super) fn allocate(task: &mut super::ElfLoader<'_>) -> Result<Self, DiagnosticError> {
+        const SIZE: usize = io::SUPER_BLOCK_SIZE.next_multiple_of(16);
+        let base = task.arena.allocate(2 * SIZE + 16)?;
+        let count = base + (2 * SIZE) as u64;
+        Ok(Self {
+            superblocks: [base, base + SIZE as u64],
+            count,
+            position: count + 8,
+        })
+    }
+
+    pub(super) fn initialize(self, memory: &mut [u8]) -> Result<(), KernelMemoryError> {
+        for sb in self.superblocks {
+            destination(memory, sb, io::SUPER_BLOCK_SIZE)?.fill(0);
+            write_u64(memory, sb + io::SUPER_BLOCK_FIELD_5 as u64, i64::MAX as u64)?;
+        }
+        Ok(())
+    }
 }
 
 impl SyscallContext<'_, '_> {
-    // At most two filesystem identities are compared during one syscall. The
-    // scratch superblocks are private to this task and reused across transfers.
-    fn transfer_scratch(&mut self, memory: &mut [u8]) -> anyhow::Result<Scratch> {
-        if let Some(scratch) = self.transfer_scratch {
-            return Ok(scratch);
-        }
-        let mut superblocks = [0; 2];
-        for sb in &mut superblocks {
-            *sb = self.task.arena.allocate(io::SUPER_BLOCK_SIZE)?;
-            destination(memory, *sb, io::SUPER_BLOCK_SIZE)?.fill(0);
-            write_u64(
-                memory,
-                *sb + io::SUPER_BLOCK_FIELD_5 as u64,
-                i64::MAX as u64,
-            )?;
-        }
-        let scratch = Scratch {
-            superblocks,
-            count: self.task.arena.allocate(8)?,
-            position: self.task.arena.allocate(8)?,
-        };
-        self.transfer_scratch = Some(scratch);
-        Ok(scratch)
-    }
-
-    fn transfer_metadata(&self, file: u64) -> anyhow::Result<FileMetadata> {
+    fn transfer_metadata(&self, file: u64) -> Result<FileMetadata, DiagnosticError> {
         let handle = self.task.file(file)?;
         if handle.temporary.is_none() && handle.metadata.is_none() {
             // Anonymous descriptors such as pipes have no regular file data.
@@ -76,7 +82,7 @@ impl SyscallContext<'_, '_> {
         symbols: &Symbols,
         regs: u64,
         syscall: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         let first = read_u32(memory, regs + entry::PT_REGS_FIELD_1 as u64)? as u32;
         let (input, output) = if syscall == SYS_SENDFILE64 {
             (read_u32(memory, regs + 8)? as u32, first)
@@ -86,9 +92,15 @@ impl SyscallContext<'_, '_> {
         let mut restore = None;
         if let (Some(src), Some(dst)) = (self.descriptor_file(input), self.descriptor_file(output))
         {
-            let scratch = self.transfer_scratch(memory)?;
-            let from = self.transfer_metadata(src)?;
-            let to = self.transfer_metadata(dst)?;
+            let scratch = self.transfer_scratch;
+            let mut from = self.transfer_metadata(src)?;
+            let mut to = self.transfer_metadata(dst)?;
+            for (file, metadata) in [(src, &mut from), (dst, &mut to)] {
+                *metadata = match self.task.file(file)?.live_metadata(*metadata) {
+                    Ok(current) => current,
+                    Err(error) => return Ok(errno(error)),
+                };
+            }
             let same_fs = from.filesystem as u32 == to.filesystem as u32;
             let src_inode = self.task.file(src)?.inode;
             let dst_inode = self.task.file(dst)?.inode;
@@ -130,7 +142,7 @@ impl SyscallContext<'_, '_> {
         symbols: &Symbols,
         call: &str,
         args: &[u64],
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         let (src, pos, dst, out_pos, len) = match (call, args) {
             // The guest has no FMODE_NOWAIT pipe fast path to clear.
             ("pipe_clear_nowait", &[_]) => return Ok(0),
@@ -164,8 +176,8 @@ impl SyscallContext<'_, '_> {
         file: u64,
         offset: u64,
         count: u64,
-    ) -> anyhow::Result<u64> {
-        let sb = self.transfer_scratch(memory)?.superblocks[0];
+    ) -> KernelResult<u64> {
+        let sb = self.transfer_scratch.superblocks[0];
         prepare_mapping(memory, file, self.task.file(file)?.inode, sb)?;
         self.write_limit(memory, symbols, file, offset, count)
     }
@@ -177,8 +189,8 @@ impl SyscallContext<'_, '_> {
         file: u64,
         offset: u64,
         count: u64,
-    ) -> anyhow::Result<u64> {
-        let ptr = self.transfer_scratch(memory)?.count;
+    ) -> KernelResult<u64> {
+        let ptr = self.transfer_scratch.count;
         write_u64(memory, ptr, count)?;
         let error = io::generic_write_check_limits(memory, symbols, self, file, offset, ptr)?;
         if error != 0 {
@@ -197,7 +209,7 @@ impl SyscallContext<'_, '_> {
         dst: u64,
         out_pos: Option<u64>,
         len: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         if self.transfer_metadata(src)?.mode & S_IFMT != S_IFREG || self.control_file == Some(dst) {
             return Ok(errno(22));
         }
@@ -210,9 +222,16 @@ impl SyscallContext<'_, '_> {
             None => 0,
         };
         let source = self.task.file(src)?.source();
-        let mut count = len.min(source.len().saturating_sub(offset));
+        let size = match source.len() {
+            Ok(size) => size,
+            Err(error) => return Ok(errno(error)),
+        };
+        let mut count = len.min(size.saturating_sub(offset));
         if count == 0 {
             return Ok(0);
+        }
+        if let Some(status) = self.pty_io_stop(memory, dst, true)? {
+            return Ok(status);
         }
         let regular = self
             .task
@@ -239,7 +258,7 @@ impl SyscallContext<'_, '_> {
         Ok(copied)
     }
 
-    pub(super) fn tee(&mut self, memory: &[u8], regs: u64) -> anyhow::Result<u64> {
+    pub(super) fn tee(&mut self, memory: &[u8], regs: u64) -> Result<u64, KernelMemoryError> {
         let flags = read_u32(memory, regs + 24)?;
         if flags & !SPLICE_F_ALL != 0 {
             return Ok(errno(22));
@@ -283,7 +302,7 @@ impl SyscallContext<'_, '_> {
         out_pos: u64,
         len: u64,
         flags: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         let mode = |file| read_u32(memory, file + io::FILE_FIELD_1 as u64);
         let input_mode = mode(src)? as u32;
         let output_mode = mode(dst)? as u32;
@@ -321,7 +340,7 @@ impl SyscallContext<'_, '_> {
         } else {
             ptr
         };
-        let scratch = self.transfer_scratch(memory)?;
+        let scratch = self.transfer_scratch;
         let offset = read_u64(memory, position)?;
         write_u64(memory, scratch.position, offset)?;
         let error = io::rw_verify_area(
@@ -338,6 +357,9 @@ impl SyscallContext<'_, '_> {
         }
         let len = len.min(0x7ffff000);
         let regular = self.transfer_metadata(file)?.mode & S_IFMT == S_IFREG;
+        if let Some(status) = self.pty_io_stop(memory, file, write)? {
+            return Ok(status);
+        }
         let result = if let Some(pipe) = input {
             let count = if regular {
                 self.write_limit(memory, symbols, file, offset, len)?
@@ -351,7 +373,7 @@ impl SyscallContext<'_, '_> {
         } else if self.sockets.contains_key(&src)
             || matches!(self.event_files.get(&src), Some(EventFile::Pty(_)))
         {
-            let pipe = output.context("Missing splice output pipe")?;
+            let pipe = output.or_invariant("Missing splice output pipe")?;
             self.splice_to_pipe(src, &pipe, len)?
         } else {
             self.transfer_file(memory, symbols, src, scratch.position, dst, None, len)?
@@ -371,16 +393,16 @@ impl SyscallContext<'_, '_> {
         dst: u64,
         offset: u64,
         len: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> Result<u64, DiagnosticError> {
         // Drain only bytes accepted by the destination, including on short
         // writes and failed nonblocking writes.
         let mut failure = None;
         let record = match self.sockets.get(&dst).map(|socket| socket.as_ref()) {
-            Some(Socket::Udp(_)) => true,
+            Some(Socket::Udp(_) | Socket::Route(_)) => true,
             Some(Socket::Unix(socket)) => socket.kind() != 1,
             _ => false,
         };
-        let result = pipe.splice_read(len, record, |copied, data| {
+        let result = pipe.splice_read::<DiagnosticError>(len, record, |copied, data| {
             let sent = self.transfer_output(dst, offset + copied as u64, data)?;
             if (sent as i64) < 0 {
                 failure = Some(sent);
@@ -398,7 +420,12 @@ impl SyscallContext<'_, '_> {
         Ok(failure.unwrap_or(result))
     }
 
-    fn splice_to_pipe(&mut self, src: u64, pipe: &super::PipeEnd, len: u64) -> anyhow::Result<u64> {
+    fn splice_to_pipe(
+        &mut self,
+        src: u64,
+        pipe: &super::PipeEnd,
+        len: u64,
+    ) -> Result<u64, DiagnosticError> {
         let room = match pipe.splice_room() {
             Ok(room) => room,
             Err(e) => {
@@ -408,7 +435,7 @@ impl SyscallContext<'_, '_> {
         let count = len.min(room as u64) as usize;
         let write = |data: &[u8]| {
             let written = pipe.splice_write(data);
-            anyhow::ensure!(
+            crate::diagnostic::ensure!(
                 written == data.len() as u64,
                 "Guest pipe room changed during splice"
             );
@@ -421,7 +448,7 @@ impl SyscallContext<'_, '_> {
             .sockets
             .get(&src)
             .cloned()
-            .context("Missing splice source")?;
+            .or_invariant("Missing splice source")?;
         let result = match socket.as_ref() {
             Socket::Tcp(tcp) => tcp.receive(count, false, write)?,
             Socket::Unix(unix) if unix.kind() == 1 => {
@@ -443,20 +470,35 @@ impl SyscallContext<'_, '_> {
         dst: u64,
         output: u64,
         count: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> Result<u64, DiagnosticError> {
         let mut copied = 0;
         let mut buffer = [0; 16 * 1024];
+        let chunk = if self.stream(dst).and_then(Stream::output).is_some() {
+            buffer.len().min(rustix::pipe::PIPE_BUF)
+        } else {
+            buffer.len()
+        };
         while copied < count {
-            let len = (count - copied).min(buffer.len() as u64) as usize;
+            let len = (count - copied).min(chunk as u64) as usize;
             let buffer = &mut buffer[..len];
             let n = match source {
                 FileSource::Temporary(node) => match node.read_at(offset + copied, buffer) {
                     Ok(n) => n,
                     Err(e) => return Ok(if copied == 0 { errno(e) } else { copied }),
                 },
+                FileSource::Image(FileData::Input(input)) => {
+                    match super::read_redirected_at(input, offset + copied, buffer) {
+                        Ok(n) => n,
+                        Err(error) if copied == 0 => return Ok(super::stream_errno(error)),
+                        Err(_) => break,
+                    }
+                }
                 FileSource::Image(data) => match data.read_at(offset + copied, buffer) {
                     Ok(n) => n,
-                    Err(_) => return Ok(if copied == 0 { errno(5) } else { copied }),
+                    Err(FileReadError::Io(_)) => {
+                        return Ok(if copied == 0 { errno(5) } else { copied });
+                    }
+                    Err(FileReadError::InvalidOffset) => bail!("Image file offset overflow"),
                 },
             };
             if n == 0 {
@@ -480,7 +522,12 @@ impl SyscallContext<'_, '_> {
         Ok(copied)
     }
 
-    fn transfer_output(&mut self, dst: u64, offset: u64, bytes: &[u8]) -> anyhow::Result<u64> {
+    fn transfer_output(
+        &mut self,
+        dst: u64,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<u64, DiagnosticError> {
         let count = bytes.len() as u64;
         if let Some(pipe) = self.pipes.get(&dst) {
             let result = pipe.splice_write(bytes);
@@ -489,12 +536,17 @@ impl SyscallContext<'_, '_> {
         if let Some(socket) = self.sockets.get(&dst).cloned() {
             let result = match socket.as_ref() {
                 Socket::Tcp(tcp) => tcp.send(bytes),
+                Socket::Route(route) => route.send(bytes, self.task.pid as u32),
                 Socket::Udp(udp) => udp.send(bytes, None, false, self.events()),
                 Socket::Unix(unix) => {
-                    let sender = self.message_credentials()?;
-                    unix.send(count, sender, Default::default(), |n| {
-                        Ok(Some(bytes[..n].to_vec()))
-                    })?
+                    let sender = self.message_credentials();
+                    let Ok(sent) = unix.send::<std::convert::Infallible>(
+                        count,
+                        sender,
+                        Default::default(),
+                        |n| Ok(Some(bytes[..n].to_vec())),
+                    );
+                    sent
                 }
             };
             return Ok(self.socket_result(socket.nonblocking().get(), result, 0));
@@ -502,9 +554,8 @@ impl SyscallContext<'_, '_> {
         if let Some(EventFile::Pty(end)) = self.event_files.get(&dst).cloned() {
             return Ok(self.write_pty_bytes(&end, bytes));
         }
-        if let Some(stream) = self.stream(dst) {
-            self.write_stdio(stream != Stream::Error, bytes)?;
-            return Ok(count);
+        if let Some(output) = self.stream(dst).and_then(Stream::output) {
+            return Ok(self.write_stdio(output, bytes));
         }
         let handle = self.task.file(dst)?;
         if let FileData::Device(device) = handle.data {
@@ -518,11 +569,15 @@ impl SyscallContext<'_, '_> {
         };
         let n = match node.write_room(offset) {
             Ok(0) => return Ok(errno(28)),
-            Ok(room) => usize::try_from(count.min(room)).context("Invalid transfer length")?,
+            Ok(room) => count.min(room) as usize, // Bounded by bytes.len().
             Err(error) => return Ok(errno(error)),
         };
         Ok(node
-            .write_at(offset, &bytes[..n])
-            .map_or_else(errno, |()| n as u64))
+            .write_at(
+                self.task.credentials.file_identity(false),
+                offset,
+                &bytes[..n],
+            )
+            .map_or_else(errno, |written| written as u64))
     }
 }

@@ -1,8 +1,9 @@
+use crate::diagnostic::ensure;
+use crate::host::{HostError, HostResult};
 use std::collections::BTreeMap;
 use std::os::fd::AsFd as _;
 use std::os::unix::net::UnixStream;
 
-use anyhow::{Context as _, ensure};
 use rustix::fs::{self, AtFlags, Dir, Mode, OFlags};
 use rustix::io::Errno;
 
@@ -23,7 +24,7 @@ struct Source {
 pub(crate) struct Sources(Vec<Source>);
 
 impl Sources {
-    pub(crate) fn prepare(bindings: Vec<Binding>) -> anyhow::Result<Self> {
+    pub(crate) fn prepare(bindings: Vec<Binding>) -> HostResult<Self> {
         ensure!(bindings.len() <= MAX_MOUNTS, "Too many mounts");
         let mut sources = Self::default();
         for binding in bindings {
@@ -41,9 +42,9 @@ impl Sources {
                 "Guest mount paths must not overlap"
             );
             let source = &binding.source;
-            let meta = source
-                .metadata()
-                .with_context(|| format!("Reading mount source {}", source.display()))?;
+            let meta = source.metadata().map_err(|e| {
+                HostError::Io(e).context(format!("Reading mount source {}", source.display()))
+            })?;
             ensure!(
                 meta.is_file() || meta.is_dir(),
                 "Expected a regular file or directory as mount source"
@@ -58,10 +59,9 @@ impl Sources {
             };
             // The caller chooses this source. All subsequent guest lookups
             // start at this pinned descriptor, never the caller's path.
-            let root = File::from(
-                fs::open(source, flags, Mode::empty())
-                    .with_context(|| format!("Opening mount source {}", source.display()))?,
-            );
+            let root = File::from(fs::open(source, flags, Mode::empty()).map_err(|e| {
+                HostError::Os(e).context(format!("Opening mount source {}", source.display()))
+            })?);
             let opened = root.metadata()?;
             ensure!(opened.is_dir() || opened.is_file(), "Invalid mount source");
             sources.0.push(Source {
@@ -78,7 +78,7 @@ impl Sources {
     }
 }
 
-pub(in crate::host) fn serve(mut socket: UnixStream, sources: Sources) -> anyhow::Result<()> {
+pub(in crate::host) fn serve(mut socket: UnixStream, sources: Sources) -> HostResult<()> {
     let destinations = sources
         .0
         .iter()
@@ -196,7 +196,7 @@ impl Server {
         }
         let data = match op {
             LOOKUP => serde_json::to_vec(&source.lookup(path)?)?,
-            LIST => serde_json::to_vec(&source.list(path)?)?,
+            LIST => serde_json::to_vec(&source.list(path, param)?)?,
             OPEN | CREATE => {
                 let write = param & WRITE != 0;
                 let truncate = param & TRUNC != 0;
@@ -433,7 +433,7 @@ impl Source {
         Ok(file)
     }
 
-    fn list(&self, path: &[u8]) -> io::Result<Vec<Child>> {
+    fn list(&self, path: &[u8], expected: u64) -> io::Result<Vec<Child>> {
         let dir = if path.is_empty() {
             self.root.try_clone()?
         } else {
@@ -445,6 +445,11 @@ impl Source {
                 Mode::empty(),
             )?)
         };
+        // A host rename may have replaced the original directory. Verify the
+        // descriptor we are about to enumerate instead of checking the path.
+        if fs::fstat(&dir)?.st_ino as u64 & INODE_MASK != expected {
+            return Err(Errno::NOENT.into());
+        }
         let mut result = Vec::new();
         let mut size = 0usize;
         for item in Dir::read_from(&dir)? {

@@ -1,3 +1,4 @@
+use crate::kernel::KernelResult;
 use crate::kernel::address_space::{EXECUTE, PAGE, READ, WRITE};
 use crate::kernel::sysv_shm::SHMID_DS_SIZE;
 
@@ -13,7 +14,7 @@ const SHM_REMAP: u32 = 0o40000;
 const SHM_EXEC: u32 = 0o100000;
 
 impl SyscallContext<'_, '_> {
-    pub(super) fn shm_call(&mut self, memory: &[u8], regs: u64, call: u64) -> anyhow::Result<u64> {
+    pub(super) fn shm_call(&mut self, memory: &[u8], regs: u64, call: u64) -> KernelResult<u64> {
         let first = read_u64(memory, regs)?;
         let id = first as i32;
         let second = read_u64(memory, regs + 8)?;
@@ -100,7 +101,7 @@ impl SyscallContext<'_, '_> {
         }
     }
 
-    fn shm_control(&mut self, id: i32, operation: u32, address: u64) -> anyhow::Result<u64> {
+    fn shm_control(&mut self, id: i32, operation: u32, address: u64) -> KernelResult<u64> {
         let rootfs = self.task.rootfs;
         let identity = self.task.credentials.file_identity(false);
         let segment = match rootfs.sysv_shm.borrow().lookup(id) {

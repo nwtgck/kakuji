@@ -1,8 +1,10 @@
+use crate::cli::{CliError, CliResult};
+use crate::diagnostic::{bail, ensure};
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
 
-use anyhow::{Context as _, bail, ensure};
+use anyhow::Context as _;
 use clap::Args;
 
 use crate::host::mount::Binding;
@@ -18,7 +20,7 @@ pub(super) struct MountArgs {
 }
 
 impl MountArgs {
-    pub(super) fn bindings(self) -> anyhow::Result<Vec<Binding>> {
+    pub(super) fn bindings(self) -> CliResult<Vec<Binding>> {
         self.mount
             .into_iter()
             .map(|v| parse_mount(v, false))
@@ -27,17 +29,19 @@ impl MountArgs {
     }
 }
 
-fn parse_mount(value: OsString, writable: bool) -> anyhow::Result<Binding> {
+fn parse_mount(value: OsString, writable: bool) -> CliResult<Binding> {
     let split = value
         .as_bytes()
         .iter()
         .position(|&c| c == b'=')
-        .context("Expected a mount in SOURCE=DESTINATION format")?;
+        .context("Expected a mount in SOURCE=DESTINATION format")
+        .map_err(CliError::Anyhow)?;
     let (left, right) = (&value.as_bytes()[..split], &value.as_bytes()[split + 1..]);
     if let Some(guest) = left.strip_prefix(b"guest:") {
         let host = right
             .strip_prefix(b"host:")
-            .context("Use guest:/path=host:PATH for a reverse mount")?;
+            .context("Use guest:/path=host:PATH for a reverse mount")
+            .map_err(CliError::Anyhow)?;
         binding(host, guest, writable)?;
         bail!("Guest-to-host mounts are not supported");
     }
@@ -53,12 +57,13 @@ fn parse_mount(value: OsString, writable: bool) -> anyhow::Result<Binding> {
 }
 
 // Docker-style bind mounts have different defaults and syntax from run.
-pub(super) fn volume(value: OsString) -> anyhow::Result<Binding> {
+pub(super) fn volume(value: OsString) -> CliResult<Binding> {
     let mut fields = value.as_bytes().split(|&c| c == b':');
     let source = fields.next().unwrap_or_default();
     let destination = fields
         .next()
-        .context("Use HOST_PATH:GUEST_PATH[:ro|rw] for a bind mount")?;
+        .context("Use HOST_PATH:GUEST_PATH[:ro|rw] for a bind mount")
+        .map_err(CliError::Anyhow)?;
     let writable = match fields.next() {
         None | Some(b"rw") => true,
         Some(b"ro") => false,
@@ -75,7 +80,7 @@ pub(super) fn volume(value: OsString) -> anyhow::Result<Binding> {
     binding(source, destination, writable)
 }
 
-fn binding(host: &[u8], guest: &[u8], writable: bool) -> anyhow::Result<Binding> {
+fn binding(host: &[u8], guest: &[u8], writable: bool) -> CliResult<Binding> {
     ensure!(!host.is_empty(), "Missing mount source");
     ensure!(
         guest.starts_with(b"/") && guest.len() < 4096,

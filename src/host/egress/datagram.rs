@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags};
 
+use crate::host::{HostError, HostResult};
 use crate::network::{Direction, MAX_DATAGRAM, NetworkPolicy, Transport};
 
 use super::{Channel, INCOMING_ID, Packet};
@@ -32,14 +33,25 @@ struct Outgoing {
     last_seen: Instant,
 }
 
+// UDP forwarding is best-effort. A dropped datagram must not reserve a
+// socket or extend an idle route. Retry only interruptions before delivery.
+fn sent(size: usize, mut send: impl FnMut() -> io::Result<usize>) -> bool {
+    loop {
+        match send() {
+            Ok(count) => return count == size,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+}
+
 impl Datagrams {
-    pub(super) fn new(policy: &NetworkPolicy) -> io::Result<Self> {
+    pub(super) fn new(policy: &NetworkPolicy) -> HostResult<Self> {
         let mut listeners = Vec::new();
         for forward in &policy.forwards {
             if forward.direction == Direction::ToGuest && forward.transport == Transport::Udp {
-                let socket = UdpSocket::bind(forward.host).map_err(|error| {
-                    io::Error::new(error.kind(), format!("Binding {forward}: {error}"))
-                })?;
+                let socket = UdpSocket::bind(forward.host)
+                    .map_err(|error| HostError::Io(error).context(format!("Binding {forward}")))?;
                 socket.set_nonblocking(true)?;
                 if forward.host.port() == 0 {
                     eprintln!(
@@ -66,8 +78,10 @@ impl Datagrams {
             // A reply can only use the publication that received the datagram.
             if let Some(client) = self.incoming.get_mut(&id) {
                 let (socket, guest_port) = &self.listeners[client.listener];
-                if *guest_port == port && now.duration_since(client.last_seen) < IDLE {
-                    let _ = socket.send_to(data, client.peer);
+                if *guest_port == port
+                    && now.duration_since(client.last_seen) < IDLE
+                    && sent(data.len(), || socket.send_to(data, client.peer))
+                {
                     client.last_seen = now;
                 }
             }
@@ -80,35 +94,40 @@ impl Datagrams {
 
     fn send(&mut self, source: u16, port: u16, target: SocketAddr, data: &[u8], now: Instant) {
         let key = (source, port);
-        if !self.outgoing.contains_key(&key) {
-            self.outgoing
-                .retain(|_, association| now.duration_since(association.last_seen) < IDLE);
-            if self.outgoing.len() >= MAX_ASSOCIATIONS {
-                return;
+        if let Some(association) = self.outgoing.get_mut(&key)
+            && now.duration_since(association.last_seen) < IDLE
+        {
+            if sent(data.len(), || association.socket.send(data)) {
+                association.last_seen = now;
             }
-            let bind = if target.is_ipv4() {
-                SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
-            } else {
-                SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
-            };
-            let Ok(socket) = UdpSocket::bind(bind) else {
-                return;
-            };
-            if socket.set_nonblocking(true).is_err() || socket.connect(target).is_err() {
-                return;
-            }
-            self.outgoing.insert(
-                key,
-                Outgoing {
-                    socket,
-                    last_seen: now,
-                },
-            );
+            return;
         }
-        if let Some(association) = self.outgoing.get_mut(&key) {
-            let _ = association.socket.send(data);
-            association.last_seen = now;
+        self.outgoing
+            .retain(|_, association| now.duration_since(association.last_seen) < IDLE);
+        if self.outgoing.len() >= MAX_ASSOCIATIONS {
+            return;
         }
+        let bind = if target.is_ipv4() {
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+        } else {
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+        };
+        let Ok(socket) = UdpSocket::bind(bind) else {
+            return;
+        };
+        if socket.set_nonblocking(true).is_err()
+            || socket.connect(target).is_err()
+            || !sent(data.len(), || socket.send(data))
+        {
+            return;
+        }
+        self.outgoing.insert(
+            key,
+            Outgoing {
+                socket,
+                last_seen: now,
+            },
+        );
     }
 
     pub(super) fn pump(&mut self, channel: &mut Channel) -> io::Result<()> {
@@ -202,4 +221,32 @@ impl Datagrams {
             );
         }
     }
+}
+
+#[test]
+fn failed_udp_writes_do_not_create_or_refresh_a_route() -> anyhow::Result<()> {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+    socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let target = socket.local_addr()?;
+    let mut relay = Datagrams::new(&NetworkPolicy::default())?;
+    let start = Instant::now();
+    // Force a local send failure, independent of an ICMP response.
+    let oversized = vec![0; MAX_DATAGRAM + 1];
+    relay.send(1, 2, target, &oversized, start);
+    assert!(relay.outgoing.is_empty());
+    relay.send(1, 2, target, b"ok", start);
+    let mut buffer = [0; 16];
+    let (len, peer) = socket.recv_from(&mut buffer)?;
+    assert_eq!(&buffer[..len], b"ok");
+    let later = start + Duration::from_secs(1);
+    relay.send(1, 2, target, &oversized, later);
+    assert_eq!(relay.outgoing[&(1, 2)].last_seen, start);
+    relay.send(1, 2, target, b"retry", later);
+    let (len, retry) = socket.recv_from(&mut buffer)?;
+    assert_eq!(retry, peer);
+    assert_eq!(&buffer[..len], b"retry");
+    assert_eq!(relay.outgoing[&(1, 2)].last_seen, later);
+    relay.send(1, 2, target, &oversized, later + IDLE);
+    assert!(relay.outgoing.is_empty());
+    Ok(())
 }

@@ -1,28 +1,73 @@
+use crate::diagnostic::Required as _;
+use crate::diagnostic::{DiagnosticError, bail, ensure};
+use crate::kernel::FileSlotError;
+use crate::kernel::{KernelError, KernelResult};
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::io::{self as host_io, Seek as _, SeekFrom, Write as _};
-use std::os::unix::fs::FileExt as _;
+use std::io::{self as host_io, Seek as _, SeekFrom};
 use std::rc::Rc;
+use tmpfs_syscalls::DirectoryError;
 
-use crate::guest::io::GuestInput;
+use crate::guest::io::{GuestInput, InputError, Output, OutputError};
 use crate::guest::memory::{
-    MemoryFault, move_bytes, read_c_string, read_u32, read_u64, write_u16, write_u32, write_u64,
+    KernelMemoryError, move_bytes, read_c_string, read_u32, read_u64, write_u16, write_u32,
+    write_u64,
 };
-use crate::image::{Device, FileData};
+use crate::image::{Device, FileData, FileReadError};
 use crate::kernel::{credentials, tmpfs::TempNode};
-use anyhow::{Context as _, bail, ensure};
 
-use super::super::address_space::{
-    MAP_FIXED_NOREPLACE, MAP_PRIVATE, PAGE, PRIVATE_MEMORY_LIMIT, READ, WRITE,
+use super::super::address_space::{PAGE, PRIVATE_MEMORY_LIMIT, READ};
+use super::super::initramfs::{
+    DirectoryReadError, FileMetadata, Filesystem, GuestPath, WorkingDirectory,
 };
-use super::super::initramfs::{FileMetadata, GuestPath, WorkingDirectory};
 use super::super::{
     DEFAULT_NOFILE, ElfLoader, FILE_TABLE_SIZE, PT_REGS_PC, PT_REGS_SP, Symbols, USER_STACK_BYTES,
     destination, translated,
 };
-use super::tcp_loopback::{SharedNetwork, TcpSocket};
+use super::tcp_loopback::{LingerWait, SharedNetwork, TcpSocket};
 use super::unix_socket::UnixSocketRegistry;
-use super::{CpuProbe, UserString};
+use super::{Completion, CpuProbe, SyscallError, SyscallResult, UserString, decode_return};
+
+fn read_redirected_at(
+    file: &std::fs::File,
+    offset: u64,
+    output: &mut [u8],
+) -> rustix::io::Result<usize> {
+    rustix::io::retry_on_intr(|| rustix::io::pread(file, &mut *output, offset))
+}
+
+// Redirected standard streams use host descriptors. Map their errors to
+// Linux AArch64 even on hosts with a different errno numbering scheme.
+fn stream_errno(error: rustix::io::Errno) -> u64 {
+    use rustix::io::Errno;
+    let number: i64 = match error {
+        Errno::PERM => 1,
+        Errno::INTR => 4,
+        Errno::NXIO => 6,
+        Errno::BADF => 9,
+        Errno::AGAIN => 11,
+        Errno::NOMEM => 12,
+        Errno::ACCESS => 13,
+        Errno::FAULT => 14,
+        Errno::ISDIR => 21,
+        Errno::INVAL => 22,
+        Errno::NOTTY => 25,
+        Errno::FBIG => 27,
+        Errno::NOSPC => 28,
+        Errno::SPIPE => 29,
+        Errno::ROFS => 30,
+        Errno::OVERFLOW => 75,
+        Errno::MSGSIZE => 90,
+        Errno::NOTSUP => 95,
+        Errno::CONNRESET => 104,
+        Errno::NOBUFS => 105,
+        Errno::NOTCONN => 107,
+        Errno::TIMEDOUT => 110,
+        Errno::DQUOT => 122,
+        _ => 5, // EIO
+    };
+    (-number) as u64
+}
 
 #[path = "async_io.rs"]
 mod async_io;
@@ -38,16 +83,20 @@ use cwd_syscall::GuestCwd;
 mod descriptors;
 #[path = "event_syscalls.rs"]
 mod event_syscalls;
+#[path = "futex_syscalls.rs"]
+mod futex_syscalls;
 #[path = "interval_timer.rs"]
 mod interval_timer;
 #[path = "timerfd.rs"]
 mod timerfd;
-use crate::kernel::timer::IntervalTimer;
+use crate::kernel::timer::{IntervalTimer, RealTimer};
 use descriptors::PipeEnd;
 pub(super) use descriptors::{ControlIo, OpenFile};
 pub(in crate::kernel) use descriptors::{FileState, Pipe};
 use event_syscalls::EventFile;
 pub(super) use process_syscalls::PID_MAX;
+#[path = "msg_syscalls.rs"]
+mod msg_syscalls;
 #[path = "pidfd.rs"]
 mod pidfd;
 #[path = "poll_syscall.rs"]
@@ -62,10 +111,14 @@ mod procfs;
 mod pty_syscalls;
 #[path = "resource_limits.rs"]
 mod resource_limits;
+#[path = "sem_syscalls.rs"]
+mod sem_syscalls;
 #[path = "shm_syscalls.rs"]
 mod shm_syscalls;
 #[path = "signal_syscalls.rs"]
 mod signal_syscalls;
+#[path = "tun_syscalls.rs"]
+mod tun_syscalls;
 pub(super) use signal_syscalls::Delivery;
 #[path = "socket_receive.rs"]
 mod socket_receive;
@@ -88,12 +141,16 @@ mod tmpfs_syscalls;
 mod transfer;
 #[path = "unix_socket_syscalls.rs"]
 mod unix_socket_syscalls;
+#[path = "vectored_io.rs"]
+mod vectored_io;
+use vectored_io::Iovec;
 #[path = "xattr_syscalls.rs"]
 mod xattr_syscalls;
 pub(super) use poll_syscall::PollWait;
 use process_syscalls::ChildProcess;
 pub(super) use process_syscalls::ChildStart;
 pub(super) use process_syscalls::ExecRequest;
+pub(super) use process_syscalls::InitReportError;
 pub(super) use threads::ThreadStop;
 use threads::Threads;
 
@@ -106,26 +163,24 @@ mod generated {
 pub(super) use generated::numbers::SYS_BRK;
 use generated::numbers::*;
 pub(super) use generated::numbers::{
-    SYS_EXIT, SYS_LSEEK, SYS_OPENAT, SYS_PRCTL, SYS_PRLIMIT64, SYS_RT_SIGRETURN, SYS_SCHED_YIELD,
-    SYS_SYSINFO, SYS_TGKILL, SYS_TKILL,
+    SYS_EXIT, SYS_GET_ROBUST_LIST, SYS_LSEEK, SYS_OPENAT, SYS_PRCTL, SYS_PRLIMIT64,
+    SYS_RT_SIGRETURN, SYS_SCHED_YIELD, SYS_SYSINFO, SYS_TGKILL, SYS_TKILL,
 };
 #[cfg(test)]
 pub(super) use generated::readdir::{
     LINUX_DIRENT64_FIELD_1, LINUX_DIRENT64_FIELD_2, LINUX_DIRENT64_FIELD_4,
 };
+pub(super) use generated::signal::flush_signal_handlers;
 #[cfg(test)]
 pub(super) use generated::stat::{STAT_FIELD_1, STAT_FIELD_2, STAT_FIELD_8, STAT_SIZE};
 use generated::{
     SYS_CALL_TABLE, WEAK_RSEQ, arch, clock, cwd, entry, exec_svc, exit, fork, futex, io, iter,
     limit, mmap, mprotect, mremap, msync, open, poll, random, readdir, sched, signal, stat, statfs,
-    time, unimplemented, util, utimes, vma,
+    time, unimplemented, util, utimes, uts, vma,
 };
 
-pub(super) fn name_of(number: u64) -> anyhow::Result<&'static str> {
-    SYS_CALL_TABLE
-        .get(usize::try_from(number)?)
-        .copied()
-        .context("Unknown Linux syscall table entry")
+pub(super) fn name_of(number: u64) -> Option<&'static str> {
+    SYS_CALL_TABLE.get(usize::try_from(number).ok()?).copied()
 }
 
 pub(super) fn table_size() -> u32 {
@@ -133,34 +188,59 @@ pub(super) fn table_size() -> u32 {
 }
 
 pub(super) fn short_name(number: u32) -> Option<&'static str> {
-    SYS_CALL_TABLE
-        .get(number as usize)?
+    name_of(u64::from(number))?
         .strip_prefix("__arm64_sys_")
         .filter(|name| *name != "ni_syscall")
 }
 
-fn dispatch(
+// Peers are suspended while the scheduler runs this syscall. Borrow their
+// tables only for this call so /proc observes the actual open descriptions
+// without maintaining a second descriptor table on every open and close.
+type Peers<'call, 'a, 'image> = &'call [Option<super::Process<'a, 'image>>];
+
+fn dispatch<'a, 'image>(
     memory: &mut [u8],
     symbols: &Symbols,
-    loader: &mut SyscallContext<'_, '_>,
+    loader: &mut SyscallContext<'a, 'image>,
+    peers: Peers<'_, 'a, 'image>,
     target: u64,
     regs: u64,
-) -> anyhow::Result<u64> {
+) -> KernelResult<u64> {
     let index = target
         .checked_sub(1)
-        .context("Null Linux syscall table entry")?;
+        .or_invariant("Null Linux syscall table entry")?;
     ensure!(
         index < SYS_CALL_TABLE.len() as u64,
         "Unknown Linux syscall table entry"
     );
-    match index {
+    let result = match index {
         SYS_BRK => mmap::__arm64_sys_brk(memory, symbols, loader, regs),
         SYS_MMAP => arch::__arm64_sys_mmap(memory, symbols, loader, regs),
+        SYS_ARM64_PERSONALITY => {
+            // Guest mappings already have deterministic addresses. Leave
+            // unsupported ABI and emulation flags out of the live task.
+            const PER_LINUX32: u32 = 8;
+            const ADDR_NO_RANDOMIZE: u32 = 0x40000;
+            let request = read_u32(memory, regs + entry::PT_REGS_FIELD_1 as u64)? as u32;
+            if matches!(request, 0 | ADDR_NO_RANDOMIZE | u32::MAX) || request & 0xff == PER_LINUX32
+            {
+                arch::__arm64_sys_arm64_personality(memory, symbols, loader, regs)
+            } else {
+                Ok(-95i64 as u64) // EOPNOTSUPP
+            }
+        }
         SYS_MUNMAP => mmap::__arm64_sys_munmap(memory, symbols, loader, regs),
         SYS_MPROTECT => mprotect::__arm64_sys_mprotect(memory, symbols, loader, regs),
         SYS_MREMAP => mremap::__arm64_sys_mremap(memory, symbols, loader, regs),
         SYS_MSYNC => msync::__arm64_sys_msync(memory, symbols, loader, regs),
         SYS_MADVISE => loader.madvise(memory, regs),
+        SYS_MINCORE => loader.mincore(memory, regs),
+        SYS_SEMGET | SYS_SEMCTL | SYS_SEMOP | SYS_SEMTIMEDOP => {
+            loader.semaphore_call(memory, regs, index)
+        }
+        SYS_MSGGET | SYS_MSGCTL | SYS_MSGSND | SYS_MSGRCV => {
+            loader.message_call(memory, regs, index)
+        }
         SYS_SHMGET | SYS_SHMAT | SYS_SHMDT | SYS_SHMCTL => loader.shm_call(memory, regs, index),
         SYS_SET_TID_ADDRESS => fork::__arm64_sys_set_tid_address(memory, symbols, loader, regs),
         SYS_CLONE => fork::__arm64_sys_clone(memory, symbols, loader, regs),
@@ -171,7 +251,9 @@ fn dispatch(
         SYS_WAIT4 => exit::__arm64_sys_wait4(memory, symbols, loader, regs),
         SYS_EXECVE => exec_svc::__arm64_sys_execve(memory, symbols, loader, regs),
         SYS_SET_ROBUST_LIST => futex::__arm64_sys_set_robust_list(memory, symbols, loader, regs),
+        SYS_GET_ROBUST_LIST => loader.get_robust_list(memory, regs),
         SYS_FUTEX => futex::__arm64_sys_futex(memory, symbols, loader, regs),
+        SYS_FUTEX_WAITV => futex::__arm64_sys_futex_waitv(memory, symbols, loader, regs),
         SYS_PRLIMIT64 => {
             let result = limit::__arm64_sys_prlimit64(memory, symbols, loader, regs)?;
             // Linux installs the new limit before copying out the old one,
@@ -189,12 +271,12 @@ fn dispatch(
         SYS_GETPID => limit::__arm64_sys_getpid(memory, symbols, loader, regs),
         SYS_GETPPID => Ok(loader.task.rootfs.jobs.borrow().parent(loader.task.pid)),
         SYS_GETCPU => loader.get_cpu(memory, regs),
-        SYS_GETPGID | SYS_GETSID | SYS_SETPGID | SYS_SETSID => {
-            loader.process_group_call(memory, regs, index)
-        }
+        SYS_GETPGID | SYS_GETSID | SYS_SETPGID | SYS_SETSID => loader
+            .process_group_call(memory, regs, index)
+            .map_err(KernelError::Memory),
         SYS_TGKILL => signal::__arm64_sys_tgkill(memory, symbols, loader, regs),
         SYS_TKILL => signal::__arm64_sys_tkill(memory, symbols, loader, regs),
-        SYS_KILL => loader.kill(memory, regs),
+        SYS_KILL => loader.kill(memory, regs).map_err(KernelError::Memory),
         SYS_GETTID => limit::__arm64_sys_gettid(memory, symbols, loader, regs),
         SYS_GETUID => limit::__arm64_sys_getuid(memory, symbols, loader, regs),
         SYS_GETEUID => limit::__arm64_sys_geteuid(memory, symbols, loader, regs),
@@ -203,7 +285,9 @@ fn dispatch(
         SYS_GETRESUID => loader.get_res_ids(memory, symbols, regs, false),
         SYS_GETRESGID => loader.get_res_ids(memory, symbols, regs, true),
         SYS_SETUID | SYS_SETGID | SYS_SETREUID | SYS_SETREGID | SYS_SETRESUID | SYS_SETRESGID => {
-            loader.set_ids(memory, regs, index)
+            loader
+                .set_ids(memory, regs, index)
+                .map_err(KernelError::Memory)
         }
         SYS_SETGROUPS | SYS_GETGROUPS => loader.group_list(memory, regs, index == SYS_SETGROUPS),
         SYS_CAPGET | SYS_CAPSET => loader.capability_call(memory, regs, index == SYS_CAPSET),
@@ -218,14 +302,49 @@ fn dispatch(
         | SYS_SCHED_GETPARAM
         | SYS_SCHED_GETAFFINITY
         | SYS_SCHED_SETAFFINITY => loader.scheduler_call(memory, regs, index),
+        SYS_SYSLOG => {
+            let action = read_u64(memory, regs)? as i32;
+            let address = read_u64(memory, regs + 8)?;
+            let length = read_u64(memory, regs + 16)? as i32;
+            let log = &loader.task.rootfs.kernel_log;
+            let privileged = loader.task.credentials.effective().0 == 0;
+            let result = log.syslog(action, address, length, privileged, |data| {
+                loader.store_user(address, data).map(|left| left == 0)
+            })?;
+            match result {
+                Some(result) => Ok(result as u64),
+                None => {
+                    loader.waiting = true;
+                    Ok(0)
+                }
+            }
+        }
         SYS_NEWUNAME => {
             let address = read_u64(memory, regs + entry::PT_REGS_FIELD_1 as u64)?;
-            let name = super::super::initramfs::guest_uts_name()?;
+            let name = loader.task.rootfs.uts_name()?;
             Ok(if loader.store_user(address, &name)? == 0 {
                 0
             } else {
                 -14i64 as u64
             })
+        }
+        SYS_SETHOSTNAME | SYS_SETDOMAINNAME => {
+            // The translated task's UTS pointer names a private workspace.
+            // Publish a successful update to the guest shared by all tasks.
+            let address = symbols.address("uts_namespace")? + uts::UTS_NAMESPACE_FIELD_0 as u64;
+            let mut name = loader.task.rootfs.uts_name()?;
+            destination(memory, address, name.len())?.copy_from_slice(&name);
+            let result = if index == SYS_SETHOSTNAME {
+                uts::__arm64_sys_sethostname(memory, symbols, loader, regs)?
+            } else {
+                uts::__arm64_sys_setdomainname(memory, symbols, loader, regs)?
+            };
+            if result == 0 {
+                let length = name.len();
+                name.copy_from_slice(destination(memory, address, length)?);
+                loader.task.rootfs.set_uts_name(name);
+            }
+            Ok(result)
         }
         SYS_CLOCK_GETTIME => clock::__arm64_sys_clock_gettime(memory, symbols, loader, regs),
         SYS_CLOCK_GETRES => clock::__arm64_sys_clock_getres(memory, symbols, loader, regs),
@@ -240,6 +359,11 @@ fn dispatch(
         SYS_GETTIMEOFDAY => time::__arm64_sys_gettimeofday(memory, symbols, loader, regs),
         SYS_SYSINFO => loader.system_info(memory, regs),
         SYS_GETRUSAGE => limit::__arm64_sys_getrusage(memory, symbols, loader, regs),
+        SYS_TIMES => {
+            let ticks = loader.clocks.elapsed().as_nanos() / clock_syscalls::TICK.as_nanos();
+            write_u64(memory, symbols.address("jiffies")?, ticks as u64)?;
+            limit::__arm64_sys_times(memory, symbols, loader, regs)
+        }
         SYS_PRCTL => loader.process_control(memory, regs),
         SYS_GETCWD if loader.working_directory.path(loader.task.rootfs).is_none() => {
             Ok(-2i64 as u64) // ENOENT
@@ -264,12 +388,13 @@ fn dispatch(
         SYS_MOUNT | SYS_UMOUNT => loader.mount_call(memory, regs, index),
         SYS_SYMLINKAT => loader.symlink_at(memory, regs),
         SYS_LINKAT => loader.link_at(memory, regs),
-        SYS_READLINKAT => stat::__arm64_sys_readlinkat(memory, symbols, loader, regs),
-        SYS_STATFS => statfs::__arm64_sys_statfs(memory, symbols, loader, regs),
-        SYS_FSTATFS => statfs::__arm64_sys_fstatfs(memory, symbols, loader, regs),
-        SYS_NEWFSTAT => stat::__arm64_sys_newfstat(memory, symbols, loader, regs),
-        SYS_NEWFSTATAT => stat::__arm64_sys_newfstatat(memory, symbols, loader, regs),
-        SYS_FACCESSAT => open::__arm64_sys_faccessat(memory, symbols, loader, regs),
+        SYS_READLINKAT => stat::__arm64_sys_readlinkat(memory, symbols, loader, peers, regs),
+        SYS_STATFS => statfs::__arm64_sys_statfs(memory, symbols, loader, peers, regs),
+        SYS_FSTATFS => statfs::__arm64_sys_fstatfs(memory, symbols, loader, peers, regs),
+        SYS_NEWFSTAT => stat::__arm64_sys_newfstat(memory, symbols, loader, peers, regs),
+        SYS_NEWFSTATAT => stat::__arm64_sys_newfstatat(memory, symbols, loader, peers, regs),
+        SYS_STATX => stat::__arm64_sys_statx(memory, symbols, loader, peers, regs),
+        SYS_FACCESSAT => open::__arm64_sys_faccessat(memory, symbols, loader, peers, regs),
         SYS_FACCESSAT2 => {
             // Both Linux entry points call do_faccessat. The older syscall
             // supplies zero flags while faccessat2 takes them from x3.
@@ -277,6 +402,7 @@ fn dispatch(
                 memory,
                 symbols,
                 loader,
+                peers,
                 read_u32(memory, regs)?,
                 read_u64(memory, regs + 8)?,
                 read_u32(memory, regs + 16)?,
@@ -284,11 +410,23 @@ fn dispatch(
             )?;
             Ok(i64::from(result as i32) as u64)
         }
-        SYS_TRUNCATE => open::__arm64_sys_truncate(memory, symbols, loader, regs),
-        SYS_UTIMENSAT => utimes::__arm64_sys_utimensat(memory, symbols, loader, regs),
-        SYS_OPENAT => open::__arm64_sys_openat(memory, symbols, loader, regs),
-        SYS_CLOSE => open::__arm64_sys_close(memory, symbols, loader, regs),
+        SYS_TRUNCATE => open::__arm64_sys_truncate(memory, symbols, loader, peers, regs),
+        SYS_UTIMENSAT => utimes::__arm64_sys_utimensat(memory, symbols, loader, peers, regs),
+        SYS_OPENAT => open::__arm64_sys_openat(memory, symbols, loader, peers, regs),
+        SYS_CLOSE => open::__arm64_sys_close(memory, symbols, loader, peers, regs),
+        SYS_READ | SYS_WRITE
+            if !loader.event_files.is_empty()
+                && let Some(file) = loader.descriptor_file(read_u32(memory, regs)? as u32)
+                && let Some(status) = loader.pty_io_stop(memory, file, index == SYS_WRITE)? =>
+        {
+            Ok(status)
+        }
         SYS_READ => io::__arm64_sys_read(memory, symbols, loader, regs),
+        SYS_WRITE | SYS_WRITEV | SYS_PWRITEV2
+            if let Some(write) = loader.pipe_writes.remove(&loader.threads.tid()) =>
+        {
+            write.resume(loader)
+        }
         SYS_READV | SYS_WRITEV | SYS_PREADV | SYS_PWRITEV | SYS_PREADV2 | SYS_PWRITEV2 => {
             loader.vectored_io(memory, symbols, regs, index)
         }
@@ -312,22 +450,22 @@ fn dispatch(
         SYS_SETXATTR | SYS_LSETXATTR | SYS_FSETXATTR | SYS_SETXATTRAT | SYS_GETXATTR
         | SYS_LGETXATTR | SYS_FGETXATTR | SYS_GETXATTRAT | SYS_LISTXATTR | SYS_LLISTXATTR
         | SYS_FLISTXATTR | SYS_LISTXATTRAT | SYS_REMOVEXATTR | SYS_LREMOVEXATTR
-        | SYS_FREMOVEXATTR | SYS_REMOVEXATTRAT => loader.xattr_call(memory, index, regs),
+        | SYS_FREMOVEXATTR | SYS_REMOVEXATTRAT => loader.xattr_call(peers, memory, index, regs),
         SYS_FLOCK => loader.flock(memory, regs),
         SYS_MEMFD_CREATE => loader.memfd_create(memory, regs),
         SYS_RENAMEAT | SYS_RENAMEAT2 => {
             loader.temporary_rename(memory, regs, index == SYS_RENAMEAT2)
         }
-        SYS_UMASK => loader.set_umask(memory, regs),
-        SYS_TEE => loader.tee(memory, regs),
+        SYS_UMASK => loader.set_umask(memory, regs).map_err(KernelError::Memory),
+        SYS_TEE => loader.tee(memory, regs).map_err(KernelError::Memory),
         SYS_COPY_FILE_RANGE | SYS_SENDFILE64 | SYS_SPLICE => {
             loader.transfer(memory, symbols, regs, index)
         }
-        SYS_LSEEK => io::__arm64_sys_lseek(memory, symbols, loader, regs),
-        SYS_GETDENTS64 => readdir::__arm64_sys_getdents64(memory, symbols, loader, regs),
+        SYS_LSEEK => io::__arm64_sys_lseek(memory, symbols, loader, peers, regs),
+        SYS_GETDENTS64 => readdir::__arm64_sys_getdents64(memory, symbols, loader, peers, regs),
         SYS_FCNTL => loader.fcntl(memory, regs),
         SYS_IOCTL => loader.ioctl(memory, regs),
-        SYS_PIPE2 | SYS_DUP | SYS_DUP3 | SYS_CLOSE_RANGE => {
+        SYS_PIPE2 | SYS_DUP | SYS_DUP3 | SYS_CLOSE_RANGE | SYS_UNSHARE => {
             loader.descriptor_call(memory, index, regs)
         }
         SYS_RT_SIGACTION => {
@@ -347,7 +485,32 @@ fn dispatch(
         SYS_EXIT_GROUP => exit::__arm64_sys_exit_group(memory, symbols, loader, regs),
         SYS_EXIT => exit::__arm64_sys_exit(memory, symbols, loader, regs),
         _ => Ok(-38i64 as u64),
+    };
+    // The generated write callback has no access to Linux file flags. Once
+    // it returns, honor the guest descriptor's O_NONBLOCK for every write
+    // path, including sendfile and splice. A nonblocking write returns any
+    // bytes already accepted instead of resuming the remaining iovecs.
+    if loader.waiting
+        && (loader.poll_wait.stdout || loader.poll_wait.stderr)
+        && matches!(result, Ok(n) if n == -11i64 as u64)
+    {
+        let output = match index {
+            SYS_WRITE | SYS_WRITEV | SYS_PWRITEV2 | SYS_SENDFILE64 => regs,
+            SYS_SPLICE => regs + 16,
+            _ => return result,
+        };
+        let fd = read_u32(memory, output)? as u32;
+        let file = loader
+            .descriptor_file(fd)
+            .or_invariant("Missing blocked output descriptor")?;
+        loader.waiting = loader.file_flags(memory, file)? & u64::from(O_NONBLOCK) == 0;
+        if !loader.waiting
+            && let Some(progress) = loader.interrupt_pipe_write()
+        {
+            return Ok(progress);
+        }
     }
+    result
 }
 
 const STACK_GUARD_GAP: u64 = 256 * PAGE as u64;
@@ -362,6 +525,8 @@ const LOOKUP_EMPTY: u64 = 1 << 3;
 const MAY_WRITE: u64 = 2;
 const O_CREAT: u64 = 0x40;
 const O_EXCL: u64 = 0x80;
+const O_NOCTTY: u64 = 0x100;
+const O_TRUNC: u64 = 0x200;
 const O_DIRECTORY: u64 = 0x4000;
 const O_DIRECT: u32 = 1 << 16; // Linux arm64
 const O_NOFOLLOW: u64 = 0x8000;
@@ -383,6 +548,8 @@ const F_GETOWN_EX: u64 = 16;
 const F_OFD_GETLK: u64 = 36;
 const F_OFD_SETLK: u64 = 37;
 const F_OFD_SETLKW: u64 = 38;
+const F_DUPFD_QUERY: u64 = 1027;
+const F_CREATED_QUERY: u64 = 1028;
 const F_SETPIPE_SZ: u64 = 1031;
 const F_GETPIPE_SZ: u64 = 1032;
 const S_IFMT: u16 = 0o170000;
@@ -400,6 +567,7 @@ const FMODE_PATH: u32 = 1 << 14;
 const FMODE_ATOMIC_POS: u32 = 1 << 15;
 const FMODE_CAN_READ: u32 = 1 << 17;
 const FMODE_CAN_WRITE: u32 = 1 << 18;
+const FMODE_CREATED: u32 = 1 << 20;
 const FMODE_STREAM: u32 = 1 << 21;
 const READ_GUEST_FILE: u64 = 1;
 const SEEK_GUEST_FILE: u64 = 2;
@@ -417,6 +585,16 @@ enum Stream {
     Terminal,
 }
 
+impl Stream {
+    fn output(self) -> Option<Output> {
+        match self {
+            Self::Input => None,
+            Self::Output | Self::Terminal => Some(Output::Stdout),
+            Self::Error => Some(Output::Stderr),
+        }
+    }
+}
+
 struct PathScratch {
     access_cred: u64,
     filename: u64,
@@ -427,11 +605,16 @@ struct PathScratch {
     mount: u64,
 }
 
+enum ActiveLink {
+    Path(Vec<u8>),
+    Task(procfs::TaskLink),
+}
+
 struct ActivePath {
     // Pure stat/access lookups do not allocate private image inodes.
     image: Option<Vec<u8>>,
     metadata: FileMetadata,
-    link: Option<Vec<u8>>,
+    link: Option<ActiveLink>,
     temporary: Option<Rc<TempNode>>,
 }
 
@@ -447,25 +630,50 @@ impl ActivePath {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Descriptor {
     file: Option<u64>,
     close_on_exec: bool,
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("Guest exited with status {0}")]
-pub(super) struct GuestExit(pub(super) u8);
+struct PreparedContext {
+    transfer_scratch: transfer::Scratch,
+    layout: procfs::ExecLayout,
+    scratch: PathScratch,
+    vma_scratch: u64,
+    msync_file: u64,
+    resource_limits: u64,
+    sighand: u64,
+    threads: Threads,
+    pid_namespace: u64,
+    immediate_poll: u64,
+    clocks: GuestClocks,
+    cwd: GuestCwd,
+}
+
+// Control can reject an execution without losing the CPU and task slot.
+pub(super) struct Unstarted<'a, 'image> {
+    pub(super) error: KernelError,
+    pub(super) task: &'a mut ElfLoader<'image>,
+    pub(super) cpu: &'a mut CpuProbe,
+}
 
 pub(super) struct SyscallContext<'a, 'image> {
     pub(super) task: &'a mut ElfLoader<'image>,
     pub(super) cpu: &'a mut CpuProbe,
+    pub(super) vm: Rc<super::process_memory::Vm>,
     pub(super) layout: procfs::ExecLayout,
     scratch: PathScratch,
-    transfer_scratch: Option<transfer::Scratch>,
+    transfer_scratch: transfer::Scratch,
     name_live: bool,
     path: Option<ActivePath>,
-    files: BTreeMap<u32, Descriptor>,
+    files: descriptors::FileTable,
+    parked_files: BTreeMap<u32, descriptors::FileTable>,
+    blocked_files: BTreeMap<u64, descriptors::BlockedFiles>,
     pipes: BTreeMap<u64, Rc<PipeEnd>>,
+    pipe_writes: BTreeMap<u64, descriptors::PendingPipeWrite>,
+    pub(super) semaphores: sem_syscalls::Semaphores<'image>,
+    message_waits: BTreeMap<u64, msg_syscalls::Pending>,
     fifo_waiters: BTreeMap<u64, tmpfs_syscalls::FifoOpen>,
     receives: BTreeMap<u64, socket_receive::PendingReceive<'image>>,
     pub(super) sockets: BTreeMap<u64, Rc<Socket<'image>>>,
@@ -491,11 +699,12 @@ pub(super) struct SyscallContext<'a, 'image> {
     resource_limits: u64,
     limit_task_lock: bool,
     limit_target: Option<resource_limits::Target>,
+    robust_peer: Option<futex_syscalls::PeerList>,
     sighand: u64,
     signal_locked: bool,
     thread_signal: Option<signal_syscalls::ThreadSignal>,
     signal_trampoline: Option<u64>,
-    pub(super) alarm: IntervalTimer,
+    pub(super) alarm: RealTimer,
     pub(super) cpu_timers: interval_timer::CpuTimers,
     // Skip the job table lookup on the hot path for processes without timers.
     has_posix_timers: bool,
@@ -507,8 +716,10 @@ pub(super) struct SyscallContext<'a, 'image> {
     pub(super) threads: Threads,
     pid_namespace: u64,
     pending_exec: Option<ExecRequest>,
+    pending_exit: Option<u8>,
     pending_proc: Option<procfs::DeferredSnapshot>,
     pub(super) waiting: bool,
+    pub(super) linger_wait: Option<LingerWait>,
     pub(super) poll_wait: PollWait,
     immediate_poll: u64,
     pub(super) umask: u16,
@@ -517,10 +728,18 @@ pub(super) struct SyscallContext<'a, 'image> {
     pub(super) guest_usage: (u64, u64, u16),
     cwd: GuestCwd,
     access_override: bool,
-    pub(super) working_directory: WorkingDirectory,
+    pub(super) working_directory: Rc<WorkingDirectory>,
 }
 
 impl<'a, 'image> SyscallContext<'a, 'image> {
+    fn can_set_uts_name(&self, capability: u64) -> Result<u64, DiagnosticError> {
+        const CAP_SYS_ADMIN: u64 = 21;
+        ensure!(capability == CAP_SYS_ADMIN, "Unexpected UTS capability");
+        // The guest has one UTS namespace. Its root can change only this
+        // guest's names. The host's name and credentials are never consulted.
+        Ok(u64::from(self.task.credentials.root()))
+    }
+
     pub(super) fn events(&self) -> super::Events<'image> {
         super::Events {
             log: self
@@ -539,7 +758,16 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         cpu: &'a mut CpuProbe,
         memory: &mut [u8],
         symbols: &mut Symbols,
-    ) -> anyhow::Result<Self> {
+    ) -> KernelResult<Self> {
+        // The caller is starting a required process and cannot continue.
+        Self::try_new(task, cpu, memory, symbols).map_err(|failure| failure.error)
+    }
+
+    fn prepare(
+        task: &mut ElfLoader<'image>,
+        memory: &mut [u8],
+        symbols: &mut Symbols,
+    ) -> KernelResult<PreparedContext> {
         ensure!(
             task.exec_finalized,
             "Guest exec must finish before starting syscall dispatch"
@@ -555,6 +783,8 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
                 && entry::PT_REGS_SIZE == utimes::PT_REGS_SIZE
                 && entry::PT_REGS_SIZE == io::PT_REGS_SIZE
                 && entry::PT_REGS_SIZE == arch::PT_REGS_SIZE
+                && entry::PT_REGS_FIELD_1 == arch::PT_REGS_FIELD_1
+                && arch::TASK_STRUCT_FIELD_50 == translated::TASK_STRUCT_FIELD_50
                 && entry::PT_REGS_SIZE == mprotect::PT_REGS_SIZE
                 && entry::PT_REGS_SIZE == fork::PT_REGS_SIZE
                 && entry::PT_REGS_SIZE == futex::PT_REGS_SIZE
@@ -635,6 +865,9 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
             ),
             ("cp_new_stat.frame", stat::CP_NEW_STAT_FRAME_BYTES),
             ("vfs_statx.frame", stat::VFS_STATX_FRAME_BYTES),
+            ("do_statx.frame", stat::DO_STATX_FRAME_BYTES),
+            ("do_statx_fd.frame", stat::DO_STATX_FD_FRAME_BYTES),
+            ("cp_statx.frame", stat::CP_STATX_FRAME_BYTES),
             ("ksys_truncate.frame", open::KSYS_TRUNCATE_FRAME_BYTES),
             (
                 "__arm64_sys_utimensat.frame",
@@ -711,6 +944,22 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
             ),
             ("do_futex.frame", futex::DO_FUTEX_FRAME_BYTES),
             (
+                "__arm64_sys_futex_waitv.frame",
+                futex::__ARM64_SYS_FUTEX_WAITV_FRAME_BYTES,
+            ),
+            (
+                "futex_parse_waitv.frame",
+                futex::FUTEX_PARSE_WAITV_FRAME_BYTES,
+            ),
+            (
+                "futex2_setup_timeout.frame",
+                futex::FUTEX2_SETUP_TIMEOUT_FRAME_BYTES,
+            ),
+            // Linux fills in these opaque queue fields. The scheduler uses
+            // guest keys and indices instead of kernel callbacks.
+            ("futex_q_init", futex::FUTEX_Q_SIZE),
+            ("futex_wake_mark", 8),
+            (
                 "__arm64_sys_getcwd.frame",
                 cwd::__ARM64_SYS_GETCWD_FRAME_BYTES,
             ),
@@ -775,9 +1024,35 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
                 exit::KERNEL_WAITID_PREPARE_FRAME_BYTES,
             ),
             ("kernel_wait4.frame", exit::KERNEL_WAIT4_FRAME_BYTES),
+            (
+                "__arm64_sys_times.frame",
+                limit::__ARM64_SYS_TIMES_FRAME_BYTES,
+            ),
+            (
+                "__arm64_sys_sethostname.frame",
+                uts::__ARM64_SYS_SETHOSTNAME_FRAME_BYTES,
+            ),
+            (
+                "__arm64_sys_setdomainname.frame",
+                uts::__ARM64_SYS_SETDOMAINNAME_FRAME_BYTES,
+            ),
         ] {
             symbols.0.insert(name, task.arena.allocate(bytes)?);
         }
+        const _: () = assert!(uts::NEW_UTSNAME_SIZE == crate::kernel::initramfs::UTS_NAME_BYTES);
+        const _: () = assert!(uts::TASK_STRUCT_SIZE == translated::TASK_STRUCT_SIZE);
+        let proxy = task.arena.allocate(uts::NSPROXY_SIZE)?;
+        symbols
+            .0
+            .insert("jiffies", task.arena.allocate_aligned(8, 64)?);
+        let namespace = task.arena.allocate(uts::UTS_NAMESPACE_SIZE)?;
+        write_u64(
+            memory,
+            task.current_task + uts::TASK_STRUCT_FIELD_92 as u64,
+            proxy,
+        )?;
+        write_u64(memory, proxy + uts::NSPROXY_FIELD_1 as u64, namespace)?;
+        symbols.0.insert("uts_namespace", namespace);
         for &(name, bytes) in [
             entry::PRIVATE_BYTES,
             arch::PRIVATE_BYTES,
@@ -931,16 +1206,67 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         let threads = Threads::new(task.pid, task.arena.allocate(fork::PID_SIZE)?);
         let layout = procfs::ExecLayout::read(memory, task.mm)?;
         let immediate_poll = task.arena.allocate(poll::TIMESPEC64_SIZE)?;
+        let transfer_scratch = transfer::Scratch::allocate(task)?;
+        transfer_scratch.initialize(memory)?;
+        Ok(PreparedContext {
+            transfer_scratch,
+            layout,
+            scratch,
+            vma_scratch,
+            msync_file,
+            resource_limits,
+            sighand,
+            threads,
+            pid_namespace,
+            immediate_poll,
+            clocks,
+            cwd,
+        })
+    }
+
+    pub(super) fn try_new(
+        task: &'a mut ElfLoader<'image>,
+        cpu: &'a mut CpuProbe,
+        memory: &mut [u8],
+        symbols: &mut Symbols,
+    ) -> Result<Self, Unstarted<'a, 'image>> {
+        let PreparedContext {
+            transfer_scratch,
+            layout,
+            scratch,
+            vma_scratch,
+            msync_file,
+            resource_limits,
+            sighand,
+            threads,
+            pid_namespace,
+            immediate_poll,
+            clocks,
+            cwd,
+        } = match Self::prepare(task, memory, symbols) {
+            Ok(prepared) => prepared,
+            Err(error) => return Err(Unstarted { error, task, cpu }),
+        };
+        let files = descriptors::FileTable::new(&task.rootfs.record_locks);
         let mut context = Self {
+            vm: Rc::new(super::process_memory::Vm {
+                id: task.rootfs.futexes.new_space(),
+                holder: Cell::new(task.pid),
+            }),
             task,
             cpu,
             layout,
             scratch,
-            transfer_scratch: None,
+            transfer_scratch,
             name_live: false,
             path: None,
-            files: BTreeMap::new(),
+            files,
+            parked_files: BTreeMap::new(),
+            blocked_files: BTreeMap::new(),
             pipes: BTreeMap::new(),
+            pipe_writes: BTreeMap::new(),
+            semaphores: Default::default(),
+            message_waits: BTreeMap::new(),
             fifo_waiters: BTreeMap::new(),
             receives: BTreeMap::new(),
             sockets: BTreeMap::new(),
@@ -966,11 +1292,12 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
             resource_limits,
             limit_task_lock: false,
             limit_target: None,
+            robust_peer: None,
             sighand,
             signal_locked: false,
             thread_signal: None,
             signal_trampoline: None,
-            alarm: IntervalTimer::default(),
+            alarm: RealTimer::default(),
             cpu_timers: interval_timer::CpuTimers::default(),
             has_posix_timers: false,
             children: BTreeMap::new(),
@@ -981,8 +1308,10 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
             threads,
             pid_namespace,
             pending_exec: None,
+            pending_exit: None,
             pending_proc: None,
             waiting: false,
+            linger_wait: None,
             poll_wait: PollWait::default(),
             immediate_poll,
             umask: 0o022,
@@ -991,13 +1320,19 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
             guest_usage: (PRIVATE_MEMORY_LIMIT, 0, 1),
             cwd,
             access_override: false,
-            working_directory: WorkingDirectory::default(),
+            working_directory: Rc::default(),
         };
-        context.install_streams(memory)?;
-        Ok(context)
+        match context.install_streams(memory) {
+            Ok(()) => Ok(context),
+            Err(error) => Err(Unstarted {
+                error,
+                task: context.task,
+                cpu: context.cpu,
+            }),
+        }
     }
 
-    fn install_stream_operations(&mut self, memory: &mut [u8]) -> anyhow::Result<u64> {
+    fn install_stream_operations(&mut self, memory: &mut [u8]) -> KernelResult<u64> {
         let ops = self.task.arena.allocate(io::FILE_OPERATIONS_SIZE)?;
         write_u64(
             memory,
@@ -1025,7 +1360,7 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         }
     }
 
-    fn install_streams(&mut self, memory: &mut [u8]) -> anyhow::Result<()> {
+    fn install_streams(&mut self, memory: &mut [u8]) -> KernelResult<()> {
         self.stream_operations = self.install_stream_operations(memory)?;
         self.zero_operations = self.install_stream_operations(memory)?;
         // The translated mmap check only tests whether this operation is present.
@@ -1039,17 +1374,20 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
             .into_iter()
             .enumerate()
         {
-            let file = self.task.open(memory, FileData::Bytes(b""))?;
-            let handle = self
-                .task
-                .files
-                .get_mut(&file)
-                .context("Missing guest stream handle")?;
+            let inode = self.task.rootfs.new_stream_inode();
+            let (file, handle) = match self.task.open(memory, FileData::Bytes(b"")) {
+                Ok(pair) => pair,
+                Err(FileSlotError::Full) => {
+                    crate::diagnostic::bail!("Missing reserved guest file slot")
+                }
+                Err(FileSlotError::Occupied(error)) => return Err(KernelError::Diagnostic(error)),
+                Err(FileSlotError::Memory(error)) => return Err(KernelError::Memory(error)),
+            };
             let mode = S_IFIFO | 0o600;
             write_u16(memory, handle.inode, mode)?;
             handle.metadata = Some(FileMetadata {
                 filesystem: crate::kernel::initramfs::Filesystem::Pipe,
-                inode: u64::MAX - fd as u64,
+                inode,
                 mode,
                 owner: (0, 0),
                 links: 1,
@@ -1104,19 +1442,55 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
 
     pub(super) fn dispatch_svc(
         &mut self,
+        peers: Peers<'_, 'a, 'image>,
         memory: &mut [u8],
         symbols: &Symbols,
         registers: &[u64; 31],
         pc: u64,
         sp: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> SyscallResult {
+        match self.linux_svc(peers, memory, symbols, registers, pc, sp) {
+            Ok(value) => match self.pending_exit.take() {
+                Some(status) => Ok(Completion::Exited(status)),
+                None => decode_return(value),
+            },
+            Err(error) => Err(SyscallError::Internal(error)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn expect_return(
+        &mut self,
+        memory: &mut [u8],
+        symbols: &Symbols,
+        registers: &[u64; 31],
+        pc: u64,
+        sp: u64,
+    ) -> KernelResult<u64> {
+        match self.dispatch_svc(&[], memory, symbols, registers, pc, sp) {
+            Ok(Completion::Returned(value)) => Ok(value),
+            Ok(Completion::Exited(status)) => bail!("Unexpected guest exit {status}"),
+            Err(SyscallError::Guest(errno)) => Ok(errno.encode()),
+            Err(SyscallError::Internal(error)) => Err(error),
+        }
+    }
+
+    fn linux_svc(
+        &mut self,
+        peers: Peers<'_, 'a, 'image>,
+        memory: &mut [u8],
+        symbols: &Symbols,
+        registers: &[u64; 31],
+        pc: u64,
+        sp: u64,
+    ) -> KernelResult<u64> {
         let regs = self.task.stack + PT_REGS_SP - REGISTER_BYTES;
         let register_bytes = registers.map(u64::to_le_bytes);
-        let offset = usize::try_from(regs).map_err(|_| MemoryFault(regs))?;
+        let offset = usize::try_from(regs).map_err(|_| KernelMemoryError(regs))?;
         memory
             .get_mut(offset..)
             .and_then(|tail| tail.first_chunk_mut::<{ REGISTER_BYTES as usize }>())
-            .ok_or(MemoryFault(regs))?
+            .ok_or(KernelMemoryError(regs))?
             .copy_from_slice(register_bytes.as_flattened());
         write_u64(memory, self.task.stack + PT_REGS_SP, sp)?;
         write_u64(memory, self.task.stack + PT_REGS_PC, pc)?;
@@ -1129,7 +1503,7 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
             )?;
             write_u32(memory, *file + io::FILE_FIELD_6 as u64, state.flags.get())?;
         }
-        entry::do_el0_svc(memory, symbols, self, regs)?;
+        entry::do_el0_svc(memory, symbols, self, peers, regs)?;
         for (file, state) in shared.into_iter().flatten() {
             let position = read_u64(memory, file + io::FILE_FIELD_12 as u64)?;
             // Positioned reads do not consume stdin. Publish only the position
@@ -1189,52 +1563,7 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         Ok(read_u64(memory, regs)?)
     }
 
-    fn syscall_call(
-        &mut self,
-        memory: &mut [u8],
-        symbols: &Symbols,
-        function: &str,
-        args: &[u64],
-    ) -> anyhow::Result<u64> {
-        match (function, args) {
-            // The guest administrator may restore a hard limit up to
-            // sysctl_nr_open. No host resource limits are changed.
-            ("capable", &[24]) => Ok(u64::from(self.task.credentials.root())),
-            ("down_write_killable" | "up_write", &[_]) => self.task.call(memory, function, args),
-            ("__task_pid_nr_ns", &[task, kind @ (0 | 1), 0]) => {
-                ensure!(task == self.task.current_task, "Unknown guest thread");
-                Ok(if kind == 0 {
-                    self.threads.tid()
-                } else {
-                    self.task.pid
-                })
-            }
-            ("do_brk_flags", &[_, 0, address, len, 0]) => {
-                ensure!(
-                    self.task.stack_lock,
-                    "Heap mapping without the mmap write lock"
-                );
-                Ok(
-                    match self.task.user.map(
-                        address,
-                        len,
-                        READ | WRITE,
-                        MAP_PRIVATE | MAP_FIXED_NOREPLACE,
-                        None,
-                    ) {
-                        Ok(_) => 0,
-                        Err(error) => error.errno(),
-                    },
-                )
-            }
-            ("do_vmi_align_munmap", &[_, _, _, start, end, _, unlock]) => {
-                self.unmap_vmas(memory, symbols, start..end, unlock != 0)
-            }
-            _ => self.vm_call(memory, function, args),
-        }
-    }
-
-    fn system_info(&mut self, memory: &[u8], regs: u64) -> anyhow::Result<u64> {
+    fn system_info(&mut self, memory: &[u8], regs: u64) -> KernelResult<u64> {
         let address = read_u64(memory, regs + entry::PT_REGS_FIELD_1 as u64)?;
         let (total, used, tasks) = self.guest_usage;
         let (total, used) = self
@@ -1269,7 +1598,7 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         symbols: &Symbols,
         regs: u64,
         group: bool,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         let credentials = read_u64(
             memory,
             self.task.current_task + limit::TASK_STRUCT_FIELD_86 as u64,
@@ -1307,13 +1636,15 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         Ok(0)
     }
 
-    fn signal_call(&mut self, memory: &mut [u8], call: &str, args: &[u64]) -> anyhow::Result<u64> {
+    fn signal_call(&mut self, memory: &mut [u8], call: &str, args: &[u64]) -> KernelResult<u64> {
         match (call, args) {
             ("dequeue_signal", &[blocked, info, _]) if self.signal_locked => {
                 return self.dequeue_signal(memory, blocked, info);
             }
             ("schedule_hrtimeout_range", &[timeout, _, 1]) if !self.signal_locked => {
-                return self.signal_timeout(memory, timeout);
+                return self
+                    .signal_timeout(memory, timeout)
+                    .map_err(KernelError::Memory);
             }
             ("do_send_specific", &[tgid, tid, sig, info]) => {
                 self.thread_signal = Some(signal_syscalls::ThreadSignal::read(
@@ -1374,33 +1705,39 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         Ok(0)
     }
 
-    fn exit_task(&self, encoded: u64) -> anyhow::Result<()> {
+    fn exit_task(&mut self, encoded: u64) -> Result<(), DiagnosticError> {
         ensure!(
             !self.signal_locked && encoded & !0xff00 == 0,
             "Unexpected guest wait status {encoded:#x}"
         );
-        Err(GuestExit((encoded >> 8) as u8).into())
+        self.pending_exit = Some((encoded >> 8) as u8);
+        Ok(())
     }
 
     fn lookup_guest_path(
         &self,
+        peers: Peers<'_, 'a, 'image>,
+        memory: &[u8],
         dfd: i32,
         name: &[u8],
         follow: bool,
-    ) -> anyhow::Result<Result<ActivePath, i32>> {
+    ) -> Result<ActivePath, DirectoryError> {
         // Callers reject empty names unless AT_EMPTY_PATH is in effect.
         // An open descriptor may outlive the last name of its inode.
         if name.is_empty() && dfd != AT_FDCWD {
             let Some(file) = self.descriptor_file(dfd as u32) else {
-                return Ok(Err(9));
+                return Err(DirectoryError::Guest(9));
             };
-            let temporary = self.task.file(file)?.temporary.clone();
-            let metadata = self.file_metadata(file)?;
+            let handle = self.task.file(file).map_err(DirectoryError::InvalidState)?;
+            let temporary = handle.temporary.clone();
+            let metadata = self
+                .file_metadata(file)
+                .map_err(DirectoryError::InvalidState)?;
             let link = if let Some(node) = &temporary {
                 node.link()
             } else if metadata.mode & S_IFMT == S_IFLNK {
-                if let FileData::Generated(target) = &self.task.file(file)?.data {
-                    Some(target.as_ref())
+                if let FileData::Generated(target) = &handle.data {
+                    Some(target.as_ref().as_ref())
                 } else {
                     self.task.rootfs.image_link(metadata.inode)
                 }
@@ -1410,58 +1747,100 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
             let active = ActivePath {
                 image: None,
                 metadata,
-                link: link.map(<[u8]>::to_vec),
+                link: link.map(|path| ActiveLink::Path(path.to_vec())),
                 temporary,
             };
-            return Ok(Ok(active));
+            return Ok(active);
         }
         let name = if name.is_empty() {
             b".".as_slice()
         } else {
             name
         };
-        let name = match self.path_at(dfd, name)? {
-            Ok(name) => name,
-            Err(error) => return Ok(Err(error)),
-        };
-        let name = name.as_ref();
-        let executable = self.task.executable_alias(name);
-        let executable_link = executable.is_some();
-        let resolved_name = executable.unwrap_or(name);
-        let rootfs = self.task.rootfs;
-        let proc_fd = if let Some(fd) = self.proc_fd(name, follow) {
-            let Some(file) = self.descriptor_file(fd) else {
-                return Ok(Err(2)); // ENOENT
-            };
-            Some((fd, file))
+        let lookup = self.lookup_at_follow(dfd, name, follow)?;
+        let name = lookup.name.as_ref();
+        let executable = if follow {
+            self.proc_executable(name).map_err(DirectoryError::Guest)?
         } else {
             None
         };
+        let executable_link = executable.is_some();
+        let resolved_name = executable.as_ref().map_or(name, |p| p.path.as_slice());
+        let rootfs = self.task.rootfs;
+        let proc_fd = match self.proc_entry(name, follow) {
+            Some(procfs::ProcEntry::Fd(pid, fd)) => {
+                let source = self.proc_owner(peers, pid).map_err(DirectoryError::Guest)?;
+                let file = source
+                    .proc_descriptor(pid, fd)
+                    .ok_or(DirectoryError::Guest(2))?;
+                Some((source, pid, fd, file))
+            }
+            Some(procfs::ProcEntry::File(procfs::ProcFile::FdInfo { pid, fd })) => {
+                self.proc_owner(peers, pid)
+                    .map_err(DirectoryError::Guest)?
+                    .proc_descriptor(pid, fd)
+                    .ok_or(DirectoryError::Guest(2))?;
+                None
+            }
+            _ => None,
+        };
         let proc_link = if follow {
             None
-        } else if let Some((fd, file)) = proc_fd {
-            Some(self.proc_fd_link(fd, file)?)
+        } else if let Some((source, pid, fd, file)) = proc_fd {
+            Some(
+                source
+                    .proc_fd_link(memory, pid, fd, file)
+                    .map_err(DirectoryError::InvalidState)?,
+            )
+        } else if let Some(link) = self.proc_task_link(name) {
+            // lstat can see a task link even when readlink is denied.
+            return Ok(ActivePath {
+                image: None,
+                metadata: link.metadata(self),
+                link: Some(ActiveLink::Task(link)),
+                temporary: None,
+            });
         } else {
             self.proc_self_link(name)
                 .map(|(metadata, path)| (metadata, Some(path)))
         };
         let mut temporary = None;
         let mut image_path = None;
-        let (mut metadata, mut link) = if let Some((metadata, target)) = &proc_link {
+        let (metadata, link) = if let Some((metadata, target)) = &proc_link {
             (*metadata, target.clone())
-        } else if let Some((_, file)) = proc_fd {
-            temporary = self.task.file(file)?.temporary.clone();
-            (self.file_metadata(file)?, None)
+        } else if let Some((source, _, _, file)) = proc_fd {
+            let handle = source
+                .task
+                .file(file)
+                .map_err(DirectoryError::InvalidState)?;
+            temporary = handle.temporary.clone();
+            let metadata = match handle.live_metadata(
+                source
+                    .file_metadata(file)
+                    .map_err(DirectoryError::InvalidState)?,
+            ) {
+                Ok(metadata) => metadata,
+                Err(error) => return Err(DirectoryError::Guest(error)),
+            };
+            (metadata, None)
+        } else if let Some(text) = executable.as_ref().and_then(|p| p.text.as_ref()) {
+            temporary = Some(text.node.clone());
+            (text.node.metadata(), None)
         } else if let Some(directory) = self.proc_directory(resolved_name, follow) {
-            (directory.metadata(self.threads.count()), None)
+            (directory.metadata(self), None)
         } else if let Some(info) = self.proc_file(resolved_name) {
             (info.metadata(), None)
         } else {
             let identity = self.task.credentials.file_identity(self.access_override);
-            match rootfs.resolve(resolved_name, follow || executable_link, identity) {
+            match rootfs.resolve_at(
+                resolved_name,
+                follow || executable_link,
+                identity,
+                if executable_link { None } else { lookup.start },
+            ) {
                 Ok(GuestPath::Temporary(path)) => {
                     let Some(node) = path.node else {
-                        return Ok(Err(2));
+                        return Err(DirectoryError::Guest(2));
                     };
                     let result = (node.metadata(), node.link().map(<[u8]>::to_vec));
                     temporary = Some(node);
@@ -1475,20 +1854,15 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
                     temporary = image.changed_directory;
                     result
                 }
-                Err(error) => return Ok(Err(error)),
+                Err(error) => return Err(DirectoryError::Guest(error)),
             }
         };
-        if executable_link && !follow {
-            metadata.mode = S_IFLNK | 0o777;
-            metadata.size = resolved_name.len() as u64;
-            link = Some(resolved_name.to_vec());
-        }
-        Ok(Ok(ActivePath {
+        Ok(ActivePath {
             image: image_path,
             metadata,
-            link,
+            link: link.map(ActiveLink::Path),
             temporary,
-        }))
+        })
     }
 
     fn activate_path(
@@ -1496,7 +1870,7 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         memory: &mut [u8],
         path: u64,
         active: ActivePath,
-    ) -> anyhow::Result<u64> {
+    ) -> Result<u64, KernelMemoryError> {
         let scratch = &self.scratch;
         write_u32(
             memory,
@@ -1514,7 +1888,40 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         Ok(0)
     }
 
-    fn path_call(&mut self, memory: &mut [u8], call: &str, args: &[u64]) -> anyhow::Result<u64> {
+    fn filename_lookup(
+        &mut self,
+        peers: Peers<'_, 'a, 'image>,
+        memory: &mut [u8],
+        dfd: u64,
+        name: u64,
+        flags: u64,
+        path: u64,
+    ) -> KernelResult<u64> {
+        let scratch = &self.scratch;
+        if name > (-4096i64) as u64 {
+            return Ok(name);
+        }
+        ensure!(self.path.is_none(), "Guest path is already borrowed");
+        let name = if name == 0 {
+            b".".as_slice()
+        } else {
+            ensure!(
+                self.name_live && name == scratch.filename,
+                "Invalid guest filename lookup"
+            );
+            read_c_string(memory, scratch.bytes)?
+        };
+        let follow = flags & LOOKUP_FOLLOW != 0;
+        match self.lookup_guest_path(peers, memory, dfd as i32, name, follow) {
+            Ok(active) => self
+                .activate_path(memory, path, active)
+                .map_err(KernelError::Memory),
+            Err(DirectoryError::Guest(error)) => Ok((-i64::from(error)) as u64),
+            Err(DirectoryError::InvalidState(error)) => Err(KernelError::Diagnostic(error)),
+        }
+    }
+
+    fn path_call(&mut self, memory: &mut [u8], call: &str, args: &[u64]) -> KernelResult<u64> {
         let scratch = &self.scratch;
         match (call, args) {
             ("getname_flags" | "getname_uflags", &[address, _])
@@ -1540,26 +1947,6 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
                     UserString::TooLong => return Ok(-36i64 as u64),
                 }
             }
-            ("filename_lookup", &[dfd, name, flags, path, 0]) => {
-                if name > (-4096i64) as u64 {
-                    return Ok(name);
-                }
-                ensure!(self.path.is_none(), "Guest path is already borrowed");
-                let name = if name == 0 {
-                    b".".as_slice()
-                } else {
-                    ensure!(
-                        self.name_live && name == scratch.filename,
-                        "Invalid guest filename lookup"
-                    );
-                    read_c_string(memory, scratch.bytes)?
-                };
-                let follow = flags & LOOKUP_FOLLOW != 0;
-                return match self.lookup_guest_path(dfd as i32, name, follow)? {
-                    Ok(active) => self.activate_path(memory, path, active),
-                    Err(error) => Ok((-i64::from(error)) as u64),
-                };
-            }
             ("vfs_utimes", &[path, times]) => {
                 let node = if let Some(active) = &self.path {
                     ensure!(
@@ -1573,17 +1960,22 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
                 } else {
                     let file = path
                         .checked_sub(utimes::FILE_FIELD_10 as u64)
-                        .context("Invalid guest timestamp descriptor")?;
+                        .or_invariant("Invalid guest timestamp descriptor")?;
                     self.task.file(file)?.temporary.clone()
                 };
-                return self.update_file_times(memory, node.as_deref(), times);
+                return self
+                    .update_file_times(memory, node.as_deref(), times)
+                    .map_err(KernelError::Memory);
             }
             ("vfs_truncate", &[path, length]) => {
                 ensure!(
                     read_u64(memory, path + stat::PATH_FIELD_1 as u64)? == scratch.dentry,
                     "Invalid guest truncate path"
                 );
-                let target = self.path.as_ref().context("Missing guest truncate path")?;
+                let target = self
+                    .path
+                    .as_ref()
+                    .or_invariant("Missing guest truncate path")?;
                 match target.metadata.mode & S_IFMT {
                     S_IFDIR => return Ok(-21i64 as u64), // EISDIR
                     S_IFREG => {}
@@ -1600,11 +1992,15 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
                 ) {
                     return Ok(-13i64 as u64); // EACCES
                 }
-                if !self.may_resize(memory, node.metadata().size, length)? {
+                let size = match node.content_size() {
+                    Ok(size) => size,
+                    Err(error) => return Ok((-i64::from(error)) as u64),
+                };
+                if !self.may_resize(memory, size, length)? {
                     return Ok(-27i64 as u64);
                 }
                 return Ok(node
-                    .truncate_by_path(length)
+                    .truncate_by_path(self.task.credentials.file_identity(false), length)
                     .map_or_else(|e| (-i64::from(e)) as u64, |()| 0));
             }
             ("touch_atime", &[path]) => {
@@ -1616,10 +2012,15 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
             }
             ("vfs_readlink", &[dentry, buffer, size]) => {
                 ensure!(dentry == scratch.dentry, "Invalid guest symlink dentry");
-                let Some(link) = self.path.as_ref().and_then(|path| path.link.as_deref()) else {
-                    return Ok(-2i64 as u64);
+                let link = match self.path.as_ref().and_then(|path| path.link.as_ref()) {
+                    None => return Ok(-2i64 as u64),
+                    Some(ActiveLink::Path(path)) => std::borrow::Cow::Borrowed(path.as_slice()),
+                    Some(ActiveLink::Task(task)) => match task.read(self) {
+                        Ok(path) => std::borrow::Cow::Owned(path),
+                        Err(error) => return Ok(-i64::from(error) as u64),
+                    },
                 };
-                let count = link.len().min(usize::try_from(size)?);
+                let count = size.min(link.len() as u64) as usize;
                 let remaining = self
                     .cpu
                     .user_write(&mut self.task.user, buffer, &link[..count])?;
@@ -1629,16 +2030,20 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
                     -14i64 as u64
                 });
             }
-            ("vfs_statx_path", &[path, _, target, 2047]) => {
-                ensure!(
-                    read_u64(memory, path + stat::PATH_FIELD_1 as u64)? == scratch.dentry,
-                    "Invalid guest stat path"
-                );
-                let metadata = self
-                    .path
-                    .as_ref()
-                    .context("Missing guest stat path")?
-                    .metadata;
+            ("vfs_statx_path", &[path, _, target, _]) => {
+                let metadata = if let Some(active) = &self.path {
+                    ensure!(
+                        read_u64(memory, path + stat::PATH_FIELD_1 as u64)? == scratch.dentry,
+                        "Invalid guest stat path"
+                    );
+                    active.metadata
+                } else {
+                    // do_statx_fd passes &file->f_path without a pathname lookup.
+                    let file = path
+                        .checked_sub(stat::FILE_FIELD_10 as u64)
+                        .or_invariant("Invalid guest statx file path")?;
+                    return self.stat_open_file(memory, target, file);
+                };
                 fill_kstat(memory, target, metadata)?;
             }
             ("path_put", &[path]) => {
@@ -1662,7 +2067,7 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         Ok(0)
     }
 
-    fn open_call(&mut self, memory: &mut [u8], call: &str, args: &[u64]) -> anyhow::Result<u64> {
+    fn open_call(&mut self, memory: &mut [u8], call: &str, args: &[u64]) -> KernelResult<u64> {
         match (call, args) {
             // do_faccessat decides when the real IDs must override the
             // effective ones. It temporarily swaps current->cred and drops
@@ -1701,7 +2106,10 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
             ("path_noexec", &[_]) => Ok(0),
             ("__mnt_is_readonly", &[mount]) => {
                 ensure!(mount == self.scratch.mount, "Unknown guest mount");
-                let path = self.path.as_ref().context("Missing guest access path")?;
+                let path = self
+                    .path
+                    .as_ref()
+                    .or_invariant("Missing guest access path")?;
                 let writable_directory =
                     path.metadata.mode & S_IFMT == S_IFDIR && !path.metadata.filesystem.read_only();
                 Ok(u64::from(
@@ -1719,7 +2127,7 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
                 let metadata = self
                     .path
                     .as_ref()
-                    .context("Missing guest access path")?
+                    .or_invariant("Missing guest access path")?
                     .metadata;
                 let identity = self.task.credentials.file_identity(self.access_override);
                 Ok(
@@ -1747,7 +2155,7 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
                 let slot = self
                     .files
                     .remove(&(fd as u32))
-                    .context("Guest fd was not reserved")?;
+                    .or_invariant("Guest fd was not reserved")?;
                 ensure!(slot.file.is_none(), "Guest fd is already installed");
                 Ok(0)
             }
@@ -1756,23 +2164,23 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
                 let slot = self
                     .files
                     .get_mut(&(fd as u32))
-                    .context("Guest fd was not reserved")?;
+                    .or_invariant("Guest fd was not reserved")?;
                 ensure!(slot.file.is_none(), "Guest fd is already installed");
                 slot.file = Some(file);
                 Ok(0)
             }
-            ("do_file_open", &[dfd, name, flags]) => self.open_guest_file(memory, dfd, name, flags),
             _ => bail!("Unsupported Linux open adapter {call}({args:?})"),
         }
     }
 
     fn open_guest_file(
         &mut self,
+        peers: Peers<'_, 'a, 'image>,
         memory: &mut [u8],
         dfd: u64,
         name: u64,
         options: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         if name > (-4096i64) as u64 {
             return Ok(name);
         }
@@ -1788,7 +2196,7 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         let path = read_c_string(memory, self.scratch.bytes)?;
         if path == b"/dev/hvc1"
             && self.task.pid == 1
-            && self.task.executable_path == b"/init"
+            && self.task.program.path == b"/init"
             && flags & 3 == 1
             && flags & O_CREAT == 0
         {
@@ -1797,33 +2205,72 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         if path.is_empty() {
             return Ok(-2i64 as u64);
         }
-        let path = match self.path_at(dfd as i32, path)? {
-            Ok(path) => path,
-            Err(error) => return Ok((-i64::from(error)) as u64),
-        };
-        let path = path.as_ref();
-        let path = self.task.executable_alias(path).unwrap_or(path);
         let exclusive = flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL);
         let follow = flags & O_NOFOLLOW == 0 && !exclusive;
+        let lookup = match self.lookup_at_follow(dfd as i32, path, follow) {
+            Ok(path) => path,
+            Err(DirectoryError::Guest(error)) => return Ok((-i64::from(error)) as u64),
+            Err(DirectoryError::InvalidState(error)) => return Err(KernelError::Diagnostic(error)),
+        };
+        let path = lookup.name.as_ref();
+        if !follow && (self.proc_self_link(path).is_some() || self.proc_task_link(path).is_some()) {
+            return Ok(if exclusive { -17i64 } else { -40i64 } as u64);
+        }
+        let alias = match self.proc_executable(path) {
+            Ok(alias) => alias,
+            Err(error) => return Ok(-i64::from(error) as u64),
+        };
+        if let Some(text) = alias.as_ref().and_then(|p| p.text.clone()) {
+            return self.open_text_file(memory, text, flags, access);
+        }
+        let path = alias.as_ref().map_or(path, |p| p.path.as_slice());
         let rootfs = self.task.rootfs;
         let identity = self.task.credentials.file_identity(false);
-        if !follow && self.proc_self_link(path).is_some() {
-            return Ok(-40i64 as u64); // ELOOP
-        }
         let proc_directory = match self.proc_entry(path, follow) {
-            Some(procfs::ProcEntry::Fd(fd)) => {
-                return self.open_fd_link(memory, fd, flags, access, path.ends_with(b"/"));
+            Some(procfs::ProcEntry::Fd(pid, fd)) => {
+                return self.open_fd_link(
+                    peers,
+                    memory,
+                    pid,
+                    fd,
+                    flags,
+                    access,
+                    path.ends_with(b"/"),
+                );
+            }
+            Some(procfs::ProcEntry::File(procfs::ProcFile::FdInfo { pid, fd })) => {
+                match self.proc_owner(peers, pid) {
+                    Err(error) => return Ok(-i64::from(error) as u64),
+                    Ok(source) if source.proc_descriptor(pid, fd).is_none() => {
+                        return Ok(-2i64 as u64);
+                    }
+                    Ok(_) => None,
+                }
+            }
+            Some(procfs::ProcEntry::Directory(
+                directory @ (procfs::ProcDirectory::Fds(pid) | procfs::ProcDirectory::FdInfo(pid)),
+            )) => {
+                if let Err(error) = self.proc_owner(peers, pid) {
+                    return Ok(-i64::from(error) as u64);
+                }
+                Some(directory)
             }
             Some(procfs::ProcEntry::Directory(directory)) => Some(directory),
             _ => None,
         };
         let proc_file = self.proc_file(path);
         let (metadata, image) = if let Some(directory) = proc_directory {
-            (directory.metadata(self.threads.count()), None)
+            (directory.metadata(self), None)
         } else if let Some(info) = &proc_file {
             (info.metadata(), None)
         } else {
-            match rootfs.resolve_for_open(path, follow, identity, flags & O_CREAT != 0) {
+            match rootfs.resolve_for_open_at(
+                path,
+                follow,
+                identity,
+                flags & O_CREAT != 0,
+                if alias.is_some() { None } else { lookup.start },
+            ) {
                 Ok(GuestPath::Temporary(path)) => {
                     let mode = read_u32(memory, options + open::OPEN_FLAGS_FIELD_1 as u64)? as u16;
                     return self.open_temporary(memory, path, flags, mode);
@@ -1855,19 +2302,43 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
             .as_ref()
             .map(|image| image.binding.clone())
             .unwrap_or_default();
+        let mut maps_image = None;
         let (contents, entries, directory_path) = if directory {
             let (path, entries) = match proc_directory {
-                Some(directory) => (directory.path(), self.proc_entries(directory)),
-                None => rootfs.directory(image.context("Missing guest image directory")?)?,
+                Some(directory) => (directory.path(), Vec::new()),
+                None => {
+                    match rootfs.directory(image.or_invariant("Missing guest image directory")?) {
+                        Ok(entries) => entries,
+                        Err(DirectoryReadError::Guest(error)) => {
+                            return Ok((-i64::from(error)) as u64);
+                        }
+                        Err(DirectoryReadError::MissingParent(path)) => {
+                            return Err(KernelError::MissingPath(path));
+                        }
+                        Err(DirectoryReadError::MissingMount) => {
+                            bail!("Missing temporary guest filesystem mount")
+                        }
+                    }
+                }
             };
             (FileData::Bytes(b""), Some(entries), Some(path))
         } else if flags & O_PATH != 0 && (image.is_none() || metadata.mode & S_IFMT != S_IFREG) {
             (FileData::Bytes(b""), None, None)
         } else if let Some(info) = proc_file {
-            (info.data(self, memory)?, None, None)
+            let data = match info.data(self, peers, memory) {
+                Ok(data) => data,
+                Err(procfs::ProcDataError::Guest(errno)) => return Ok(-i64::from(errno) as u64),
+                Err(procfs::ProcDataError::Internal(error)) => return Err(error),
+            };
+            if let procfs::ProcFile::Maps { pid, .. } = info {
+                maps_image = Some(self.maps_image(peers, pid));
+            }
+            (data, None, None)
         } else {
             (
-                image.context("Missing guest image file")?.data(rootfs)?,
+                image
+                    .or_invariant("Missing guest image file")?
+                    .data(rootfs)?,
                 None,
                 None,
             )
@@ -1880,6 +2351,7 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         } else {
             None
         };
+        let tun = matches!(contents, FileData::Device(Device::Tun));
         let terminal = end.is_none() && matches!(contents, FileData::Device(Device::Tty));
         // /dev/tty is the calling session's controlling terminal. A detached
         // session cannot regain it by opening a new file description.
@@ -1895,19 +2367,25 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
             return Ok(-6i64 as u64); // ENXIO
         }
         let operations = self.stream_operations_for(&contents);
-        let file = self.task.open(memory, contents)?;
+        let (file, handle) = match self.task.open(memory, contents) {
+            Ok(pair) => pair,
+            Err(FileSlotError::Full) => return Ok(-23i64 as u64),
+            Err(FileSlotError::Occupied(error)) => return Err(KernelError::Diagnostic(error)),
+            Err(FileSlotError::Memory(error)) => return Err(KernelError::Memory(error)),
+        };
         if let Some(end) = end {
             self.event_files.insert(file, EventFile::Pty(end));
+        } else if tun {
+            self.event_files.insert(
+                file,
+                EventFile::Tun(super::tun::Tun::open(flags & u64::from(O_NONBLOCK) != 0)),
+            );
         } else if terminal {
             self.stream_files.insert(file, Rc::new(Stream::Terminal));
         }
-        let handle = self
-            .task
-            .files
-            .get_mut(&file)
-            .context("Missing newly opened guest file")?;
         write_u16(memory, handle.inode, metadata.mode)?;
         handle.metadata = Some(metadata);
+        handle.maps_image = maps_image;
         handle.directory = entries;
         handle.directory_path = directory_path;
         handle.binding = binding;
@@ -1938,16 +2416,16 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         Ok(file)
     }
 
-    fn open_control(&mut self, memory: &mut [u8]) -> anyhow::Result<u64> {
+    fn open_control(&mut self, memory: &mut [u8]) -> KernelResult<u64> {
         if self.control_file.is_some() {
             return Ok(-16i64 as u64);
         }
-        let file = self.task.open(memory, FileData::Bytes(b""))?;
-        let handle = self
-            .task
-            .files
-            .get_mut(&file)
-            .context("Missing guest control handle")?;
+        let (file, handle) = match self.task.open(memory, FileData::Bytes(b"")) {
+            Ok(pair) => pair,
+            Err(FileSlotError::Full) => return Ok(-23i64 as u64),
+            Err(FileSlotError::Occupied(error)) => return Err(KernelError::Diagnostic(error)),
+            Err(FileSlotError::Memory(error)) => return Err(KernelError::Memory(error)),
+        };
         let mode = S_IFCHR | 0o200;
         write_u16(memory, handle.inode, mode)?;
         handle.metadata = Some(FileMetadata {
@@ -1975,10 +2453,6 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         Ok(file)
     }
 
-    fn descriptor_file(&self, fd: u32) -> Option<u64> {
-        self.files.get(&fd).and_then(|slot| slot.file)
-    }
-
     fn nonblocking_state(&self, file: u64) -> Option<&Cell<bool>> {
         self.sockets
             .get(&file)
@@ -1987,8 +2461,14 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
             .or_else(|| self.event_files.get(&file).and_then(EventFile::nonblocking))
     }
 
-    fn file_flags(&self, memory: &[u8], file: u64) -> anyhow::Result<u64> {
-        let mut flags = read_u32(memory, file + io::FILE_FIELD_6 as u64)?;
+    fn file_flags(&self, memory: &[u8], file: u64) -> Result<u64, KernelMemoryError> {
+        // fdinfo may inspect a suspended process before its next syscall
+        // synchronizes the translated file with the shared description.
+        let mut flags = match self.shared_file_states.get(&file) {
+            Some(state) => u64::from(state.flags.get()),
+            None => read_u32(memory, file + io::FILE_FIELD_6 as u64)?,
+        };
+        flags &= !(O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC | O_CLOEXEC);
         if let Some(nonblocking) = self.nonblocking_state(file) {
             flags &= !(u64::from(O_NONBLOCK) | O_ASYNC);
             if self.async_enabled(file) {
@@ -2007,9 +2487,17 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         Ok(flags)
     }
 
-    fn fcntl(&mut self, memory: &mut [u8], regs: u64) -> anyhow::Result<u64> {
+    fn fcntl(&mut self, memory: &mut [u8], regs: u64) -> KernelResult<u64> {
         let fd = read_u64(memory, regs + entry::PT_REGS_FIELD_1 as u64)? as u32;
         let command = read_u64(memory, regs + 8)?;
+        if matches!(command, F_SETLKW | F_OFD_SETLKW)
+            && let Some(descriptors::BlockedFiles::RecordLock { file, request, .. }) =
+                self.blocked_files.get(&self.threads.tid())
+        {
+            return self
+                .resume_record_lock(fd, *file, request.clone())
+                .map_err(KernelError::Diagnostic);
+        }
         if matches!(command, 0 | 1030) {
             let minimum = read_u32(memory, regs + 16)? as u32;
             if self.descriptor_file(fd).is_none() {
@@ -2020,31 +2508,53 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
             }
             return self.duplicate(memory, fd, minimum, command == 1030);
         }
-        let Some(slot) = self.files.get_mut(&fd) else {
+        let Some(slot) = self.files.get(&fd) else {
             return Ok(-9i64 as u64);
         };
         let Some(file) = slot.file else {
             return Ok(-9i64 as u64);
         };
-        if !matches!(command, F_GETFD | F_SETFD | F_GETFL)
-            && read_u32(memory, file + io::FILE_FIELD_6 as u64)? & O_PATH != 0
+        if !matches!(
+            command,
+            F_GETFD | F_SETFD | F_GETFL | F_DUPFD_QUERY | F_CREATED_QUERY
+        ) && read_u32(memory, file + io::FILE_FIELD_6 as u64)? & O_PATH != 0
         {
             return Ok(-9i64 as u64);
         }
         match command {
+            F_CREATED_QUERY => Ok(u64::from(
+                read_u32(memory, file + io::FILE_FIELD_1 as u64)? & u64::from(FMODE_CREATED) != 0,
+            )),
+            F_DUPFD_QUERY => {
+                let other = read_u32(memory, regs + 16)? as u32;
+                let Some(other) = self.descriptor_file(other) else {
+                    return Ok(-9i64 as u64);
+                };
+                if file == other {
+                    return Ok(1);
+                }
+                let first = self.task.file(file)?.exported.get();
+                let second = self.task.file(other)?.exported.get();
+                Ok(u64::from(
+                    first.zip(second).is_some_and(|(a, b)| Rc::ptr_eq(a, b)),
+                ))
+            }
             F_GETFD => Ok(u64::from(slot.close_on_exec)),
             F_SETFD => {
-                slot.close_on_exec = read_u64(memory, regs + 16)? & 1 != 0;
+                self.files
+                    .get_mut(&fd)
+                    .or_invariant("Missing fcntl descriptor")?
+                    .close_on_exec = read_u64(memory, regs + 16)? & 1 != 0;
                 Ok(0)
             }
             F_SETOWN => Ok(self.set_io_owner(file, read_u32(memory, regs + 16)? as i32)),
             F_GETOWN => self.io_owner(file, None),
             F_SETOWN_EX => self.set_io_owner_ex(file, read_u64(memory, regs + 16)?),
             F_GETOWN_EX => self.io_owner(file, Some(read_u64(memory, regs + 16)?)),
-            F_GETFL => self.file_flags(memory, file),
+            F_GETFL => self.file_flags(memory, file).map_err(KernelError::Memory),
             F_GETLK | F_SETLK | F_SETLKW | F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW => {
                 let address = read_u64(memory, regs + 16)?;
-                self.record_lock(memory, file, command, address)
+                self.record_lock(memory, fd, file, command, address)
             }
             F_SETPIPE_SZ | F_GETPIPE_SZ => {
                 let Some(pipe) = self.pipes.get(&file) else {
@@ -2094,12 +2604,12 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         }
     }
 
-    fn io_call(&mut self, memory: &mut [u8], call: &str, args: &[u64]) -> anyhow::Result<u64> {
+    fn io_call(&mut self, memory: &mut [u8], call: &str, args: &[u64]) -> KernelResult<u64> {
         match (call, args) {
             // A guest syscall runs to completion on one virtual CPU. Guest
             // superblocks cannot freeze, so no other task observes this count.
             ("percpu_counter_update", &[]) => Ok(0),
-            // The descriptor table holds the file reference for the duration of the syscall.
+            // A blocked call keeps its own references across scheduler turns.
             ("fdget_raw", &[fd]) => Ok(self.descriptor_file(fd as u32).unwrap_or(0)),
             ("fdget" | "fdget_pos" | "fget", &[fd]) => {
                 let Some(file) = self.descriptor_file(fd as u32) else {
@@ -2131,33 +2641,42 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
                 .and_then(|slot| slot.file)
                 .unwrap_or(0)),
             ("fput_close_sync", &[file]) => {
+                let target = match self.sockets.get(&file).map(Rc::as_ref) {
+                    Some(Socket::Tcp(socket)) => socket.linger_target(),
+                    _ => None,
+                };
                 self.release_file(file)?;
+                self.linger_wait = target.and_then(|socket| socket.after_close());
                 Ok(0)
             }
             ("vfs_getattr_nosec", &[path, target, 2047, 0]) => {
                 let file = path
                     .checked_sub(stat::FILE_FIELD_10 as u64)
-                    .context("Invalid guest file path")?;
-                fill_kstat(memory, target, self.file_metadata(file)?)?;
-                Ok(0)
+                    .or_invariant("Invalid guest file path")?;
+                self.stat_open_file(memory, target, file)
             }
             ("__arch_clear_user", &[address, count]) => {
                 // siginfo_t has a fixed-size tail beyond kernel_siginfo_t.
                 let zeros = [0; 128];
-                let bytes = zeros
-                    .get(..usize::try_from(count)?)
-                    .context("Invalid siginfo padding")?;
+                let bytes = usize::try_from(count)
+                    .ok()
+                    .and_then(|size| zeros.get(..size))
+                    .or_invariant("Invalid siginfo padding")?;
                 Ok(self.cpu.user_write(&mut self.task.user, address, bytes)? as u64)
             }
             ("__arch_copy_to_user", &[address, source, count]) => {
-                let bytes = destination(memory, source, usize::try_from(count)?)?;
+                let bytes = destination(
+                    memory,
+                    source,
+                    usize::try_from(count).map_err(|_| KernelMemoryError(source))?,
+                )?;
                 Ok(self.cpu.user_write(&mut self.task.user, address, bytes)? as u64)
             }
             ("__arch_copy_from_user", &[target, address, count]) => {
-                let Some(bytes) =
-                    self.cpu
-                        .user_read(&self.task.user, address, usize::try_from(count)?)?
-                else {
+                let Ok(size) = usize::try_from(count) else {
+                    return Ok(count);
+                };
+                let Some(bytes) = self.cpu.user_read(&self.task.user, address, size)? else {
                     return Ok(count);
                 };
                 destination(memory, target, bytes.len())?.copy_from_slice(&bytes);
@@ -2167,7 +2686,7 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         }
     }
 
-    fn limit_call(&mut self, call: &str, args: &[u64]) -> anyhow::Result<u64> {
+    fn limit_call(&mut self, call: &str, args: &[u64]) -> Result<u64, DiagnosticError> {
         let task = self
             .limit_target
             .as_ref()
@@ -2209,74 +2728,19 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         Ok(0)
     }
 
-    fn futex_call(&mut self, memory: &[u8], call: &str, args: &[u64]) -> anyhow::Result<u64> {
-        const SIZE_MASK: u64 = 3;
-        const WORD_SIZE: u64 = 2;
-        const ROBUST_UNLOCK: u64 = 0x0400;
-        const SHARED: u64 = 0x0010;
-        const CLOCK_REALTIME: u64 = 0x0020;
-        match (call, args) {
-            // libc probes for priority inheritance with FUTEX_UNLOCK_PI.
-            ("futex_lock_pi" | "futex_unlock_pi" | "futex_wait_requeue_pi", _)
-            | ("futex_requeue", &[_, _, _, _, _, _, _, 1]) => Ok(-38i64 as u64), // ENOSYS
-            ("futex_wake", &[address, flags, _, count, bitset]) => {
-                ensure!(
-                    flags & SIZE_MASK == WORD_SIZE && flags & ROBUST_UNLOCK == 0,
-                    "Unsupported guest futex wake flags"
-                );
-                if address % 4 != 0 || bitset as u32 == 0 {
-                    return Ok(-22i64 as u64);
-                }
-                if !self
-                    .task
-                    .user
-                    .permissions(address)
-                    .is_some_and(|prot| prot & READ != 0)
-                {
-                    return Ok(-14i64 as u64);
-                }
-                Ok(self.wake_futex_waiters(
-                    address,
-                    bitset as u32,
-                    (count as i32).max(0) as usize,
-                    flags & SHARED != 0,
-                ))
-            }
-            ("futex_wait", &[address, flags, expected, timeout, bitset]) => {
-                ensure!(
-                    flags & SIZE_MASK == WORD_SIZE,
-                    "Unsupported guest futex word size"
-                );
-                let timeout = if timeout == 0 {
-                    None
-                } else {
-                    Some(read_u64(memory, timeout)?)
-                };
-                self.wait_on_futex(
-                    address,
-                    expected as u32,
-                    bitset as u32,
-                    timeout,
-                    flags & CLOCK_REALTIME != 0,
-                    flags & SHARED != 0,
-                )
-            }
-            ("ktime_get", []) => Ok(u64::try_from(self.clocks.elapsed().as_nanos())?),
-            ("ktime_add_safe", &[time, offset]) => {
-                Ok((time as i64).saturating_add(offset as i64) as u64)
-            }
-            _ => bail!("Unsupported Linux futex adapter {call}({args:?})"),
-        }
+    fn futex_call(&mut self, memory: &[u8], call: &str, args: &[u64]) -> KernelResult<u64> {
+        self.handle_futex(memory, call, args)
     }
 
-    fn static_key(&self, name: &str) -> anyhow::Result<bool> {
+    fn static_key(&self, name: &str) -> Result<bool, DiagnosticError> {
         match name {
             "crng_is_ready" => Ok(true),
+            "arm64_mismatched_32bit_el0" => Ok(false),
             _ => bail!("Unknown Linux static key {name}"),
         }
     }
 
-    fn random_call(&mut self, memory: &mut [u8], call: &str, args: &[u64]) -> anyhow::Result<u64> {
+    fn random_call(&mut self, memory: &mut [u8], call: &str, args: &[u64]) -> KernelResult<u64> {
         match (call, args) {
             ("get_random_bytes_user", &[iter]) => {
                 let iovec =
@@ -2289,9 +2753,9 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         }
     }
 
-    fn read_random(&mut self, address: u64, count: u64) -> anyhow::Result<u64> {
+    fn read_random(&mut self, address: u64, count: u64) -> KernelResult<u64> {
         self.read_generated(address, count, |bytes| {
-            getrandom::fill(bytes).context("Obtaining host entropy")
+            getrandom::fill(bytes).map_err(|_| 5) // EIO
         })
     }
 
@@ -2299,13 +2763,21 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         &mut self,
         mut address: u64,
         count: u64,
-        mut fill: impl FnMut(&mut [u8]) -> anyhow::Result<()>,
-    ) -> anyhow::Result<u64> {
+        mut fill: impl FnMut(&mut [u8]) -> Result<(), i32>,
+    ) -> KernelResult<u64> {
         let mut remaining = count;
         let mut data = [0; PAGE];
         while remaining > 0 {
             let bytes = &mut data[..remaining.min(PAGE as u64) as usize];
-            fill(bytes)?;
+            if let Err(errno) = fill(bytes) {
+                // The caller owns any prefix already copied. Never deliver
+                // zeroes or bytes from a failed entropy request.
+                return Ok(if remaining == count {
+                    (-i64::from(errno)) as u64
+                } else {
+                    count - remaining
+                });
+            }
             let left = self.cpu.user_write(&mut self.task.user, address, bytes)?;
             let copied = (bytes.len() - left) as u64;
             address += copied;
@@ -2330,13 +2802,13 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         address: u64,
         count: u64,
         pos: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         ensure!(
             target == READ_GUEST_FILE,
             "Unexpected guest file read operation"
         );
         if let Some(pipe) = self.pipes.get(&file) {
-            let result = pipe.read(count, |offset, bytes| {
+            let result = pipe.read::<crate::kernel::KernelError>(count, |offset, bytes| {
                 Ok(bytes.len()
                     - self.cpu.user_write(
                         &mut self.task.user,
@@ -2350,41 +2822,57 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
             if count == 0 {
                 return Ok(0);
             }
-            return self.read_socket(&socket, address, count);
+            return self.read_socket(
+                &socket,
+                &[Iovec {
+                    address,
+                    len: count,
+                }],
+                count,
+            );
         }
         if let Some(event) = self.event_files.get(&file).cloned() {
-            return self.read_event_file(&event, address, count);
+            return self.read_event_file(
+                &event,
+                &[Iovec {
+                    address,
+                    len: count,
+                }],
+                count,
+            );
         }
         if matches!(self.stream(file), Some(Stream::Input | Stream::Terminal)) {
             let Some(stdin) = &self.stdin else {
                 return Ok(0);
             };
-            // A blocking host read would also suspend every other guest task.
-            let nonblocking =
-                read_u32(memory, file + io::FILE_FIELD_6 as u64)? & u64::from(O_NONBLOCK) != 0;
-            if count != 0
-                && stdin.poll_for(
-                    rustix::event::PollFlags::IN,
-                    Some(&rustix::event::Timespec::default()),
-                )? == 0
-            {
-                if !nonblocking {
-                    self.waiting = true;
-                    self.poll_wait.stdin = rustix::event::PollFlags::IN;
+            let Ok(size) = usize::try_from(count) else {
+                return Ok(-22i64 as u64);
+            };
+            let copied = stdin.try_read(size, |bytes| {
+                self.cpu
+                    .user_write(&mut self.task.user, address, bytes)
+                    .map(|left| bytes.len() - left)
+            });
+            return match copied {
+                Ok(bytes) => Ok(bytes as u64),
+                Err(InputError::WouldBlock) => {
+                    if read_u32(memory, file + io::FILE_FIELD_6 as u64)? & u64::from(O_NONBLOCK)
+                        == 0
+                    {
+                        self.waiting = true;
+                        self.poll_wait.stdin = rustix::event::PollFlags::IN;
+                    }
+                    Ok(-11i64 as u64)
                 }
-                return Ok(-11i64 as u64);
-            }
-            let copied = stdin.read(usize::try_from(count)?, |bytes| {
-                let written =
-                    bytes.len() - self.cpu.user_write(&mut self.task.user, address, bytes)?;
-                Ok(written)
-            })?;
-            return Ok(copied.map_or(-14i64 as u64, |bytes| bytes as u64));
+                Err(InputError::Fault) => Ok(-14i64 as u64),
+                Err(InputError::Stream(error)) => Ok(stream_errno(error)),
+                Err(InputError::Copy(error)) => Err(error),
+            };
         }
         if let FileData::Device(device) = self.task.file(file)?.data {
             return match device {
                 Device::Null => Ok(0),
-                Device::Tty | Device::Ptmx | Device::Pts(_) => Ok(-6i64 as u64), // ENXIO
+                Device::Tty | Device::Ptmx | Device::Pts(_) | Device::Tun => Ok(-6i64 as u64), // ENXIO
                 Device::Zero | Device::Full => self.read_generated(address, count, |_| Ok(())),
                 Device::Random | Device::Urandom => self.read_random(address, count),
             };
@@ -2404,7 +2892,7 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         address: u64,
         count: u64,
         offset: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         let handle = self.task.file(file)?;
         if handle.directory.is_some() {
             return Ok(-21i64 as u64);
@@ -2415,9 +2903,10 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         let count = if matches!(source, FileData::Input(_)) {
             count
         } else {
-            let size = temporary
-                .as_ref()
-                .map_or_else(|| source.len(), |node| node.metadata().size);
+            let size = match handle.content_size() {
+                Ok(size) => size,
+                Err(error) => return Ok((-i64::from(error)) as u64),
+            };
             size.saturating_sub(offset).min(count)
         };
         if count == 0 {
@@ -2430,18 +2919,27 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
             let chunk = if let Some(node) = &temporary {
                 match node.read_at(offset + copied, &mut buffer[..chunk]) {
                     Ok(chunk) => chunk,
-                    Err(error) => return Ok((-i64::from(error)) as u64),
+                    Err(error) if copied == 0 => return Ok((-i64::from(error)) as u64),
+                    Err(_) => break,
                 }
             } else if let FileData::Input(input) = &source {
-                match input.read_at(&mut buffer[..chunk], offset + copied) {
-                    Ok(0) => return Ok(copied),
+                match read_redirected_at(input, offset + copied, &mut buffer[..chunk]) {
                     Ok(n) => n,
-                    Err(_) if copied > 0 => return Ok(copied),
-                    Err(_) => return Ok(-5i64 as u64), // EIO
+                    Err(_) if copied > 0 => break,
+                    Err(error) => return Ok(stream_errno(error)),
                 }
             } else {
-                source.read_at(offset + copied, &mut buffer[..chunk])?
+                match source.read_at(offset + copied, &mut buffer[..chunk]) {
+                    Ok(n) => n,
+                    Err(FileReadError::Io(_)) if copied > 0 => break,
+                    Err(FileReadError::Io(_)) => return Ok(-5i64 as u64), // EIO
+                    Err(FileReadError::InvalidOffset) => bail!("Image file offset overflow"),
+                }
             };
+            if chunk == 0 {
+                // A mounted file can shrink between the size check and the read.
+                break;
+            }
             let Some(destination) = address.checked_add(copied) else {
                 break;
             };
@@ -2449,7 +2947,10 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
                 self.cpu
                     .user_write(&mut self.task.user, destination, &buffer[..chunk])?;
             copied += (chunk - unwritten) as u64;
-            if chunk == 0 || unwritten != 0 {
+            if unwritten != 0 {
+                if copied == 0 {
+                    return Ok(-14i64 as u64);
+                }
                 break;
             }
         }
@@ -2458,7 +2959,7 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         {
             node.notify(crate::kernel::inotify::ACCESS);
         }
-        Ok(if copied == 0 { -14i64 as u64 } else { copied })
+        Ok(copied)
     }
 
     fn write_file(
@@ -2468,16 +2969,22 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         mut address: u64,
         count: u64,
         position: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         ensure!(
             target == WRITE_GUEST_STREAM && position == 0,
             "Unexpected guest stream write operation"
         );
-        if let Some(pipe) = self.pipes.get(&file) {
-            let result = pipe.write(count, |count| {
-                self.cpu.user_read(&self.task.user, address, count)
-            })?;
-            return Ok(self.pipe_result(result, pipe.nonblocking.get()));
+        if let Some(pipe) = self.pipes.get(&file).cloned() {
+            return self.write_pipe(
+                pipe,
+                std::borrow::Cow::Borrowed(&[Iovec {
+                    address,
+                    len: count,
+                }]),
+                count,
+                0,
+                vectored_io::RwFlags::default(),
+            );
         }
         if let Some(socket) = self.sockets.get(&file).cloned() {
             return self.send_socket(&socket, address, count, 0);
@@ -2485,28 +2992,25 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         if let Some(event) = self.event_files.get(&file).cloned() {
             return self.write_event_file(&event, address, count);
         }
-        let control = self.control_file == Some(file);
-        let stream = self.stream(file);
-        let stdout = matches!(stream, Some(Stream::Output | Stream::Terminal));
-        if !control
-            && !stdout
-            && stream != Some(Stream::Error)
-            && let FileData::Device(device) = self.task.file(file)?.data
-        {
-            return Ok(match device {
-                Device::Full => -28i64 as u64, // ENOSPC
-                _ => count,
-            });
+        if self.control_file != Some(file) {
+            if let Some(output) = self.stream(file).and_then(Stream::output) {
+                return self.write_redirected(
+                    output,
+                    std::borrow::Cow::Borrowed(&[Iovec {
+                        address,
+                        len: count,
+                    }]),
+                    count,
+                    0,
+                );
+            }
+            return match self.task.file(file)?.data {
+                FileData::Device(Device::Full) => Ok(-28i64 as u64), // ENOSPC
+                FileData::Device(_) => Ok(count),
+                _ => bail!("Missing guest output stream"),
+            };
         }
-        ensure!(
-            control || stdout || stream == Some(Stream::Error),
-            "Missing guest output stream"
-        );
-        let limit = if control {
-            count.min((4 - self.control.len()) as u64)
-        } else {
-            count
-        };
+        let limit = count.min((4 - self.control.len()) as u64);
         if count != 0 && limit == 0 {
             return Ok(-28i64 as u64);
         }
@@ -2517,193 +3021,67 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
             let Some(bytes) = self.cpu.user_read(&self.task.user, address, chunk)? else {
                 return Ok(if copied == 0 { -14i64 as u64 } else { copied });
             };
-            if control {
-                self.control.extend_from_slice(&bytes);
-            } else {
-                self.write_stdio(stdout, &bytes)?;
-            }
+            self.control.extend_from_slice(&bytes);
             address += chunk as u64;
             copied += chunk as u64;
         }
         Ok(copied)
     }
 
-    fn vectored_io(
-        &mut self,
-        memory: &mut [u8],
-        symbols: &Symbols,
-        regs: u64,
-        call: u64,
-    ) -> anyhow::Result<u64> {
-        const IOV_MAX: usize = 1024;
-        const MAX_RW_COUNT: u64 = 0x7ffff000;
-        let write = matches!(call, SYS_WRITEV | SYS_PWRITEV | SYS_PWRITEV2);
-        let version_two = matches!(call, SYS_PREADV2 | SYS_PWRITEV2);
-        let fd = read_u32(memory, regs + entry::PT_REGS_FIELD_1 as u64)? as u32;
-        let Some(file) = self.descriptor_file(fd) else {
-            return Ok(-9i64 as u64);
-        };
-        let mode = read_u32(memory, file + io::FILE_FIELD_1 as u64)? as u32;
-        if mode & if write { FMODE_WRITE } else { FMODE_READ } == 0 {
-            return Ok(-9i64 as u64);
-        }
-        if version_two && read_u32(memory, regs + 40)? != 0 {
-            return Ok(-95i64 as u64); // EOPNOTSUPP
-        }
-        let offset = if matches!(call, SYS_READV | SYS_WRITEV) {
-            None
-        } else {
-            // The low argument holds the entire offset on Linux AArch64.
-            match read_u64(memory, regs + 24)? as i64 {
-                -1 if version_two => None,
-                offset if offset < 0 => return Ok(-22i64 as u64),
-                offset if mode & if write { FMODE_PWRITE } else { FMODE_PREAD } != 0 => {
-                    Some(offset as u64)
-                }
-                _ => return Ok(-29i64 as u64), // ESPIPE
-            }
-        };
-        let list = read_u64(memory, regs + 8)?;
-        let count = read_u64(memory, regs + 16)?;
-        if count > IOV_MAX as u64 {
-            return Ok(-22i64 as u64);
-        }
-        let Some(vectors) = self
-            .cpu
-            .user_read(&self.task.user, list, count as usize * 16)?
-        else {
-            return Ok(-14i64 as u64);
-        };
-        let mut parts = Vec::with_capacity(count as usize);
-        let mut total = 0;
-        for item in vectors.chunks_exact(16) {
-            let base = read_u64(item, 0)?;
-            let len = read_u64(item, 8)?;
-            if (len as i64) < 0 {
-                return Ok(-22i64 as u64);
-            }
-            let len = len.min(MAX_RW_COUNT - total);
-            total += len;
-            if len != 0 {
-                parts.push((base, len));
-            }
-        }
-        if let Some(pipe) = self.pipes.get(&file) {
-            if !write {
-                // One readv consumes at most one packet across all iovecs.
-                let mut i = 0;
-                let result = pipe.read(total, |_, mut bytes| {
-                    let mut copied = 0;
-                    while !bytes.is_empty() {
-                        let (address, left) = &mut parts[i];
-                        let n = bytes.len().min(*left as usize);
-                        let missing =
-                            self.cpu
-                                .user_write(&mut self.task.user, *address, &bytes[..n])?;
-                        copied += n - missing;
-                        if missing != 0 {
-                            break;
-                        }
-                        bytes = &bytes[n..];
-                        *address = address.wrapping_add(n as u64);
-                        *left -= n as u64;
-                        if *left == 0 {
-                            i += 1;
-                        }
-                    }
-                    Ok(copied)
-                })?;
-                return Ok(self.pipe_result(result, pipe.nonblocking.get()));
-            }
-            let result = pipe.write(total, |count| {
-                let mut bytes = Vec::with_capacity(count);
-                for (base, len) in &parts {
-                    let len = (*len).min((count - bytes.len()) as u64) as usize;
-                    if len == 0 {
-                        break;
-                    }
-                    let Some(part) = self.cpu.user_read(&self.task.user, *base, len)? else {
-                        return Ok(None);
-                    };
-                    bytes.extend_from_slice(&part);
-                }
-                Ok(Some(bytes))
-            })?;
-            return Ok(self.pipe_result(result, pipe.nonblocking.get()));
-        }
-        if matches!(self.sockets.get(&file).map(Rc::as_ref), Some(Socket::Unix(socket)) if socket.kind() != 1)
-        {
-            return Ok(-95i64 as u64);
-        }
-        let pos = if mode & FMODE_STREAM == 0 {
-            file + io::FILE_FIELD_12 as u64
-        } else {
-            0
-        };
-        if write && pos != 0 && total != 0 {
-            return self.write_regular(memory, symbols, file, offset, &parts);
-        }
-        let mut copied = 0;
-        for (base, len) in parts {
-            let result = if write {
-                self.write_file(WRITE_GUEST_STREAM, file, base, len, 0)?
-            } else if let Some(offset) = offset {
-                self.read_regular_at(file, base, len, offset + copied)?
-            } else {
-                self.read_file(memory, READ_GUEST_FILE, file, base, len, pos)?
-            };
-            if (result as i64) < 0 {
-                if copied == 0 {
-                    return Ok(result);
-                }
-                self.waiting = false;
-                return Ok(copied);
-            }
-            copied += result;
-            if result < len {
-                break;
-            }
-        }
-        Ok(copied)
-    }
-
-    fn write_stdio(&mut self, stdout: bool, bytes: &[u8]) -> host_io::Result<()> {
+    fn write_stdio(&mut self, output: Output, bytes: &[u8]) -> u64 {
         #[cfg(test)]
         if self.stdin.is_none() {
-            let output = if stdout {
-                &mut self.stdout
-            } else {
-                &mut self.stderr
+            let output = match output {
+                Output::Stdout => &mut self.stdout,
+                Output::Stderr => &mut self.stderr,
             };
-            return output.write_all(bytes);
+            output.extend_from_slice(bytes);
+            return bytes.len() as u64;
         }
-        if stdout {
-            let mut output = host_io::stdout().lock();
-            output.write_all(bytes)?;
-            output.flush()
-        } else {
-            host_io::stderr().lock().write_all(bytes)
+        match output.write(bytes, self.stdin.as_ref()) {
+            Ok(n) => n as u64,
+            Err(OutputError::WouldBlock) => {
+                self.poll_wait.watch_output(output);
+                self.waiting = true;
+                -11i64 as u64
+            }
+            Err(OutputError::BrokenPipe) => self.pipe_result(-32i64 as u64, false),
+            Err(OutputError::Stream(error)) => stream_errno(error),
         }
     }
 
     fn seek_file(
         &mut self,
+        peers: Peers<'_, 'a, 'image>,
         memory: &mut [u8],
         symbols: &Symbols,
         target: u64,
         file: u64,
         offset: u64,
         whence: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         ensure!(target == SEEK_GUEST_FILE, "Unexpected guest seek operation");
         let handle = self.task.file(file)?;
         const SEEK_SET: u64 = 0;
         const SEEK_DATA: u64 = 3;
         const SEEK_HOLE: u64 = 4;
+        let size = if let Some(entries) = &handle.directory {
+            entries.len() as u64
+        } else {
+            match handle.content_size() {
+                Ok(size) => size,
+                Err(error) => return Ok((-i64::from(error)) as u64),
+            }
+        };
         let (offset, whence) = if matches!(whence, SEEK_DATA | SEEK_HOLE)
             && let Some(node) = handle.temporary.as_ref().filter(|node| node.is_file())
         {
-            let Some(position) = node.seek_extent(offset, whence == SEEK_DATA) else {
+            let position = if node.host_mount_id().is_some() {
+                (offset < size).then_some(if whence == SEEK_DATA { offset } else { size })
+            } else {
+                node.seek_extent(offset, whence == SEEK_DATA)
+            };
+            let Some(position) = position else {
                 return Ok(-6i64 as u64); // ENXIO
             };
             // Let the translated Linux helper update the open file description.
@@ -2711,16 +3089,17 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         } else {
             (offset, whence)
         };
-        let size = handle.directory.as_ref().map_or_else(
-            || {
-                handle
-                    .temporary
-                    .as_ref()
-                    .map_or(handle.data.len(), |node| node.metadata().size)
-            },
-            |entries| entries.len() as u64,
-        );
-        io::generic_file_llseek_size(
+        let proc = if let Some(metadata) = handle.metadata
+            && matches!(metadata.filesystem, Filesystem::Proc)
+        {
+            Some((
+                metadata.inode,
+                read_u64(memory, file + io::FILE_FIELD_12 as u64)?,
+            ))
+        } else {
+            None
+        };
+        let result = io::generic_file_llseek_size(
             memory,
             symbols,
             self,
@@ -2729,30 +3108,48 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
             whence,
             i64::MAX as u64,
             size,
-        )
+        )?;
+        if result == 0
+            && let Some((inode, previous)) = proc
+        {
+            return self.rewind_proc(peers, memory, file, inode, previous);
+        }
+        Ok(result)
     }
 
-    fn file_metadata(&self, file: u64) -> anyhow::Result<FileMetadata> {
+    fn stat_open_file(&self, memory: &mut [u8], target: u64, file: u64) -> KernelResult<u64> {
+        let metadata = match self
+            .task
+            .file(file)?
+            .live_metadata(self.file_metadata(file)?)
+        {
+            Ok(metadata) => metadata,
+            Err(error) => return Ok((-i64::from(error)) as u64),
+        };
+        fill_kstat(memory, target, metadata)?;
+        Ok(0)
+    }
+
+    // Inode identity and attributes. For the current file size of a mounted
+    // descriptor, check content_size() before using this snapshot.
+    fn file_metadata(&self, file: u64) -> Result<FileMetadata, DiagnosticError> {
         let handle = self.task.file(file)?;
-        let mut metadata = handle
+        handle
             .temporary
             .as_ref()
             .map(|node| node.metadata())
             .or(handle.metadata)
-            .context("Guest file has no metadata")?;
-        if matches!(handle.data, FileData::Input(_)) {
-            metadata.size = handle.data.len();
-        }
-        Ok(metadata)
+            .or_invariant("Guest file has no metadata")
     }
 
     fn iterate_dir(
         &mut self,
+        peers: Peers<'_, 'a, 'image>,
         memory: &mut [u8],
         symbols: &Symbols,
         file: u64,
         context: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         ensure!(
             read_u64(memory, context)? == symbols.address("filldir64")?,
             "Unexpected directory iterator callback"
@@ -2761,48 +3158,89 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
             !self.name_live,
             "Directory names would overwrite a borrowed guest filename"
         );
-        let directory = self
-            .task
-            .file(file)?
-            .directory_path
-            .as_deref()
-            .and_then(|path| self.proc_directory(path, true));
-        if let Some(dir @ (procfs::ProcDirectory::Fds(_) | procfs::ProcDirectory::FdInfo(_))) =
-            directory
-        {
-            let entries = self.proc_entries(dir);
-            self.task
-                .files
-                .get_mut(&file)
-                .context("Missing guest descriptor directory")?
-                .directory = Some(entries);
-        }
-        let Some(entries) = self.task.file(file)?.directory.as_ref() else {
+        let mut position = read_u64(memory, file + io::FILE_FIELD_12 as u64)?;
+        let handle = self.task.file(file)?;
+        let Some(entries) = handle.directory.as_ref() else {
             return Ok(-20i64 as u64);
         };
-        let mut position = read_u64(memory, file + io::FILE_FIELD_12 as u64)?;
+        // Revalidate access even when the caller inherited a partially read
+        // directory or the target changed credentials between two reads.
+        let proc_directory = match (handle.metadata, handle.directory_path.as_deref()) {
+            (Some(metadata), Some(path)) if matches!(metadata.filesystem, Filesystem::Proc) => {
+                let Some(dir) = self.proc_directory(path, true) else {
+                    // A saved directory listing must not survive its target.
+                    return Ok(-2i64 as u64);
+                };
+                Some(dir)
+            }
+            _ => None,
+        };
+        let source = match proc_directory {
+            Some(procfs::ProcDirectory::Fds(pid) | procfs::ProcDirectory::FdInfo(pid)) => {
+                match self.proc_owner(peers, pid) {
+                    Ok(owner) => owner,
+                    Err(error) => return Ok(-i64::from(error) as u64),
+                }
+            }
+            _ => &*self,
+        };
+        // Keep one listing across short reads. A new scan, including the
+        // first read after a rewind, must see changes made since open.
+        if position == 0 || entries.is_empty() {
+            let rootfs = self.task.rootfs;
+            let refreshed = if let Some(node) = &handle.temporary {
+                let Some(path) = rootfs.temporary.borrow().directory_path(node) else {
+                    return Ok(-2i64 as u64); // ENOENT: removed directory
+                };
+                match rootfs.temporary_directory(&path) {
+                    Ok(entries) => Some(entries),
+                    Err(DirectoryReadError::Guest(error)) => return Ok((-i64::from(error)) as u64),
+                    Err(DirectoryReadError::MissingParent(path)) => {
+                        return Err(KernelError::MissingPath(path));
+                    }
+                    Err(DirectoryReadError::MissingMount) => {
+                        bail!("Missing temporary guest filesystem mount")
+                    }
+                }
+            } else {
+                proc_directory.map(|dir| source.proc_entries(dir))
+            };
+            if let Some(entries) = refreshed {
+                self.task
+                    .files
+                    .get_mut(&file)
+                    .or_invariant("Missing guest directory")?
+                    .directory = Some(entries);
+            }
+        }
+        let entries = self
+            .task
+            .file(file)?
+            .directory
+            .as_ref()
+            .or_invariant("Missing guest directory entries")?;
         let length = entries.len() as u64;
         let flags = read_u32(memory, context + readdir::DIR_CONTEXT_FIELD_3 as u64)?;
         while position < length {
-            let entry = self
+            let entry = &self
                 .task
                 .file(file)?
                 .directory
                 .as_ref()
-                .context("Guest directory was closed")?[position as usize]
-                .clone();
+                .or_invariant("Guest directory was closed")?[position as usize];
             let name = self.scratch.bytes;
             destination(memory, name, entry.name.len())?.copy_from_slice(entry.name.as_ref());
+            let (size, inode, kind) = (entry.name.len() as u64, entry.inode, entry.kind);
             if readdir::filldir64(
                 memory,
                 symbols,
                 self,
                 context,
                 name,
-                entry.name.len() as u64,
+                size,
                 position,
-                entry.inode,
-                entry.kind | flags,
+                inode,
+                kind | flags,
             )? == 0
             {
                 break;
@@ -2815,10 +3253,26 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
             position,
         )?;
         write_u64(memory, file + io::FILE_FIELD_12 as u64, position)?;
+        if let Some(node) = &self.task.file(file)?.temporary {
+            node.notify(crate::kernel::inotify::ACCESS);
+        }
         Ok(0)
     }
 
-    fn store_user(&mut self, address: u64, bytes: &[u8]) -> anyhow::Result<usize> {
+    fn wait_for_ipc(&mut self) {
+        self.waiting = true;
+        self.poll_wait.allow_idle = true;
+    }
+
+    fn ipc_output(&mut self, address: u64, data: &[u8], value: u64) -> KernelResult<u64> {
+        Ok(if self.store_user(address, data)? == 0 {
+            value
+        } else {
+            -14i64 as u64
+        })
+    }
+
+    fn store_user(&mut self, address: u64, bytes: &[u8]) -> KernelResult<usize> {
         self.cpu.user_write(&mut self.task.user, address, bytes)
     }
 
@@ -2828,8 +3282,12 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
         address: u64,
         byte: u64,
         length: u64,
-    ) -> anyhow::Result<u64> {
-        let bytes = destination(memory, address, usize::try_from(length)?)?;
+    ) -> Result<u64, KernelMemoryError> {
+        let bytes = destination(
+            memory,
+            address,
+            usize::try_from(length).map_err(|_| KernelMemoryError(address))?,
+        )?;
         Ok(bytes
             .iter()
             .position(|&value| value == byte as u8)
@@ -2840,7 +3298,7 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
     pub(super) fn file_from_fd(&self, fd: u64) -> anyhow::Result<&[u8]> {
         let file = self
             .descriptor_file(u32::try_from(fd)?)
-            .context("Guest fd is not open")?;
+            .or_invariant("Guest fd is not open")?;
         match self.task.file(file)?.data {
             FileData::Bytes(bytes) => Ok(bytes),
             _ => bail!("Expected an in-memory test file"),
@@ -2851,24 +3309,23 @@ impl<'a, 'image> SyscallContext<'a, 'image> {
     pub(super) fn file_position(&self, memory: &[u8], fd: u64) -> anyhow::Result<u64> {
         let file = self
             .descriptor_file(u32::try_from(fd)?)
-            .context("Guest fd is not open")?;
+            .or_invariant("Guest fd is not open")?;
         Ok(read_u64(memory, file + io::FILE_FIELD_12 as u64)?)
     }
 
     #[cfg(test)]
-    pub(super) fn tid_address(&self, memory: &[u8]) -> anyhow::Result<u64> {
+    pub(super) fn tid_address(&self, memory: &[u8]) -> KernelResult<u64> {
         Ok(read_u64(
             memory,
             self.task.current_task + fork::TASK_STRUCT_FIELD_70 as u64,
         )?)
     }
 
-    #[cfg(test)]
-    pub(super) fn robust_list(&self, memory: &[u8]) -> anyhow::Result<u64> {
-        Ok(read_u64(
+    pub(super) fn robust_list(&self, memory: &[u8]) -> Result<u64, KernelMemoryError> {
+        read_u64(
             memory,
             self.task.current_task + futex::TASK_STRUCT_FIELD_124 as u64,
-        )?)
+        )
     }
 }
 
@@ -2878,7 +3335,7 @@ fn guest_id(
     credentials: u64,
     field: usize,
     overflow: &str,
-) -> anyhow::Result<u32> {
+) -> KernelResult<u32> {
     let id = read_u32(memory, credentials + field as u64)? as u32;
     if id == u32::MAX {
         return Ok(read_u32(memory, symbols.address(overflow)?)? as u32);
@@ -2886,7 +3343,18 @@ fn guest_id(
     Ok(id)
 }
 
-fn fill_kstat(memory: &mut [u8], target: u64, metadata: FileMetadata) -> anyhow::Result<()> {
+fn fill_kstat(
+    memory: &mut [u8],
+    target: u64,
+    metadata: FileMetadata,
+) -> Result<(), KernelMemoryError> {
+    // Only report fields backed by guest metadata, even for a wider request.
+    const STATX_BASIC_STATS: u32 = 0x7ff;
+    write_u32(
+        memory,
+        target + stat::KSTAT_FIELD_0 as u64,
+        STATX_BASIC_STATS,
+    )?;
     write_u16(memory, target + stat::KSTAT_FIELD_1 as u64, metadata.mode)?;
     write_u32(memory, target + stat::KSTAT_FIELD_2 as u64, metadata.links)?;
     write_u32(memory, target + stat::KSTAT_FIELD_3 as u64, PAGE as u32)?;
@@ -2932,6 +3400,64 @@ fn fill_kstat(memory: &mut [u8], target: u64, metadata: FileMetadata) -> anyhow:
 }
 
 #[test]
+fn failed_generated_reads_preserve_only_the_completed_prefix() -> anyhow::Result<()> {
+    use super::super::address_space::{MAP_FIXED, MAP_PRIVATE, WRITE};
+    use super::super::{KERNEL_MEMORY, Rootfs};
+
+    let rootfs = Rootfs::default();
+    let mut memory = vec![0; KERNEL_MEMORY];
+    let mut symbols = Symbols::default();
+    let mut task = ElfLoader::new(&mut memory, &mut symbols, &rootfs, true)?;
+    task.exec_finalized = true;
+    let mut cpu = CpuProbe::rust_with_limit(64 * 1024 * 1024);
+    let mut context = SyscallContext::new(&mut task, &mut cpu, &mut memory, &mut symbols)?;
+    let start = 0x3_0000;
+    let length = 2 * PAGE as u64;
+    context
+        .task
+        .user
+        .map(start, length, READ | WRITE, MAP_FIXED | MAP_PRIVATE, None)?;
+    let sentinel = vec![0xa5; length as usize];
+    assert_eq!(
+        context
+            .cpu
+            .user_write(&mut context.task.user, start, &sentinel)?,
+        0
+    );
+
+    let error = context.read_generated(start, length, |_| Err(5))?;
+    assert_eq!(error as i64, -5);
+    assert_eq!(
+        context.cpu.user_read(&context.task.user, start, PAGE)?,
+        Some(vec![0xa5; PAGE])
+    );
+    let mut calls = 0;
+    let copied = context.read_generated(start, length, |bytes| {
+        calls += 1;
+        bytes.fill(0x42);
+        if calls == 1 { Ok(()) } else { Err(5) }
+    })?;
+    assert_eq!(calls, 2);
+    assert_eq!(copied, PAGE as u64);
+    let mut expected = sentinel;
+    expected[..PAGE].fill(0x42);
+    assert_eq!(
+        context
+            .cpu
+            .user_read(&context.task.user, start, expected.len())?,
+        Some(expected)
+    );
+    let mut regs = [0; 31];
+    regs[8] = SYS_GETPID;
+    let pid = context.task.pid;
+    assert_eq!(
+        context.expect_return(&mut memory, &symbols, &regs, 0, 0)?,
+        pid
+    );
+    Ok(())
+}
+
+#[test]
 fn descriptor_limit_fits_the_kernel_workspace() -> anyhow::Result<()> {
     use super::super::{KERNEL_MEMORY, Rootfs};
 
@@ -2952,7 +3478,7 @@ fn descriptor_limit_fits_the_kernel_workspace() -> anyhow::Result<()> {
         let mut regs = [0; 31];
         regs[0] = arg;
         regs[8] = number;
-        context.dispatch_svc(&mut memory, &symbols, &regs, 0, 0)
+        context.expect_return(&mut memory, &symbols, &regs, 0, 0)
     };
     for fd in 3..FILE_TABLE_SIZE {
         assert_eq!(call(SYS_EVENTFD2, 0)?, u64::from(fd));
@@ -2961,4 +3487,12 @@ fn descriptor_limit_fits_the_kernel_workspace() -> anyhow::Result<()> {
     assert_eq!(call(SYS_CLOSE, 3)?, 0);
     assert_eq!(call(SYS_EVENTFD2, 0)?, 3);
     Ok(())
+}
+
+#[test]
+fn an_unknown_syscall_has_no_diagnostic_name() {
+    assert_eq!(name_of(SYS_READ), Some("__arm64_sys_read"));
+    assert_eq!(short_name(SYS_READ as u32), Some("read"));
+    assert_eq!(name_of(u64::from(table_size())), None);
+    assert_eq!(name_of(u64::MAX), None);
 }

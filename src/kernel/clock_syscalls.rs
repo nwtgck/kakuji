@@ -1,7 +1,10 @@
+use crate::diagnostic::Required as _;
+use crate::diagnostic::ensure;
+use crate::guest::memory::KernelMemoryError;
+use crate::kernel::KernelResult;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::guest::memory::{fill_guest_bytes, read_u32, read_u64, write_u64};
-use anyhow::{Context as _, ensure};
 
 use super::generated::POSIX_CLOCKS;
 use super::{ElfLoader, Symbols, SyscallContext, clock, entry, time};
@@ -15,44 +18,64 @@ pub(super) const CLOCK_TAI: u64 = 11;
 pub(super) const TICK: Duration = Duration::from_millis(4);
 pub(super) const TIMER_ABSTIME: u64 = 1;
 
-fn tai_time() -> anyhow::Result<Duration> {
+#[derive(Debug, thiserror::Error)]
+pub(super) enum ClockError {
+    #[error("Unknown guest clock")]
+    Unknown,
+    #[error("Clock value is outside the supported range")]
+    Overflow,
+}
+
+impl ClockError {
+    pub(super) fn errno(self) -> u64 {
+        match self {
+            Self::Unknown => -22i64 as u64,  // EINVAL
+            Self::Overflow => -75i64 as u64, // EOVERFLOW
+        }
+    }
+}
+
+pub(super) fn realtime() -> Result<Duration, ClockError> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| ClockError::Overflow)
+}
+
+fn tai_time() -> Result<Duration, ClockError> {
     #[cfg(target_os = "linux")]
     if let Ok(now) = rustix::time::clock_gettime_dynamic(rustix::time::DynamicClockId::Tai) {
-        return Ok(Duration::new(
-            now.tv_sec.try_into()?,
-            now.tv_nsec.try_into()?,
-        ));
+        return Duration::try_from(now).map_err(|_| ClockError::Overflow);
     }
     // Linux starts with a zero TAI offset until timekeeping is configured.
     // On hosts without a TAI clock the guest keeps that initial offset.
-    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?)
+    realtime()
 }
 
 #[derive(Clone, Copy)]
 pub(in super::super) struct GuestClocks {
-    start: Instant,
+    monotonic: crate::kernel::monotonic::GuestMonotonic,
     pub(super) boot_seconds: u64,
 }
 
 impl GuestClocks {
     pub(in super::super) fn elapsed(&self) -> Duration {
-        self.start.elapsed()
+        self.monotonic.elapsed()
     }
 
-    pub(super) fn time(&self, clock: u64) -> anyhow::Result<Option<Duration>> {
-        Ok(match clock {
-            CLOCK_REALTIME => Some(SystemTime::now().duration_since(UNIX_EPOCH)?),
-            CLOCK_TAI => Some(tai_time()?),
-            CLOCK_MONOTONIC | CLOCK_BOOTTIME => Some(self.elapsed()),
-            _ => None,
-        })
+    pub(super) fn time(&self, clock: u64) -> Result<Duration, ClockError> {
+        match clock {
+            CLOCK_REALTIME => realtime(),
+            CLOCK_TAI => tai_time(),
+            CLOCK_MONOTONIC | CLOCK_BOOTTIME => Ok(self.elapsed()),
+            _ => Err(ClockError::Unknown),
+        }
     }
 
     pub(super) fn new(
         task: &mut ElfLoader<'_>,
         memory: &mut [u8],
         symbols: &mut Symbols,
-    ) -> anyhow::Result<Self> {
+    ) -> KernelResult<Self> {
         ensure!(
             time::TIMESPEC64_SIZE == clock::TIMESPEC64_SIZE
                 && time::TIMESPEC64_FIELD_1 == clock::TIMESPEC64_FIELD_1,
@@ -78,8 +101,12 @@ impl GuestClocks {
         fill_guest_bytes(memory, timezone, time::TIMEZONE_SIZE as u64, 0)?;
         symbols.0.insert("sys_tz", timezone);
         Ok(Self {
-            start: Instant::now(),
-            boot_seconds: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+            monotonic: task.rootfs.monotonic,
+            boot_seconds: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .saturating_sub(task.rootfs.monotonic.elapsed())
+                .as_secs(),
         })
     }
 }
@@ -88,7 +115,7 @@ pub(super) fn write_timespec(
     memory: &mut [u8],
     timespec: u64,
     time: Duration,
-) -> anyhow::Result<()> {
+) -> Result<(), KernelMemoryError> {
     write_u64(
         memory,
         timespec + clock::TIMESPEC64_FIELD_0 as u64,
@@ -108,7 +135,7 @@ impl SyscallContext<'_, '_> {
         memory: &[u8],
         regs: u64,
         with_clock: bool,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         let now = Instant::now();
         if self.poll_wait.deadline.is_none() {
             let first = regs + entry::PT_REGS_FIELD_1 as u64;
@@ -122,9 +149,9 @@ impl SyscallContext<'_, '_> {
                 (CLOCK_MONOTONIC, 0, read_u64(memory, first)?)
             };
             let absolute = match (clock, flags) {
-                (_, TIMER_ABSTIME) => match self.clocks.time(clock)? {
-                    Some(time) => time,
-                    None => return Ok(-22i64 as u64),
+                (_, TIMER_ABSTIME) => match self.clocks.time(clock) {
+                    Ok(time) => time,
+                    Err(error) => return Ok(error.errno()),
                 },
                 (CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_BOOTTIME | CLOCK_TAI, 0) => {
                     Duration::ZERO
@@ -151,11 +178,22 @@ impl SyscallContext<'_, '_> {
         Ok(0)
     }
 
-    pub(super) fn read_realtime(&self, memory: &mut [u8], timespec: u64) -> anyhow::Result<()> {
-        write_timespec(
+    pub(super) fn read_realtime(
+        &self,
+        memory: &mut [u8],
+        timespec: u64,
+    ) -> Result<(), KernelMemoryError> {
+        // gettimeofday uses a signed seconds field, including dates before 1970.
+        let (seconds, nanos) = realtime_parts(SystemTime::now());
+        write_u64(
             memory,
-            timespec,
-            SystemTime::now().duration_since(UNIX_EPOCH)?,
+            timespec + clock::TIMESPEC64_FIELD_0 as u64,
+            seconds as u64,
+        )?;
+        write_u64(
+            memory,
+            timespec + clock::TIMESPEC64_FIELD_1 as u64,
+            u64::from(nanos),
         )
     }
 
@@ -166,7 +204,7 @@ impl SyscallContext<'_, '_> {
         id: u64,
         timespec: u64,
         resolution: bool,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         if target == 0 {
             return Ok(-22i64 as u64);
         }
@@ -174,33 +212,67 @@ impl SyscallContext<'_, '_> {
             target == id + 1,
             "Wrong POSIX clock callback for guest clock {id}"
         );
-        let name = POSIX_CLOCKS
-            .get(usize::try_from(id)?)
+        let name = usize::try_from(id)
+            .ok()
+            .and_then(|index| POSIX_CLOCKS.get(index))
             .copied()
             .flatten()
-            .context("Missing guest POSIX clock")?;
+            .or_invariant("Missing guest POSIX clock")?;
         let time = match name {
+            "clock_realtime_coarse" | "clock_monotonic_coarse" if resolution => TICK,
+            "clock_realtime"
+            | "clock_monotonic"
+            | "clock_monotonic_raw"
+            | "clock_boottime"
+            | "clock_tai"
+            | "clock_process"
+            | "clock_thread"
+                if resolution =>
+            {
+                Duration::from_nanos(1)
+            }
             "clock_realtime" | "clock_realtime_coarse" => {
-                SystemTime::now().duration_since(UNIX_EPOCH)?
+                self.read_realtime(memory, timespec)?;
+                return Ok(0);
             }
             "clock_monotonic"
             | "clock_monotonic_raw"
             | "clock_monotonic_coarse"
             | "clock_boottime" => self.clocks.elapsed(),
-            "clock_tai" => tai_time()?,
-            "clock_process" => self.threads.process_cpu_time,
-            "clock_thread" => self.threads.cpu_time,
+            "clock_tai" => match tai_time() {
+                Ok(time) => time,
+                Err(error) => return Ok(error.errno()),
+            },
+            "clock_process" => self.threads.process_cpu_time(),
+            "clock_thread" => self.threads.user_time + self.threads.system_time,
             _ => return Ok(-22i64 as u64),
-        };
-        let time = if resolution {
-            match name {
-                "clock_realtime_coarse" | "clock_monotonic_coarse" => TICK,
-                _ => Duration::from_nanos(1),
-            }
-        } else {
-            time
         };
         write_timespec(memory, timespec, time)?;
         Ok(0)
     }
+}
+
+fn realtime_parts(now: SystemTime) -> (i64, u32) {
+    match now.duration_since(UNIX_EPOCH) {
+        Ok(time) => (time.as_secs() as i64, time.subsec_nanos()),
+        Err(before) => {
+            let time = before.duration();
+            let seconds = (time.as_secs() as i64).wrapping_neg();
+            match time.subsec_nanos() {
+                0 => (seconds, 0),
+                nanos => (seconds - 1, 1_000_000_000 - nanos),
+            }
+        }
+    }
+}
+
+#[test]
+fn realtime_normalizes_negative_fractional_seconds() {
+    assert_eq!(realtime_parts(UNIX_EPOCH), (0, 0));
+    assert_eq!(realtime_parts(UNIX_EPOCH + Duration::from_nanos(1)), (0, 1));
+    assert_eq!(
+        realtime_parts(UNIX_EPOCH - Duration::from_nanos(1)),
+        (-1, 999_999_999)
+    );
+    assert_eq!(realtime_parts(UNIX_EPOCH - Duration::from_secs(2)), (-2, 0));
 }

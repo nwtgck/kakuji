@@ -334,7 +334,9 @@ mod test {
         jobs.discard_signals(2, mask);
         assert!(!jobs.signals(2, 2).has(mask));
         jobs.resume_timer_signals(2, 14);
-        let info = jobs.take_pending_signal(2, 2, mask).unwrap();
+        let info = jobs
+            .take_pending_signal(2, 2, mask, &mut Default::default())
+            .unwrap();
         assert!(matches!(
             info.origin,
             SignalOrigin::Timer { overrun: 4, .. }
@@ -358,7 +360,9 @@ mod test {
             } else {
                 jobs.set_timer(2, a, IntervalTimer::default(), 0);
             }
-            let info = jobs.take_pending_signal(2, 2, mask).unwrap();
+            let info = jobs
+                .take_pending_signal(2, 2, mask, &mut Default::default())
+                .unwrap();
             assert!(matches!(info.origin, SignalOrigin::Timer {id, value, ..}
                 if id == b && value == u64::from(b)));
             assert!(!jobs.signals(2, 2).has(mask));
@@ -380,7 +384,7 @@ mod test {
         assert!(jobs.timer(3, id).is_none());
         let child = jobs.create_timer(3, 1, None).unwrap();
         assert_eq!(jobs.create_timer(2, 1, None), Err(EAGAIN));
-        jobs.mark_exited(3, ExitStatus::Exited(0), &[])?;
+        jobs.mark_exited(3, ExitStatus::Exited(0), Default::default())?;
         assert!(jobs.timer(3, child).is_none());
         assert!(jobs.create_timer(2, 1, None).is_ok());
         jobs.exec(2, 2)?;

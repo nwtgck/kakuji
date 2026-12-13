@@ -1,11 +1,14 @@
+use crate::diagnostic::Required as _;
+use crate::diagnostic::{bail, ensure};
+use crate::kernel::KernelResult;
 use std::ops::Range;
 
 use crate::guest::memory::{read_u32, read_u64, write_u64};
-use anyhow::{Context as _, bail, ensure};
 
 use super::super::super::FileSource;
 use super::super::super::address_space::{
-    AddressSpace, MAP_FIXED, PAGE, USER_END, VM_ACCESS, VM_MAYSHARE, VM_SHARED, WRITE,
+    AddressSpace, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE, MapError, PAGE, READ, SpanError,
+    USER_END, VM_MAYSHARE, VM_SHARED, WRITE, page_permissions,
 };
 use super::{DEFAULT_MMAP_MIN_ADDR, Symbols, SyscallContext, entry, mmap, mprotect, mremap, msync};
 
@@ -18,7 +21,7 @@ impl SyscallContext<'_, '_> {
         memory: &mut [u8],
         call: &str,
         args: &[u64],
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         let lock = self.task.mm + msync::ANON_18_FIELD_12 as u64;
         let file = self.msync_file;
         let refs = file + msync::FILE_FIELD_17 as u64;
@@ -76,7 +79,7 @@ impl SyscallContext<'_, '_> {
         memory: &mut [u8],
         iter: u64,
         limit: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         let cursor = iter + mremap::MA_STATE_FIELD_1 as u64;
         let start = read_u64(memory, cursor)?;
         let area = self.find_vma(memory, start, limit, None)?;
@@ -88,7 +91,7 @@ impl SyscallContext<'_, '_> {
         Ok(area)
     }
 
-    pub(super) fn remap(&mut self, memory: &[u8], request: u64) -> anyhow::Result<u64> {
+    pub(super) fn remap(&mut self, memory: &[u8], request: u64) -> KernelResult<u64> {
         const MAYMOVE: u64 = 1;
         const FIXED: u64 = 2;
         const DONTUNMAP: u64 = 4;
@@ -135,8 +138,12 @@ impl SyscallContext<'_, '_> {
             }
             AddressSpace::range(address, new_len)
         } else if flags & DONTUNMAP != 0 && address >= DEFAULT_MMAP_MIN_ADDR {
-            vm.find_free(address, new_len)
-                .or_else(|_| vm.find_free(0, new_len))
+            match vm.find_free(address, new_len) {
+                Ok(range) => Ok(range),
+                Err(MapError::Invalid | MapError::Exists | MapError::Limit) => {
+                    vm.find_free(0, new_len)
+                }
+            }
         } else {
             vm.find_free(0, new_len)
         };
@@ -158,48 +165,171 @@ impl SyscallContext<'_, '_> {
         Ok(result)
     }
 
-    pub(super) fn madvise(&mut self, memory: &[u8], regs: u64) -> anyhow::Result<u64> {
+    pub(super) fn mincore(&mut self, memory: &[u8], regs: u64) -> KernelResult<u64> {
+        let mut address = read_u64(memory, regs)?;
+        let length = read_u64(memory, regs + 8)?;
+        let mut output = read_u64(memory, regs + 16)?;
+        if !address.is_multiple_of(PAGE as u64) {
+            return Ok(-22i64 as u64); // EINVAL
+        }
+        if address > USER_END || length > USER_END - address {
+            return Ok(-12i64 as u64); // ENOMEM
+        }
+        let mut pages = length.div_ceil(PAGE as u64);
+        if output > USER_END || pages > USER_END - output {
+            return Ok(-14i64 as u64); // EFAULT
+        }
+        // One byte per page, in bounded batches. An observation must not
+        // fault in the pages being queried.
+        let mut bytes = [0u8; PAGE];
+        while pages != 0 {
+            let count = pages.min(PAGE as u64);
+            let batch = &mut bytes[..count as usize];
+            for (i, byte) in batch.iter_mut().enumerate() {
+                let Some(cached) = self.task.user.page_cached(address) else {
+                    if i != 0 && self.store_user(output, &batch[..i])? != 0 {
+                        return Ok(-14i64 as u64);
+                    }
+                    return Ok(-12i64 as u64);
+                };
+                *byte = u8::from(cached || self.cpu.page_resident(address));
+                address += PAGE as u64;
+            }
+            if self.store_user(output, batch)? != 0 {
+                return Ok(-14i64 as u64);
+            }
+            output += count;
+            pages -= count;
+        }
+        Ok(0)
+    }
+
+    pub(super) fn madvise(&mut self, memory: &[u8], regs: u64) -> KernelResult<u64> {
+        const MADV_NORMAL: u64 = 0;
+        const MADV_WILLNEED: u64 = 3;
         const MADV_DONTNEED: u64 = 4;
         let start = read_u64(memory, regs + entry::PT_REGS_FIELD_1 as u64)?;
         let length = read_u64(memory, regs + 8)?;
         let advice = read_u32(memory, regs + 16)?;
-        if advice != MADV_DONTNEED {
+        if !matches!(advice, MADV_NORMAL..=MADV_WILLNEED | MADV_DONTNEED) {
             return Ok(-22i64 as u64); // EINVAL
         }
-        if length == 0 && start.is_multiple_of(PAGE as u64) {
-            return Ok(0);
-        }
-        let Ok(range) = AddressSpace::range(start, length) else {
-            return Ok(-22i64 as u64);
+        // Linux walks the mapped part of a valid span and reports ENOMEM
+        // for holes. Only bad arithmetic or alignment produces EINVAL.
+        let range = match AddressSpace::page_span(start, length) {
+            Ok(range) => range,
+            Err(SpanError::Empty) => return Ok(0),
+            Err(SpanError::Unaligned | SpanError::Overflow) => return Ok(-22i64 as u64),
         };
+        if advice != MADV_DONTNEED {
+            // NORMAL, RANDOM, SEQUENTIAL and WILLNEED are readahead hints.
+            // The interpreter still populates pages on demand.
+            return Ok(if self.task.user.covers(&range) {
+                0
+            } else {
+                -12i64 as u64
+            });
+        }
         let mapped = self.task.user.discard(range.clone());
         self.cpu.invalidate_pages(range)?;
         Ok(if mapped { 0 } else { -12i64 as u64 })
     }
 
-    pub(super) fn vm_call(
+    // Kernel-build generates this closed set and each argument count.
+    // Leave the match exhaustive so adding an adapter requires a policy here.
+    pub(super) fn kernel_call(
         &mut self,
         memory: &mut [u8],
-        call: &str,
-        args: &[u64],
-    ) -> anyhow::Result<u64> {
-        match (call, args) {
-            ("mtree_load", &[tree, address]) => {
+        symbols: &Symbols,
+        operation: super::generated::KernelOp,
+    ) -> KernelResult<u64> {
+        use super::generated::KernelOp;
+        match operation {
+            KernelOp::Capable([capability]) => {
+                // Only CAP_SYS_RESOURCE, for the guest's own hard limit.
+                Ok(u64::from(capability == 24 && self.task.credentials.root()))
+            }
+            KernelOp::LockMmap([lock]) => self.task.call(memory, "down_write_killable", &[lock]),
+            KernelOp::UnlockMmap([lock]) => self.task.call(memory, "up_write", &[lock]),
+            KernelOp::ResetVmaSeqcounts([mm]) => {
+                ensure!(mm == self.task.mm, "Unknown guest address space");
+                // Guest VMA lookups are serialized. No per-VMA readers
+                // cache sequence numbers across a write-lock rollover.
+                Ok(0)
+            }
+            KernelOp::TraceEnter(_) | KernelOp::TraceExit(_) => {
+                bail!("Unexpected syscall tracing flag on a guest task")
+            }
+            KernelOp::TaskPid([task, kind, namespace]) => {
+                ensure!(
+                    task == self.task.current_task && namespace == 0 && kind <= 1,
+                    "Unknown guest thread"
+                );
+                Ok(if kind == 0 {
+                    self.threads.tid()
+                } else {
+                    self.task.pid
+                })
+            }
+            KernelOp::GrowHeap([_, predecessor, address, len, flags]) => {
+                ensure!(
+                    predecessor == 0 && flags == 0,
+                    "Unexpected guest brk flags or predecessor"
+                );
+                ensure!(
+                    self.task.stack_lock,
+                    "Heap mapping without the mmap write lock"
+                );
+                Ok(
+                    match self.task.user.map(
+                        address,
+                        len,
+                        READ | WRITE,
+                        MAP_PRIVATE | MAP_FIXED_NOREPLACE,
+                        None,
+                    ) {
+                        Ok(_) => 0,
+                        Err(error) => error.errno(),
+                    },
+                )
+            }
+            KernelOp::Unmap([_, _, _, start, end, _, unlock]) => {
+                self.unmap_vmas(memory, symbols, start..end, unlock != 0)
+            }
+            KernelOp::VmaIsShmem([area]) => {
+                ensure!(area == self.vma_scratch, "Unknown guest VMA");
+                let base = read_u64(memory, area)?;
+                Ok(u64::from(self.task.user.shared_mapping(base).is_some()))
+            }
+            // Guest file mappings do not provide custom protection callbacks.
+            KernelOp::ProtectCallback(_) => Ok(-95i64 as u64),
+            KernelOp::MtreeLoad([tree, address]) => {
                 ensure!(
                     tree == self.task.mm + mremap::ANON_4_FIELD_1 as u64,
                     "Unknown guest VMA tree"
                 );
                 self.find_vma(memory, address, address, None)
             }
-            ("mas_pause", &[_]) => Ok(0), // remap_next saves a numeric cursor
+            KernelOp::MasPause([_]) => Ok(0), // remap_next saves a numeric cursor
+            KernelOp::Populate([start, len, ignore_errors]) => {
+                ensure!(ignore_errors == 1, "Expected best-effort Linux population");
+                match AddressSpace::range(start, len) {
+                    Ok(range) => self.cpu.populate(&mut self.task.user, range)?,
+                    Err(MapError::Invalid | MapError::Exists | MapError::Limit) => {}
+                }
+                Ok(0)
+            }
             // Guest mappings are demand paged. The resident memory budget
             // is charged on first access, independently of virtual size.
-            ("mlock_future_ok", &[mm, 0, _]) | ("may_expand_vm", &[mm, _, _])
-                if mm == self.task.mm =>
-            {
+            KernelOp::MlockFutureOk([mm, flags, _]) => {
+                ensure!(mm == self.task.mm, "Unknown guest address space");
+                Ok(u64::from(flags == 0))
+            }
+            KernelOp::MayExpand([mm, _, _]) => {
+                ensure!(mm == self.task.mm, "Unknown guest address space");
                 Ok(1)
             }
-            ("__get_unmapped_area", &[_, address, len, _, flags, _]) => {
+            KernelOp::FindArea([_, address, len, _, flags, _]) => {
                 let range = if flags & MAP_FIXED != 0 {
                     AddressSpace::range(address, len)
                 } else {
@@ -209,23 +339,23 @@ impl SyscallContext<'_, '_> {
                     .map(|range| range.start)
                     .unwrap_or_else(|error| error.errno()))
             }
-            ("mmap_region", &[file, address, len, flags, page_offset, _]) => {
-                self.map_region(file, address, len, flags, page_offset)
+            KernelOp::MapRegion([file, address, len, flags, page_offset, _]) => {
+                self.map_region(memory, file, address, len, flags, page_offset)
             }
-            ("mt_find", &[_, index, limit]) => {
+            KernelOp::MtFind([_, index, limit]) => {
                 self.find_vma(memory, read_u64(memory, index)?, limit, None)
             }
-            ("mas_find", &[iter, limit]) => {
+            KernelOp::MasFind([iter, limit]) => {
                 let start = read_u64(memory, iter + mmap::MA_STATE_FIELD_1 as u64)?;
                 self.find_vma(memory, start, limit, Some(iter))
             }
             // The page map applies adjacent regions without a merge predecessor.
-            ("mas_prev", &[_, _]) | ("can_do_mlock", []) | ("capable", &[_]) => Ok(0),
-            ("memfd_check_seals_mmap", &[file, _]) => {
+            KernelOp::MasPrev(_) | KernelOp::CanLock([]) => Ok(0),
+            KernelOp::CheckSeals([file, _]) => {
                 self.task.file(file)?;
                 Ok(0)
             }
-            ("tlb_gather_mmu", &[tlb, mm]) => {
+            KernelOp::BeginTlbGather([tlb, mm]) => {
                 ensure!(
                     mm == self.task.mm && self.task.stack_lock && self.tlb_gather.is_none(),
                     "Invalid guest TLB gather"
@@ -233,14 +363,14 @@ impl SyscallContext<'_, '_> {
                 self.tlb_gather = Some(tlb);
                 Ok(0)
             }
-            ("tlb_finish_mmu", &[tlb]) => {
+            KernelOp::EndTlbGather([tlb]) => {
                 ensure!(
                     self.tlb_gather.take() == Some(tlb),
                     "Invalid guest TLB finish"
                 );
                 Ok(0)
             }
-            ("mprotect_fixup", &[iter, tlb, vma, _, start, end, flags]) => {
+            KernelOp::Protect([iter, tlb, vma, _, start, end, flags]) => {
                 ensure!(
                     self.task.stack_lock && self.tlb_gather == Some(tlb) && vma == self.vma_scratch,
                     "Invalid guest protection change"
@@ -249,30 +379,30 @@ impl SyscallContext<'_, '_> {
                 if let Err(error) = self.task.user.protect(range.clone(), flags) {
                     return Ok(error.errno());
                 }
-                self.cpu.protect_pages(range, flags & VM_ACCESS)?;
+                self.cpu.protect_pages(range, page_permissions(flags))?;
                 // Matching protections can join fragments of one mapping.
                 // The Linux iterator resumes after the resulting range.
                 let (merged, _) = self
                     .task
                     .user
                     .next_mapping(start, end - 1)
-                    .context("Protected range has no guest mapping")?;
+                    .or_invariant("Protected range has no guest mapping")?;
                 write_u64(memory, iter + mmap::MA_STATE_FIELD_1 as u64, merged.end)?;
                 write_u64(memory, iter + mmap::MA_STATE_FIELD_2 as u64, merged.end - 1)?;
                 Ok(0)
             }
-            _ => bail!("Unsupported Linux VM adapter {call}({args:?})"),
         }
     }
 
     fn map_region(
         &mut self,
+        memory: &[u8],
         file: u64,
         address: u64,
         len: u64,
         flags: u64,
         page_offset: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         ensure!(
             self.task.stack_lock,
             "Guest mapping requires the mmap write lock"
@@ -293,9 +423,9 @@ impl SyscallContext<'_, '_> {
         };
         let mapping = if file != 0 {
             let handle = self.task.file(file)?;
-            let offset = page_offset
-                .checked_mul(PAGE as u64)
-                .context("Guest mmap file offset overflow")?;
+            let Some(offset) = page_offset.checked_mul(PAGE as u64) else {
+                return Ok(-75i64 as u64); // EOVERFLOW
+            };
             if handle
                 .temporary
                 .as_ref()
@@ -304,7 +434,9 @@ impl SyscallContext<'_, '_> {
             {
                 return Ok(-19i64 as u64); // ENODEV
             }
-            match handle.source() {
+            let source = handle.source();
+            let description = Some(self.file_state(memory, file)?);
+            match source {
                 FileSource::Temporary(node) if flags & VM_MAYSHARE != 0 => {
                     let mut flags = flags;
                     if node.write_sealed() {
@@ -319,16 +451,21 @@ impl SyscallContext<'_, '_> {
                     if let Err(errno) = node.share(memory) {
                         return Ok((-i64::from(errno)) as u64);
                     }
-                    self.task
-                        .user
-                        .install_shared_mapping(range.clone(), flags, node, offset)
+                    self.task.user.install_shared_mapping(
+                        range.clone(),
+                        flags,
+                        node,
+                        offset,
+                        description,
+                    )
                 }
                 FileSource::Image(_) if flags & VM_SHARED != 0 => return Ok(-95i64 as u64),
-                source => {
-                    self.task
-                        .user
-                        .install_mapping(range.clone(), flags, Some((source, offset)))
-                }
+                source => self.task.user.install_mapping(
+                    range.clone(),
+                    flags,
+                    Some((source, offset)),
+                    description,
+                ),
             }
         } else if flags & VM_SHARED != 0 {
             let rootfs = self.task.rootfs;
@@ -345,12 +482,17 @@ impl SyscallContext<'_, '_> {
             };
             self.task
                 .user
-                .install_shared_mapping(range.clone(), flags, node, 0)
+                .install_shared_mapping(range.clone(), flags, node, 0, None)
         } else {
-            self.task.user.install_mapping(range.clone(), flags, None)
+            self.task
+                .user
+                .install_mapping(range.clone(), flags, None, None)
         };
         match mapping {
             Ok(mapped) => {
+                if let Some(handle) = self.task.files.get(&file) {
+                    self.task.user.bind_mapping(mapped, &handle.binding);
+                }
                 self.cpu.invalidate_pages(range)?;
                 Ok(mapped)
             }
@@ -364,7 +506,7 @@ impl SyscallContext<'_, '_> {
         symbols: &Symbols,
         range: Range<u64>,
         unlock: bool,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         ensure!(
             self.task.stack_lock,
             "Guest unmap requires the mmap write lock"
@@ -372,7 +514,7 @@ impl SyscallContext<'_, '_> {
         let size = range
             .end
             .checked_sub(range.start)
-            .context("Invalid Linux unmap range")?;
+            .or_invariant("Invalid Linux unmap range")?;
         if let Err(error) = self.task.user.unmap(range.start, size) {
             return Ok(error.errno());
         }
@@ -390,7 +532,7 @@ impl SyscallContext<'_, '_> {
         start: u64,
         limit: u64,
         iter: Option<u64>,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         ensure!(
             self.task.stack_lock,
             "Maple tree lookup without the mmap lock"

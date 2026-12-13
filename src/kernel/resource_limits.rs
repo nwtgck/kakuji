@@ -4,9 +4,11 @@ use super::{
     FILE_TABLE_SIZE, SYS_SETRLIMIT, Symbols, SyscallContext, destination, entry, limit, read_u32,
     read_u64,
 };
+use crate::diagnostic::Required as _;
+use crate::guest::memory::KernelMemoryError;
 use crate::guest::memory::{write_u32, write_u64};
+use crate::kernel::KernelResult;
 use crate::kernel::job_control::{SignalInfo, SignalOrigin};
-use anyhow::Context as _;
 
 const FSIZE: usize = 1;
 pub(super) const NOFILE: usize = 7;
@@ -23,7 +25,11 @@ pub(super) struct Target {
     limits: u64,
 }
 
-pub(super) fn initialize_task(memory: &mut [u8], task: u64, cred: u64) -> anyhow::Result<()> {
+pub(super) fn initialize_task(
+    memory: &mut [u8],
+    task: u64,
+    cred: u64,
+) -> Result<(), KernelMemoryError> {
     write_u64(memory, task + limit::TASK_STRUCT_FIELD_85 as u64, cred)?;
     write_u64(memory, task + limit::TASK_STRUCT_FIELD_62 as u64, task)?;
     // The translated pid_alive checks thread_pid for presence only. Use a
@@ -39,7 +45,7 @@ impl SyscallContext<'_, '_> {
         memory: &mut [u8],
         peers: &[Option<super::super::Process<'_, '_>>],
         tid: u32,
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), KernelMemoryError> {
         let tid = u64::from(tid);
         debug_assert!(self.limit_target.is_none());
         if tid == 0 || tid == self.task.pid || self.threads.ids().any(|id| id == tid) {
@@ -90,15 +96,17 @@ impl SyscallContext<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn finish_prlimit(&mut self, memory: &mut [u8]) -> anyhow::Result<()> {
+    pub(super) fn finish_prlimit(&mut self, memory: &mut [u8]) -> KernelResult<()> {
         let Some(target) = self.limit_target.take() else {
-            return self.update_signal_limits(memory);
+            return self
+                .update_signal_limits(memory)
+                .map_err(crate::kernel::KernelError::Memory);
         };
         let mut jobs = self.task.rootfs.jobs.borrow_mut();
         if target.task == self.scratch.bytes {
             let saved = jobs
                 .zombie_limits(target.pid)
-                .context("Missing zombie resource limits")?;
+                .or_invariant("Missing zombie resource limits")?;
             saved.copy_from_slice(destination(memory, target.limits, LIMIT_BYTES)?);
         } else {
             let address = target.limits + (SIGPENDING * limit::RLIMIT_SIZE) as u64;
@@ -109,14 +117,14 @@ impl SyscallContext<'_, '_> {
 }
 
 impl SyscallContext<'_, '_> {
-    pub(super) fn fd_limit(&self, memory: &[u8]) -> anyhow::Result<u32> {
+    pub(super) fn fd_limit(&self, memory: &[u8]) -> Result<u32, KernelMemoryError> {
         let address = self.resource_limits + (NOFILE * limit::RLIMIT_SIZE) as u64;
         Ok(read_u64(memory, address)?.min(u64::from(FILE_TABLE_SIZE)) as u32)
     }
 
     // Job control also sends to suspended peers, whose translated task memory
     // is not available to the sender. Keep its accounting in sync on changes.
-    pub(super) fn update_signal_limits(&self, memory: &[u8]) -> anyhow::Result<()> {
+    pub(super) fn update_signal_limits(&self, memory: &[u8]) -> Result<(), KernelMemoryError> {
         let address = self.resource_limits + (SIGPENDING * limit::RLIMIT_SIZE) as u64;
         self.task.rootfs.jobs.borrow_mut().update_signal_limits(
             self.task.pid,
@@ -126,11 +134,17 @@ impl SyscallContext<'_, '_> {
         Ok(())
     }
 
-    pub(in super::super) fn check_cpu_limit(&self, memory: &mut [u8]) -> anyhow::Result<()> {
+    pub(in super::super) fn check_cpu_limit(
+        &self,
+        memory: &mut [u8],
+    ) -> Result<(), KernelMemoryError> {
         // RLIMIT_CPU is the first rlimit. Use the guest process CPU clock,
         // which includes all its threads and excludes time spent waiting.
-        let elapsed = self.threads.process_cpu_time.as_secs();
         let soft = read_u64(memory, self.resource_limits)?;
+        if soft == u64::MAX {
+            return Ok(());
+        }
+        let elapsed = self.threads.process_cpu_time().as_secs();
         if elapsed < soft {
             return Ok(());
         }
@@ -147,11 +161,7 @@ impl SyscallContext<'_, '_> {
             SignalInfo {
                 number,
                 code: 128, // SI_KERNEL
-                origin: SignalOrigin::Sender {
-                    pid: 0,
-                    uid: 0,
-                    status: 0,
-                },
+                origin: SignalOrigin::Sender { pid: 0, uid: 0 },
             },
         );
         Ok(())
@@ -163,7 +173,12 @@ impl SyscallContext<'_, '_> {
 
     // Like inode_newsize_ok, check only extensions. Shrinking a file
     // that already exceeds a newly lowered limit must still work.
-    pub(super) fn may_resize(&self, memory: &[u8], old: u64, new: u64) -> anyhow::Result<bool> {
+    pub(super) fn may_resize(
+        &self,
+        memory: &[u8],
+        old: u64,
+        new: u64,
+    ) -> Result<bool, KernelMemoryError> {
         let address = self.resource_limits + (FSIZE * limit::RLIMIT_SIZE) as u64;
         if new > old && new > read_u64(memory, address)? {
             self.signal_file_size_limit();
@@ -177,19 +192,22 @@ impl SyscallContext<'_, '_> {
     pub(in super::super) fn saved_limits(
         &self,
         memory: &[u8],
-    ) -> anyhow::Result<[u8; LIMIT_BYTES]> {
-        let start = self.resource_limits as usize;
-        Ok(memory
-            .get(start..start + LIMIT_BYTES)
-            .context("Guest resource limits outside task workspace")?
-            .try_into()?)
+    ) -> Result<[u8; LIMIT_BYTES], KernelMemoryError> {
+        usize::try_from(self.resource_limits)
+            .ok()
+            .and_then(|offset| memory.get(offset..))
+            .and_then(|tail| tail.first_chunk())
+            .copied()
+            .ok_or(crate::guest::memory::KernelMemoryError(
+                self.resource_limits,
+            ))
     }
 
     pub(in super::super) fn restore_limits(
         &self,
         memory: &mut [u8],
         limits: &[u8; LIMIT_BYTES],
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), KernelMemoryError> {
         destination(memory, self.resource_limits, LIMIT_BYTES)?.copy_from_slice(limits);
         Ok(())
     }
@@ -202,7 +220,7 @@ impl SyscallContext<'_, '_> {
         symbols: &Symbols,
         regs: u64,
         call: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         let resource = read_u32(memory, regs + entry::PT_REGS_FIELD_1 as u64)?;
         let address = read_u64(memory, regs + 8)?;
         let scratch = self.scratch.bytes;

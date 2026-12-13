@@ -35,6 +35,10 @@ impl SharedMemory {
         Self::with_backing(None, Some(budget))
     }
 
+    pub(crate) fn is_memory_backed(&self) -> bool {
+        self.file.is_none()
+    }
+
     fn with_backing(file: Option<Rc<File>>, budget: Option<Rc<MemoryBudget>>) -> Rc<Self> {
         Rc::new(Self {
             file,
@@ -43,6 +47,13 @@ impl SharedMemory {
             revision: Cell::new(0),
             budget,
         })
+    }
+
+    pub(crate) fn available_pages(&self) -> usize {
+        match &self.budget {
+            Some(budget) => (budget.capacity() - budget.used()) as usize / PAGE_SIZE,
+            None => (CAPACITY - self.next.get()) as usize / PAGE_SIZE + self.free.borrow().len(),
+        }
     }
 
     pub(crate) fn allocate(self: &Rc<Self>) -> rustix::io::Result<Rc<SharedPage>> {
@@ -105,7 +116,18 @@ enum Backing {
 }
 
 impl SharedPage {
-    #[cfg(kakuji_kwemu)]
+    // A freshly allocated page can be filled from the immutable lower
+    // image before it is mapped. Only subsequent guest writes dirty it.
+    pub(crate) fn load_image(&mut self, bytes: &[u8; PAGE_SIZE]) -> std::io::Result<()> {
+        match &self.backing {
+            Backing::File(file) => file.write_all_at(bytes, self.offset),
+            Backing::Memory(page) => {
+                page.copy_bytes(0, bytes);
+                Ok(())
+            }
+        }
+    }
+
     pub(crate) fn offset(&self) -> u64 {
         self.offset
     }
@@ -199,12 +221,16 @@ impl MemoryPage {
     }
 
     pub(crate) fn write(&self, start: usize, bytes: &[u8]) {
+        self.copy_bytes(start, bytes);
+        self.revision.set(self.revision.get().wrapping_add(1));
+    }
+
+    fn copy_bytes(&self, start: usize, bytes: &[u8]) {
         match &self.bytes {
             PageBytes::Heap(page) => {
                 page.borrow_mut()[start..start + bytes.len()].copy_from_slice(bytes)
             }
             PageBytes::Managed(page) => page.write(start, bytes),
         }
-        self.revision.set(self.revision.get().wrapping_add(1));
     }
 }

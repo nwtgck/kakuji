@@ -1,4 +1,6 @@
-use anyhow::{Context as _, ensure};
+use crate::diagnostic::Required as _;
+use crate::diagnostic::ensure;
+use crate::kernel::KernelResult;
 
 use crate::kernel::initramfs::Filesystem;
 
@@ -12,7 +14,7 @@ impl SyscallContext<'_, '_> {
         memory: &mut [u8],
         path: u64,
         target: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         let filesystem = if let Some(active) = &self.path {
             ensure!(
                 read_u64(memory, path + statfs::PATH_FIELD_1 as u64)? == self.scratch.dentry,
@@ -22,7 +24,7 @@ impl SyscallContext<'_, '_> {
         } else {
             let file = path
                 .checked_sub(statfs::FILE_FIELD_10 as u64)
-                .context("Invalid guest statfs descriptor")?;
+                .or_invariant("Invalid guest statfs descriptor")?;
             self.file_metadata(file)?.filesystem
         };
         let (blocks, free, files, free_files) = match filesystem {

@@ -162,8 +162,12 @@ fn reopened_stdin_keeps_the_original_redirected_file_position() -> anyhow::Resul
     input.seek(SeekFrom::Start(2))?;
     let script = r#"
 import os
+assert os.fstat(0).st_size == 6
+assert os.readlink('/proc/self/fd/0') == '/dev/stdin'
 assert os.read(0, 1) == b'c'
 fd = os.open('/dev/stdin', os.O_RDONLY)
+assert os.readlink(f'/proc/self/fd/{fd}') == '/dev/stdin'
+assert os.fstat(fd).st_size == 6
 assert os.read(fd, 1) == b'a'
 pid = os.fork()
 if pid == 0:
@@ -181,5 +185,60 @@ os.close(fd)
     assert!(output.status.success(), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
     assert_eq!(input.stream_position()?, 3);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn stream_inodes_survive_dup_fork_and_descriptor_reuse() -> anyhow::Result<()> {
+    let script = r#"
+import os, socket
+def identity(fd, kind):
+    st = os.fstat(fd)
+    assert (st.st_uid, st.st_gid) == (1234, 5678)
+    assert os.readlink(f'/proc/self/fd/{fd}') == f'{kind}:[{st.st_ino}]'
+    return st.st_dev, st.st_ino
+
+os.setgid(5678)
+os.setuid(1234)
+read, write = os.pipe()
+original = identity(read, 'pipe')
+assert identity(write, 'pipe') == original
+os.close(read)
+new_read, new_write = os.pipe()
+assert new_read == read
+assert identity(new_write, 'pipe') == identity(read, 'pipe') != original
+assert identity(write, 'pipe') == original
+
+first, other = socket.socketpair()
+fd = first.fileno()
+old = identity(fd, 'socket')
+copy = first.dup()
+first.close()
+replacement, peer = socket.socketpair()
+assert replacement.fileno() == fd
+assert identity(copy.fileno(), 'socket') == old
+assert len({old, identity(fd, 'socket'), identity(peer.fileno(), 'socket')}) == 3
+
+pid = os.fork()
+if not pid:
+    assert identity(copy.fileno(), 'socket') == old
+    assert identity(write, 'pipe') == original
+    r, w = os.pipe()
+    os.write(new_write, str(identity(r, 'pipe')).encode())
+    os._exit(0)
+assert os.waitpid(pid, 0) == (pid, 0)
+r, w = os.pipe()
+assert str(identity(r, 'pipe')).encode() != os.read(new_read, 256)
+print('streams-ok')
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"streams-ok\n");
+    assert!(output.stderr.is_empty(), "{output:?}");
     Ok(())
 }

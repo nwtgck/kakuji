@@ -218,8 +218,7 @@ impl Interpreter {
     ) -> Result<(), Stop> {
         let initial = Cursor::LIMIT - (*remaining).min(Cursor::LIMIT);
         let mut cursor = Cursor::new(*pc, initial);
-        let result =
-            self.dispatch::<TRACK_WRITES>(line, retired.wrapping_sub(initial), &mut cursor);
+        let result = self.dispatch::<TRACK_WRITES>(line, &mut cursor);
         let done = cursor.count() - initial;
         *retired += done;
         *remaining -= done;
@@ -239,7 +238,6 @@ impl Interpreter {
     pub(super) fn dispatch<const TRACK_WRITES: bool>(
         &mut self,
         line: &Instructions,
-        retired: u64,
         ip: &mut Cursor,
     ) -> Result<u64, Stop> {
         let generation = self.code_generation;
@@ -531,13 +529,8 @@ impl Interpreter {
                 }
                 Step::Hint => {}
                 Step::Extended(index) => {
-                    let elapsed = cursor.count();
                     let target = self
-                        .step(
-                            &line.extra[index as usize],
-                            here,
-                            retired.wrapping_add(elapsed),
-                        )
+                        .step(&line.extra[index as usize], here)
                         .inspect_err(fault)?;
                     if target >= super::USER_END || target & 3 != 0 {
                         // Preserve the full target for the next fetch, even if

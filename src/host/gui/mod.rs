@@ -1,3 +1,4 @@
+use crate::host::{HostError, HostResult};
 pub(crate) mod bridge;
 mod http;
 
@@ -11,7 +12,6 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use anyhow::Context as _;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 
@@ -41,15 +41,17 @@ impl FromStr for GuiAddress {
 pub(super) struct GuiListener(TcpListener);
 
 impl GuiListener {
-    pub(super) fn bind(address: GuiAddress) -> anyhow::Result<(Self, GuiChannel, GuiChannel)> {
-        let listener = TcpListener::bind(address.0)
-            .with_context(|| format!("Opening GUI listener on {}", address.0))?;
+    pub(super) fn bind(address: GuiAddress) -> HostResult<(Self, GuiChannel, GuiChannel)> {
+        let listener = TcpListener::bind(address.0).map_err(|e| {
+            HostError::Io(e).context(format!("Opening GUI listener on {}", address.0))
+        })?;
         listener.set_nonblocking(true)?;
-        let (launcher, worker) = GuiChannel::pair().context("Creating the GUI bridge")?;
+        let (launcher, worker) =
+            GuiChannel::pair().map_err(|e| HostError::Io(e).context("Creating the GUI bridge"))?;
         Ok((Self(listener), launcher, worker))
     }
 
-    pub(super) fn serve(self, channel: GuiChannel) -> anyhow::Result<GuiServer> {
+    pub(super) fn serve(self, channel: GuiChannel) -> HostResult<GuiServer> {
         let address = self.0.local_addr()?;
         let mut url_address = address;
         if address.ip().is_unspecified() {
@@ -84,7 +86,7 @@ impl GuiListener {
                     eprintln!("kakuji: GUI server: {error:#}");
                 }
             })
-            .context("Starting the GUI server")?;
+            .map_err(|e| HostError::Io(e).context("Starting the GUI server"))?;
         eprintln!("GUI at http://{url_address}/");
         Ok(GuiServer {
             stopped,
@@ -132,20 +134,14 @@ impl Server {
 
     fn accept(&mut self) -> io::Result<()> {
         while self.pending.len() < MAX_HTTP_CONNECTIONS {
-            match self.listener.accept() {
-                Ok((stream, _)) => {
-                    if stream.set_nonblocking(true).is_ok() && stream.set_nodelay(true).is_ok() {
-                        self.pending.push(HttpClient {
-                            stream,
-                            exchange: Exchange::Request(Vec::new()),
-                            deadline: Instant::now() + REQUEST_TIMEOUT,
-                        });
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
-            }
+            let Some(stream) = super::tcp::accept(&self.listener)? else {
+                break;
+            };
+            self.pending.push(HttpClient {
+                stream,
+                exchange: Exchange::Request(Vec::new()),
+                deadline: Instant::now() + REQUEST_TIMEOUT,
+            });
         }
         Ok(())
     }

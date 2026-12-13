@@ -1,10 +1,11 @@
+use crate::control::ControlError;
 use std::io::{self, Read};
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::Ordering;
 
 use super::super::bridge::CHUNK;
-use super::{Adapter, Fd, Format, Message, send, wire};
+use super::{Adapter, ExchangeError, Fd, Format, Message, send, wire};
 use crate::host::http::{Connection, Request};
-use anyhow::Context as _;
 
 pub(super) fn mime(format: Format, sequence: bool) -> &'static str {
     match (format, sequence) {
@@ -15,7 +16,11 @@ pub(super) fn mime(format: Format, sequence: bool) -> &'static str {
     }
 }
 
-pub(super) fn reject(conn: &mut Connection, status: u16, reason: &str) -> anyhow::Result<()> {
+pub(super) fn reject(
+    conn: &mut Connection,
+    status: u16,
+    reason: &str,
+) -> Result<(), ExchangeError> {
     conn.respond(status, "text/plain; charset=utf-8", reason.as_bytes())?;
     Ok(())
 }
@@ -47,13 +52,51 @@ fn choose(request: &Request, sequence: bool) -> Option<Format> {
     None
 }
 
-fn bad_body(conn: &mut Connection, error: io::Error) -> anyhow::Result<()> {
+fn bad_body(conn: &mut Connection, error: io::Error) -> Result<(), ExchangeError> {
     let status = match error.kind() {
         io::ErrorKind::FileTooLarge => 413,
         io::ErrorKind::TimedOut => 408,
         _ => 400,
     };
     reject(conn, status, "Invalid control request body")
+}
+
+#[derive(Debug, thiserror::Error)]
+enum UploadError {
+    #[error("Reading the HTTP input body")]
+    Body(#[source] io::Error),
+    #[error("Forwarding control input")]
+    Data(#[source] ControlError),
+    #[error("Closing control input")]
+    Eof(#[source] ControlError),
+}
+
+fn upload(conn: &mut Connection, socket: &UnixStream, stream: u64) -> Result<(), UploadError> {
+    let mut body = conn.body(u64::MAX).map_err(UploadError::Body)?;
+    let mut buf = [0; CHUNK];
+    loop {
+        let n = body.read(&mut buf).map_err(UploadError::Body)?;
+        if n == 0 {
+            break;
+        }
+        send(
+            socket,
+            Message::Data {
+                stream,
+                fd: Fd::Stdin,
+                bytes: buf[..n].to_vec(),
+            },
+        )
+        .map_err(UploadError::Data)?;
+    }
+    send(
+        socket,
+        Message::Eof {
+            stream,
+            fd: Fd::Stdin,
+        },
+    )
+    .map_err(UploadError::Eof)
 }
 
 impl Adapter {
@@ -80,7 +123,7 @@ impl Adapter {
                 .is_none_or(|v| matches!(v, "same-origin" | "none"))
     }
 
-    pub(super) fn serve(&mut self, conn: &mut Connection) -> anyhow::Result<()> {
+    pub(super) fn serve(&mut self, conn: &mut Connection) -> Result<(), ExchangeError> {
         let request = conn.request()?;
         if !self.local(&request) {
             return reject(conn, 403, "Expected a local control request");
@@ -116,10 +159,11 @@ impl Adapter {
             Ok(data) => data,
             Err(e) => return bad_body(conn, e),
         };
-        let Ok((msg, upload)) = wire::http_call(&request.path, input, &data) else {
-            return reject(conn, 400, "Invalid control parameters");
-        };
-        self.forward(conn, msg, upload, output)
+        match wire::http_call(&request.path, input, &data) {
+            Ok((msg, upload)) => self.forward(conn, msg, upload, output),
+            Err(wire::HttpCallError::Invalid) => reject(conn, 400, "Invalid control parameters"),
+            Err(wire::HttpCallError::Schema) => reject(conn, 500, "Control schema mismatch"),
+        }
     }
 
     fn follow_up(
@@ -128,7 +172,7 @@ impl Adapter {
         request: &Request,
         stream: u64,
         action: &str,
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), ExchangeError> {
         match action {
             "cancel" => {
                 if request.chunked || request.content_length.unwrap_or(0) != 0 {
@@ -136,10 +180,7 @@ impl Adapter {
                 }
                 let cancel = self
                     .shared
-                    .streams
-                    .lock()
-                    .ok()
-                    .context("HTTP service unavailable")?
+                    .streams()?
                     .get(&stream)
                     .map(|entry| entry.cancel.clone());
                 let Some(cancel) = cancel else {
@@ -155,10 +196,7 @@ impl Adapter {
                 }
                 let input = self
                     .shared
-                    .streams
-                    .lock()
-                    .ok()
-                    .context("HTTP service unavailable")?
+                    .streams()?
                     .get_mut(&stream)
                     .map(|entry| (entry.input.take(), entry.cancel.clone()));
                 let Some((socket, cancel)) = input else {
@@ -167,42 +205,15 @@ impl Adapter {
                 let Some(socket) = socket else {
                     return reject(conn, 409, "Standard input is closed or already in use");
                 };
-                let mut body = conn.body(u64::MAX)?;
-                let mut buf = [0; CHUNK];
-                loop {
-                    let n = match body.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => n,
-                        Err(e) => {
-                            cancel.store(true, Ordering::Release);
-                            return bad_body(conn, e);
-                        }
-                    };
-                    if send(
-                        &socket,
-                        Message::Data {
-                            stream,
-                            fd: Fd::Stdin,
-                            bytes: buf[..n].to_vec(),
-                        },
-                    )
-                    .is_err()
-                    {
-                        cancel.store(true, Ordering::Release);
-                        return reject(conn, 409, "Could not forward input");
-                    }
-                }
-                if send(
-                    &socket,
-                    Message::Eof {
-                        stream,
-                        fd: Fd::Stdin,
-                    },
-                )
-                .is_err()
-                {
+                // Claiming stdin is irreversible. Even a failed 100 Continue
+                // leaves the guest waiting for input unless we cancel it.
+                if let Err(error) = upload(conn, &socket, stream) {
                     cancel.store(true, Ordering::Release);
-                    return reject(conn, 409, "Could not close input");
+                    return match error {
+                        UploadError::Body(error) => bad_body(conn, error),
+                        UploadError::Data(_) => reject(conn, 409, "Could not forward input"),
+                        UploadError::Eof(_) => reject(conn, 409, "Could not close input"),
+                    };
                 }
             }
             _ => return reject(conn, 404, "Unknown control operation"),

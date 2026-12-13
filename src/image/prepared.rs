@@ -1,8 +1,11 @@
+use crate::diagnostic::ensure;
+use crate::image::{ImageError, ImageResult};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 
-use anyhow::{Context as _, ensure};
+use anyhow::Context as _;
 use rustix::fs::Timespec;
 
 use super::archive::MAX_JSON_BYTES;
@@ -24,8 +27,12 @@ pub(super) fn write(
     config: ImageConfig,
     rootfs: ImageRootfs,
     output: impl Write,
-) -> anyhow::Result<()> {
-    let ImageRootfs { mut files, entries } = rootfs;
+) -> ImageResult<()> {
+    let ImageRootfs {
+        mut files,
+        mut entries,
+    } = rootfs;
+    let ranges = pack_files(&mut entries)?;
     let config = serde_json::to_vec(&config)?;
     ensure!(
         config.len() as u64 <= MAX_JSON_BYTES,
@@ -57,20 +64,63 @@ pub(super) fn write(
             }
         }
     }
-    files.rewind()?;
-    io::copy(&mut files, &mut output)?;
+    for range in ranges {
+        files.seek(SeekFrom::Start(range.start))?;
+        let len = range.end - range.start;
+        let copied = io::copy(&mut Read::by_ref(&mut files).take(len), &mut output)?;
+        ensure!(copied == len, "Truncated rootfs file data");
+    }
     output.flush()?;
     Ok(())
 }
 
-pub(super) fn read(file: File, size: u64) -> anyhow::Result<(ImageConfig, ImageRootfs)> {
+// The extraction spool includes earlier layers. Only copy the final tree's
+// live file ranges, in spool order. Hard links refer to the same bytes.
+fn pack_files(entries: &mut BTreeMap<Vec<u8>, ImageNode>) -> ImageResult<Vec<Range<u64>>> {
+    let mut files = Vec::new();
+    for node in entries.values_mut() {
+        if let Content::File { offset, len } = &mut node.content {
+            if *len == 0 {
+                *offset = 0;
+            } else {
+                files.push((offset, *len));
+            }
+        }
+    }
+    files.sort_unstable_by_key(|(offset, _)| **offset);
+    let mut ranges: Vec<Range<u64>> = Vec::new();
+    let mut packed = 0;
+    for (offset, len) in files {
+        let start = *offset;
+        let end = start
+            .checked_add(len)
+            .context("Rootfs size overflow")
+            .map_err(ImageError::Anyhow)?;
+        if let Some(last) = ranges.last_mut()
+            && start <= last.end
+        {
+            *offset = packed - (last.end - start);
+            packed += end.saturating_sub(last.end);
+            last.end = last.end.max(end);
+        } else {
+            ranges.push(start..end);
+            *offset = packed;
+            packed += len;
+        }
+    }
+    Ok(ranges)
+}
+
+pub(super) fn read(file: File, size: u64) -> ImageResult<(ImageConfig, ImageRootfs)> {
     // The caller consumed the signature while selecting the format.
     let mut input = BufReader::with_capacity(128 * 1024, file);
     let config_len = u32::from_le_bytes(read_array(&mut input)?) as usize;
     let count = u32::from_le_bytes(read_array(&mut input)?) as usize;
     ensure!(count <= MAX_ENTRIES, "Prepared rootfs has too many entries");
     let config = read_bytes(&mut input, config_len, MAX_JSON_BYTES as usize)?;
-    let config = serde_json::from_slice(&config).context("Invalid prepared image configuration")?;
+    let config = serde_json::from_slice(&config)
+        .context("Invalid prepared image configuration")
+        .map_err(ImageError::Anyhow)?;
     let mut entries = BTreeMap::new();
     for _ in 0..count {
         let inode = u32::from_le_bytes(read_array(&mut input)?);
@@ -96,7 +146,7 @@ pub(super) fn read(file: File, size: u64) -> anyhow::Result<(ImageConfig, ImageR
                 ensure!(!target.contains(&0), "Invalid prepared symbolic link");
                 Content::Symlink(target)
             }
-            _ => anyhow::bail!("Unsupported prepared rootfs entry type"),
+            _ => crate::diagnostic::bail!("Unsupported prepared rootfs entry type"),
         };
         let node = ImageNode {
             inode,
@@ -116,7 +166,8 @@ pub(super) fn read(file: File, size: u64) -> anyhow::Result<(ImageConfig, ImageR
     let data = input.stream_position()?;
     let capacity = size
         .checked_sub(data)
-        .context("Truncated prepared image metadata")?;
+        .context("Truncated prepared image metadata")
+        .map_err(ImageError::Anyhow)?;
     ensure!(
         capacity <= MAX_CONTENT_BYTES,
         "Prepared image file data is too large"
@@ -140,7 +191,7 @@ pub(super) fn read(file: File, size: u64) -> anyhow::Result<(ImageConfig, ImageR
     ))
 }
 
-fn validate_tree(entries: &BTreeMap<Vec<u8>, ImageNode>) -> anyhow::Result<()> {
+fn validate_tree(entries: &BTreeMap<Vec<u8>, ImageNode>) -> ImageResult<()> {
     let directory = |path: &[u8]| {
         entries
             .get(path)
@@ -163,20 +214,20 @@ fn validate_tree(entries: &BTreeMap<Vec<u8>, ImageNode>) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn read_array<const N: usize>(input: &mut impl Read) -> anyhow::Result<[u8; N]> {
+fn read_array<const N: usize>(input: &mut impl Read) -> ImageResult<[u8; N]> {
     let mut bytes = [0; N];
     input.read_exact(&mut bytes)?;
     Ok(bytes)
 }
 
-fn read_bytes(input: &mut impl Read, len: usize, max: usize) -> anyhow::Result<Vec<u8>> {
+fn read_bytes(input: &mut impl Read, len: usize, max: usize) -> ImageResult<Vec<u8>> {
     ensure!(len <= max, "Prepared image field is too large");
     let mut bytes = vec![0; len];
     input.read_exact(&mut bytes)?;
     Ok(bytes)
 }
 
-fn read_path(input: &mut impl Read) -> anyhow::Result<Vec<u8>> {
+fn read_path(input: &mut impl Read) -> ImageResult<Vec<u8>> {
     let len = u16::from_le_bytes(read_array(input)?) as usize;
     read_bytes(input, len, MAX_PATH)
 }
@@ -184,6 +235,56 @@ fn read_path(input: &mut impl Read) -> anyhow::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepare_omits_superseded_contents_and_keeps_hard_links() -> anyhow::Result<()> {
+        let mut files = tempfile::tempfile()?;
+        files.write_all(b"oldABdeletedCobsolete")?;
+        let node = |inode, offset, len| ImageNode {
+            inode,
+            mode: REGULAR | 0o644,
+            owner: (0, 0),
+            modified: Timespec::default(),
+            content: Content::File { offset, len },
+        };
+        let entries = BTreeMap::from([
+            (
+                b".".to_vec(),
+                ImageNode {
+                    mode: DIRECTORY | 0o755,
+                    content: Content::Empty,
+                    ..node(1, 0, 0)
+                },
+            ),
+            (b"a".to_vec(), node(2, 12, 1)),
+            (b"b".to_vec(), node(3, 3, 1)),
+            (b"c".to_vec(), node(4, 4, 1)),
+            (b"link".to_vec(), node(2, 12, 1)),
+            (b"empty".to_vec(), node(5, 21, 0)),
+        ]);
+        let config = serde_json::from_str(r#"{"Cmd":["/a"]}"#)?;
+        let mut image = tempfile::tempfile()?;
+        write(config, ImageRootfs { files, entries }, &mut image)?;
+        let size = image.stream_position()?;
+        image.seek(SeekFrom::Start(MAGIC.len() as u64))?;
+        let (_, mut tree) = read(image, size)?;
+        for (name, offset, len) in [
+            ("a", 2, 1),
+            ("link", 2, 1),
+            ("b", 0, 1),
+            ("c", 1, 1),
+            ("empty", 0, 0),
+        ] {
+            let expected = Content::File {
+                offset: size - 3 + offset,
+                len,
+            };
+            assert!(tree.entries[name.as_bytes()].content == expected);
+        }
+        tree.files.seek(SeekFrom::Start(size - 3))?;
+        assert_eq!(read_array::<3>(&mut tree.files)?, *b"ABC");
+        Ok(())
+    }
 
     #[test]
     fn prepared_ranges_must_fit_in_the_file_data() -> anyhow::Result<()> {
@@ -221,7 +322,7 @@ mod tests {
             Err(error) => error,
         };
         assert!(
-            failure
+            anyhow::Error::new(failure)
                 .chain()
                 .any(|cause| cause.to_string() == "Prepared file range is outside the image")
         );

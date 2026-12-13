@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::io::Errno;
-use rustix::net::{RecvFlags, recv};
 
 const CANCEL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -37,10 +36,14 @@ impl Socket {
         if self.stop.load(Ordering::Relaxed) {
             return Ok(true);
         }
-        match recv(&self.file, &mut [0u8; 1][..], RecvFlags::PEEK) {
-            Ok((_, n)) => Ok(n == 0),
-            Err(Errno::AGAIN | Errno::INTR) => Ok(false),
-            Err(Errno::CONNRESET | Errno::NOTCONN) => Ok(true),
+        // A client may finish sending the request and keep reading the
+        // response. Check for a hangup or socket error, never read EOF.
+        let mut fds = [PollFd::new(&self.file, PollFlags::empty())];
+        match poll(&mut fds, Some(&Timespec::default())) {
+            Ok(_) => Ok(fds[0]
+                .revents()
+                .intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL)),
+            Err(Errno::INTR) => Ok(false),
             Err(error) => Err(error.into()),
         }
     }

@@ -1,6 +1,5 @@
+use crate::host::{HostError, HostResult};
 use std::path::PathBuf;
-
-use anyhow::Context as _;
 
 use super::environment;
 
@@ -9,7 +8,7 @@ use super::environment;
 // entire tree. We deliberately depart from XDG's config, data, and state
 // split. The platform's application-data location keeps the home directory
 // free of another top-level dot-directory.
-pub(crate) fn persistent() -> anyhow::Result<PathBuf> {
+pub(crate) fn persistent() -> HostResult<PathBuf> {
     #[cfg(target_os = "macos")]
     let base = environment::home_directory().map(|home| home.join("Library/Application Support"));
     #[cfg(windows)]
@@ -17,9 +16,7 @@ pub(crate) fn persistent() -> anyhow::Result<PathBuf> {
     #[cfg(not(any(target_os = "macos", windows)))]
     let base = xdg_data_base(environment::xdg_data_home(), environment::home_directory);
 
-    Ok(base
-        .context("Locating the per-user Kakuji data directory")?
-        .join("kakuji"))
+    Ok(base.ok_or(HostError::MissingDataDirectory)?.join("kakuji"))
 }
 
 #[cfg(any(test, not(any(target_os = "macos", windows))))]

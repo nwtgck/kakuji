@@ -1,15 +1,17 @@
-use anyhow::{Context as _, ensure};
+use crate::error::{BuildError, BuildResult, ensure};
+use anyhow::Context as _;
 
 /// The opening parenthesis was consumed with the function name. Attributes
 /// and metadata can follow the closing parenthesis on the same line.
-pub(super) fn arguments(input: &str) -> anyhow::Result<Vec<&str>> {
+pub(super) fn arguments(input: &str) -> BuildResult<Vec<&str>> {
     Ok(list(input, b')')?.0)
 }
 
-pub(super) fn structure_fields(definition: &str) -> anyhow::Result<Vec<String>> {
+pub(super) fn structure_fields(definition: &str) -> BuildResult<Vec<String>> {
     let input = definition
         .strip_prefix('{')
-        .context("Expected a regular structure type")?;
+        .context("Expected a regular structure type")
+        .map_err(BuildError::Anyhow)?;
     let (fields, rest) = list(input, b'}')?;
     ensure!(rest.trim().is_empty(), "Trailing text after structure type");
     Ok(fields.into_iter().map(str::to_owned).collect())
@@ -17,7 +19,7 @@ pub(super) fn structure_fields(definition: &str) -> anyhow::Result<Vec<String>> 
 
 // Only a comma at the outer level separates fields. LLVM permits nested
 // types, constant expressions, attributes and quoted identifiers here.
-fn list(input: &str, end: u8) -> anyhow::Result<(Vec<&str>, &str)> {
+fn list(input: &str, end: u8) -> BuildResult<(Vec<&str>, &str)> {
     let mut items = Vec::new();
     let mut nested = Vec::new();
     let mut quoted = false;
@@ -58,7 +60,7 @@ fn list(input: &str, end: u8) -> anyhow::Result<(Vec<&str>, &str)> {
             _ => {}
         }
     }
-    anyhow::bail!("Missing LLVM list terminator '{}'", end as char)
+    crate::error::bail!("Missing LLVM list terminator '{}'", end as char)
 }
 
 #[cfg(test)]

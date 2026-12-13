@@ -53,6 +53,9 @@ for pair in (tcp, socket.socketpair):
             assert reader.recv(5, WAIT | socket.MSG_PEEK) == b'abcde'
         assert reader.recv(5, WAIT) == b'abcde'
         assert reader.recv(7, WAIT) == b'fg'
+        if pair is tcp:
+            assert reader.recv(1, WAIT | socket.MSG_PEEK) == b''
+            assert reader.recv(1, socket.MSG_PEEK) == b''
         assert reader.recv(1, WAIT) == b''
         assert os.waitpid(pid, 0) == (pid, 0)
 

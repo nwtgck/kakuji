@@ -46,6 +46,8 @@ const STAT_TYPES: &[&str] = &[
     "%struct.inode_operations",
     "%struct.kstat",
     "%struct.stat",
+    "%struct.statx",
+    "%struct.statx_timestamp",
     "%struct.timespec64",
     "%struct.file",
 ];
@@ -178,8 +180,13 @@ const FUTEX_TYPES: &[&str] = &[
     "%struct.pt_regs",
     "%struct.task_struct",
     "%struct.timespec64",
+    "%struct.hrtimer_sleeper",
+    "%struct.futex_vector",
+    "%struct.futex_waitv",
+    "%struct.futex_q",
 ];
 const LIMIT_TYPES: &[&str] = &[
+    "%struct.tms",
     "%struct.rusage",
     "%struct.pt_regs",
     "%struct.task_struct",
@@ -221,6 +228,12 @@ const ENTRY: &[FunctionSpec] = &[FunctionSpec {
     takes_memblock: false,
 }];
 const ARCH: &[FunctionSpec] = &[
+    FunctionSpec {
+        name: "__arm64_sys_arm64_personality",
+        returns: "i64",
+        params: &["ptr"],
+        takes_memblock: false,
+    },
     FunctionSpec {
         name: "__arm64_sys_mmap",
         returns: "i64",
@@ -360,6 +373,24 @@ const FORK: &[FunctionSpec] = &[
 ];
 const FUTEX: &[FunctionSpec] = &[
     FunctionSpec {
+        name: "__arm64_sys_futex_waitv",
+        returns: "i64",
+        params: &["ptr"],
+        takes_memblock: false,
+    },
+    FunctionSpec {
+        name: "futex_parse_waitv",
+        returns: "i32",
+        params: &["ptr", "ptr", "i32", "ptr", "ptr"],
+        takes_memblock: false,
+    },
+    FunctionSpec {
+        name: "futex2_setup_timeout",
+        returns: "i32",
+        params: &["ptr", "i32", "ptr"],
+        takes_memblock: false,
+    },
+    FunctionSpec {
         name: "__arm64_sys_set_robust_list",
         returns: "i64",
         params: &["ptr"],
@@ -413,6 +444,12 @@ const SCHED: &[FunctionSpec] = &[
     },
 ];
 const LIMIT: &[FunctionSpec] = &[
+    FunctionSpec {
+        name: "__arm64_sys_times",
+        returns: "i64",
+        params: &["ptr"],
+        takes_memblock: false,
+    },
     FunctionSpec {
         name: "__arm64_sys_getrusage",
         returns: "i64",
@@ -468,6 +505,20 @@ const LIMIT: &[FunctionSpec] = &[
         takes_memblock: false,
     },
 ];
+const UTS: &[FunctionSpec] = &[
+    FunctionSpec {
+        name: "__arm64_sys_sethostname",
+        returns: "i64",
+        params: &["ptr"],
+        takes_memblock: false,
+    },
+    FunctionSpec {
+        name: "__arm64_sys_setdomainname",
+        returns: "i64",
+        params: &["ptr"],
+        takes_memblock: false,
+    },
+];
 const RANDOM: &[FunctionSpec] = &[FunctionSpec {
     name: "__arm64_sys_getrandom",
     returns: "i64",
@@ -495,6 +546,18 @@ const CLOCK: &[FunctionSpec] = &[
     },
 ];
 const TIME: &[FunctionSpec] = &[
+    FunctionSpec {
+        name: "jiffies_64_to_clock_t",
+        returns: "i64",
+        params: &["i64"],
+        takes_memblock: false,
+    },
+    FunctionSpec {
+        name: "nsec_to_clock_t",
+        returns: "i64",
+        params: &["i64"],
+        takes_memblock: false,
+    },
     FunctionSpec {
         name: "__arm64_sys_gettimeofday",
         returns: "i64",
@@ -543,6 +606,30 @@ const STAT: &[FunctionSpec] = &[
         name: "__arm64_sys_newfstatat",
         returns: "i64",
         params: &["ptr"],
+        takes_memblock: false,
+    },
+    FunctionSpec {
+        name: "__arm64_sys_statx",
+        returns: "i64",
+        params: &["ptr"],
+        takes_memblock: false,
+    },
+    FunctionSpec {
+        name: "do_statx",
+        returns: "i32",
+        params: &["i32", "ptr", "i32", "i32", "ptr"],
+        takes_memblock: false,
+    },
+    FunctionSpec {
+        name: "do_statx_fd",
+        returns: "i32",
+        params: &["i32", "i32", "i32", "ptr"],
+        takes_memblock: false,
+    },
+    FunctionSpec {
+        name: "cp_statx",
+        returns: "i32",
+        params: &["ptr", "ptr"],
         takes_memblock: false,
     },
     FunctionSpec {
@@ -842,6 +929,12 @@ const SIGNAL: &[FunctionSpec] = &[
         takes_memblock: false,
     },
     FunctionSpec {
+        name: "flush_signal_handlers",
+        returns: "void",
+        params: &["ptr", "i32"],
+        takes_memblock: false,
+    },
+    FunctionSpec {
         name: "do_sigaction",
         returns: "i32",
         params: &["i32", "ptr", "ptr"],
@@ -960,16 +1053,16 @@ pub(super) const UNITS: &[Unit] = &[
     Unit {
         name: "arch",
         file: "arch/arm64/kernel/sys.ll",
-        types: ENTRY_TYPES,
+        types: &["%struct.pt_regs", "%struct.task_struct"],
         functions: ARCH,
-        imports: "read_u64",
+        imports: "read_u32, read_u64, write_u32",
     },
     Unit {
         name: "mmap",
         file: "mm/mmap.ll",
         types: MMAP_TYPES,
         functions: MMAP,
-        imports: "EarlyKernelFault, check_guest_frame, fill_guest_bytes, read_u16, read_u32, read_u64, write_u32, write_u64",
+        imports: "EarlyKernelError, check_guest_frame, fill_guest_bytes, read_u16, read_u32, read_u64, write_u32, write_u64",
     },
     Unit {
         name: "util",
@@ -1004,7 +1097,7 @@ pub(super) const UNITS: &[Unit] = &[
         file: "mm/mprotect.ll",
         types: MPROTECT_TYPES,
         functions: MPROTECT,
-        imports: "EarlyKernelFault, check_guest_frame, fill_guest_bytes, read_u32, read_u64, write_u32, write_u64",
+        imports: "EarlyKernelError, check_guest_frame, fill_guest_bytes, read_u32, read_u64, write_u32, write_u64",
     },
     Unit {
         name: "fork",
@@ -1018,7 +1111,7 @@ pub(super) const UNITS: &[Unit] = &[
         file: "kernel/futex/syscalls.ll",
         types: FUTEX_TYPES,
         functions: FUTEX,
-        imports: "check_guest_frame, fill_guest_bytes, read_u64, write_u32, write_u64",
+        imports: "check_guest_frame, fill_guest_bytes, move_bytes, read_u32, read_u64, write_u32, write_u64",
     },
     Unit {
         name: "unimplemented",
@@ -1040,6 +1133,19 @@ pub(super) const UNITS: &[Unit] = &[
         types: LIMIT_TYPES,
         functions: LIMIT,
         imports: "check_guest_frame, fill_guest_bytes, move_bytes, read_u32, read_u64, write_u32, write_u64",
+    },
+    Unit {
+        name: "uts",
+        file: "kernel/sys.ll",
+        types: &[
+            "%struct.pt_regs",
+            "%struct.task_struct",
+            "%struct.nsproxy",
+            "%struct.uts_namespace",
+            "%struct.new_utsname",
+        ],
+        functions: UTS,
+        imports: "check_guest_frame, fill_guest_bytes, move_bytes, read_u64",
     },
     Unit {
         name: "random",
@@ -1081,7 +1187,7 @@ pub(super) const UNITS: &[Unit] = &[
         file: "fs/stat.ll",
         types: STAT_TYPES,
         functions: STAT,
-        imports: "check_guest_frame, fill_guest_bytes, read_byte, read_u16, read_u32, read_u64, write_u32, write_u64",
+        imports: "check_guest_frame, fill_guest_bytes, read_byte, read_u16, read_u32, read_u64, write_u16, write_u32, write_u64",
     },
     Unit {
         name: "statfs",
@@ -1109,7 +1215,7 @@ pub(super) const UNITS: &[Unit] = &[
         file: "fs/read_write.ll",
         types: IO_TYPES,
         functions: IO,
-        imports: "EarlyKernelFault, check_guest_frame, fill_guest_bytes, read_u16, read_u32, read_u64, write_u32, write_u64",
+        imports: "EarlyKernelError, check_guest_frame, fill_guest_bytes, read_u16, read_u32, read_u64, write_u32, write_u64",
     },
     Unit {
         name: "splice",

@@ -1,8 +1,10 @@
+use crate::diagnostic::ensure;
+use crate::image::{ImageError, ImageResult};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Take};
+use std::io::{BufReader, Read, Seek, SeekFrom, Take};
 
-use anyhow::{Context as _, ensure};
+use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -55,7 +57,7 @@ pub(crate) struct Image {
 }
 
 impl Image {
-    pub(crate) fn open(mut archive: File) -> anyhow::Result<Self> {
+    pub(crate) fn open(mut archive: File) -> ImageResult<Self> {
         let size = super::regular_file_size(&archive)?;
         ensure!(
             size <= MAX_ARCHIVE_BYTES,
@@ -65,7 +67,8 @@ impl Image {
         let mut magic = [0; 6];
         archive
             .read_exact(&mut magic)
-            .context("Reading Docker tar signature")?;
+            .context("Reading Docker tar signature")
+            .map_err(ImageError::Anyhow)?;
         ensure!(
             matches!(&magic, b"ustar\0" | b"ustar "),
             "Expected a Docker image tar"
@@ -78,7 +81,9 @@ impl Image {
                 index < MAX_ARCHIVE_MEMBERS,
                 "Image tar contains too many members"
             );
-            let entry = entry.context("Reading image tar header")?;
+            let entry = entry
+                .context("Reading image tar header")
+                .map_err(ImageError::Anyhow)?;
             if entry.header().entry_type().is_dir() {
                 continue;
             }
@@ -106,10 +111,10 @@ impl Image {
         Ok(Self { archive, members })
     }
 
-    pub(super) fn extract(mut self, spool: File) -> anyhow::Result<(ImageConfig, ImageRootfs)> {
+    pub(super) fn extract(mut self, spool: File) -> ImageResult<(ImageConfig, ImageRootfs)> {
         let manifest: Vec<Manifest> = self.json("manifest.json")?;
         let [image] = manifest.as_slice() else {
-            anyhow::bail!("Expected exactly one saved image in the tar");
+            crate::diagnostic::bail!("Expected exactly one saved image in the tar");
         };
         let config: Config = self.json(&image.config)?;
         ensure!(
@@ -123,32 +128,37 @@ impl Image {
         let mut rootfs = Rootfs::new(spool);
         for name in &image.layers {
             self.with_member(name, |body| rootfs.apply_layer(body))
-                .with_context(|| format!("Reading layer {name}"))?;
+                .with_context(|| format!("Reading layer {name}"))
+                .map_err(ImageError::Anyhow)?;
         }
         Ok((config.config, rootfs.finish()?))
     }
 
-    fn member(&self, name: &str) -> anyhow::Result<Member> {
+    fn member(&self, name: &str) -> ImageResult<Member> {
         self.members
             .get(&guest_path(name.as_bytes())?)
             .copied()
             .with_context(|| format!("Missing image member {name}"))
+            .map_err(ImageError::Anyhow)
     }
 
-    fn json<T: serde::de::DeserializeOwned>(&mut self, name: &str) -> anyhow::Result<T> {
+    fn json<T: serde::de::DeserializeOwned>(&mut self, name: &str) -> ImageResult<T> {
         ensure!(
             self.member(name)?.len <= MAX_JSON_BYTES,
             "Image JSON is too large"
         );
-        self.with_member(name, |body| Ok(serde_json::from_reader(body)?))
-            .with_context(|| format!("Reading image JSON {name}"))
+        self.with_member(name, |body| {
+            Ok(serde_json::from_reader(BufReader::new(body))?)
+        })
+        .with_context(|| format!("Reading image JSON {name}"))
+        .map_err(ImageError::Anyhow)
     }
 
     fn with_member<T>(
         &mut self,
         name: &str,
-        decode: impl FnOnce(&mut dyn Read) -> anyhow::Result<T>,
-    ) -> anyhow::Result<T> {
+        decode: impl FnOnce(&mut dyn Read) -> ImageResult<T>,
+    ) -> ImageResult<T> {
         let member = self.member(name)?;
         let expected = name.strip_prefix("blobs/sha256/");
         if let Some(digest) = expected {

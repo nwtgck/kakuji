@@ -1,10 +1,12 @@
+use crate::cli::{CliError, CliResult};
+use crate::diagnostic::{bail, ensure};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Write as _};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::ffi::OsStringExt as _;
 
-use anyhow::{Context as _, bail, ensure};
+use anyhow::Context as _;
 use clap::Args;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
@@ -38,11 +40,15 @@ fn terminal_size() -> Option<Size> {
     })
 }
 
-pub(super) fn exec(args: ExecArgs) -> anyhow::Result<u8> {
+pub(super) fn exec(args: ExecArgs) -> CliResult<u8> {
     let tty = args.tty || (!args.no_tty && process::stdio_shares_terminal());
     let size = tty.then(|| terminal_size().unwrap_or(Size { rows: 24, cols: 80 }));
     let argv = args.command.into_iter().map(OsString::into_vec).collect();
-    let socket = args.endpoint.connect().context("Connecting to the guest")?;
+    let socket = args
+        .endpoint
+        .connect()
+        .context("Connecting to the guest")
+        .map_err(CliError::Anyhow)?;
     let mut incoming = Incoming::default();
     let (format, stream) = start(&socket, &mut incoming, argv, size)?;
     let _raw = tty.then(RawInput::start).transpose()?;
@@ -65,7 +71,7 @@ fn start(
     incoming: &mut Incoming,
     argv: Vec<Vec<u8>>,
     tty: Option<Size>,
-) -> anyhow::Result<(Format, u64)> {
+) -> CliResult<(Format, u64)> {
     let hello = Message::Hello {
         id: 1,
         accept: vec!["cbor-seq".into(), "ndjson".into()],
@@ -93,7 +99,7 @@ struct Incoming {
 }
 
 impl Incoming {
-    fn next(&mut self, format: Format) -> anyhow::Result<Option<Message>> {
+    fn next(&mut self, format: Format) -> CliResult<Option<Message>> {
         if self.offset == self.buffer.len() {
             return Ok(None);
         }
@@ -107,7 +113,7 @@ impl Incoming {
         Ok(Some(message))
     }
 
-    fn receive(&mut self, socket: &File) -> anyhow::Result<()> {
+    fn receive(&mut self, socket: &File) -> CliResult<()> {
         self.buffer.drain(..self.offset);
         self.offset = 0;
         let room = (wire::MAX_FRAME - self.buffer.len()).min(CHUNK * 2);
@@ -117,12 +123,16 @@ impl Incoming {
             Ok(0) => bail!("Control connection closed before the command completed"),
             Ok(n) => self.buffer.extend_from_slice(&bytes[..n]),
             Err(Errno::INTR | Errno::AGAIN) => {}
-            Err(error) => return Err(error).context("Reading the control connection"),
+            Err(error) => {
+                return Err(error)
+                    .context("Reading the control connection")
+                    .map_err(CliError::Anyhow);
+            }
         }
         Ok(())
     }
 
-    fn response(&mut self, socket: &File, format: Format) -> anyhow::Result<Message> {
+    fn response(&mut self, socket: &File, format: Format) -> CliResult<Message> {
         loop {
             if let Some(message) = self.next(format)? {
                 return Ok(message);
@@ -167,7 +177,7 @@ fn relay(
     stream: u64,
     mut size: Option<Size>,
     [stdin, stdout, stderr]: [BorrowedFd<'_>; 3],
-) -> anyhow::Result<u8> {
+) -> CliResult<u8> {
     fcntl_setfl(socket, fcntl_getfl(socket)? | OFlags::NONBLOCK)?;
     let mut input_open = true;
     let mut stdout_open = true;
@@ -270,7 +280,9 @@ fn relay(
                         // Closing this exec connection cancels only its command.
                         return Ok(128 + 13); // SIGPIPE
                     }
-                    return Err(error).context("Writing guest output");
+                    return Err(error)
+                        .context("Writing guest output")
+                        .map_err(CliError::Anyhow);
                 }
             }
         }
@@ -293,7 +305,11 @@ fn relay(
                     bytes: bytes[..n].to_vec(),
                 },
                 Err(Errno::INTR | Errno::AGAIN) => continue,
-                Err(error) => return Err(error).context("Reading command input"),
+                Err(error) => {
+                    return Err(error)
+                        .context("Reading command input")
+                        .map_err(CliError::Anyhow);
+                }
             };
             outgoing.replace(wire::encode(format, message)?);
         }
@@ -307,7 +323,9 @@ fn relay(
                     | io::ErrorKind::ConnectionAborted
                     | io::ErrorKind::NotConnected
             ) {
-                return Err(error).context("Sending command input");
+                return Err(error)
+                    .context("Sending command input")
+                    .map_err(CliError::Anyhow);
             }
             input_open = false;
             outgoing = Pending::default();

@@ -1,6 +1,6 @@
+use crate::control::{ControlError, ControlResult};
 use std::fmt::Write as _;
 
-use anyhow::Context as _;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -26,7 +26,8 @@ const HTTP: &[&str] = &[
     "POST /exec takes the parameters of exec plus an optional boolean stdin (default false). The response starts with result.stream and continues with output, EOFs and exit or failed. Read the response while uploading input.",
     r#"  curl -N -H 'Content-Type: application/json' -d '{"argv":["echo","hello"]}' http://127.0.0.1:8080/exec"#,
     "POST /exec/{stream}/stdin sends one application/octet-stream body when stdin was requested. Content-Length and chunked transfer are supported. A successful upload ends input. POST /exec/{stream}/cancel takes an empty body. Both return 204 on acceptance. Read completion on the original response.",
-    "POST /inspect takes {} and returns one snapshot. POST /events/subscribe takes {} or a list of event names in the events field and streams the subscription result and event notifications. Close the response to unsubscribe or cancel a running command.",
+    "POST /inspect takes {} and returns one snapshot. POST /events/subscribe takes {} or a list of event names in the events field and streams the subscription result and event notifications.",
+    "After sending the complete request, you may close the write side and keep reading the response. Closing the connection ends the subscription or execution once detected. An idle TCP connection can take time to detect. Use POST /exec/{stream}/cancel for prompt cancellation.",
     "Responses use the direct protocol messages with request ID 1. Use Accept application/x-ndjson (default) or application/cbor-seq for streams, application/json (default) or application/cbor for inspect. A rejected command returns 422 with one error. Unsupported request and response formats return 415 and 406 before execution.",
 ];
 const RULES: &[&str] = &[
@@ -87,12 +88,12 @@ fn empty(items: &&[&str]) -> bool {
     items.is_empty()
 }
 
-fn example(message: Message) -> anyhow::Result<Value> {
+fn example(message: Message) -> ControlResult<Value> {
     Ok(serde_json::from_slice(&encode(Format::Json, message)?)?)
 }
 
 impl Method {
-    fn entry(self) -> anyhow::Result<Entry> {
+    fn entry(self) -> ControlResult<Entry> {
         let id = 1;
         let stream = 7;
         let examples = match self {
@@ -240,7 +241,7 @@ impl Method {
             examples: examples
                 .into_iter()
                 .map(example)
-                .collect::<anyhow::Result<Vec<_>>>()?,
+                .collect::<ControlResult<Vec<_>>>()?,
         })
     }
 }
@@ -252,7 +253,7 @@ struct Listing {
     command: String,
 }
 
-fn overview(events: bool, json: bool) -> anyhow::Result<String> {
+fn overview(events: bool, json: bool) -> ControlResult<String> {
     let mut methods = Vec::new();
     for method in Method::ALL {
         let op = method.spec();
@@ -329,8 +330,8 @@ impl Method {
     }
 }
 
-pub(crate) fn spec(path: &[String], all: bool, json: bool) -> anyhow::Result<String> {
-    anyhow::ensure!(
+pub(crate) fn spec(path: &[String], all: bool, json: bool) -> ControlResult<String> {
+    crate::diagnostic::ensure!(
         !all || path.is_empty(),
         "Use --all without an operation name"
     );
@@ -351,9 +352,7 @@ pub(crate) fn spec(path: &[String], all: bool, json: bool) -> anyhow::Result<Str
     let operation = if all {
         None
     } else {
-        Some(Method::parse(&name).with_context(|| {
-            format!("Unknown control method {name:?}. Run kakuji control spec for a list.")
-        })?)
+        Some(Method::parse(&name).ok_or_else(|| ControlError::UnknownMethod(name.clone()))?)
     };
     let methods = if let Some(op) = operation {
         vec![op.entry()?]
@@ -362,7 +361,7 @@ pub(crate) fn spec(path: &[String], all: bool, json: bool) -> anyhow::Result<Str
             .iter()
             .copied()
             .map(Method::entry)
-            .collect::<anyhow::Result<_>>()?
+            .collect::<ControlResult<_>>()?
     };
     let spec = Spec {
         rules: operation.map_or(RULES, Method::rules),

@@ -1,8 +1,9 @@
+use crate::error::{BuildError, BuildResult, bail, ensure};
 use std::collections::BTreeSet;
 use std::io::{BufRead, Write};
 use std::path::Path;
 
-use anyhow::{Context as _, bail, ensure};
+use anyhow::Context as _;
 
 use super::boot_translate::decode_c_bytes;
 use super::ir::{Address, Call, Function, FunctionMode, Operand};
@@ -25,7 +26,7 @@ const CORE: &[(&str, &str, &[&str])] = &[
     ("xwrite", "i64", &["ptr", "ptr", "i64"]),
 ];
 
-pub(super) fn emit_call(output: &mut impl Write, call: &Call) -> anyhow::Result<()> {
+pub(super) fn emit_call(output: &mut impl Write, call: &Call) -> BuildResult<()> {
     let target = call.target.as_str();
     let args = call.arguments.iter().map(emit_address).collect::<Vec<_>>();
     let expression = match (target, args.as_slice(), &call.result) {
@@ -81,11 +82,7 @@ pub(super) fn emit_call(output: &mut impl Write, call: &Call) -> anyhow::Result<
     Ok(())
 }
 
-pub(super) fn translate(
-    path: &Path,
-    layout: &Layout,
-    output: &mut impl Write,
-) -> anyhow::Result<()> {
+pub(super) fn translate(path: &Path, layout: &Layout, output: &mut impl Write) -> BuildResult<()> {
     writeln!(output, "// Generated from Linux init/initramfs.ll.")?;
     writeln!(output, "use super::{{Rootfs, Symbols}};")?;
     writeln!(
@@ -108,10 +105,12 @@ pub(super) fn translate(
             if name == "actions" {
                 let (_, table) = value
                     .split_once(" constant [8 x ptr] [")
-                    .context("Unexpected initramfs action table")?;
+                    .context("Unexpected initramfs action table")
+                    .map_err(BuildError::Anyhow)?;
                 let (table, _) = table
                     .split_once(']')
-                    .context("Unclosed initramfs action table")?;
+                    .context("Unclosed initramfs action table")
+                    .map_err(BuildError::Anyhow)?;
                 actions = Some(
                     table
                         .split(", ")
@@ -119,8 +118,9 @@ pub(super) fn translate(
                             item.strip_prefix("ptr @")
                                 .map(ToOwned::to_owned)
                                 .context("Invalid initramfs action pointer")
+                                .map_err(BuildError::Anyhow)
                         })
-                        .collect::<anyhow::Result<Vec<_>>>()?,
+                        .collect::<BuildResult<Vec<_>>>()?,
                 );
             } else if name.starts_with(".str") && value.contains(" x i8] c\"") {
                 literals.push((name.to_owned(), decode_c_bytes(value, name)?));
@@ -163,7 +163,8 @@ pub(super) fn translate(
                 let mode = FunctionMode::Boot { through_call: None };
                 let function =
                     Function::parse(&mut reader, args, returns, params, Some(layout), mode)
-                        .with_context(|| format!("Reading initramfs function {name}"))?;
+                        .with_context(|| format!("Reading initramfs function {name}"))
+                        .map_err(BuildError::Anyhow)?;
                 emit_function(output, &spec, &function, Emission::Initramfs)?;
                 seen.insert(name);
             }
@@ -173,7 +174,9 @@ pub(super) fn translate(
     for (name, _, _) in CORE {
         ensure!(seen.contains(name), "Missing initramfs definition {name}");
     }
-    let actions = actions.context("Missing initramfs action table")?;
+    let actions = actions
+        .context("Missing initramfs action table")
+        .map_err(BuildError::Anyhow)?;
     ensure!(actions.len() == 8, "Wrong initramfs action count");
 
     writeln!(
@@ -191,7 +194,7 @@ pub(super) fn translate(
     writeln!(output, "pub const ACTIONS: usize = {};", actions.len())?;
     writeln!(
         output,
-        "fn dispatch_action(memory: &mut [u8], symbols: &Symbols, rootfs: &mut Rootfs, pointer: u64) -> anyhow::Result<u64> {{"
+        "fn dispatch_action(memory: &mut [u8], symbols: &Symbols, rootfs: &mut Rootfs, pointer: u64) -> crate::kernel::KernelResult<u64> {{"
     )?;
     writeln!(output, "    match pointer {{")?;
     for (position, name) in actions.iter().enumerate() {
@@ -207,7 +210,7 @@ pub(super) fn translate(
     }
     writeln!(
         output,
-        "        _ => anyhow::bail!(\"Unknown initramfs action {{pointer}}\"),\n    }}\n}}"
+        "        _ => crate::diagnostic::bail!(\"Unknown initramfs action {{pointer}}\"),\n    }}\n}}"
     )?;
     Ok(())
 }

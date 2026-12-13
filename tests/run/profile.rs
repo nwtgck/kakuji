@@ -177,6 +177,11 @@ libc = ctypes.CDLL(None, use_errno=True)
 for n in range(10000, 10100):
     assert libc.syscall(n) == -1 and ctypes.get_errno() == errno.ENOSYS
 assert libc.prctl(0x7fffffff, 0, 0, 0, 0) == -1
+assert ctypes.get_errno() == errno.EINVAL
+assert libc.prctl(0x53564d41, 0, 1, 4096, 0) == -1  # PR_SET_VMA
+assert ctypes.get_errno() == errno.EINVAL
+assert libc.prctl(4, 2, 0, 0, 0) == -1  # Invalid argument to PR_SET_DUMPABLE.
+assert ctypes.get_errno() == errno.EINVAL
 print('private marker')
 "#;
     let output = runner()
@@ -191,11 +196,18 @@ print('private marker')
     assert_eq!(output.stdout, b"private marker\n");
     assert!(output.stderr.is_empty());
     let records = rows(&events)?;
+    let operations: Vec<_> = records.iter().filter(|r| r["name"] == "prctl").collect();
     assert!(
-        records
+        operations
             .iter()
-            .any(|r| r["name"] == "prctl" && r["operation"] == 0x7fffffff)
+            .any(|r| r["operation"] == 0x7fffffff && r["errno"] == "EINVAL")
     );
+    assert!(
+        operations
+            .iter()
+            .any(|r| r["operation"] == 0x53564d41 && r["errno"] == "EINVAL")
+    );
+    assert!(!operations.iter().any(|r| r["operation"] == 4));
     assert!(records.iter().all(|r| r["event"] == "syscall.unsupported"));
     let records = rows(&profile)?;
     let last = records.last().context("Missing final record")?;
@@ -206,5 +218,65 @@ print('private marker')
     let unknown: Vec<_> = calls.iter().filter(|r| r["number"].is_null()).collect();
     assert_eq!(unknown.len(), 1);
     assert_eq!(unknown[0]["calls"], 100);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn host_cpus_parallelizes_private_work_and_preserves_shared_updates() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let script = r#"
+import ctypes as c, mmap, os, struct
+assert os.cpu_count() == 1 and os.sched_getaffinity(0) == {0}
+code = mmap.mmap(-1, 4096, flags=mmap.MAP_PRIVATE, prot=7)
+# Increment a private counter at x1, x0 times.
+code.write(struct.pack('<6I',
+    0xf9400022, # ldr x2, [x1]
+    0x91000442, # add x2, x2, #1
+    0xf9000022, # str x2, [x1]
+    0xf1000400, # subs x0, x0, #1
+    0x54ffff81, # b.ne -16
+    0xd65f03c0)) # ret
+add = c.CFUNCTYPE(None, c.c_ulong, c.c_void_p)(c.addressof(c.c_char.from_buffer(code)))
+shared = mmap.mmap(-1, 4096, flags=mmap.MAP_SHARED)
+counter = c.c_ulong(21)
+children = []
+for i in range(3):
+    pid = os.fork()
+    if pid == 0:
+        add(900000+i, c.byref(counter))
+        assert counter.value == 900021+i
+        offset = i*8
+        add(130000+i, c.addressof(c.c_char.from_buffer(shared, offset)))
+        os._exit(10+i)
+    children.append(pid)
+for i, pid in enumerate(children):
+    assert os.waitpid(pid,0) == (pid,(10+i)<<8)
+assert counter.value == 21
+print(*struct.unpack_from('<3Q', shared))
+"#;
+    for count in [1, 2, 4] {
+        let path = directory.path().join(format!("cpu-{count}.jsonl"));
+        let output = std::process::Command::new(super::KAKUJI_BIN)
+            .args(["run", "--host-cpus", &count.to_string(), "--profile"])
+            .arg(&path)
+            .arg(image()?)
+            .args(["--", "python3", "-S", "-c", script])
+            .output()?;
+        assert!(output.status.success(), "{count} workers: {output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        assert_eq!(output.stdout, b"130000 130001 130002\n");
+        let records = rows(&path)?;
+        let last = records.last().context("Missing final record")?;
+        let attempts = last["parallel_attempts"]
+            .as_u64()
+            .context("Missing attempts")?;
+        let commits = last["parallel_commits"]
+            .as_u64()
+            .context("Missing commits")?;
+        assert_eq!(commits > 0, count > 1);
+        assert!(commits <= attempts);
+        assert_eq!(attempts > 0, count > 1);
+    }
     Ok(())
 }

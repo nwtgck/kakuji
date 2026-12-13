@@ -7,7 +7,7 @@ mod spec;
 mod test;
 
 use super::bridge::Size;
-pub(super) use codec::http_call;
+pub(super) use codec::{HttpCallError, decode_frame, http_call};
 pub(crate) use codec::{decode, encode};
 use serde::{Deserialize, Serialize};
 pub(crate) use spec::spec;
@@ -17,11 +17,15 @@ pub(crate) const MAX_ACTIVE: usize = 32;
 pub(crate) const MAX_FRAME: usize = 320 * 1024;
 pub(crate) const EVENT_NAMES: &[&str] = &[
     "syscall.unsupported",
+    "syscall.aborted",
+    "socket.unsupported_family",
     "socket.unsupported_option",
     "network.denied",
     "cpu.unsupported_instruction",
     "cpu.memory_fault",
+    "cpu.breakpoint",
 ];
+const _: () = assert!(EVENT_NAMES.len() <= u8::BITS as usize);
 pub(super) const MAX_ID: u64 = (1 << 53) - 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

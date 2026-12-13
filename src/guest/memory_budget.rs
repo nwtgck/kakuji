@@ -143,3 +143,46 @@ impl Drop for Page {
         }
     }
 }
+
+// Combine small guest kernel allocations before accounting for whole pages.
+// No backing pages are needed here: the caller already owns the Rust storage.
+#[derive(Default)]
+pub(crate) struct Reservation {
+    budget: Option<Rc<MemoryBudget>>,
+    pages: Cell<u64>,
+}
+
+impl Reservation {
+    pub(crate) fn new(budget: Rc<MemoryBudget>) -> Self {
+        Self {
+            budget: Some(budget),
+            pages: Cell::new(0),
+        }
+    }
+
+    pub(crate) fn resize(&self, bytes: usize) -> bool {
+        let Some(budget) = &self.budget else {
+            return true;
+        };
+        let pages = bytes.div_ceil(PAGE_SIZE) as u64;
+        let previous = self.pages.get();
+        let remaining = budget.used.get() - previous;
+        if pages > budget.pages - remaining {
+            return false;
+        }
+        if pages < previous {
+            budget
+                .released
+                .set(budget.released.get().wrapping_add(previous - pages));
+        }
+        budget.used.set(remaining + pages);
+        self.pages.set(pages);
+        true
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.resize(0);
+    }
+}

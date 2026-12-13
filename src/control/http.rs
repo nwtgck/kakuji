@@ -1,6 +1,8 @@
 // HTTP/1.1 uses one request per connection. The socket on the inside of
 // each adapter speaks the same bounded protocol as a direct client. The
 // isolated worker never parses HTTP or owns a listening socket.
+use crate::control::{ControlError, ControlResult};
+use crate::diagnostic::ensure;
 mod request;
 
 use std::collections::BTreeMap;
@@ -10,7 +12,7 @@ use std::net::{Shutdown, SocketAddr};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, MutexGuard,
     atomic::{AtomicBool, Ordering},
 };
 use std::thread::{self, JoinHandle};
@@ -19,7 +21,27 @@ use std::time::Duration;
 use super::session::Client;
 use super::wire::{self, Fd, Format, Message};
 use crate::host::http::Connection;
-use anyhow::{Context as _, ensure};
+use rustix::net::sockopt;
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum SetupError {
+    #[error("Preparing an HTTP control connection")]
+    Connection(#[from] io::Error),
+    #[error("Generating an HTTP control stream number")]
+    StreamNumber(#[source] getrandom::Error),
+}
+
+#[derive(Debug, thiserror::Error)]
+enum ExchangeError {
+    #[error("HTTP control stream table unavailable")]
+    Unavailable,
+    #[error("HTTP client I/O failed")]
+    Client(#[from] io::Error),
+    #[error("Control stream failed")]
+    Control(#[source] ControlError),
+    #[error("Unexpected HTTP control stream")]
+    Stream,
+}
 
 pub(super) struct Service {
     shared: Arc<Shared>,
@@ -30,6 +52,12 @@ struct Shared {
     address: Option<SocketAddr>,
     stop: Arc<AtomicBool>,
     streams: Mutex<BTreeMap<u64, Control>>,
+}
+
+impl Shared {
+    fn streams(&self) -> Result<MutexGuard<'_, BTreeMap<u64, Control>>, ExchangeError> {
+        self.streams.lock().map_err(|_| ExchangeError::Unavailable)
+    }
 }
 
 struct Control {
@@ -49,18 +77,29 @@ impl Service {
         }
     }
 
-    pub(super) fn accept(&mut self, file: File) -> anyhow::Result<Client> {
+    pub(super) fn accept(&mut self, file: File) -> Result<Client, SetupError> {
         self.threads.retain(|t| !t.is_finished());
+        if self.shared.address.is_some() {
+            // A TCP FIN alone cannot distinguish a vanished reader from a
+            // half-closed client. Keepalive detects abandoned idle streams
+            // after the peer's TCP state expires, without timing out a quiet
+            // command or inserting bytes into its response.
+            let interval = Duration::from_secs(5);
+            let _ = sockopt::set_tcp_keepidle(&file, interval);
+            let _ = sockopt::set_tcp_keepintvl(&file, interval);
+            let _ = sockopt::set_socket_keepalive(&file, true);
+        }
         let (server, peer) = UnixStream::pair()?;
         server.set_nonblocking(true)?;
         peer.set_read_timeout(Some(Duration::from_millis(100)))?;
         peer.set_write_timeout(Some(Duration::from_secs(2)))?;
         // HTTP follow-up requests use the stream number across connections.
         // Avoid sequential numbers and never expose a guest PID as a handle.
-        let number = (getrandom::u64()? % wire::MAX_ID) + 1;
+        let number = (getrandom::u64().map_err(SetupError::StreamNumber)? % wire::MAX_ID) + 1;
         let cancel = Arc::new(AtomicBool::new(false));
         let client = Client::http(File::from(OwnedFd::from(server)), number, cancel.clone())?;
         let shared = self.shared.clone();
+        let mut conn = Connection::new(file, shared.stop.clone())?;
         let thread = thread::Builder::new()
             .name("kakuji-http".into())
             .spawn(move || {
@@ -72,9 +111,16 @@ impl Service {
                     buffer: vec![],
                     registered: false,
                 };
-                // A malformed request or a broken peer affects only this connection.
-                if let Ok(mut conn) = Connection::new(file, adapter.shared.stop.clone()) {
-                    let _ = adapter.serve(&mut conn);
+                // Only this connection is affected. Once a response starts,
+                // Connection refuses to write a second set of headers.
+                match adapter.serve(&mut conn) {
+                    Ok(()) | Err(ExchangeError::Client(_)) => {}
+                    Err(ExchangeError::Unavailable) => {
+                        let _ = request::reject(&mut conn, 503, "HTTP service unavailable");
+                    }
+                    Err(ExchangeError::Control(_) | ExchangeError::Stream) => {
+                        let _ = request::reject(&mut conn, 502, "Control stream failed");
+                    }
                 }
             })?;
         self.threads.push(thread);
@@ -112,13 +158,13 @@ impl Drop for Adapter {
     }
 }
 
-fn send(mut socket: &UnixStream, msg: Message) -> anyhow::Result<()> {
+fn send(mut socket: &UnixStream, msg: Message) -> ControlResult<()> {
     socket.write_all(&wire::encode(Format::Cbor, msg)?)?;
     Ok(())
 }
 
 impl Adapter {
-    fn next(&mut self, disconnected: impl Fn() -> io::Result<bool>) -> anyhow::Result<Message> {
+    fn next(&mut self, disconnected: impl Fn() -> io::Result<bool>) -> ControlResult<Message> {
         loop {
             if let Some((msg, n)) = wire::decode(Format::Cbor, &self.buffer)? {
                 self.buffer.drain(..n);
@@ -127,7 +173,7 @@ impl Adapter {
             let mut bytes = [0; super::bridge::CHUNK];
             let space = bytes.len().min(wire::MAX_FRAME - self.buffer.len());
             match self.peer.read(&mut bytes[..space]) {
-                Ok(0) => anyhow::bail!("Guest control closed"),
+                Ok(0) => crate::diagnostic::bail!("Guest control closed"),
                 Ok(n) => self.buffer.extend_from_slice(&bytes[..n]),
                 Err(e)
                     if matches!(
@@ -144,13 +190,8 @@ impl Adapter {
         }
     }
 
-    fn register(&mut self) -> anyhow::Result<bool> {
-        let mut streams = self
-            .shared
-            .streams
-            .lock()
-            .ok()
-            .context("HTTP service unavailable")?;
+    fn register(&mut self) -> Result<bool, ExchangeError> {
+        let mut streams = self.shared.streams()?;
         // Leave room for a concurrent upload per execution and for cancellation.
         if streams.len() >= 6 || streams.contains_key(&self.number) {
             return Ok(false);
@@ -172,13 +213,15 @@ impl Adapter {
         msg: Message,
         upload: bool,
         output: Format,
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), ExchangeError> {
         let single = matches!(msg, Message::Inspect { .. });
         if !single && !self.register()? {
             return request::reject(conn, 429, "Too many control streams");
         }
-        send(&self.peer, msg)?;
-        let first = self.next(|| conn.disconnected())?;
+        send(&self.peer, msg).map_err(ExchangeError::Control)?;
+        let first = self
+            .next(|| conn.disconnected())
+            .map_err(ExchangeError::Control)?;
         if single || matches!(first, Message::Error { .. }) {
             let status = if matches!(first, Message::Error { .. }) {
                 422
@@ -186,20 +229,27 @@ impl Adapter {
                 200
             };
             let mime = request::mime(output, false);
-            conn.respond(status, mime, &wire::encode(output, first)?)?;
+            conn.respond(
+                status,
+                mime,
+                &wire::encode(output, first).map_err(ExchangeError::Control)?,
+            )?;
             return Ok(());
         }
         if let Message::Started { stream, .. } = first {
-            ensure!(stream == self.number, "Unexpected control stream");
+            if stream != self.number {
+                return Err(ExchangeError::Stream);
+            }
             if upload {
+                let input = self
+                    .peer
+                    .try_clone()
+                    .map_err(|error| ExchangeError::Control(ControlError::Io(error)))?;
                 self.shared
-                    .streams
-                    .lock()
-                    .ok()
-                    .context("HTTP service unavailable")?
+                    .streams()?
                     .get_mut(&stream)
-                    .context("Unknown stream")?
-                    .input = Some(self.peer.try_clone()?);
+                    .ok_or(ExchangeError::Stream)?
+                    .input = Some(input);
             } else {
                 send(
                     &self.peer,
@@ -207,15 +257,18 @@ impl Adapter {
                         stream,
                         fd: Fd::Stdin,
                     },
-                )?;
+                )
+                .map_err(ExchangeError::Control)?;
             }
         }
         let mut body = conn.stream(200, request::mime(output, true))?;
-        body.write_all(&wire::encode(output, first)?)?;
+        body.write_all(&wire::encode(output, first).map_err(ExchangeError::Control)?)?;
         loop {
-            let item = self.next(|| body.disconnected())?;
+            let item = self
+                .next(|| body.disconnected())
+                .map_err(ExchangeError::Control)?;
             let finished = matches!(item, Message::Exit { .. } | Message::Failed { .. });
-            body.write_all(&wire::encode(output, item)?)?;
+            body.write_all(&wire::encode(output, item).map_err(ExchangeError::Control)?)?;
             if finished {
                 body.finish()?;
                 return Ok(());

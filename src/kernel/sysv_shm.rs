@@ -48,6 +48,42 @@ pub(super) struct Attachment {
 }
 
 impl Segments {
+    pub(super) fn listing(&self) -> Result<String, std::fmt::Error> {
+        use std::fmt::Write as _;
+        let mut out = String::from(
+            "       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime                   rss                  swap\n",
+        );
+        for (&id, entry) in &self.segments {
+            let segment = match entry {
+                RegisteredSegment::Allocated(segment) => segment.clone(),
+                RegisteredSegment::Removed(segment) => {
+                    let Some(segment) = segment.upgrade() else {
+                        continue;
+                    };
+                    segment
+                }
+            };
+            let (key, mode) = segment.key_and_mode();
+            let (uid, gid) = segment.owner.get();
+            let (cuid, cgid) = segment.creator;
+            // Only materialized guest pages count. The guest has no swap.
+            let rss = segment.node.metadata().allocated_blocks.unwrap_or_default() * 512;
+            writeln!(
+                out,
+                "{key:10} {id:10}  {mode:4o} {:21} {:5} {:5}  {:5} {uid:5} {gid:5} {cuid:5} {cgid:5} {:10} {:10} {:10} {rss:21} {:21}",
+                segment.size,
+                segment.creator_pid,
+                segment.last_pid.get(),
+                segment.attachments.get(),
+                segment.attached.get(),
+                segment.detached.get(),
+                segment.changed.get(),
+                0
+            )?;
+        }
+        Ok(out)
+    }
+
     pub(super) fn get_or_create(
         &mut self,
         key: i32,
@@ -135,6 +171,14 @@ impl Segments {
 }
 
 impl Segment {
+    fn key_and_mode(&self) -> (i32, u16) {
+        if self.removed.get() {
+            (0, self.mode.get() | SHM_DEST)
+        } else {
+            (self.key, self.mode.get())
+        }
+    }
+
     pub(super) fn check_access(
         &self,
         identity: FileIdentity<'_>,
@@ -170,8 +214,7 @@ impl Segment {
         let mut bytes = [0; SHMID_DS_SIZE];
         let (uid, gid) = self.owner.get();
         let (creator_uid, creator_gid) = self.creator;
-        let mode = self.mode.get() | if self.removed.get() { SHM_DEST } else { 0 };
-        let key = if self.removed.get() { 0 } else { self.key };
+        let (key, mode) = self.key_and_mode();
         for (offset, value) in [
             (0, key as u32),
             (4, uid),
@@ -209,6 +252,10 @@ impl Segment {
 }
 
 impl Attachment {
+    pub(super) fn key(&self) -> i32 {
+        self.segment.key
+    }
+
     pub(super) fn relocated(&self, base: u64) -> Rc<Self> {
         self.segment.attach(base, self.pid)
     }

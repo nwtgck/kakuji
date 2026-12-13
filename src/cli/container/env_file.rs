@@ -1,22 +1,27 @@
+use crate::cli::{CliError, CliResult};
+use crate::diagnostic::ensure;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read as _};
 use std::path::PathBuf;
 
-use anyhow::{Context as _, ensure};
+use anyhow::Context as _;
 
 use crate::host::environment::GuestEnv;
 
-pub(super) fn read(paths: &[PathBuf]) -> anyhow::Result<GuestEnv> {
+pub(super) fn read(paths: &[PathBuf]) -> CliResult<GuestEnv> {
     let mut env = GuestEnv::default();
     for path in paths {
-        let file = File::open(path).with_context(|| format!("Opening {}", path.display()))?;
+        let file = File::open(path)
+            .with_context(|| format!("Opening {}", path.display()))
+            .map_err(CliError::Anyhow)?;
         parse(BufReader::new(file), &mut env)
-            .with_context(|| format!("Reading environment file {}", path.display()))?;
+            .with_context(|| format!("Reading environment file {}", path.display()))
+            .map_err(CliError::Anyhow)?;
     }
     Ok(env)
 }
 
-fn parse(mut reader: impl BufRead, env: &mut GuestEnv) -> anyhow::Result<()> {
+fn parse(mut reader: impl BufRead, env: &mut GuestEnv) -> CliResult<()> {
     // Docker reads individual UTF-8 lines, with no shell expansion or quoting.
     const LINE_LIMIT: u64 = 64 * 1024;
     let mut line = String::new();
@@ -26,7 +31,8 @@ fn parse(mut reader: impl BufRead, env: &mut GuestEnv) -> anyhow::Result<()> {
             .by_ref()
             .take(LINE_LIMIT)
             .read_line(&mut line)
-            .with_context(|| format!("Reading line {number}"))?;
+            .with_context(|| format!("Reading line {number}"))
+            .map_err(CliError::Anyhow)?;
         if len == 0 {
             break;
         }
@@ -51,7 +57,8 @@ fn parse(mut reader: impl BufRead, env: &mut GuestEnv) -> anyhow::Result<()> {
             "Whitespace in variable name on line {number}"
         );
         env.file_entry(entry)
-            .with_context(|| format!("Invalid entry on line {number}"))?;
+            .with_context(|| format!("Invalid entry on line {number}"))
+            .map_err(CliError::Anyhow)?;
     }
     Ok(())
 }

@@ -1,7 +1,52 @@
 //! Guest timer arithmetic shared by ITIMER_REAL, timerfd and POSIX timers.
 use std::time::{Duration, Instant};
 
-use crate::guest::memory::read_u64;
+// Linux restarts ITIMER_REAL only when a process-directed SIGALRM is
+// dequeued. Keep the original deadline for phase alignment, but never wake
+// the scheduler for each period while the signal is blocked.
+#[derive(Clone, Copy, Default)]
+pub(super) struct RealTimer {
+    timer: IntervalTimer,
+    pending: bool,
+}
+
+impl RealTimer {
+    pub(super) fn set(&mut self, now: Instant, value: Duration, interval: Duration) {
+        self.pending = false;
+        self.timer = if value.is_zero() {
+            IntervalTimer::default()
+        } else {
+            IntervalTimer::arm(now, Duration::ZERO, value, interval).0
+        };
+    }
+
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        if self.pending {
+            None
+        } else {
+            self.timer.deadline
+        }
+    }
+
+    pub(super) fn interval(&self) -> Duration {
+        self.timer.interval
+    }
+
+    pub(super) fn expire(&mut self, now: Instant) -> bool {
+        if self.deadline().is_some_and(|deadline| deadline <= now) {
+            self.pending = true;
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn on_dequeue(&mut self) {
+        if self.pending {
+            self.timer.expire(Instant::now());
+            self.pending = false;
+        }
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct IntervalTimer {
@@ -74,13 +119,33 @@ pub(super) fn next_period(period: Duration, overdue: Duration) -> (Option<Durati
     (Some(period - remainder), ticks)
 }
 
-fn timespec(bytes: &[u8], offset: u64) -> anyhow::Result<Option<Duration>> {
-    let seconds = read_u64(bytes, offset)?;
-    let nanos = read_u64(bytes, offset + 8)?;
-    Ok(((seconds as i64) >= 0 && nanos < 1_000_000_000)
-        .then(|| Duration::new(seconds, nanos as u32).min(Duration::from_nanos(i64::MAX as u64))))
+fn timespec(seconds: &[u8; 8], nanos: &[u8; 8]) -> Option<Duration> {
+    let seconds = u64::from_le_bytes(*seconds);
+    let nanos = u64::from_le_bytes(*nanos);
+    ((seconds as i64) >= 0 && nanos < 1_000_000_000)
+        .then(|| Duration::new(seconds, nanos as u32).min(Duration::from_nanos(i64::MAX as u64)))
 }
 
-pub(super) fn read_itimerspec(bytes: &[u8]) -> anyhow::Result<Option<(Duration, Duration)>> {
-    Ok(timespec(bytes, 0)?.zip(timespec(bytes, 16)?))
+pub(super) fn read_itimerspec(bytes: &[u8]) -> Option<(Duration, Duration)> {
+    let ([interval_sec, interval_ns, value_sec, value_ns], []) = bytes.as_chunks::<8>() else {
+        return None;
+    };
+    timespec(interval_sec, interval_ns).zip(timespec(value_sec, value_ns))
+}
+
+#[test]
+fn a_timer_spec_requires_two_complete_valid_timespecs() {
+    let mut bytes = [0; 32];
+    bytes[0] = 3;
+    bytes[24] = 7;
+    let valid = Some((Duration::from_secs(3), Duration::from_nanos(7)));
+    assert_eq!(read_itimerspec(&bytes), valid);
+    assert_eq!(read_itimerspec(&bytes[..31]), None);
+    bytes[16..24].copy_from_slice(&(-1i64).to_le_bytes());
+    assert_eq!(read_itimerspec(&bytes), None);
+    bytes[16..24].fill(0);
+    bytes[8..16].copy_from_slice(&1_000_000_000u64.to_le_bytes());
+    assert_eq!(read_itimerspec(&bytes), None);
+    bytes[8..16].fill(0);
+    assert_eq!(read_itimerspec(&bytes), valid);
 }

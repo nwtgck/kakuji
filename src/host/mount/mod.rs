@@ -1,6 +1,7 @@
 //! Bind mounts use a private launcher/worker channel. Only the launcher
 //! resolves host names. Open regular files are transferred once, so reads
 //! and writes do not copy their payloads through the launcher.
+use crate::host::HostResult;
 mod server;
 
 use super::channel::Control;
@@ -22,6 +23,7 @@ pub(crate) struct Binding {
     pub(crate) writable: bool,
 }
 
+const INODE_MASK: u64 = (1 << 56) - 1;
 const MAX_PATH: usize = 4096;
 const MAX_REPLY: usize = 8 << 20;
 const LOOKUP: u8 = 1;
@@ -67,7 +69,7 @@ pub(crate) struct Mount {
     pub(crate) root_inode: u64,
 }
 
-pub(crate) fn receive() -> anyhow::Result<Vec<Rc<Mount>>> {
+pub(crate) fn receive() -> HostResult<Vec<Rc<Mount>>> {
     let data = reply().map_err(io::Error::from_raw_os_error)?;
     let targets: Vec<(Vec<u8>, bool, bool, u64)> = serde_json::from_slice(&data)?;
     targets
@@ -121,7 +123,7 @@ impl Mount {
     }
 
     pub(crate) fn inode(&self, local: u64) -> u64 {
-        (1 << 62) | (u64::from(self.index) << 56) | (local & ((1 << 56) - 1))
+        (1 << 62) | (u64::from(self.index) << 56) | (local & INODE_MASK)
     }
 }
 
@@ -166,8 +168,8 @@ impl Entry {
             .map_err(|_| EIO)
     }
 
-    pub(crate) fn list(&self) -> Result<Vec<Child>, i32> {
-        serde_json::from_slice(&self.request(LIST, 0, &[])?).map_err(|_| EIO)
+    pub(crate) fn list(&self, inode: u64) -> Result<Vec<Child>, i32> {
+        serde_json::from_slice(&self.request(LIST, inode & INODE_MASK, &[])?).map_err(|_| EIO)
     }
 
     pub(crate) fn open(
@@ -255,11 +257,15 @@ impl Opened {
     pub(crate) fn read(&self, offset: u64, out: &mut [u8]) -> Result<usize, i32> {
         self.file.read_at(out, offset).map_err(server::errno)
     }
-    pub(crate) fn write(&self, offset: u64, data: &[u8]) -> Result<(), i32> {
-        self.file.write_all_at(data, offset).map_err(server::errno)
+    pub(crate) fn write(&self, offset: u64, data: &[u8]) -> Result<usize, i32> {
+        // A second write may fail after the first one reached a host limit.
+        // Return the first count so the guest advances its file position.
+        self.file.write_at(data, offset).map_err(server::errno)
     }
-    pub(crate) fn size(&self) -> Option<u64> {
-        rustix::fs::fstat(&self.file).ok().map(|m| m.st_size as u64)
+    pub(crate) fn size(&self) -> Result<u64, i32> {
+        let metadata =
+            rustix::fs::fstat(&self.file).map_err(|error| server::errno(error.into()))?;
+        u64::try_from(metadata.st_size).map_err(|_| 75) // EOVERFLOW
     }
     pub(crate) fn metadata(&self) -> Result<Metadata, i32> {
         server::file_metadata(&self.file)
@@ -274,4 +280,40 @@ impl Opened {
             .request(TRUNCATE, self.id, &size.to_le_bytes())
             .map(drop)
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn mounted_file_reports_the_first_host_write_count() -> anyhow::Result<()> {
+    use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
+
+    let file = File::from(memfd_create(
+        c"kakuji-mounted-write",
+        MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+    )?);
+    let size = 64 * 1024;
+    file.set_len(size)?;
+    fcntl_add_seals(&file, SealFlags::GROW)?;
+    let entry = Entry {
+        mount: Rc::new(Mount {
+            index: 0,
+            target: b"/test".to_vec(),
+            writable: true,
+            directory: false,
+            root_inode: 1,
+        }),
+        path: Vec::new(),
+    };
+    let opened = Opened { entry, file, id: 0 };
+    // Use the same kernel's pwrite as the oracle. A growing write may
+    // transfer the part before the seal or reject the request outright.
+    let data = vec![1; 2 * size as usize];
+    let expected = opened.file.write_at(&data, 0).map_err(server::errno);
+    assert_eq!(opened.write(0, &data), expected);
+    assert_eq!(opened.write(size, b"x"), Err(1)); // EPERM
+    assert_eq!(opened.write(0, b"x"), Ok(1));
+    let mut byte = [0];
+    assert_eq!(opened.read(0, &mut byte), Ok(1));
+    assert_eq!(byte, [b'x']);
+    Ok(())
 }

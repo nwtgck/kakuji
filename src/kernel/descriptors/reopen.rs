@@ -1,6 +1,7 @@
 //! Follow a procfs fd link to the guest object it names. Neither a path lookup
 //! of the readlink text (stale after unlink) nor dup (shared offset and flags)
 //! implements open("/proc/self/fd/N").
+use crate::kernel::KernelResult;
 use std::rc::Rc;
 
 use crate::kernel::initramfs::Filesystem;
@@ -13,20 +14,23 @@ use super::super::{
 };
 use super::{FileData, OpenFile, PipeEnd};
 
-impl SyscallContext<'_, '_> {
+impl<'a, 'image> SyscallContext<'a, 'image> {
     pub(in super::super) fn open_fd_link(
         &mut self,
+        peers: super::super::Peers<'_, 'a, 'image>,
         memory: &mut [u8],
+        pid: u64,
         fd: u32,
         flags: u64,
         access: u64,
         trailing_slash: bool,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         const O_TRUNC: u64 = 0x200;
-        let Some(file) = self
-            .descriptor_file(fd)
-            .filter(|file| self.control_file != Some(*file))
-        else {
+        let source = match self.proc_owner(peers, pid) {
+            Ok(source) => source,
+            Err(error) => return Ok(-i64::from(error) as u64),
+        };
+        let Some(file) = source.proc_descriptor(pid, fd) else {
             return Ok(-2i64 as u64); // ENOENT
         };
         if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
@@ -37,21 +41,23 @@ impl SyscallContext<'_, '_> {
         if nofollow && !path_only {
             return Ok(-40i64 as u64); // ELOOP
         }
-        let metadata = self.file_metadata(file)?;
+        let metadata = source.file_metadata(file)?;
         let kind = metadata.mode & S_IFMT;
         if (trailing_slash || flags & O_DIRECTORY != 0) && (kind != S_IFDIR || nofollow) {
             return Ok(-20i64 as u64); // ENOTDIR
         }
-        let handle = self.task.file(file)?;
+        let handle = source.task.file(file)?;
         let mut opened = OpenFile {
+            exported: Default::default(),
             opener: self.task.credentials.instance.clone(),
+            maps_image: handle.maps_image.clone(),
             data: handle.data.clone(),
             metadata: Some(metadata),
             directory: None,
             directory_path: None,
             binding: Default::default(),
             temporary: None,
-            notify_open: None,
+            open_node: None,
             mode: FMODE_PATH,
             flags: (flags & !O_CLOEXEC) as u32,
             state: None,
@@ -61,9 +67,9 @@ impl SyscallContext<'_, '_> {
             event: None,
         };
         if nofollow {
-            let (link, target) = self.proc_fd_link(fd, file)?;
+            let (link, target) = source.proc_fd_link(memory, pid, fd, file)?;
             opened.metadata = Some(link);
-            opened.data = FileData::Generated(target.unwrap_or_default().into());
+            opened.data = FileData::generated(target.unwrap_or_default());
             return self.install_file_description(memory, opened);
         }
         if flags & 3 == 3 {
@@ -110,16 +116,28 @@ impl SyscallContext<'_, '_> {
                             return Ok(-13i64 as u64);
                         }
                     }
-                    if truncate && let Err(error) = node.truncate(0) {
+                    if (write || truncate) && node.text_busy() {
+                        return Ok(-26i64 as u64); // ETXTBSY
+                    }
+                    if truncate
+                        && let Err(error) =
+                            node.truncate(self.task.credentials.file_identity(false), 0)
+                    {
                         return Ok(-i64::from(error) as u64);
                     }
                 } else if write || truncate {
                     return Ok(-30i64 as u64); // EROFS
+                } else if read
+                    && matches!(handle.data, FileData::Input(_))
+                    && metadata.mode & 0o400 == 0
+                {
+                    // Even guest root cannot gain access to write-only host stdin.
+                    return Ok(-13i64 as u64);
                 }
                 if !path_only {
                     if let Some(node) = &handle.temporary {
-                        opened.notify_open =
-                            Some(crate::kernel::inotify::OpenFile::new(node.clone(), write));
+                        opened.open_node =
+                            Some(crate::kernel::tmpfs::OpenNode::new(node.clone(), write));
                     }
                     opened.mode = mode | FMODE_LSEEK | FMODE_ATOMIC_POS;
                     if read {
@@ -137,14 +155,22 @@ impl SyscallContext<'_, '_> {
                     if !path_only {
                         return self.open_fifo(memory, node.clone(), opened.binding, flags);
                     }
-                } else if let Some(end) = self.pipes.get(&file) {
+                } else if let Some(end) = source.pipes.get(&file) {
                     // Anonymous pipes never wait for a peer during open.
                     // Each new end owns its flags and contributes to EOF.
                     opened.pipe = Some(PipeEnd::open(end.pipe.clone(), read, write, flags as u32));
                 } else if !path_only
+                    && matches!(handle.data, FileData::Device(crate::image::Device::Tun))
+                {
+                    opened.event = Some(super::super::EventFile::Tun(
+                        super::super::super::tun::Tun::open(
+                            flags & u64::from(super::super::O_NONBLOCK) != 0,
+                        ),
+                    ));
+                } else if !path_only
                     && let FileData::Device(device) = handle.data
                     && matches!(
-                        self.event_files.get(&file),
+                        source.event_files.get(&file),
                         Some(super::super::EventFile::Pty(_))
                     )
                 {
@@ -153,7 +179,7 @@ impl SyscallContext<'_, '_> {
                         Ok(None) => return Ok(-6i64 as u64),
                         Err(error) => return Ok(-i64::from(error) as u64),
                     }
-                } else if let Some(stream) = self.stream(file) {
+                } else if let Some(stream) = source.stream(file) {
                     match stream {
                         Stream::Input if write => return Ok(-13i64 as u64),
                         Stream::Output | Stream::Error if read => return Ok(-13i64 as u64),

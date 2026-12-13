@@ -1,10 +1,12 @@
+use crate::guest::memory::KernelMemoryError;
+use crate::kernel::KernelResult;
 use std::time::{Duration, Instant};
 
 use crate::kernel::job_control::{SIGALRM, SignalInfo, SignalOrigin};
 use crate::kernel::timer::next_period;
 
 use super::clock_syscalls::TICK;
-use super::{IntervalTimer, SyscallContext, read_u32, read_u64, socket_syscalls::errno};
+use super::{SyscallContext, read_u32, read_u64, socket_syscalls::errno};
 
 const ITIMER_REAL: u64 = 0;
 const ITIMER_VIRTUAL: u64 = 1;
@@ -54,19 +56,21 @@ impl CpuTimers {
         !self.virtual_time.remaining.is_zero() || !self.profiling.remaining.is_zero()
     }
 
-    pub(in super::super) fn start_syscall(&self) -> anyhow::Result<Option<Duration>> {
+    pub(in super::super) fn start_syscall(
+        &self,
+    ) -> Result<Option<Duration>, std::num::TryFromIntError> {
         if self.profiling.remaining.is_zero() {
             return Ok(None);
         }
-        Ok(Some(thread_cpu_time()?))
+        thread_cpu_time().map(Some)
     }
 }
 
 // Measure only the synchronous part of a guest syscall. Host I/O, scheduling
 // delays and the guest's own sleeps must not consume ITIMER_PROF.
-fn thread_cpu_time() -> anyhow::Result<Duration> {
+fn thread_cpu_time() -> Result<Duration, std::num::TryFromIntError> {
     use rustix::time::{ClockId, clock_gettime};
-    Ok(clock_gettime(ClockId::ThreadCPUTime).try_into()?)
+    clock_gettime(ClockId::ThreadCPUTime).try_into()
 }
 
 fn itimerval(interval: Duration, remaining: Duration) -> [u8; 32] {
@@ -82,7 +86,7 @@ fn itimerval(interval: Duration, remaining: Duration) -> [u8; 32] {
     bytes
 }
 
-fn timeval(data: &[u8], offset: u64) -> anyhow::Result<Option<Duration>> {
+fn timeval(data: &[u8], offset: u64) -> Result<Option<Duration>, KernelMemoryError> {
     let seconds = read_u64(data, offset)?;
     let micros = read_u64(data, offset + 8)?;
     Ok(((seconds as i64) >= 0 && micros < 1_000_000).then(|| {
@@ -92,7 +96,7 @@ fn timeval(data: &[u8], offset: u64) -> anyhow::Result<Option<Duration>> {
 
 impl SyscallContext<'_, '_> {
     pub(in super::super) fn timer_deadline(&self) -> Option<Instant> {
-        let alarm = self.alarm.deadline;
+        let alarm = self.alarm.deadline();
         if !self.has_posix_timers {
             return alarm;
         }
@@ -101,7 +105,7 @@ impl SyscallContext<'_, '_> {
     }
 
     pub(in super::super) fn expire_timers(&mut self) {
-        if self.alarm.deadline.is_none() && !self.has_posix_timers {
+        if self.alarm.deadline().is_none() && !self.has_posix_timers {
             return;
         }
         let now = Instant::now();
@@ -112,7 +116,7 @@ impl SyscallContext<'_, '_> {
                 .borrow_mut()
                 .expire_timers(self.task.pid, now);
         }
-        if self.alarm.expire(now) != 0 {
+        if self.alarm.expire(now) {
             self.queue_interval_signal(SIGALRM);
         }
     }
@@ -123,11 +127,7 @@ impl SyscallContext<'_, '_> {
             SignalInfo {
                 number,
                 code: 128, // SI_KERNEL
-                origin: SignalOrigin::Sender {
-                    pid: 0,
-                    uid: 0,
-                    status: 0,
-                },
+                origin: SignalOrigin::Sender { pid: 0, uid: 0 },
             },
         );
     }
@@ -144,20 +144,23 @@ impl SyscallContext<'_, '_> {
         virtual_expired || prof_expired
     }
 
-    pub(in super::super) fn finish_syscall_timer(
+    pub(in super::super) fn account_syscall(
         &mut self,
-        start: Duration,
-    ) -> anyhow::Result<bool> {
-        let elapsed = thread_cpu_time()?.saturating_sub(start);
-        // Account the same work in both CPU clocks and the timer. Only
-        // active profiling timers pay for host thread-clock samples.
-        self.threads.cpu_time += elapsed;
-        self.threads.process_cpu_time += elapsed;
+        dispatch: Duration,
+        profiling_start: Option<Duration>,
+    ) -> Result<bool, std::num::TryFromIntError> {
+        // As for user time, count only the running slice, excluding waits
+        // between retries. Use the more expensive thread clock for SIGPROF
+        // so host scheduling delays cannot trigger a guest profiling signal.
+        let elapsed = match profiling_start {
+            Some(start) => thread_cpu_time()?.saturating_sub(start),
+            None => dispatch,
+        };
         self.threads.system_time += elapsed;
         self.threads.process_system_time += elapsed;
         let system = &self.task.rootfs.system_time;
         system.set(system.get() + elapsed);
-        let expired = self.cpu_timers.profiling.charge(elapsed);
+        let expired = profiling_start.is_some() && self.cpu_timers.profiling.charge(elapsed);
         if expired {
             self.queue_interval_signal(SIGPROF);
         }
@@ -169,7 +172,7 @@ impl SyscallContext<'_, '_> {
         memory: &[u8],
         regs: u64,
         set: bool,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         let which = read_u32(memory, regs)?;
         let address = read_u64(memory, regs + 8)?;
         let new = if !set {
@@ -188,16 +191,12 @@ impl SyscallContext<'_, '_> {
         let old = match which {
             ITIMER_REAL => {
                 let now = Instant::now();
-                let remaining = self.alarm.deadline.map_or(Duration::ZERO, |deadline| {
+                let remaining = self.alarm.deadline().map_or(Duration::ZERO, |deadline| {
                     deadline.saturating_duration_since(now)
                 });
-                let old = itimerval(self.alarm.interval, remaining);
+                let old = itimerval(self.alarm.interval(), remaining);
                 if let Some((interval, value)) = new {
-                    self.alarm = if value.is_zero() {
-                        IntervalTimer::default()
-                    } else {
-                        IntervalTimer::arm(now, Duration::ZERO, value, interval).0
-                    };
+                    self.alarm.set(now, value, interval);
                 }
                 old
             }

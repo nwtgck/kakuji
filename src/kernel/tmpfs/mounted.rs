@@ -11,11 +11,10 @@ pub(super) struct Mounted {
 }
 
 impl Mounted {
-    pub(super) fn size(&self) -> u64 {
-        self.opened
-            .get()
-            .and_then(Opened::size)
-            .unwrap_or(self.size)
+    pub(super) fn size(&self) -> Result<u64, i32> {
+        // A pathname lookup already obtained the size. For a live descriptor,
+        // never substitute that old value on failure, especially for O_APPEND.
+        self.opened.get().map_or(Ok(self.size), Opened::size)
     }
 
     pub(super) fn truncate(&self, size: u64) -> Result<(), i32> {
@@ -40,6 +39,9 @@ impl TempNode {
     ) -> Result<(), i32> {
         if let Some(mount) = &self.mounted {
             let file = mount.entry.open(read, write, truncate, None)?;
+            if truncate {
+                self.file_shrunk(0);
+            }
             mount.opened.set(file).map_err(|_| EIO)?;
         }
         Ok(())

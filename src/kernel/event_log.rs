@@ -1,6 +1,6 @@
 use serde::Serialize;
 
-use super::cpu::{Access, CpuFault};
+use super::cpu::{Access, CpuFault, MemoryFault};
 
 use crate::guest::diagnostic::JsonLines;
 use crate::network::Destination;
@@ -32,6 +32,19 @@ enum Event<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         operation: Option<u32>,
     },
+    #[serde(rename = "syscall.aborted")]
+    AbortedSyscall {
+        number: u32,
+        name: Option<&'static str>,
+        pc: String,
+    },
+    #[serde(rename = "socket.unsupported_family")]
+    SocketFamily {
+        family: i32,
+        socket_type: i32,
+        protocol: i32,
+        errno: &'static str,
+    },
     #[serde(rename = "socket.unsupported_option")]
     SocketOption {
         name: &'static str,
@@ -54,6 +67,12 @@ enum Event<'a> {
         instruction: String,
         action: &'static str,
     },
+    #[serde(rename = "cpu.breakpoint")]
+    Breakpoint {
+        pc: String,
+        instruction: String,
+        action: &'static str,
+    },
     #[serde(rename = "cpu.memory_fault")]
     MemoryFault {
         pc: String,
@@ -65,17 +84,42 @@ enum Event<'a> {
 }
 
 impl Events<'_> {
-    pub(super) fn unsupported_syscall(
-        self,
-        number: u32,
-        name: Option<&'static str>,
-        operation: Option<u32>,
-    ) {
+    // An internal failure did not return an errno to the guest. Keep the
+    // diagnostic text and syscall arguments out of the observation stream.
+    pub(super) fn aborted_syscall(self, number: u32, name: Option<&'static str>, pc: u64) {
+        if self.log.is_some() {
+            self.record(Event::AbortedSyscall {
+                number,
+                name,
+                pc: format!("{pc:#x}"),
+            });
+        }
+    }
+
+    pub(super) fn unsupported_syscall(self, number: u32, name: Option<&'static str>) {
         self.record(Event::Syscall {
             number,
             name,
             errno: "ENOSYS",
-            operation,
+            operation: None,
+        });
+    }
+
+    pub(super) fn unsupported_prctl(self, number: u32, operation: u32) {
+        self.record(Event::Syscall {
+            number,
+            name: Some("prctl"),
+            errno: "EINVAL",
+            operation: Some(operation),
+        });
+    }
+
+    pub(super) fn unsupported_family(self, family: i32, socket_type: i32, protocol: i32) {
+        self.record(Event::SocketFamily {
+            family,
+            socket_type,
+            protocol,
+            errno: "EAFNOSUPPORT",
         });
     }
 
@@ -111,10 +155,25 @@ impl Events<'_> {
                 instruction: format!("{word:#010x}"),
                 action,
             },
+            CpuFault::Breakpoint(word) => Event::Breakpoint {
+                pc,
+                instruction: format!("{word:#010x}"),
+                action,
+            },
+            CpuFault::Misaligned {
+                address,
+                instruction,
+            } => Event::MemoryFault {
+                pc,
+                address: format!("{address:#x}"),
+                access: if instruction { "execute" } else { "atomic" },
+                code: "BUS_ADRALN",
+                action,
+            },
             CpuFault::Memory {
                 address,
                 access,
-                mapped,
+                cause,
             } => Event::MemoryFault {
                 pc,
                 address: format!("{address:#x}"),
@@ -123,7 +182,11 @@ impl Events<'_> {
                     Access::Write => "write",
                     Access::Execute => "execute",
                 },
-                code: if mapped { "SEGV_ACCERR" } else { "SEGV_MAPERR" },
+                code: match cause {
+                    MemoryFault::Unmapped => "SEGV_MAPERR",
+                    MemoryFault::Protection => "SEGV_ACCERR",
+                    MemoryFault::FileAccess => "BUS_ADRERR",
+                },
                 action,
             },
         });
@@ -171,5 +234,36 @@ impl Events<'_> {
             tid: self.tid,
             event,
         });
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use std::io::{Read as _, Seek as _};
+
+    #[test]
+    fn aborted_syscall_has_guest_context_and_no_errno() -> anyhow::Result<()> {
+        let mut file = tempfile::tempfile()?;
+        let log = JsonLines::new(file.try_clone()?, "event log", std::time::Instant::now());
+        Events {
+            log: Some(&log),
+            pid: 2,
+            tid: 3,
+        }
+        .aborted_syscall(222, Some("mmap"), 0x1234);
+        file.rewind()?;
+        let mut line = String::new();
+        file.read_to_string(&mut line)?;
+        let event: serde_json::Value = serde_json::from_str(&line)?;
+        assert!(event["elapsed_us"].is_u64());
+        assert_eq!(
+            event,
+            serde_json::json!({
+                "event": "syscall.aborted", "elapsed_us": event["elapsed_us"],
+                "pid": 2, "tid": 3, "number": 222, "name": "mmap", "pc": "0x1234",
+            })
+        );
+        Ok(())
     }
 }

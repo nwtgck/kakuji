@@ -1,3 +1,5 @@
+mod error;
+pub(crate) use error::{HostError, HostResult};
 pub(crate) mod channel;
 pub(crate) mod data_dir;
 pub(crate) mod egress;
@@ -7,4 +9,5 @@ pub(crate) mod http;
 pub(crate) mod memory;
 pub(crate) mod mount;
 pub(crate) mod process;
+mod tcp;
 pub(crate) mod terminal;

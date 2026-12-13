@@ -6,15 +6,7 @@ use crate::kernel::initramfs::{Filesystem, Rootfs};
 pub(super) fn table(rootfs: &Rootfs, detail: bool) -> Vec<u8> {
     let mut table = Vec::new();
     let mut entry = |id: u64, parent: Filesystem, fs: Filesystem, root: &[u8], path: &[u8]| {
-        let (source, kind) = match fs {
-            Filesystem::Image => ("rootfs", "ramfs"),
-            Filesystem::Temporary => ("tmpfs", "tmpfs"),
-            Filesystem::Shared => ("shm", "tmpfs"),
-            Filesystem::Proc => ("proc", "proc"),
-            Filesystem::DevPts => ("devpts", "devpts"),
-            Filesystem::Host | Filesystem::HostReadOnly => ("kakuji", "kakuji"),
-            _ => return,
-        };
+        let (source, kind) = names(fs);
         let options = if fs.read_only() { "ro" } else { "rw" };
         if detail {
             table.extend(format!("{id} {} 0:{} ", parent as u32, fs as u32).bytes());
@@ -86,4 +78,39 @@ fn proc_mount_name_is_one_byte_preserving_field() {
     let mut table = Vec::new();
     name(&mut table, b"a b\tc\nd\\e/\xff");
     assert_eq!(table, b"/a\\040b\\011c\\012d\\134e/\xff");
+}
+
+fn names(fs: Filesystem) -> (&'static str, &'static str) {
+    match fs {
+        Filesystem::Image => ("rootfs", "ramfs"),
+        Filesystem::Temporary => ("tmpfs", "tmpfs"),
+        Filesystem::Shared => ("shm", "tmpfs"),
+        Filesystem::Proc => ("proc", "proc"),
+        Filesystem::DevPts => ("devpts", "devpts"),
+        Filesystem::Host | Filesystem::HostReadOnly => ("kakuji", "kakuji"),
+        Filesystem::Pipe => ("pipe", "pipefs"),
+        Filesystem::Socket => ("socket", "sockfs"),
+        Filesystem::Anonymous => ("anon_inode", "anon_inodefs"),
+    }
+}
+
+// All registered guest filesystems are independent of a block device.
+// Temporary and Shared both use tmpfs. Both host mount modes use kakuji.
+pub(super) fn filesystems() -> String {
+    let mut entries = String::new();
+    for fs in [
+        Filesystem::Image,
+        Filesystem::Temporary,
+        Filesystem::Proc,
+        Filesystem::DevPts,
+        Filesystem::Pipe,
+        Filesystem::Socket,
+        Filesystem::Anonymous,
+        Filesystem::Host,
+    ] {
+        entries.push_str("nodev\t");
+        entries.push_str(names(fs).1);
+        entries.push('\n');
+    }
+    entries
 }

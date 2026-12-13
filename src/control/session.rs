@@ -1,5 +1,7 @@
 // Public stream numbers are local to a connection. The worker only sees
 // launcher-assigned tokens and never interprets a client request ID.
+use crate::control::ControlResult;
+use crate::diagnostic::ensure;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
@@ -11,7 +13,7 @@ use std::sync::{
 use super::bridge::{self, Command, Event, WINDOW};
 use super::observe;
 use super::wire::{self, Fd, Format, Message};
-use anyhow::{Context as _, ensure};
+use crate::diagnostic::Required as _;
 
 use super::wire::MAX_ACTIVE;
 const MAX_QUEUED: usize = 256 * 1024;
@@ -159,7 +161,7 @@ impl Client {
         !self.output.is_empty()
     }
 
-    fn queue(&mut self, message: Message) -> anyhow::Result<()> {
+    fn queue(&mut self, message: Message) -> ControlResult<()> {
         let observation = matches!(message, Message::Event { .. } | Message::Dropped { .. });
         let bytes = wire::encode(self.format, message)?;
         self.queued += bytes.len();
@@ -173,7 +175,7 @@ impl Client {
         Ok(())
     }
 
-    fn error(&mut self, id: Option<u64>, code: i32, message: &str) -> anyhow::Result<()> {
+    fn error(&mut self, id: Option<u64>, code: i32, message: &str) -> ControlResult<()> {
         self.queue(Message::Error {
             id,
             code,
@@ -204,7 +206,7 @@ impl Client {
         Ok(())
     }
 
-    pub fn write(&mut self) -> anyhow::Result<()> {
+    pub fn write(&mut self) -> ControlResult<()> {
         if let Some(front) = self.output.front_mut() {
             // stdio may be a blocking pipe owned by the caller. Only write
             // after poll and keep the write within the POSIX atomic minimum.
@@ -244,7 +246,7 @@ impl Client {
     }
 
     // A bounded number of requests per pass keeps other clients responsive.
-    pub fn process(&mut self, next_token: &mut u64) -> anyhow::Result<bool> {
+    pub fn process(&mut self, next_token: &mut u64) -> ControlResult<bool> {
         if self
             .http_cancel
             .as_ref()
@@ -270,30 +272,29 @@ impl Client {
             if !self.can_process() {
                 return Ok(false);
             }
-            let (message, n) = match wire::decode(self.format, &self.input) {
+            let (message, n) = match wire::decode_frame(self.format, &self.input) {
                 Ok(Some(value)) => value,
                 Ok(None) if !self.read_done && self.input.len() < wire::MAX_FRAME => {
                     return Ok(false);
                 }
-                result => {
-                    if let Err(error) = result
-                        && let Some(err) = error.downcast_ref::<wire::RequestError>()
-                    {
-                        // Never interpret the body of an HTTP request sent
-                        // to a direct control socket as a new first request.
-                        let first = std::mem::take(&mut self.first);
-                        if err.reply {
-                            self.error(err.id, err.code, &err.message)?;
-                        }
-                        if !(first && err.code == -32700)
-                            && let Some(n) = err.consumed
-                        {
-                            self.input.drain(..n);
-                            continue;
-                        }
-                    } else {
-                        self.error(None, -32700, "Invalid or oversized control message")?;
+                Err(err) => {
+                    // Never interpret the body of an HTTP request sent
+                    // to a direct control socket as a new first request.
+                    let first = std::mem::take(&mut self.first);
+                    if err.reply {
+                        self.error(err.id, err.code, &err.message)?;
                     }
+                    if !(first && err.code == -32700)
+                        && let Some(n) = err.consumed
+                    {
+                        self.input.drain(..n);
+                        continue;
+                    }
+                    self.closing = true;
+                    return Ok(false);
+                }
+                Ok(None) => {
+                    self.error(None, -32700, "Invalid or oversized control message")?;
                     self.closing = true;
                     return Ok(false);
                 }
@@ -304,7 +305,7 @@ impl Client {
         Ok(true)
     }
 
-    fn request(&mut self, message: Message, next_token: &mut u64) -> anyhow::Result<()> {
+    fn request(&mut self, message: Message, next_token: &mut u64) -> ControlResult<()> {
         let first = std::mem::take(&mut self.first);
         if let Message::Exec { id, .. }
         | Message::Inspect { id }
@@ -339,14 +340,17 @@ impl Client {
                     return self.error(Some(id), -32000, "Too many active requests");
                 }
                 let stream = *next_token;
-                *next_token = next_token
-                    .checked_add(1)
-                    .context("Control token space exhausted")?;
+                let Some(next) = stream.checked_add(1) else {
+                    return self.error(Some(id), -32000, "Control token space exhausted");
+                };
                 if let Message::Exec { argv, tty, .. } = message {
                     if !bridge::valid_args(&argv) {
                         return self.error(Some(id), -32602, "Invalid command arguments");
                     }
                     let number = self.next;
+                    if number > wire::MAX_ID {
+                        return self.error(Some(id), -32000, "Control stream space exhausted");
+                    }
                     self.next += 1;
                     self.sessions.insert(
                         stream,
@@ -362,6 +366,7 @@ impl Client {
                     self.requests.insert(stream, id);
                     self.pending.push_back(Command::Inspect { stream });
                 }
+                *next_token = next;
             }
             Message::Subscribe { id, events } => {
                 let mut filter = if events.is_empty() { u8::MAX } else { 0 };
@@ -429,27 +434,30 @@ impl Client {
         Ok(())
     }
 
-    pub fn event(&mut self, token: u64, event: Event) -> anyhow::Result<()> {
+    pub fn event(&mut self, token: u64, event: Event) -> ControlResult<()> {
         if let Event::Snapshot { snapshot, .. } = event {
             let id = self
                 .requests
                 .remove(&token)
-                .context("Unexpected inspection result")?;
+                .or_invariant("Unexpected inspection result")?;
             return self.queue(Message::Snapshot { id, snapshot });
         }
         let session = self
             .sessions
             .get_mut(&token)
-            .context("Unknown control token")?;
+            .or_invariant("Unknown control token")?;
         let stream = session.number;
         let fd = |stderr| if stderr { Fd::Stderr } else { Fd::Stdout };
         match event {
             Event::Started { .. } => {
-                let id = session.request.take().context("Unexpected start")?;
+                let id = session.request.take().or_invariant("Unexpected start")?;
                 self.queue(Message::Started { id, stream })
             }
             Event::Rejected { message, .. } => {
-                let id = session.request.take().context("Unexpected rejection")?;
+                let id = session
+                    .request
+                    .take()
+                    .or_invariant("Unexpected rejection")?;
                 self.sessions.remove(&token);
                 self.error(Some(id), -32001, &message)
             }
@@ -462,7 +470,7 @@ impl Client {
                 })?;
                 self.output
                     .back_mut()
-                    .context("Missing output frame")?
+                    .or_invariant("Missing output frame")?
                     .credit = Some((token, len));
                 Ok(())
             }
@@ -487,7 +495,7 @@ impl Client {
         }
     }
 
-    pub fn filter_applied(&mut self, generation: u64) -> anyhow::Result<()> {
+    pub fn filter_applied(&mut self, generation: u64) -> ControlResult<()> {
         // The launcher can combine several clients' changes into one filter.
         if generation >= self.generation
             && let Some(id) = self.subscription_request.take()
@@ -505,7 +513,7 @@ impl Client {
         generation: u64,
         bit: u8,
         record: &serde_json::Value,
-    ) -> anyhow::Result<()> {
+    ) -> ControlResult<()> {
         if self.filter & bit == 0 || generation < self.generation {
             return Ok(());
         }
@@ -519,13 +527,13 @@ impl Client {
         })
     }
 
-    pub fn missed(&mut self, generation: u64, count: u64) -> anyhow::Result<()> {
+    pub fn missed(&mut self, generation: u64, count: u64) -> ControlResult<()> {
         if self.filter != 0 && generation >= self.generation {
             self.lost = self.lost.saturating_add(count);
         }
         self.report_loss()
     }
-    fn report_loss(&mut self) -> anyhow::Result<()> {
+    fn report_loss(&mut self) -> ControlResult<()> {
         if self.lost > 0 && self.queued < MAX_RECORD_BYTES && self.records < MAX_RECORDS {
             let count = std::mem::take(&mut self.lost);
             self.queue(Message::Dropped { count })?;
@@ -533,7 +541,7 @@ impl Client {
         Ok(())
     }
 
-    pub fn finish(&mut self, code: u8) -> anyhow::Result<()> {
+    pub fn finish(&mut self, code: u8) -> ControlResult<()> {
         if let Some(id) = self.subscription_request.take() {
             self.error(Some(id), -32002, "Guest exited before subscription change")?;
         }

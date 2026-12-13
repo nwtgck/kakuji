@@ -1,4 +1,7 @@
+use crate::cli::CliError;
+use crate::cli::CliResult;
 use std::ffi::OsString;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use clap::Args;
@@ -36,11 +39,14 @@ impl From<NetworkArgs> for NetworkPolicy {
 struct CpuArgs {
     /// Use kwemu for comparison with the default Rust interpreter.
     #[cfg(kakuji_kwemu)]
-    #[arg(long, conflicts_with = "memory")]
+    #[arg(long, conflicts_with_all = ["memory", "host_cpus"])]
     use_kwemu: bool,
     /// Limit guest RAM (bytes, K, M, or G).
     #[arg(long, value_name = "SIZE", value_parser = parse_memory)]
     memory: Option<u64>,
+    /// Limit how many host processes can execute guest instructions at once. The guest CPU count stays the same.
+    #[arg(long, value_name = "COUNT", default_value = "1")]
+    host_cpus: NonZeroUsize,
 }
 
 impl From<CpuArgs> for process::Cpu {
@@ -132,9 +138,9 @@ pub(super) struct WorkerArgs {
     command: Vec<OsString>,
 }
 
-pub(super) fn run(args: RunArgs) -> anyhow::Result<u8> {
+pub(super) fn run(args: RunArgs) -> CliResult<u8> {
     let stdio = matches!(args.control, Some(crate::control::Endpoint::Stdio));
-    anyhow::ensure!(
+    crate::diagnostic::ensure!(
         !stdio || !args.tty,
         "Use a separate control socket with --tty"
     );
@@ -150,6 +156,7 @@ pub(super) fn run(args: RunArgs) -> anyhow::Result<u8> {
     let mounts = crate::host::mount::Sources::prepare(args.mounts.bindings()?)?;
     let executable = process::current_executable()?;
     let tty = !stdio && (args.tty || (!args.no_tty && process::stdio_shares_terminal()));
+    let host_cpus = args.cpu.host_cpus.get();
     let cpu = process::Cpu::from(args.cpu);
     let process_limit = args
         .process_limit
@@ -170,6 +177,7 @@ pub(super) fn run(args: RunArgs) -> anyhow::Result<u8> {
             stdin: !stdio,
             control,
             cpu,
+            host_cpus,
             gui: args.gui,
             event_log: args.event_log,
             profile: args.profile,
@@ -177,13 +185,16 @@ pub(super) fn run(args: RunArgs) -> anyhow::Result<u8> {
             process_limit,
         },
     )
+    .map_err(CliError::Host)
 }
 
-pub(super) fn worker(args: WorkerArgs) -> anyhow::Result<u8> {
+pub(super) fn worker(args: WorkerArgs) -> CliResult<u8> {
     let command = (!args.command.is_empty()).then_some(args.command);
+    let host_cpus = args.cpu.host_cpus.get();
     run_image(
         process::receive_worker_files(
             args.cpu.into(),
+            host_cpus,
             args.gui,
             args.event_log,
             args.profile,
@@ -195,6 +206,7 @@ pub(super) fn worker(args: WorkerArgs) -> anyhow::Result<u8> {
         )?,
         command,
     )
+    .map_err(CliError::Kernel)
 }
 
 fn parse_memory(size: &str) -> Result<u64, &'static str> {
@@ -234,8 +246,10 @@ mod tests {
     #[test]
     fn rust_is_the_default_interpreter() -> anyhow::Result<()> {
         for argv in [vec!["app.tar"], vec!["--image", "ubuntu"]] {
+            let args = parse(&argv)?;
+            assert_eq!(args.cpu.host_cpus.get(), 1);
             assert!(matches!(
-                process::Cpu::from(parse(&argv)?.cpu),
+                process::Cpu::from(args.cpu),
                 process::Cpu::Rust { memory: None }
             ));
         }
@@ -245,6 +259,59 @@ mod tests {
             };
             assert_eq!(error.kind(), ErrorKind::UnknownArgument);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn host_cpus_is_a_positive_run_option() -> anyhow::Result<()> {
+        let args = parse(&["--host-cpus", "4", "--memory", "1G", "app.tar"])?;
+        assert_eq!(args.cpu.host_cpus.get(), 4);
+        assert_eq!(args.cpu.memory, Some(1 << 30));
+        let args = parse(&[
+            "--image",
+            "--host-cpus=2",
+            "ubuntu",
+            "echo",
+            "--host-cpus",
+            "8",
+        ])?;
+        assert_eq!(args.cpu.host_cpus.get(), 2);
+        assert_eq!(args.command, ["echo", "--host-cpus", "8"]);
+        for value in ["0", "-1", "1.5", "all", "18446744073709551616"] {
+            assert!(parse(&["--host-cpus", value, "app.tar"]).is_err());
+        }
+        assert!(parse(&["app.tar", "--host-cpus"]).is_err());
+        for name in ["container", "cont"] {
+            let Err(error) =
+                Cli::try_parse_from(["kakuji", name, "run", "--host-cpus", "2", "ubuntu"])
+            else {
+                panic!("Unexpected --host-cpus on {name} run");
+            };
+            assert_eq!(error.kind(), ErrorKind::UnknownArgument);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn worker_parses_host_cpus_before_the_guest_command() -> anyhow::Result<()> {
+        let cli = Cli::try_parse_from([
+            "kakuji",
+            process::RUN_WORKER_COMMAND,
+            "--process-limit",
+            "8",
+            "--memory",
+            "1073741824",
+            "--host-cpus",
+            "3",
+            "--",
+            "echo",
+            "--host-cpus=1",
+        ])?;
+        let Command::RunWorker(args) = cli.command else {
+            panic!("Expected a run worker");
+        };
+        assert_eq!(args.cpu.host_cpus.get(), 3);
+        assert_eq!(args.command, ["echo", "--host-cpus=1"]);
         Ok(())
     }
 
@@ -261,6 +328,12 @@ mod tests {
                 panic!("kwemu does not implement guest memory limits");
             };
             assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+            for value in ["1", "2"] {
+                let Err(error) = parse(&["--use-kwemu", "--host-cpus", value, "app.tar"]) else {
+                    panic!("kwemu does not support --host-cpus");
+                };
+                assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+            }
         }
         #[cfg(not(kakuji_kwemu))]
         assert_eq!(

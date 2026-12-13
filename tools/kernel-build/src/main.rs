@@ -1,17 +1,22 @@
 #![forbid(unsafe_code)]
 
+use crate::diagnostic::Required as _;
+use crate::error::{BuildError, BuildResult, ensure};
 mod command;
+#[path = "../../../src/diagnostic/error.rs"]
+mod diagnostic;
+mod error;
 mod translate;
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, ensure};
+use anyhow::Context as _;
 
-fn main() -> anyhow::Result<()> {
+fn main() -> BuildResult<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let [kernel, rest @ ..] = args.as_slice() else {
-        anyhow::bail!(
+        crate::error::bail!(
             "Usage: kakuji-kernel-build <Linux Kbuild output> [<unkernel source> | -] [artifact directory]"
         );
     };
@@ -26,14 +31,16 @@ fn main() -> anyhow::Result<()> {
         .canonicalize()?;
     let kernel = Path::new(kernel)
         .canonicalize()
-        .context("Opening Linux Kbuild output")?;
+        .context("Opening Linux Kbuild output")
+        .map_err(BuildError::Anyhow)?;
     // Supplying the optional upstream source opts into the kwemu diagnostic helper.
     let upstream = rest
         .first()
         .filter(|path| *path != "-")
         .map(std::fs::canonicalize)
         .transpose()
-        .context("Opening unkernel source")?;
+        .context("Opening unkernel source")
+        .map_err(BuildError::Anyhow)?;
     let output = rest
         .get(1)
         .map_or_else(|| repo.join("target/kakuji-artifacts"), PathBuf::from);
@@ -45,7 +52,7 @@ fn main() -> anyhow::Result<()> {
     );
     let parent = output
         .parent()
-        .context("Missing artifact parent directory")?;
+        .or_invariant("Missing artifact parent directory")?;
     fs::create_dir_all(parent)?;
     let scratch = tempfile::Builder::new()
         .prefix(".kakuji-build-")
@@ -64,9 +71,10 @@ fn main() -> anyhow::Result<()> {
         )?;
     }
     command::compile_worker_sandbox(&repo, &artifacts.join("worker-sandbox.o"))?;
-    fs::write(artifacts.join("format"), "linux-aarch64-v18\n")?;
+    fs::write(artifacts.join("format"), "linux-aarch64-v31\n")?;
     fs::rename(&artifacts, &output)
-        .with_context(|| format!("Publishing artifacts to {}", output.display()))?;
+        .with_context(|| format!("Publishing artifacts to {}", output.display()))
+        .map_err(BuildError::Anyhow)?;
     println!("{}", output.display());
     Ok(())
 }

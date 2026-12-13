@@ -1,27 +1,92 @@
+use super::tmpfs_syscalls::DirectoryError;
+use crate::diagnostic::Required as _;
+use crate::diagnostic::{DiagnosticError, bail, ensure};
+use crate::guest::memory::KernelMemoryError;
+use crate::kernel::{KernelError, KernelResult};
+use std::num::ParseIntError;
+use std::str::Utf8Error;
 use std::time::Duration;
 
 use crate::guest::memory::{read_c_string, read_u32, read_u64, write_u32, write_u64};
-use anyhow::{Context as _, bail, ensure};
 
 use super::generated::numbers::{
     SYS_SCHED_SETAFFINITY, SYS_SETGID, SYS_SETREGID, SYS_SETRESGID, SYS_SETRESUID, SYS_SETREUID,
     SYS_SETUID,
 };
-use super::threads::{CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_PARENT_SETTID, CLONE_THREAD};
 use super::{
     AT_FDCWD, O_NONBLOCK, PAGE, SYS_GETPGID, SYS_GETSID, SYS_SCHED_GETAFFINITY, SYS_SCHED_GETPARAM,
     SYS_SCHED_GETSCHEDULER, SYS_SETPGID, SYS_SETSID, SyscallContext, UserString, destination,
     entry, exit, fork, time,
 };
 use crate::kernel::credentials::Ids;
-use crate::kernel::job_control::{ExitStatus, SIGCHLD, SignalInfo, SignalOrigin};
+use crate::kernel::job_control::{ExitStatus, SIGCHLD, SIGCONT, SignalInfo, SignalOrigin};
 use crate::kernel::{GUEST_CPU_ID, GUEST_CPU_MASK};
 
-const CLONE_PIDFD: u64 = 0x1000;
 const CLONE_VM: u64 = 0x100;
+const CLONE_FS: u64 = 0x200;
+pub(super) const CLONE_FILES: u64 = 0x400;
+const CLONE_SIGHAND: u64 = 0x800;
+const CLONE_PIDFD: u64 = 0x1000;
 const CLONE_VFORK: u64 = 0x4000;
+const CLONE_THREAD: u64 = 0x10000;
+const CLONE_NEWNS: u64 = 0x20000;
+pub(super) const CLONE_SYSVSEM: u64 = 0x40000;
+pub(super) const CLONE_SETTLS: u64 = 0x80000;
+const CLONE_PARENT_SETTID: u64 = 0x100000;
+pub(super) const CLONE_CHILD_CLEARTID: u64 = 0x200000;
+const CLONE_DETACHED: u64 = 0x400000;
+pub(super) const CLONE_CHILD_SETTID: u64 = 0x1000000;
+const CLONE_NEWUSER: u64 = 0x10000000;
+const CLONE_NEWPID: u64 = 0x20000000;
 const CLONE_CLEAR_SIGHAND: u64 = 1 << 32;
+
+enum CloneKind {
+    Process,
+    Vfork,
+    Thread,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum CloneError {
+    #[error("Conflicting clone flags")]
+    Invalid,
+    #[error("Unsupported clone options")]
+    Unsupported,
+}
+
+// The translated clone entry points call this adapter in place of
+// copy_process. Reject invalid combinations before allocating a PID.
+fn clone_kind(flags: u64, signal: u64) -> Result<CloneKind, CloneError> {
+    if flags & CLONE_THREAD != 0 && flags & CLONE_SIGHAND == 0
+        || flags & CLONE_SIGHAND != 0 && flags & CLONE_VM == 0
+        || flags & CLONE_FS != 0 && flags & (CLONE_NEWNS | CLONE_NEWUSER) != 0
+        || flags & CLONE_THREAD != 0 && flags & (CLONE_NEWUSER | CLONE_NEWPID) != 0
+        || flags & CLONE_PIDFD != 0 && flags & CLONE_DETACHED != 0
+    {
+        return Err(CloneError::Invalid);
+    }
+    const COMMON: u64 =
+        CLONE_SYSVSEM | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID;
+    if flags & CLONE_THREAD != 0 {
+        const SHARED: u64 = CLONE_VM | CLONE_FS | CLONE_SIGHAND | CLONE_THREAD;
+        if flags & !(COMMON | CLONE_SETTLS | CLONE_DETACHED | CLONE_FILES) == SHARED && signal == 0
+        {
+            return Ok(CloneKind::Thread);
+        }
+        return Err(CloneError::Unsupported);
+    }
+    if signal > 64 {
+        return Err(CloneError::Unsupported);
+    }
+    match flags & !(COMMON | CLONE_PIDFD | CLONE_CLEAR_SIGHAND | CLONE_FILES | CLONE_VM) {
+        0 => Ok(CloneKind::Process),
+        CLONE_VFORK => Ok(CloneKind::Vfork),
+        _ => Err(CloneError::Unsupported),
+    }
+}
+
 const WNOWAIT: u64 = 0x01000000;
+const WNOTHREAD: u64 = 0x20000000;
 const WEXITED: u64 = 4;
 const WNOHANG: u64 = 1;
 const WUNTRACED: u64 = 2;
@@ -33,12 +98,26 @@ const PIDTYPE_MAX: u64 = 4;
 pub(in crate::kernel::run) const PID_MAX: u64 = 1 << 22;
 const MAX_ARG_STRLEN: usize = 32 * PAGE;
 
+#[derive(Debug, thiserror::Error)]
+pub(in super::super) enum InitReportError {
+    #[error(transparent)]
+    Encoding(#[from] Utf8Error),
+    #[error(transparent)]
+    Status(#[from] ParseIntError),
+    #[error(transparent)]
+    Mismatch(#[from] DiagnosticError),
+}
+
 #[derive(Clone, Copy)]
 pub(in super::super) struct ChildStart {
     pub pid: u64,
     pub task: u64,
     pub stack: u64,
     pub vfork: bool,
+    pub share_vm: bool,
+    pub clear_sighand: bool,
+    pub share_undo: bool,
+    pub share_files: bool,
     pub pidfd: Option<(u64, u32)>,
     pub exit_signal: u8,
     set_child_tid: u64,
@@ -73,6 +152,8 @@ impl ChildEvent {
 
 pub(in super::super) struct ChildProcess {
     start: ChildStart,
+    // wait without __WNOTHREAD searches all threads in the parent group.
+    pub(in super::super) parent_tid: u64,
     state: ChildState,
     job_event: Option<u32>,
     usage: ResourceUsage,
@@ -94,7 +175,7 @@ impl ResourceUsage {
         }
     }
 
-    fn encode(self) -> anyhow::Result<[u8; exit::RUSAGE_SIZE]> {
+    fn encode(self) -> Result<[u8; exit::RUSAGE_SIZE], KernelMemoryError> {
         let mut bytes = [0; exit::RUSAGE_SIZE];
         for (offset, elapsed) in [
             (exit::RUSAGE_FIELD_0, self.user_time),
@@ -122,14 +203,25 @@ impl ResourceUsage {
 
 pub(in super::super) struct ExecRequest {
     pub path: Vec<u8>,
+    pub retained: Option<std::rc::Rc<crate::kernel::GuestProgram>>,
     pub argv: Vec<Vec<u8>>,
     pub env: Vec<Vec<u8>>,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum ExecStringsError {
+    #[error("Invalid guest argument or environment pointer")]
+    Fault,
+    #[error("Guest arguments or environment too large")]
+    TooLarge,
+    #[error(transparent)]
+    Internal(KernelError),
 }
 
 impl SyscallContext<'_, '_> {
     fn process_usage(&self) -> ResourceUsage {
         ResourceUsage {
-            user_time: self.threads.process_cpu_time - self.threads.process_system_time,
+            user_time: self.threads.process_user_time,
             system_time: self.threads.process_system_time,
             peak_pages: self.cpu.peak_resident_pages,
         }
@@ -137,6 +229,37 @@ impl SyscallContext<'_, '_> {
 
     pub(in super::super) fn usage_for_parent(&self) -> ResourceUsage {
         self.process_usage().combined(self.reaped_usage)
+    }
+
+    // Linux times(2) samples this thread group, then reads the counters
+    // for reaped children from the task's signal_struct. Linux performs
+    // the clock_t conversions and the copy to guest userspace.
+    pub(super) fn thread_group_cputime(
+        &self,
+        memory: &mut [u8],
+        task: u64,
+        user: u64,
+        system: u64,
+    ) -> KernelResult<()> {
+        use super::limit;
+        ensure!(task == self.task.current_task, "Unexpected task for times");
+        let signal = read_u64(memory, task + limit::TASK_STRUCT_FIELD_93 as u64)?;
+        let current = self.process_usage();
+        for (address, elapsed) in [
+            (user, current.user_time),
+            (system, current.system_time),
+            (
+                signal + limit::SIGNAL_STRUCT_FIELD_33 as u64,
+                self.reaped_usage.user_time,
+            ),
+            (
+                signal + limit::SIGNAL_STRUCT_FIELD_34 as u64,
+                self.reaped_usage.system_time,
+            ),
+        ] {
+            write_u64(memory, address, elapsed.as_nanos() as u64)?;
+        }
+        Ok(())
     }
 
     // Linux validates the selector and copies the result to userspace.
@@ -147,7 +270,7 @@ impl SyscallContext<'_, '_> {
         task: u64,
         who: u64,
         result: u64,
-    ) -> anyhow::Result<()> {
+    ) -> KernelResult<()> {
         const RUSAGE_CHILDREN: i32 = -1;
         const RUSAGE_SELF: i32 = 0;
         const RUSAGE_THREAD: i32 = 1;
@@ -159,7 +282,7 @@ impl SyscallContext<'_, '_> {
         let usage = match who as i32 {
             RUSAGE_SELF => self.process_usage(),
             RUSAGE_THREAD => ResourceUsage {
-                user_time: self.threads.cpu_time - self.threads.system_time,
+                user_time: self.threads.user_time,
                 system_time: self.threads.system_time,
                 ..self.process_usage()
             },
@@ -175,7 +298,7 @@ impl SyscallContext<'_, '_> {
         memory: &mut [u8],
         regs: u64,
         call: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> Result<u64, KernelMemoryError> {
         const UNCHANGED: u32 = u32::MAX;
         const EPERM: u64 = -1i64 as u64;
         let cred = &mut self.task.credentials;
@@ -245,17 +368,13 @@ impl SyscallContext<'_, '_> {
             self.task.user.dump_restricted = true;
         }
         cred.instance = Default::default();
+        self.publish_proc_links();
         self.task.write_credentials(memory)?;
         self.update_signal_limits(memory)?;
         Ok(0)
     }
 
-    pub(super) fn group_list(
-        &mut self,
-        memory: &[u8],
-        regs: u64,
-        set: bool,
-    ) -> anyhow::Result<u64> {
+    pub(super) fn group_list(&mut self, memory: &[u8], regs: u64, set: bool) -> KernelResult<u64> {
         const MAX_GROUPS: usize = 65_536;
         let count = read_u32(memory, regs + entry::PT_REGS_FIELD_1 as u64)? as i32;
         let address = read_u64(memory, regs + 8)?;
@@ -301,7 +420,7 @@ impl SyscallContext<'_, '_> {
         Ok(length as u64)
     }
 
-    pub(super) fn get_cpu(&mut self, memory: &[u8], regs: u64) -> anyhow::Result<u64> {
+    pub(super) fn get_cpu(&mut self, memory: &[u8], regs: u64) -> KernelResult<u64> {
         for (offset, id) in [(entry::PT_REGS_FIELD_1 as u64, GUEST_CPU_ID), (8, 0)] {
             let address = read_u64(memory, regs + offset)?;
             if address != 0 && self.store_user(address, &id.to_le_bytes())? != 0 {
@@ -311,7 +430,7 @@ impl SyscallContext<'_, '_> {
         Ok(0)
     }
 
-    pub(super) fn kill(&self, memory: &[u8], regs: u64) -> anyhow::Result<u64> {
+    pub(super) fn kill(&self, memory: &[u8], regs: u64) -> Result<u64, KernelMemoryError> {
         let pid = read_u32(memory, regs + entry::PT_REGS_FIELD_1 as u64)? as i32;
         let signal = read_u32(memory, regs + 8)?;
         if signal > 64 {
@@ -331,7 +450,7 @@ impl SyscallContext<'_, '_> {
         memory: &[u8],
         regs: u64,
         syscall: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> Result<u64, KernelMemoryError> {
         let caller = self.task.pid;
         let target = read_u32(memory, regs + entry::PT_REGS_FIELD_1 as u64)?;
         let mut jobs = self.task.rootfs.jobs.borrow_mut();
@@ -370,7 +489,7 @@ impl SyscallContext<'_, '_> {
         memory: &[u8],
         regs: u64,
         set: bool,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         const VERSION_1: u32 = 0x1998_0330;
         const VERSION_2: u32 = 0x2007_1026;
         const VERSION_3: u32 = 0x2008_0522;
@@ -437,7 +556,7 @@ impl SyscallContext<'_, '_> {
         memory: &[u8],
         regs: u64,
         syscall: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         let pid = read_u32(memory, regs + entry::PT_REGS_FIELD_1 as u64)?;
         let arg = read_u64(memory, regs + 8)?;
         if (pid as i32) < 0 {
@@ -496,7 +615,7 @@ impl SyscallContext<'_, '_> {
         })
     }
 
-    pub(super) fn process_control(&mut self, memory: &[u8], regs: u64) -> anyhow::Result<u64> {
+    pub(super) fn process_control(&mut self, memory: &[u8], regs: u64) -> KernelResult<u64> {
         const PR_SET_PDEATHSIG: u64 = 1;
         const PR_GET_PDEATHSIG: u64 = 2;
         const PR_GET_DUMPABLE: u64 = 3;
@@ -530,6 +649,7 @@ impl SyscallContext<'_, '_> {
             (PR_GET_DUMPABLE, _, _) => Ok(u64::from(!self.task.user.dump_restricted)),
             (PR_SET_DUMPABLE, 0 | 1, _) => {
                 self.task.user.dump_restricted = arg == 0;
+                self.publish_proc_links();
                 Ok(0)
             }
             (PR_SET_DUMPABLE, _, _) => Ok(-22i64 as u64),
@@ -568,7 +688,17 @@ impl SyscallContext<'_, '_> {
             (PR_SET_NO_NEW_PRIVS | PR_GET_NO_NEW_PRIVS | PR_SET_KEEPCAPS, _, _) => {
                 Ok(-22i64 as u64)
             }
-            _ => Ok(-38i64 as u64),
+            _ => {
+                // Linux returns EINVAL for unrecognized prctl operations,
+                // including PR_SET_VMA when anonymous naming is disabled.
+                // Report this here so invalid arguments to known operations
+                // are not mistaken for missing functionality.
+                if self.task.rootfs.event_log.is_some() {
+                    self.events()
+                        .unsupported_prctl(super::SYS_PRCTL as u32, option as u32);
+                }
+                Ok(-22i64 as u64)
+            }
         }
     }
 
@@ -576,18 +706,21 @@ impl SyscallContext<'_, '_> {
         self.child_task = task;
     }
 
-    pub(in super::super) fn take_runnable_child(&mut self) -> anyhow::Result<Option<ChildStart>> {
-        let Some(pid) = self.pending_child.take() else {
+    pub(in super::super) fn take_runnable_child(
+        &mut self,
+    ) -> Result<Option<ChildStart>, DiagnosticError> {
+        let Some(pid) = self.pending_child else {
             return Ok(None);
         };
         let child = self
             .children
             .get_mut(&pid)
-            .context("Missing pending guest child")?;
+            .or_invariant("Missing pending guest child")?;
         ensure!(
             matches!(child.state, ChildState::Runnable),
             "Guest child was not made runnable"
         );
+        self.pending_child = None;
         child.state = ChildState::Running;
         Ok(Some(child.start))
     }
@@ -596,7 +729,7 @@ impl SyscallContext<'_, '_> {
         &mut self,
         memory: &mut [u8],
         child: ChildStart,
-    ) -> anyhow::Result<()> {
+    ) -> KernelResult<()> {
         write_u64(
             memory,
             self.task.current_task + fork::TASK_STRUCT_FIELD_70 as u64,
@@ -610,16 +743,18 @@ impl SyscallContext<'_, '_> {
 
     pub(in super::super) fn child_exited(
         &mut self,
+        memory: &[u8],
         pid: u64,
         status: ExitStatus,
         uid: u32,
         usage: ResourceUsage,
-        limits: &[u8],
-    ) -> anyhow::Result<()> {
+        zombie: crate::kernel::job_control::Zombie,
+    ) -> KernelResult<()> {
+        let policy = self.child_signal_policy(memory)?;
         let child = self
             .children
             .get_mut(&pid)
-            .context("No guest child to exit")?;
+            .or_invariant("No guest child to exit")?;
         ensure!(
             matches!(child.state, ChildState::Running),
             "Invalid guest child exit"
@@ -628,13 +763,22 @@ impl SyscallContext<'_, '_> {
         child.state = ChildState::Zombie(status);
         child.usage = usage;
         let mut jobs = self.task.rootfs.jobs.borrow_mut();
-        jobs.mark_exited(pid, status, limits)?;
+        // SIGCHLD reports the child's own time. wait4 also includes the
+        // child's reaped descendants, so its usage can be larger.
+        let [user_ticks, system_ticks, ..] = zombie.ticks;
+        jobs.mark_exited(pid, status, zombie)?;
         let (code, status) = match status {
             ExitStatus::Exited(status) => (1, status),   // CLD_EXITED
             ExitStatus::Signaled(status) => (2, status), // CLD_KILLED
         };
-        let number = jobs.exit_signal(pid).context("Missing child exit signal")?;
-        if number == 0 {
+        let number = jobs
+            .exit_signal(pid)
+            .or_invariant("Missing child exit signal")?;
+        if number == SIGCHLD && policy.auto_reap {
+            self.children.remove(&pid);
+            jobs.reap(pid);
+        }
+        if number == 0 || (number == SIGCHLD && !policy.notify_exit) {
             return Ok(());
         }
         jobs.queue_process_signal(
@@ -642,10 +786,12 @@ impl SyscallContext<'_, '_> {
             SignalInfo {
                 number,
                 code,
-                origin: SignalOrigin::Sender {
+                origin: SignalOrigin::Child {
                     pid: pid as u32,
                     uid,
                     status: u32::from(status),
+                    user_ticks,
+                    system_ticks,
                 },
             },
         );
@@ -654,16 +800,38 @@ impl SyscallContext<'_, '_> {
 
     pub(in super::super) fn child_job_event(
         &mut self,
-        pid: u64,
+        memory: &[u8],
+        process: &SyscallContext<'_, '_>,
         signal: Option<u8>,
-        usage: ResourceUsage,
-    ) -> anyhow::Result<()> {
+    ) -> KernelResult<()> {
+        let pid = process.task.pid;
+        let policy = self.child_signal_policy(memory)?;
         let child = self
             .children
             .get_mut(&pid)
-            .context("Missing child for job notification")?;
+            .or_invariant("Missing child for job notification")?;
         child.job_event = Some(signal.map_or(0xffff, |signal| (u32::from(signal) << 8) | 0x7f));
-        child.usage = usage;
+        child.usage = process.usage_for_parent();
+        if policy.notify_job {
+            let (code, status) = match signal {
+                Some(stop) => (5, stop), // CLD_STOPPED
+                None => (6, SIGCONT),    // CLD_CONTINUED
+            };
+            self.task.rootfs.jobs.borrow_mut().queue_process_signal(
+                self.task.pid,
+                SignalInfo {
+                    number: SIGCHLD,
+                    code,
+                    origin: SignalOrigin::Child {
+                        pid: pid as u32,
+                        uid: process.task.credentials.user.real,
+                        status: u32::from(status),
+                        user_ticks: (process.threads.user_time.as_millis() / 10) as u64,
+                        system_ticks: (process.threads.system_time.as_millis() / 10) as u64,
+                    },
+                },
+            );
+        }
         Ok(())
     }
 
@@ -680,13 +848,11 @@ impl SyscallContext<'_, '_> {
         self.pending_exec.take()
     }
 
-    pub(in super::super) fn reported_status(&self) -> anyhow::Result<Option<u8>> {
+    pub(in super::super) fn reported_status(&self) -> Result<Option<u8>, InitReportError> {
         let Some(line) = self.control.strip_suffix(b"\n") else {
             return Ok(None);
         };
-        let code: u8 = std::str::from_utf8(line)?
-            .parse()
-            .context("Invalid guest init exit report")?;
+        let code: u8 = std::str::from_utf8(line)?.parse()?;
         ensure!(
             self.reaped_status == Some(code),
             "Guest init reported a status different from its reaped child"
@@ -702,7 +868,7 @@ impl SyscallContext<'_, '_> {
         argv: u64,
         env: u64,
         flags: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         if name > (-4096i64) as u64 {
             return Ok(name);
         }
@@ -711,29 +877,41 @@ impl SyscallContext<'_, '_> {
             "Unexpected guest exec filename"
         );
         let name = read_c_string(memory, self.scratch.bytes)?;
-        let path = match self.path_at(fd as i32, name)? {
+        let path = match self.path_at(fd as i32, name) {
             Ok(path) => path,
+            Err(DirectoryError::Guest(error)) => return Ok(-i64::from(error) as u64),
+            Err(DirectoryError::InvalidState(error)) => return Err(KernelError::Diagnostic(error)),
+        };
+        let program = match self.proc_executable(&path) {
+            Ok(program) => program,
             Err(error) => return Ok(-i64::from(error) as u64),
         };
-        let path = self.task.executable_alias(&path).unwrap_or(&path);
-        if let Err(error) = self
-            .task
-            .rootfs
-            .executable(path, self.task.credentials.file_identity(false))
+        let alias = program.as_ref().filter(|p| p.text.is_none());
+        let path = alias.map_or(path.as_ref(), |p| p.path.as_slice());
+        if program.as_ref().is_none_or(|p| p.text.is_none())
+            && let Err(error) = self
+                .task
+                .rootfs
+                .executable(path, self.task.credentials.file_identity(false))
         {
             return Ok(-i64::from(error) as u64);
         }
-        let path = path.to_vec();
+        let mut request = ExecRequest {
+            path: path.to_vec(),
+            retained: program.filter(|p| p.text.is_some()),
+            argv: Vec::new(),
+            env: Vec::new(),
+        };
         let mut remaining = MAX_ARG_STRLEN;
-        let argv = match self.exec_strings(argv, &mut remaining)? {
-            Ok(values) => values,
-            Err(errno) => return Ok(errno),
-        };
-        let env = match self.exec_strings(env, &mut remaining)? {
-            Ok(values) => values,
-            Err(errno) => return Ok(errno),
-        };
-        self.pending_exec = Some(ExecRequest { path, argv, env });
+        for (address, values) in [(argv, &mut request.argv), (env, &mut request.env)] {
+            match self.exec_strings(address, &mut remaining) {
+                Ok(strings) => *values = strings,
+                Err(ExecStringsError::Fault) => return Ok(-14i64 as u64), // EFAULT
+                Err(ExecStringsError::TooLarge) => return Ok(-7i64 as u64), // E2BIG
+                Err(ExecStringsError::Internal(error)) => return Err(error),
+            }
+        }
+        self.pending_exec = Some(request);
         Ok(0)
     }
 
@@ -741,38 +919,46 @@ impl SyscallContext<'_, '_> {
         &mut self,
         address: u64,
         remaining: &mut usize,
-    ) -> anyhow::Result<Result<Vec<Vec<u8>>, u64>> {
+    ) -> Result<Vec<Vec<u8>>, ExecStringsError> {
+        use ExecStringsError::{Fault, Internal, TooLarge};
         let mut result = Vec::new();
         if address == 0 {
-            return Ok(Ok(result));
+            return Ok(result);
         }
         for index in 0..1024 {
             let Some(pointer) = address.checked_add(index * 8) else {
-                return Ok(Err(-14i64 as u64));
+                return Err(Fault);
             };
-            let Some(slot) = self.cpu.user_read(&self.task.user, pointer, 8)? else {
-                return Ok(Err(-14i64 as u64));
+            let slot = match self.cpu.user_read(&self.task.user, pointer, 8) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => return Err(Fault),
+                Err(error) => return Err(Internal(error)),
             };
-            let value = read_u64(&slot, 0)?;
+            let value = match read_u64(&slot, 0) {
+                Ok(value) => value,
+                Err(fault) => return Err(Internal(fault.into())),
+            };
             if value == 0 {
-                return Ok(Ok(result));
+                return Ok(result);
             }
-            match self.cpu.user_string(&self.task.user, value, *remaining)? {
-                UserString::Value(bytes) => {
+            match self.cpu.user_string(&self.task.user, value, *remaining) {
+                Ok(UserString::Value(bytes)) => {
                     *remaining -= bytes.len() + 1;
                     result.push(bytes);
                 }
-                UserString::Fault => return Ok(Err(-14i64 as u64)),
-                UserString::TooLong => return Ok(Err(-7i64 as u64)),
+                Ok(UserString::Fault) => return Err(Fault),
+                Ok(UserString::TooLong) => return Err(TooLarge),
+                Err(error) => return Err(Internal(error)),
             }
         }
-        Ok(Err(-7i64 as u64))
+        Err(TooLarge)
     }
 
-    pub(super) fn check_zeroed_user(&mut self, address: u64, count: u64) -> anyhow::Result<u64> {
-        let bytes = self
-            .cpu
-            .user_read(&self.task.user, address, usize::try_from(count)?)?;
+    pub(super) fn check_zeroed_user(&mut self, address: u64, count: u64) -> KernelResult<u64> {
+        let Ok(count) = usize::try_from(count) else {
+            return Ok(-14i64 as u64); // EFAULT
+        };
+        let bytes = self.cpu.user_read(&self.task.user, address, count)?;
         Ok(bytes.map_or(-14i64 as u64, |bytes| {
             u64::from(bytes.iter().all(|&byte| byte == 0))
         }))
@@ -783,7 +969,7 @@ impl SyscallContext<'_, '_> {
         memory: &mut [u8],
         call: &str,
         args: &[u64],
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         match (call, args) {
             ("copy_process", &[0, 0, node, request]) if node as i32 == -1 => {
                 self.copy_process(memory, request)
@@ -797,7 +983,9 @@ impl SyscallContext<'_, '_> {
                 .borrow()
                 .group(self.task.pid)
                 .unwrap_or(0)),
-            ("pid_vnr", &[pid]) if self.threads.pending_token(pid) => self.threads.starting_tid(),
+            ("pid_vnr", &[pid]) if self.threads.pending_token(pid) => {
+                self.threads.starting_tid().map_err(KernelError::Diagnostic)
+            }
             ("wake_up_new_task", &[task]) if self.threads.pending_token(task) => {
                 self.threads.start()?;
                 Ok(0)
@@ -834,11 +1022,13 @@ impl SyscallContext<'_, '_> {
                 Ok(pid)
             }
             ("wake_up_new_task", &[task]) => {
-                let pid = self.pending_child.context("Missing guest child to wake")?;
+                let pid = self
+                    .pending_child
+                    .or_invariant("Missing guest child to wake")?;
                 let child = self
                     .children
                     .get_mut(&pid)
-                    .context("Missing guest child to wake")?;
+                    .or_invariant("Missing guest child to wake")?;
                 ensure!(
                     task == child.start.task && matches!(child.state, ChildState::Created),
                     "Invalid new guest task"
@@ -893,31 +1083,34 @@ impl SyscallContext<'_, '_> {
         }
     }
 
-    fn pending_child(&self) -> anyhow::Result<&ChildProcess> {
+    fn pending_child(&self) -> Result<&ChildProcess, DiagnosticError> {
         self.pending_child
             .and_then(|pid| self.children.get(&pid))
-            .context("Missing pending guest child")
+            .or_invariant("Missing pending guest child")
     }
 
-    fn copy_process(&mut self, memory: &mut [u8], request: u64) -> anyhow::Result<u64> {
+    fn copy_process(&mut self, memory: &mut [u8], request: u64) -> KernelResult<u64> {
+        let flags = read_u64(memory, request)?;
+        let signal = read_u32(memory, request + fork::KERNEL_CLONE_ARGS_FIELD_5 as u64)?;
+        let kind = match clone_kind(flags, signal) {
+            Ok(kind) => kind,
+            Err(CloneError::Invalid) => return Ok(-22i64 as u64), // EINVAL
+            Err(CloneError::Unsupported) => return Ok(-95i64 as u64), // EOPNOTSUPP
+        };
         // IDs remain monotonic until the guest can recycle them without
         // confusing outstanding references to exited tasks.
         if self.next_pid.get() >= PID_MAX {
             return Ok(-11i64 as u64); // EAGAIN
         }
-        let flags = read_u64(memory, request)?;
-        let signal = read_u32(memory, request + fork::KERNEL_CLONE_ARGS_FIELD_5 as u64)?;
-        if flags & CLONE_THREAD != 0 && flags & CLONE_PIDFD != 0 {
-            return Ok(-95i64 as u64);
-        }
-        if flags & CLONE_THREAD != 0 {
-            return self.copy_thread(memory, request, flags, signal);
-        }
-        let vfork = flags & CLONE_VFORK != 0;
-        let kind = flags
-            & !(CLONE_PIDFD | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID | CLONE_PARENT_SETTID);
-        let supported = kind == 0 || kind & !CLONE_CLEAR_SIGHAND == (CLONE_VM | CLONE_VFORK);
-        if !supported || signal > 64 {
+        let vfork = match kind {
+            CloneKind::Thread => return self.copy_thread(memory, request, flags),
+            CloneKind::Process => false,
+            CloneKind::Vfork => true,
+        };
+        // Only the Rust CPU can transfer a live address space. The
+        // diagnostic engine can still snapshot a suspended vfork parent.
+        let share_vm = flags & CLONE_VM != 0;
+        if share_vm && !vfork && !self.cpu.supports_shared_vm() {
             return Ok(-95i64 as u64);
         }
         let Some(task) = self.child_task else {
@@ -944,11 +1137,16 @@ impl SyscallContext<'_, '_> {
         self.children.insert(
             pid,
             ChildProcess {
+                parent_tid: self.threads.tid(),
                 start: ChildStart {
                     pid,
                     task,
                     stack,
                     vfork,
+                    share_vm,
+                    clear_sighand: flags & CLONE_CLEAR_SIGHAND != 0,
+                    share_undo: flags & CLONE_SYSVSEM != 0,
+                    share_files: flags & CLONE_FILES != 0,
                     pidfd,
                     exit_signal: signal as u8,
                     set_child_tid: if flags & CLONE_CHILD_SETTID != 0 {
@@ -971,7 +1169,7 @@ impl SyscallContext<'_, '_> {
         Ok(task)
     }
 
-    fn wait_for_child(&mut self, memory: &mut [u8], options: u64) -> anyhow::Result<u64> {
+    fn wait_for_child(&mut self, memory: &mut [u8], options: u64) -> KernelResult<u64> {
         let kind = read_u32(memory, options + exit::WAIT_OPTS_FIELD_0 as u64)?;
         let flags = read_u32(memory, options + exit::WAIT_OPTS_FIELD_1 as u64)?;
         let pid = read_u64(memory, options + exit::WAIT_OPTS_FIELD_2 as u64)?;
@@ -1026,6 +1224,7 @@ impl SyscallContext<'_, '_> {
         let mut matching = self
             .children
             .values()
+            .filter(|child| flags & WNOTHREAD == 0 || child.parent_tid == self.threads.tid())
             .filter(|child| {
                 // A clone without SIGCHLD needs __WCLONE until a successful exec.
                 flags & WALL != 0
@@ -1070,7 +1269,7 @@ impl SyscallContext<'_, '_> {
         }))
     }
 
-    fn consume_child_event(&mut self, event: &ChildEvent) -> anyhow::Result<()> {
+    fn consume_child_event(&mut self, event: &ChildEvent) -> Result<(), DiagnosticError> {
         if let Some(exited) = event.exited {
             self.reaped_usage = self.reaped_usage.combined(event.usage);
             self.reaped_status = Some(exited.shell_status());
@@ -1079,9 +1278,43 @@ impl SyscallContext<'_, '_> {
         } else {
             self.children
                 .get_mut(&event.pid)
-                .context("Missing notified child")?
+                .or_invariant("Missing notified child")?
                 .job_event = None;
         }
         Ok(())
     }
+}
+
+#[test]
+fn clone_validation_separates_invalid_and_unsupported_flags() {
+    let thread = CLONE_VM | CLONE_SIGHAND | CLONE_THREAD;
+    for invalid in [
+        CLONE_THREAD,
+        CLONE_SIGHAND,
+        CLONE_PIDFD | CLONE_DETACHED,
+        CLONE_FS | CLONE_NEWNS,
+        CLONE_FS | CLONE_NEWUSER,
+        thread | CLONE_NEWUSER,
+        thread | CLONE_NEWPID,
+    ] {
+        assert!(matches!(clone_kind(invalid, 0), Err(CloneError::Invalid)));
+    }
+    // File tables can be private, but separate cwd and umask are not supported yet.
+    assert!(matches!(
+        clone_kind(thread, 0),
+        Err(CloneError::Unsupported)
+    ));
+    assert!(matches!(
+        clone_kind(thread | CLONE_FS, 0),
+        Ok(CloneKind::Thread)
+    ));
+    assert!(matches!(
+        clone_kind(thread | CLONE_FS | CLONE_FILES, 0),
+        Ok(CloneKind::Thread)
+    ));
+    assert!(matches!(
+        clone_kind(CLONE_VM | CLONE_VFORK, u64::from(SIGCHLD)),
+        Ok(CloneKind::Vfork)
+    ));
+    assert!(matches!(clone_kind(0, 0), Ok(CloneKind::Process)));
 }

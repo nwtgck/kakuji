@@ -1,5 +1,10 @@
 #![forbid(unsafe_code)]
 
+use crate::diagnostic::bail;
+#[cfg(test)]
+use crate::diagnostic::ensure;
+use crate::diagnostic::{DiagnosticError, Required as _};
+use crate::kernel::{KernelError, KernelResult};
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeMap;
@@ -16,8 +21,7 @@ use crate::guest::memory_budget::MemoryBudget;
 use crate::guest::shared_memory::SharedMemory;
 use crate::image::{Content, Device, FileData, ImageNode, ImageRootfs};
 #[cfg(test)]
-use anyhow::ensure;
-use anyhow::{Context as _, bail};
+use anyhow::Context as _;
 use rustix::fs::Timespec;
 
 use super::FileSource;
@@ -61,7 +65,8 @@ mod translated {
 
 #[path = "boot.rs"]
 mod boot;
-pub(super) use boot::guest_uts_name;
+pub(crate) use boot::BootDataError;
+pub(super) use boot::{UTS_FIELD_BYTES, UTS_NAME_BYTES, version_banner};
 
 const TYPE_MASK: u16 = 0o170000;
 const REGULAR: u16 = 0o100000;
@@ -81,11 +86,14 @@ struct Symbols(BTreeMap<&'static str, u64>);
 
 #[cfg(test)]
 impl Symbols {
-    fn address(&self, name: &str) -> anyhow::Result<u64> {
+    fn address(&self, name: &str) -> KernelResult<u64> {
         self.0
             .get(name)
             .copied()
-            .with_context(|| format!("Unresolved initramfs symbol: {name}"))
+            .ok_or_else(|| KernelError::UnresolvedSymbol {
+                stage: "initramfs",
+                name: name.to_owned(),
+            })
     }
 }
 
@@ -195,6 +203,16 @@ pub(crate) struct FileMetadata {
     pub changed: Timespec,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(super) enum DirectoryReadError {
+    #[error("Reading a guest directory (errno {0})")]
+    Guest(i32),
+    #[error("Missing guest image parent directory: {0}")]
+    MissingParent(String),
+    #[error("Missing temporary guest filesystem mount")]
+    MissingMount,
+}
+
 #[derive(Clone)]
 pub(crate) struct DirectoryEntry<'a> {
     pub name: Cow<'a, [u8]>,
@@ -202,9 +220,43 @@ pub(crate) struct DirectoryEntry<'a> {
     pub kind: u64,
 }
 
+pub(super) struct Executable<'a> {
+    pub(super) path: Vec<u8>,
+    pub(super) binding: Binding,
+    pub(super) source: FileSource<'a>,
+    pub(super) readable: bool,
+}
+
+// A relative lookup starts at a directory already held by the caller.
+// The visible name is also needed by virtual files such as /proc/self/fd.
+pub(super) struct LookupStart {
+    pub(super) directory: TempPath,
+    pub(super) prefix: usize,
+}
+
 pub(super) enum GuestPath<'a> {
     Image(ImagePath<'a>),
     Temporary(TempPath),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum ResolverError {
+    #[error("Resolving /etc for the guest DNS resolver (Linux errno {0})")]
+    Lookup(i32),
+    #[error("Cannot install the guest DNS resolver without an image /etc directory")]
+    NotImageDirectory,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum ImageFileError {
+    #[error("Missing guest image file")]
+    Missing,
+    #[error("Resolving guest image path")]
+    Lookup(#[source] std::io::Error),
+    #[error("Expected a regular guest image file")]
+    NotRegular,
+    #[error(transparent)]
+    Internal(DiagnosticError),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -274,7 +326,7 @@ impl<'a> ImagePath<'a> {
         self.node.link()
     }
 
-    pub(super) fn data(&self, rootfs: &'a Rootfs) -> anyhow::Result<FileData<'a>> {
+    pub(super) fn data(&self, rootfs: &'a Rootfs) -> Result<FileData<'a>, DiagnosticError> {
         if let Some((id, _)) = self.slave {
             return Ok(FileData::Device(Device::Pts(id)));
         }
@@ -284,6 +336,10 @@ impl<'a> ImagePath<'a> {
 
 #[derive(Default)]
 pub(crate) struct Rootfs {
+    pub(super) monotonic: super::monotonic::GuestMonotonic,
+    stream_inodes: Cell<u64>,
+    uts_name: Cell<Option<[u8; UTS_NAME_BYTES]>>,
+    pub(super) kernel_log: super::kernel_log::KernelLog,
     pub(super) record_locks: super::record_locks::RecordLocks,
     pub(super) binds: RefCell<BindTable>,
     pub(super) mounts: Vec<Rc<crate::host::mount::Mount>>,
@@ -294,11 +350,14 @@ pub(crate) struct Rootfs {
     pub(super) temporary: RefCell<TmpFs>,
     pub(super) shared_memory: Option<Rc<SharedMemory>>,
     pub(super) memory_budget: Option<Rc<MemoryBudget>>,
-    pub(super) cpu_time: Cell<Duration>,
+    pub(super) user_time: Cell<Duration>,
     pub(super) system_time: Cell<Duration>,
     pub(super) load: super::load::LoadAverage,
     pub(super) event_log: Option<crate::guest::diagnostic::JsonLines>,
-    pub(super) shared_futexes: Rc<super::futex_wait::SharedFutexes>,
+    pub(super) futexes: Rc<super::futex_wait::Futexes>,
+    pub(super) ipc_storage: Rc<super::sysv_ipc::Storage>,
+    pub(super) sysv_sem: RefCell<super::sysv_sem::Sets>,
+    pub(super) sysv_msg: RefCell<super::sysv_msg::Queues>,
     pub(super) sysv_shm: RefCell<super::sysv_shm::Segments>,
     pub(super) jobs: Rc<RefCell<super::job_control::JobControl>>,
     #[cfg(test)]
@@ -310,15 +369,19 @@ pub(crate) struct Rootfs {
 }
 
 #[cfg(test)]
-fn slice(memory: &[u8], address: u64, size: u64) -> anyhow::Result<&[u8]> {
+fn slice(memory: &[u8], address: u64, size: u64) -> KernelResult<&[u8]> {
     memory
-        .get(usize::try_from(address)?..)
+        .get(
+            usize::try_from(address)
+                .map_err(|_| crate::guest::memory::KernelMemoryError(address))?..,
+        )
         .and_then(|tail| tail.get(..usize::try_from(size).ok()?))
-        .context("Initramfs read outside guest memory")
+        .or_invariant("Initramfs read outside guest memory")
+        .map_err(KernelError::Diagnostic)
 }
 
 #[cfg(test)]
-fn path(memory: &[u8], address: u64) -> anyhow::Result<&[u8]> {
+fn path(memory: &[u8], address: u64) -> KernelResult<&[u8]> {
     let path = read_c_string(memory, address)?;
     Ok(path.strip_prefix(b"./").unwrap_or(path))
 }
@@ -333,7 +396,46 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+enum MountPathError {
+    #[error("Resolving the guest mount path")]
+    Resolve(#[source] std::io::Error),
+    #[error("Creating a guest mount directory")]
+    Create(#[source] std::io::Error),
+    #[error("Guest mount path contains a link or has the wrong file type")]
+    WrongType,
+}
+
 impl Rootfs {
+    // Pipes and sockets outlive the descriptor numbers that created them.
+    // Allocate once per object, shared across all processes in this guest.
+    pub(super) fn new_stream_inode(&self) -> u64 {
+        let serial = self.stream_inodes.get() + 1;
+        self.stream_inodes.set(serial);
+        (1 << 63) | serial
+    }
+
+    pub(super) fn uts_name(&self) -> KernelResult<[u8; UTS_NAME_BYTES]> {
+        if let Some(name) = self.uts_name.get() {
+            return Ok(name);
+        }
+        let name = match boot::initial_uts_name() {
+            Ok(name) => name,
+            Err(boot::KernelObjectError::Object(error)) => {
+                return Err(KernelError::BootData(BootDataError::Object(error)));
+            }
+            Err(boot::KernelObjectError::Layout(error)) => {
+                return Err(KernelError::Diagnostic(error));
+            }
+        };
+        self.set_uts_name(name);
+        Ok(name)
+    }
+
+    pub(super) fn set_uts_name(&self, name: [u8; UTS_NAME_BYTES]) {
+        self.uts_name.set(Some(name));
+    }
+
     pub(super) fn image_usage(&self) -> (u64, u64) {
         // Count each hard-linked inode once. The image is immutable after boot.
         *self.image_usage.get_or_init(|| {
@@ -347,16 +449,17 @@ impl Rootfs {
         })
     }
 
-    pub(super) fn install_resolver(&mut self) -> anyhow::Result<()> {
+    pub(super) fn install_resolver(&mut self) -> Result<(), ResolverError> {
         let etc = match self.resolve(b"/etc", true, FileIdentity::ROOT) {
             Ok(GuestPath::Image(etc)) if matches!(etc.node.payload, Payload::Directory) => etc.path,
             Err(2) if !self.paths.contains_key(b"etc".as_slice()) => {
                 self.insert(b"etc", DIRECTORY | 0o755, Payload::Directory);
                 b"etc".to_vec()
             }
-            _ => anyhow::bail!(
-                "Cannot install the guest DNS resolver without an image /etc directory"
-            ),
+            Err(errno) => return Err(ResolverError::Lookup(errno)),
+            Ok(GuestPath::Image(_) | GuestPath::Temporary(_)) => {
+                return Err(ResolverError::NotImageDirectory);
+            }
         };
         let path = if etc == b"." {
             b"resolv.conf".to_vec()
@@ -426,6 +529,8 @@ impl Rootfs {
         );
         root.insert(b"dev/pts", 0o040755, Payload::Directory);
         root.insert(b"dev/pts/ptmx", 0o020666, Payload::Device(Device::Ptmx));
+        root.insert(b"dev/net", 0o040755, Payload::Directory);
+        root.insert(b"dev/net/tun", 0o020666, Payload::Device(Device::Tun));
         root.insert(b"dev/tty", 0o020666, Payload::Device(Device::Tty));
         root.insert(b"dev/null", 0o020666, Payload::Device(Device::Null));
         root.insert(b"dev/zero", 0o020666, Payload::Device(Device::Zero));
@@ -517,13 +622,12 @@ impl Rootfs {
         id
     }
 
-    fn id(&self, path: &[u8]) -> anyhow::Result<usize> {
-        self.paths.get(path).copied().with_context(|| {
-            format!(
-                "Missing guest rootfs path: {}",
-                String::from_utf8_lossy(path)
-            )
-        })
+    #[cfg(test)]
+    fn id(&self, path: &[u8]) -> KernelResult<usize> {
+        self.paths
+            .get(path)
+            .copied()
+            .ok_or_else(|| KernelError::MissingPath(String::from_utf8_lossy(path).into_owned()))
     }
 
     pub(super) fn path_for_inode(&self, inode: u64) -> Option<Vec<u8>> {
@@ -546,12 +650,22 @@ impl Rootfs {
         follow_final: bool,
         identity: FileIdentity<'_>,
     ) -> Result<GuestPath<'_>, i32> {
+        self.resolve_at(name, follow_final, identity, None)
+    }
+
+    pub(super) fn resolve_at(
+        &self,
+        name: &[u8],
+        follow_final: bool,
+        identity: FileIdentity<'_>,
+        start: Option<LookupStart>,
+    ) -> Result<GuestPath<'_>, i32> {
         let link = if follow_final {
             FinalLink::Follow
         } else {
             FinalLink::FollowWithSlash
         };
-        self.resolve_path(name, link, identity, false)
+        self.resolve_path(name, link, identity, false, start)
     }
 
     pub(super) fn resolve_for_open(
@@ -561,12 +675,23 @@ impl Rootfs {
         identity: FileIdentity<'_>,
         create: bool,
     ) -> Result<GuestPath<'_>, i32> {
+        self.resolve_for_open_at(name, follow_final, identity, create, None)
+    }
+
+    pub(super) fn resolve_for_open_at(
+        &self,
+        name: &[u8],
+        follow_final: bool,
+        identity: FileIdentity<'_>,
+        create: bool,
+        start: Option<LookupStart>,
+    ) -> Result<GuestPath<'_>, i32> {
         let link = if follow_final {
             FinalLink::Follow
         } else {
             FinalLink::FollowWithSlash
         };
-        let path = self.resolve_path(name, link, identity, create)?;
+        let path = self.resolve_path(name, link, identity, create, start)?;
         self.mutable_path(path, name.ends_with(b"/"))
     }
 
@@ -575,7 +700,16 @@ impl Rootfs {
         name: &[u8],
         identity: FileIdentity<'_>,
     ) -> Result<GuestPath<'_>, i32> {
-        let path = self.resolve_path(name, FinalLink::Keep, identity, true)?;
+        self.resolve_entry_at(name, identity, None)
+    }
+
+    pub(super) fn resolve_entry_at(
+        &self,
+        name: &[u8],
+        identity: FileIdentity<'_>,
+        start: Option<LookupStart>,
+    ) -> Result<GuestPath<'_>, i32> {
+        let path = self.resolve_path(name, FinalLink::Keep, identity, true, start)?;
         self.mutable_path(path, name.ends_with(b"/"))
     }
 
@@ -585,6 +719,7 @@ impl Rootfs {
         &self,
         name: &[u8],
         identity: FileIdentity<'_>,
+        start: Option<LookupStart>,
     ) -> Result<EntryTarget<'_>, i32> {
         let last = match name.rsplit(|&b| b == b'/').find(|part| !part.is_empty()) {
             Some(b".") => LastComponent::Dot,
@@ -592,7 +727,7 @@ impl Rootfs {
             None => LastComponent::Root,
             _ => LastComponent::Normal,
         };
-        let path = self.resolve_path(name, FinalLink::KeepParentForDots, identity, true)?;
+        let path = self.resolve_path(name, FinalLink::KeepParentForDots, identity, true, start)?;
         let path = if last == LastComponent::Normal {
             self.mutable_path(path, name.ends_with(b"/"))?
         } else {
@@ -604,20 +739,26 @@ impl Rootfs {
     pub(super) fn install_mounts(
         &mut self,
         mounts: Vec<Rc<crate::host::mount::Mount>>,
-    ) -> anyhow::Result<()> {
+    ) -> KernelResult<()> {
         for mount in &mounts {
-            self.prepare_mount_path(mount).with_context(|| {
-                format!(
-                    "Preparing guest mount /{}",
-                    String::from_utf8_lossy(&mount.target)
-                )
-            })?;
+            let error = match self.prepare_mount_path(mount) {
+                Ok(()) => continue,
+                Err(error) => error,
+            };
+            let path = String::from_utf8_lossy(&mount.target);
+            let context = format!("Preparing guest mount /{path}: {error}");
+            match error {
+                MountPathError::Resolve(source) | MountPathError::Create(source) => {
+                    return Err(KernelError::Io(source).context(context));
+                }
+                MountPathError::WrongType => bail!("{context}"),
+            }
         }
         self.mounts = mounts;
         Ok(())
     }
 
-    fn prepare_mount_path(&self, mount: &crate::host::mount::Mount) -> anyhow::Result<()> {
+    fn prepare_mount_path(&self, mount: &crate::host::mount::Mount) -> Result<(), MountPathError> {
         // Create missing parents only in the guest. Do not let image links
         // silently redirect a caller's choice of destination.
         for end in mount
@@ -630,8 +771,9 @@ impl Rootfs {
             let last = end == mount.target.len();
             let kind = match self
                 .resolve_entry(&mount.target[..end], FileIdentity::ROOT)
-                .map_err(std::io::Error::from_raw_os_error)?
-            {
+                .map_err(|errno| {
+                    MountPathError::Resolve(std::io::Error::from_raw_os_error(errno))
+                })? {
                 GuestPath::Image(image) => image.node.mode & TYPE_MASK,
                 GuestPath::Temporary(path) => match &path.node {
                     Some(node) => node.metadata().mode & TYPE_MASK,
@@ -645,7 +787,9 @@ impl Rootfs {
                                 super::tmpfs::NodeKind::Directory,
                                 FileIdentity::ROOT,
                             )
-                            .map_err(std::io::Error::from_raw_os_error)?;
+                            .map_err(|errno| {
+                                MountPathError::Create(std::io::Error::from_raw_os_error(errno))
+                            })?;
                         DIRECTORY
                     }
                 },
@@ -656,7 +800,7 @@ impl Rootfs {
                 DIRECTORY
             };
             if kind != expected {
-                bail!("Guest mount path contains a link or has the wrong file type");
+                return Err(MountPathError::WrongType);
             }
         }
         Ok(())
@@ -721,10 +865,11 @@ impl Rootfs {
             GuestPath::Image(image) => image.metadata(),
             GuestPath::Temporary(path) => path.node.ok_or(2)?.metadata(),
         };
+        let inode = path.node.as_ref().ok_or(2)?.metadata().inode;
         let mut entries = vec![
             DirectoryEntry {
                 name: Cow::Borrowed(b"."),
-                inode: path.node.as_ref().ok_or(2)?.metadata().inode,
+                inode,
                 kind: directory,
             },
             DirectoryEntry {
@@ -734,7 +879,7 @@ impl Rootfs {
             },
         ];
         entries.extend(
-            host.list()?
+            host.list(inode)?
                 .into_iter()
                 .map(|(name, inode, mode)| DirectoryEntry {
                     name: Cow::Owned(name),
@@ -751,6 +896,7 @@ impl Rootfs {
         final_link: FinalLink,
         identity: FileIdentity<'_>,
         create: bool,
+        start: Option<LookupStart>,
     ) -> Result<GuestPath<'_>, i32> {
         const ENOENT: i32 = 2;
         const EACCES: i32 = 13;
@@ -766,22 +912,55 @@ impl Rootfs {
         let root = temporary
             .image_dir(b"")
             .map_or_else(|| self.nodes[root].metadata(root), |node| node.metadata());
-        if !identity.permits(root.mode, root.owner, EXECUTE) {
-            return Err(EACCES);
-        }
         let binds = self.binds.borrow();
-        let mut name = Cow::Borrowed(name);
-        let mut path = Vec::with_capacity(name.len());
+        let mut path = Vec::new();
+        let mut binding = Binding::default();
+        let mut name = if let Some(start) = start {
+            let directory = start.directory;
+            let node = directory.node.as_ref().ok_or(ENOENT)?;
+            if !node.allows(identity, EXECUTE) {
+                return Err(EACCES);
+            }
+            let relative = name.get(start.prefix..).ok_or(ENOENT)?;
+            if node.unlinked_directory() {
+                // Only "." remains in a detached directory. Never look up
+                // a replacement at its former name.
+                if relative
+                    .split(|&c| c == b'/')
+                    .all(|p| p.is_empty() || p == b".")
+                {
+                    return Ok(GuestPath::Temporary(directory));
+                }
+                return Err(ENOENT);
+            }
+            path = directory.path;
+            binding = directory.binding;
+            Cow::Borrowed(relative)
+        } else {
+            if !identity.permits(root.mode, root.owner, EXECUTE) {
+                return Err(EACCES);
+            }
+            path.reserve(name.len());
+            Cow::Borrowed(name)
+        };
         for _ in 0..=40 {
-            path.clear();
-            let mut binding = Binding::default();
             let trailing_slash = name.ends_with(b"/");
             let mut parts = name
                 .split(|&byte| byte == b'/')
                 .filter(|part| !part.is_empty())
                 .peekable();
             let mut part = parts.next().unwrap_or(b".");
-            let mut current: Option<(&'static [u8], Option<&Rc<TempNode>>)> = None;
+            // Both a retained directory and a relative link can start in
+            // a subtree created under an otherwise unchanged image directory.
+            let mut current = if path.is_empty() {
+                None
+            } else {
+                temporary.at(&path).or_else(|| {
+                    temporary
+                        .image_child(&path, true)
+                        .map(|node| (b"".as_slice(), Some(node)))
+                })
+            };
             let next_name = loop {
                 let parent_len = path.len();
                 let final_part = parts.peek().is_none();
@@ -963,11 +1142,16 @@ impl Rootfs {
                     && follow
                 {
                     let mut next = Vec::new();
-                    if !target.starts_with(b"/") {
-                        next.extend_from_slice(
-                            &binding.visible(Cow::Borrowed(&path[..parent_len])),
-                        );
-                        next.push(b'/');
+                    if target.starts_with(b"/") {
+                        if !identity.permits(root.mode, root.owner, EXECUTE) {
+                            return Err(EACCES);
+                        }
+                        binding = Binding::default();
+                        path.clear();
+                    } else {
+                        // Continue at the link's parent, whose search
+                        // permission has already been checked.
+                        path.truncate(parent_len);
                     }
                     next.extend_from_slice(target);
                     for part in parts {
@@ -1035,22 +1219,29 @@ impl Rootfs {
         Err(ELOOP)
     }
 
-    pub(crate) fn file_data(&self, name: &[u8]) -> anyhow::Result<FileData<'_>> {
-        let path = self
-            .resolve(name, true, FileIdentity::ROOT)
-            .map_err(std::io::Error::from_raw_os_error)?;
-        match path {
-            GuestPath::Image(image) => image.data(self),
-            GuestPath::Temporary(_) => bail!("Expected a guest image file"),
+    pub(super) fn file_data(&self, name: &[u8]) -> Result<FileData<'_>, ImageFileError> {
+        const ENOENT: i32 = 2;
+        match self.resolve(name, true, FileIdentity::ROOT) {
+            Ok(GuestPath::Image(image)) if image.node.mode & TYPE_MASK == REGULAR => {
+                image.data(self).map_err(ImageFileError::Internal)
+            }
+            Ok(GuestPath::Image(_) | GuestPath::Temporary(_)) => Err(ImageFileError::NotRegular),
+            Err(ENOENT) => Err(ImageFileError::Missing),
+            Err(errno) => Err(ImageFileError::Lookup(std::io::Error::from_raw_os_error(
+                errno,
+            ))),
         }
     }
 
-    fn node_data<'a>(&'a self, node: &'a Node) -> anyhow::Result<FileData<'a>> {
+    fn node_data<'a>(&'a self, node: &'a Node) -> Result<FileData<'a>, DiagnosticError> {
         match &node.payload {
             Payload::Bundled(bytes) => Ok(FileData::Bytes(bytes)),
             Payload::Device(device) => Ok(FileData::Device(*device)),
             Payload::ImageFile { offset, size } => Ok(FileData::File {
-                source: self.image.as_ref().context("Missing image file data")?,
+                source: self
+                    .image
+                    .as_ref()
+                    .or_invariant("Missing image file data")?,
                 offset: *offset,
                 len: *size,
             }),
@@ -1071,10 +1262,11 @@ impl Rootfs {
     }
 
     #[cfg(test)]
-    pub(crate) fn file(&self, name: &[u8]) -> anyhow::Result<&[u8]> {
-        match self.file_data(name)? {
-            FileData::Bytes(bytes) => Ok(bytes),
-            _ => bail!("Expected an in-memory initramfs fixture"),
+    pub(crate) fn file(&self, name: &[u8]) -> KernelResult<&[u8]> {
+        match self.file_data(name) {
+            Ok(FileData::Bytes(bytes)) => Ok(bytes),
+            Ok(_) => bail!("Expected an in-memory initramfs fixture"),
+            Err(error) => bail!("Reading initramfs fixture: {error}"),
         }
     }
 
@@ -1082,16 +1274,21 @@ impl Rootfs {
         &self,
         name: &[u8],
         identity: FileIdentity<'_>,
-    ) -> Result<(Vec<u8>, FileSource<'_>, bool), i32> {
+    ) -> Result<Executable<'_>, i32> {
         const ENOENT: i32 = 2;
         const EACCES: i32 = 13;
-        let resolved = self.resolve(name, true, identity)?;
+        // Materialize the same lazy inode a normal open would see. Its
+        // bytes can still be read directly from the immutable image.
+        let resolved = self.resolve_for_open(name, true, identity, false)?;
         let binding = resolved.binding().clone();
         let (mut path, source, readable) = match resolved {
             GuestPath::Temporary(path) => {
                 let node = path.node.ok_or(ENOENT)?;
                 if !node.is_file() || !node.allows(identity, EXECUTE) {
                     return Err(EACCES);
+                }
+                if node.has_writers() {
+                    return Err(26); // ETXTBSY
                 }
                 node.open_mounted(true, false, false)?;
                 let readable = node.allows(identity, READ);
@@ -1110,17 +1307,27 @@ impl Rootfs {
             }
         };
         path.insert(0, b'/');
-        Ok((
-            binding.visible(Cow::Owned(path)).into_owned(),
+        Ok(Executable {
+            path: binding.visible(Cow::Owned(path)).into_owned(),
+            binding,
             source,
             readable,
-        ))
+        })
     }
 
     pub(super) fn working_directory(
         &self,
         name: &[u8],
         identity: FileIdentity<'_>,
+    ) -> Result<WorkingDirectory, i32> {
+        self.working_directory_at(name, identity, None)
+    }
+
+    pub(super) fn working_directory_at(
+        &self,
+        name: &[u8],
+        identity: FileIdentity<'_>,
+        start: Option<LookupStart>,
     ) -> Result<WorkingDirectory, i32> {
         const ENOENT: i32 = 2;
         const ENOTDIR: i32 = 20;
@@ -1129,7 +1336,7 @@ impl Rootfs {
             mut path,
             binding,
             ..
-        } = match self.resolve_for_open(name, true, identity, false)? {
+        } = match self.resolve_for_open_at(name, true, identity, false, start)? {
             GuestPath::Temporary(path) => {
                 let node = path.node.ok_or(ENOENT)?;
                 if !node.is_directory() {
@@ -1155,6 +1362,15 @@ impl Rootfs {
         Ok(WorkingDirectory::Image(path, binding))
     }
 
+    fn parent_inode(&self, parent: &[u8]) -> Result<u64, DirectoryReadError> {
+        self.paths
+            .get(parent)
+            .map(|&id| id as u64 + 1)
+            .ok_or_else(|| {
+                DirectoryReadError::MissingParent(String::from_utf8_lossy(parent).into_owned())
+            })
+    }
+
     pub(super) fn directory(
         &self,
         ImagePath {
@@ -1163,7 +1379,7 @@ impl Rootfs {
             changed_directory,
             ..
         }: ImagePath<'_>,
-    ) -> anyhow::Result<(Vec<u8>, Vec<DirectoryEntry<'_>>)> {
+    ) -> Result<(Vec<u8>, Vec<DirectoryEntry<'_>>), DirectoryReadError> {
         let parent = path
             .iter()
             .rposition(|&byte| byte == b'/')
@@ -1177,7 +1393,7 @@ impl Rootfs {
             },
             DirectoryEntry {
                 name: Cow::Borrowed(b".."),
-                inode: self.id(parent)? as u64 + 1,
+                inode: self.parent_inode(parent)?,
                 kind: directory_kind,
             },
         ];
@@ -1233,7 +1449,7 @@ impl Rootfs {
             let root = temporary
                 .at(path)
                 .and_then(|(_, node)| node)
-                .context("Missing temporary guest filesystem mount")?;
+                .ok_or(DirectoryReadError::MissingMount)?;
             entries.push(DirectoryEntry {
                 name: Cow::Borrowed(name),
                 inode: root.metadata().inode,
@@ -1253,19 +1469,23 @@ impl Rootfs {
     pub(super) fn temporary_directory(
         &self,
         path: &TempPath,
-    ) -> anyhow::Result<Result<Vec<DirectoryEntry<'_>>, i32>> {
+    ) -> Result<Vec<DirectoryEntry<'_>>, DirectoryReadError> {
         if let Some(host) = &path.host {
-            return Ok(self.host_directory(path, host));
+            return self
+                .host_directory(path, host)
+                .map_err(DirectoryReadError::Guest);
         }
         if let Some(image) = self.lower_directory(path) {
-            return Ok(Ok(self.directory(image)?.1));
+            return self.directory(image).map(|(_, entries)| entries);
         }
-        let root_inode = self.id(path.mount_parent())? as u64 + 1;
-        let mut result = self.temporary.borrow().directory(path, root_inode);
-        if let Ok(entries) = &mut result {
-            self.append_mounts(&path.path, entries);
-        }
-        Ok(result)
+        let root_inode = self.parent_inode(path.mount_parent())?;
+        let mut entries = self
+            .temporary
+            .borrow()
+            .directory(path, root_inode)
+            .map_err(DirectoryReadError::Guest)?;
+        self.append_mounts(&path.path, &mut entries);
+        Ok(entries)
     }
 
     #[cfg(test)]
@@ -1275,14 +1495,18 @@ impl Rootfs {
             .map_err(std::io::Error::from_raw_os_error)?;
         match path {
             GuestPath::Image(image) => Ok(image.metadata()),
-            GuestPath::Temporary(path) => Ok(path.node.context("Missing guest file")?.metadata()),
+            GuestPath::Temporary(path) => {
+                Ok(path.node.or_invariant("Missing guest file")?.metadata())
+            }
         }
     }
 
     #[cfg(test)]
-    fn handle(&self, file: u64) -> anyhow::Result<usize> {
+    fn handle(&self, file: u64) -> KernelResult<usize> {
         ensure!(file == self.file_slot, "Unexpected guest file handle");
-        self.open.context("File handle is closed")
+        self.open
+            .or_invariant("File handle is closed")
+            .map_err(KernelError::Diagnostic)
     }
 
     #[cfg(test)]
@@ -1295,7 +1519,7 @@ impl Rootfs {
     }
 
     #[cfg(test)]
-    fn link(&mut self, memory: &[u8], symbols: &Symbols) -> anyhow::Result<u64> {
+    fn link(&mut self, memory: &[u8], symbols: &Symbols) -> KernelResult<u64> {
         if read_u64(memory, symbols.address("nlink")?)? < 2 {
             return Ok(0);
         }
@@ -1318,7 +1542,7 @@ impl Rootfs {
     }
 
     #[cfg(test)]
-    fn file_payload(&mut self, id: usize) -> anyhow::Result<(&mut Vec<u8>, &mut u64)> {
+    fn file_payload(&mut self, id: usize) -> KernelResult<(&mut Vec<u8>, &mut u64)> {
         let Payload::File { bytes, size } = &mut self.nodes[id].payload else {
             bail!("Guest handle is not a regular file")
         };
@@ -1332,7 +1556,7 @@ impl Rootfs {
         symbols: &Symbols,
         function: &str,
         args: &[u64],
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         match (function, args) {
             ("clean_path", &[name, mode]) => self.clean(path(memory, name)?, mode as u16),
             ("free_hash", []) => self.hardlinks.clear(),
@@ -1370,24 +1594,28 @@ impl Rootfs {
             ("vfs_truncate", &[path_slot, size]) => {
                 let file = path_slot
                     .checked_sub(translated::FILE_FIELD_10 as u64)
-                    .context("Bad file path pointer")?;
+                    .or_invariant("Bad file path pointer")?;
                 let id = self.handle(file)?;
                 let (bytes, length) = self.file_payload(id)?;
                 if size < *length {
-                    bytes.truncate(usize::try_from(size)?);
+                    bytes.truncate(usize::try_from(size).unwrap_or(usize::MAX));
                 }
                 *length = size;
             }
             ("kernel_write", &[file, source, length, position]) => {
                 let id = self.handle(file)?;
                 let bytes = slice(memory, source, length)?;
-                let offset = usize::try_from(read_u64(memory, position)?)?;
+                let Ok(offset) = usize::try_from(read_u64(memory, position)?) else {
+                    return Ok(-27i64 as u64); // EFBIG
+                };
                 let end = offset
                     .checked_add(bytes.len())
-                    .context("Guest file offset overflow")?;
+                    .or_invariant("Guest file offset overflow")?;
                 let (file, size) = self.file_payload(id)?;
                 if end > file.len() {
-                    file.try_reserve(end - file.len())?;
+                    if file.try_reserve(end - file.len()).is_err() {
+                        return Ok(-12i64 as u64);
+                    }
                     file.resize(end, 0);
                 }
                 file[offset..end].copy_from_slice(bytes);
@@ -1434,26 +1662,24 @@ impl Rootfs {
                     (self.nodes[id].mode & TYPE_MASK) | (mode as u16 & !TYPE_MASK);
             }
             ("hex2bin", &[destination, source, length]) => {
-                let length = usize::try_from(length)?;
+                let length = usize::try_from(length)
+                    .ok()
+                    .or_invariant("Hexadecimal input size overflow")?;
                 let source_len = length
                     .checked_mul(2)
-                    .context("Hexadecimal source size overflow")?;
+                    .or_invariant("Hexadecimal source size overflow")?;
                 let encoded = slice(memory, source, source_len as u64)?;
                 let mut header = [0; translated::PARSE_HEADER_FRAME_BYTES];
                 let decoded = header
                     .get_mut(..length)
-                    .context("Hexadecimal input exceeds the CPIO header size")?;
+                    .or_invariant("Hexadecimal input exceeds the CPIO header size")?;
                 for (byte, pair) in decoded.iter_mut().zip(encoded.chunks_exact(2)) {
                     let (Some(a), Some(b)) = (hex_value(pair[0]), hex_value(pair[1])) else {
                         return Ok((-22i32) as u32 as u64);
                     };
                     *byte = a << 4 | b;
                 }
-                memory
-                    .get_mut(usize::try_from(destination)?..)
-                    .and_then(|tail| tail.get_mut(..length))
-                    .context("Hexadecimal destination outside guest memory")?
-                    .copy_from_slice(decoded);
+                super::destination(memory, destination, length)?.copy_from_slice(decoded);
             }
             ("_printk", &[format, ..]) => {
                 eprintln!(
@@ -1598,6 +1824,103 @@ fn newc_member(output: &mut Vec<u8>, name: &[u8], data: &[u8], ino: u32, mode: u
 }
 
 #[test]
+fn directory_reads_distinguish_a_missing_guest_entry_from_a_broken_root() -> anyhow::Result<()> {
+    let mut rootfs = Rootfs::default();
+    let (_, Some(tmp)) = rootfs.temporary.get_mut().at(b"tmp").unwrap() else {
+        panic!("missing temporary root");
+    };
+    let tmp = tmp.clone();
+    let mut path = rootfs.temporary.get_mut().directory_path(&tmp).unwrap();
+    assert!(matches!(
+        rootfs.temporary_directory(&path),
+        Err(DirectoryReadError::MissingParent(parent)) if parent == "."
+    ));
+    let root = rootfs.insert(b".", DIRECTORY | 0o755, Payload::Directory);
+    path.node = None;
+    assert!(matches!(
+        rootfs.temporary_directory(&path),
+        Err(DirectoryReadError::Guest(2))
+    ));
+    path.node = Some(tmp);
+    let entries = rootfs.temporary_directory(&path)?;
+    assert_eq!(entries[1].name.as_ref(), b"..");
+    assert_eq!(entries[1].inode, root as u64 + 1);
+    Ok(())
+}
+
+#[test]
+fn resolver_creates_missing_etc_but_preserves_invalid_entries() -> anyhow::Result<()> {
+    let mut rootfs = Rootfs::default();
+    rootfs.insert(b".", DIRECTORY | 0o755, Payload::Directory);
+    rootfs.install_resolver()?;
+    assert!(rootfs.paths.contains_key(b"etc/resolv.conf".as_slice()));
+
+    let mut rootfs = Rootfs::default();
+    rootfs.insert(b".", DIRECTORY | 0o755, Payload::Directory);
+    let id = rootfs.insert(b"etc", SYMLINK | 0o777, Payload::Symlink(b"etc".to_vec()));
+    assert!(matches!(
+        rootfs.install_resolver(),
+        Err(ResolverError::Lookup(40))
+    ));
+    assert_eq!(rootfs.id(b"etc")?, id);
+    assert!(!rootfs.paths.contains_key(b"etc/resolv.conf".as_slice()));
+    rootfs.nodes[id].mode = REGULAR | 0o644;
+    rootfs.nodes[id].payload = Payload::Bundled(b"contents");
+    assert!(matches!(
+        rootfs.install_resolver(),
+        Err(ResolverError::NotImageDirectory)
+    ));
+    assert_eq!(rootfs.id(b"etc")?, id);
+    assert!(!rootfs.paths.contains_key(b"etc/resolv.conf".as_slice()));
+    rootfs.nodes[id].mode = DIRECTORY | 0o755;
+    rootfs.nodes[id].payload = Payload::Directory;
+    rootfs.install_resolver()?;
+    assert!(rootfs.paths.contains_key(b"etc/resolv.conf".as_slice()));
+    Ok(())
+}
+
+#[test]
+fn image_accounts_distinguish_absent_tables_from_failed_lookups() -> anyhow::Result<()> {
+    use super::credentials::{ImageUserError, TaskCredentials};
+    let mut rootfs = Rootfs::default();
+    rootfs.insert(b".", DIRECTORY | 0o755, Payload::Directory);
+    rootfs.insert(b"etc", DIRECTORY | 0o755, Payload::Directory);
+    let (numeric, home) = TaskCredentials::for_image(&rootfs, "42:101")?;
+    assert_eq!(numeric.effective(), (42, 101));
+    assert_eq!(home, "/");
+    assert!(matches!(
+        TaskCredentials::for_image(&rootfs, "alice"),
+        Err(ImageUserError::MissingUser(name)) if name == "alice"
+    ));
+    let id = rootfs.insert(b"etc/passwd", DIRECTORY | 0o755, Payload::Directory);
+    assert!(matches!(
+        TaskCredentials::for_image(&rootfs, ""),
+        Err(ImageUserError::NotRegular("/etc/passwd"))
+    ));
+    rootfs.nodes[id].mode = 0o120777;
+    rootfs.nodes[id].payload = Payload::Symlink(b"passwd".to_vec());
+    assert!(matches!(
+        TaskCredentials::for_image(&rootfs, "42"),
+        Err(ImageUserError::Read("/etc/passwd", error)) if error.raw_os_error() == Some(40)
+    ));
+    rootfs.nodes[id].mode = REGULAR | 0o644;
+    rootfs.nodes[id].payload = Payload::ImageFile { offset: 0, size: 1 };
+    assert!(matches!(
+        TaskCredentials::for_image(&rootfs, "42"),
+        Err(ImageUserError::Internal(_))
+    ));
+    rootfs.nodes[id].payload = Payload::Bundled(b"alice:x:42:101::/home/alice:/bin/sh\n");
+    let (user, home) = TaskCredentials::for_image(&rootfs, "alice")?;
+    assert_eq!(user.effective(), (42, 101));
+    assert_eq!(home, "/home/alice");
+    assert!(matches!(
+        TaskCredentials::for_image(&rootfs, "alice:other"),
+        Err(ImageUserError::MissingGroup(name)) if name == "other"
+    ));
+    Ok(())
+}
+
+#[test]
 fn image_mtimes_survive_preparation_and_link_resolution() -> anyhow::Result<()> {
     use tar::{Builder, EntryType, Header};
 
@@ -1692,14 +2015,17 @@ pub(crate) struct BootedRootfs {
     pub init_task: u64,
 }
 
-pub(crate) fn boot_rootfs(image: ImageRootfs, exec_bytes: usize) -> anyhow::Result<BootedRootfs> {
+pub(crate) fn boot_rootfs(image: ImageRootfs, exec_bytes: usize) -> KernelResult<BootedRootfs> {
     let boot::BootMemory {
+        log,
         memory,
         workspace,
         init_task,
     } = boot::boot_with_workspace(exec_bytes)?;
+    let mut rootfs = Rootfs::from_image(image);
+    rootfs.kernel_log = super::kernel_log::KernelLog::from_boot(log);
     Ok(BootedRootfs {
-        rootfs: Rootfs::from_image(image),
+        rootfs,
         memory,
         exec_workspace: workspace,
         init_task,
@@ -1787,7 +2113,7 @@ fn translated_script_exec_preserves_interpreter_arguments_and_errors() -> anyhow
                 &[b"LANG=C"],
                 path,
             )?;
-            assert_eq!(loader.executable_path, b"/interpreter");
+            assert_eq!(loader.program.path, b"/interpreter");
         }
     }
     Ok(())

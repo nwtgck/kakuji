@@ -1,4 +1,4 @@
-use anyhow::{Context as _, ensure};
+use crate::control::{ControlError, ControlResult};
 use std::fs::{self, File};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -83,23 +83,25 @@ fn validate(address: SocketAddr) -> Result<(), String> {
 }
 
 impl Endpoint {
-    pub(crate) fn connect(&self) -> anyhow::Result<File> {
+    pub(crate) fn connect(&self) -> ControlResult<File> {
         Ok(File::from(match self {
             Self::HttpTcp(_) | Self::HttpUnix(_) => {
-                anyhow::bail!(
+                crate::diagnostic::bail!(
                     "Use an HTTP client for HTTP endpoints. kakuji exec uses direct TCP or Unix sockets"
                 )
             }
             Self::Stdio => {
-                anyhow::bail!("stdio: is only available when starting a guest with run --control")
+                crate::diagnostic::bail!(
+                    "stdio: is only available when starting a guest with run --control"
+                )
             }
             Self::Unix(path) => OwnedFd::from(
                 UnixStream::connect(path)
-                    .with_context(|| format!("Connecting to {}", path.display()))?,
+                    .map_err(|e| ControlError::Connect(path.display().to_string(), e))?,
             ),
             Self::Tcp(address) => {
                 let stream = TcpStream::connect(address)
-                    .with_context(|| format!("Connecting to {address}"))?;
+                    .map_err(|e| ControlError::Connect(address.to_string(), e))?;
                 stream.set_nodelay(true)?;
                 OwnedFd::from(stream)
             }
@@ -116,19 +118,29 @@ pub(super) enum Listener {
     },
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(super) enum AcceptError {
+    #[error(transparent)]
+    Listener(#[from] std::io::Error),
+    #[error("Expected a local control client")]
+    NonLocal,
+    #[error("Configuring control connection")]
+    Peer(#[source] std::io::Error),
+}
+
 impl Listener {
-    pub(super) fn bind(endpoint: Endpoint) -> anyhow::Result<Self> {
+    pub(super) fn bind(endpoint: Endpoint) -> ControlResult<Self> {
         match endpoint {
             Endpoint::Tcp(address) | Endpoint::HttpTcp(address) => {
-                let listener = TcpListener::bind(address)
-                    .with_context(|| format!("Opening control listener on {address}"))?;
+                let listener =
+                    TcpListener::bind(address).map_err(|e| ControlError::BindTcp(address, e))?;
                 listener.set_nonblocking(true)?;
                 Ok(Self::Tcp(listener))
             }
             Endpoint::Unix(path) | Endpoint::HttpUnix(path) => {
                 // Do not remove an existing file, even if it looks like a stale socket.
                 let listener = UnixListener::bind(&path)
-                    .with_context(|| format!("Opening control socket {}", path.display()))?;
+                    .map_err(|e| ControlError::BindUnix(path.clone(), e))?;
                 let metadata = fs::symlink_metadata(&path)?;
                 let result = Self::Unix {
                     listener,
@@ -141,21 +153,23 @@ impl Listener {
                 }
                 Ok(result)
             }
-            Endpoint::Stdio => anyhow::bail!("stdio: does not create a listener"),
+            Endpoint::Stdio => crate::diagnostic::bail!("stdio: does not create a listener"),
         }
     }
-    pub(super) fn accept(&self) -> anyhow::Result<File> {
+    pub(super) fn accept(&self) -> Result<File, AcceptError> {
         let fd = match self {
             Self::Tcp(listener) => {
                 let (stream, addr) = listener.accept()?;
-                ensure!(addr.ip().is_loopback(), "Expected a local control client");
-                stream.set_nodelay(true)?;
-                stream.set_nonblocking(true)?;
+                if !addr.ip().is_loopback() {
+                    return Err(AcceptError::NonLocal);
+                }
+                stream.set_nodelay(true).map_err(AcceptError::Peer)?;
+                stream.set_nonblocking(true).map_err(AcceptError::Peer)?;
                 OwnedFd::from(stream)
             }
             Self::Unix { listener, .. } => {
                 let (stream, _) = listener.accept()?;
-                stream.set_nonblocking(true)?;
+                stream.set_nonblocking(true).map_err(AcceptError::Peer)?;
                 OwnedFd::from(stream)
             }
         };

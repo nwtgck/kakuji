@@ -1,12 +1,15 @@
+use crate::diagnostic::Required as _;
+use crate::diagnostic::{bail, ensure};
+use crate::kernel::{KernelError, KernelResult};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use crate::guest::io::GuestInput;
-use crate::guest::memory::read_u64;
+use crate::guest::io::{GuestInput, Output, TerminalSignalError, WaitError};
 #[cfg(test)]
-use crate::guest::memory::{read_c_string, read_u16, read_u32};
+use crate::guest::memory::{read_c_string, read_u16};
+use crate::guest::memory::{read_u32, read_u64, write_u32};
 use crate::guest::shared_memory::SharedMemory;
 use crate::host::gui::bridge::GuiChannel;
 use crate::host::{egress::Channel, process::WorkerCpu};
@@ -14,7 +17,8 @@ use crate::host::{egress::Channel, process::WorkerCpu};
 use crate::image::FileData;
 use crate::image::ImageRootfs;
 use crate::network::NetworkPolicy;
-use anyhow::{Context as _, bail, ensure};
+#[cfg(test)]
+use anyhow::Context as _;
 
 #[cfg(test)]
 use super::address_space::{
@@ -23,11 +27,12 @@ use super::address_space::{
 use super::address_space::{PAGE, PRIVATE_MEMORY_LIMIT};
 #[cfg(test)]
 use super::cpu::Access;
-use super::cpu::{CpuEvent, CpuFault, CpuProbe, Registers, Stop, UserString};
+use super::cpu::{CpuEvent, CpuFault, CpuProbe, MemoryFault, Registers, Stop, UserString};
+use super::credentials::{ImageUserError, TaskCredentials};
 use super::event_log::Events;
 use super::job_control::{
-    ExitStatus, SIGCONT, SIGINT, SIGKILL, SIGQUIT, SIGSEGV, SIGSTOP, SIGTSTP, SignalInfo,
-    SignalOrigin,
+    ExitStatus, SIGCONT, SIGINT, SIGKILL, SIGQUIT, SIGSEGV, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU,
+    SignalInfo, SignalOrigin,
 };
 use super::{
     ELF_HWCAP_BASE, ELF_HWCAP_SHA2, ElfLoader, KERNEL_MEMORY, PT_REGS_PC, PT_REGS_SP, Symbols,
@@ -38,6 +43,10 @@ use super::{USER_STACK_BYTES, load_elf_binary};
 
 #[path = "control.rs"]
 mod control;
+#[path = "parallel.rs"]
+mod parallel;
+#[path = "process_memory.rs"]
+mod process_memory;
 use control::Controller;
 #[path = "dns.rs"]
 mod dns;
@@ -47,6 +56,8 @@ mod egress;
 mod gui_bridge;
 #[path = "inet.rs"]
 mod inet;
+#[path = "netlink.rs"]
+mod netlink;
 #[path = "port_bridge.rs"]
 mod port_bridge;
 #[path = "profile.rs"]
@@ -54,8 +65,12 @@ mod profile;
 pub(crate) use profile::{Observer, Profile};
 #[path = "syscall.rs"]
 mod syscall;
+#[path = "syscall_result.rs"]
+mod syscall_result;
 #[path = "tcp_loopback.rs"]
 mod tcp_loopback;
+#[path = "tun.rs"]
+mod tun;
 #[path = "udp.rs"]
 mod udp;
 #[path = "unix_socket.rs"]
@@ -66,9 +81,10 @@ use port_bridge::PortBridge;
 #[cfg(test)]
 use syscall::SYS_BRK;
 use syscall::{ChildStart, ExecRequest};
-use syscall::{Delivery, GuestExit, SyscallContext};
+use syscall::{Delivery, SyscallContext};
 pub(super) use syscall::{FileState, Pipe};
 use syscall::{PollWait, SYS_EXIT, SYS_RT_SIGRETURN, SYS_SCHED_YIELD, SYS_SYSINFO, ThreadStop};
+use syscall_result::{Completion, SyscallError, SyscallResult, decode_return};
 use tcp_loopback::Network;
 use unix_socket::UnixSocketRegistry;
 
@@ -82,7 +98,7 @@ pub(crate) fn run_command(
     image: ImageRootfs,
     cpu: WorkerCpu,
     argv: &[&[u8]],
-    env: &crate::guest::Environments<'_>,
+    mut environment: crate::guest::EnvironmentConfig,
     working_dir: &[u8],
     user: &str,
     stdin: GuestInput,
@@ -92,7 +108,7 @@ pub(crate) fn run_command(
     event_log: Option<crate::guest::diagnostic::JsonLines>,
     control: Option<crate::control::bridge::Worker>,
     observer: &mut impl Observer,
-) -> anyhow::Result<u8> {
+) -> KernelResult<u8> {
     let count = match &cpu {
         #[cfg(kakuji_kwemu)]
         WorkerCpu::Kwemu { pipes, .. } => pipes.len(),
@@ -104,7 +120,7 @@ pub(crate) fn run_command(
         exec_workspace,
         init_task,
     } = initramfs::boot_rootfs(image, count * KERNEL_MEMORY)?;
-    let (shared_memory, mut cpus, hwcap) = match cpu {
+    let (shared_memory, mut cpus, hwcap, workers) = match cpu {
         #[cfg(kakuji_kwemu)]
         WorkerCpu::Kwemu {
             shared_memory,
@@ -117,27 +133,58 @@ pub(crate) fn run_command(
                 .map(|pipe| Some(CpuProbe::new(pipe)))
                 .collect::<Vec<_>>(),
             ELF_HWCAP_BASE | if sha2 { ELF_HWCAP_SHA2 } else { 0 },
+            Vec::new(),
         ),
-        WorkerCpu::Rust { memory: bytes, .. } => {
+        WorkerCpu::Rust {
+            memory: bytes,
+            parallel,
+            ..
+        } => {
             let budget = crate::guest::memory_budget::MemoryBudget::new(bytes);
             let shared = SharedMemory::with_budget(budget.clone());
+            rootfs.ipc_storage = Rc::new(super::sysv_ipc::Storage::new(budget.clone()));
             rootfs.memory_budget = Some(budget);
             rootfs.temporary.get_mut().use_budget(shared.clone(), bytes);
             (
                 shared,
                 (0..count).map(|_| None).collect::<Vec<_>>(),
                 ELF_HWCAP_BASE,
+                parallel,
             )
         }
     };
     rootfs.shared_memory = Some(shared_memory);
+    // Resolve the image user before mounts can hide the image's account files.
+    let (credentials, home) = match TaskCredentials::for_image(&rootfs, user) {
+        Ok(identity) => identity,
+        Err(ImageUserError::Internal(error)) => return Err(KernelError::Diagnostic(error)),
+        Err(ImageUserError::Read(path, error)) => {
+            return Err(
+                KernelError::Io(error).context(format!("Reading guest account table {path}"))
+            );
+        }
+        Err(
+            error @ (ImageUserError::EmptyUser
+            | ImageUserError::MissingUser(_)
+            | ImageUserError::MissingGroup(_)
+            | ImageUserError::InvalidIds
+            | ImageUserError::NotRegular(_)
+            | ImageUserError::TooLarge(_)),
+        ) => bail!("{error}"),
+    };
     rootfs.install_mounts(mounts)?;
     rootfs.event_log = event_log;
     if outbound
         .as_ref()
         .is_some_and(|(_, policy)| policy.egress_enabled())
     {
-        rootfs.install_resolver()?;
+        use initramfs::ResolverError;
+        match rootfs.install_resolver() {
+            Ok(()) => {}
+            Err(error @ (ResolverError::Lookup(_) | ResolverError::NotImageDirectory)) => {
+                bail!("{error}")
+            }
+        }
     }
     let workspaces: Vec<_> = (exec_workspace.start..exec_workspace.end)
         .step_by(KERNEL_MEMORY)
@@ -152,14 +199,18 @@ pub(crate) fn run_command(
         .zip(&mut cpus)
         .map(|(task, cpu)| Some(Spare::Fresh(task, cpu)))
         .collect();
-    let (task, cpu) = spare[0].take().context("Missing guest init CPU")?.start(
-        &mut memory,
-        &mut symbols,
-        &rootfs,
-        hwcap,
-        workspaces[0].clone(),
-    )?;
-    task.credentials = super::credentials::TaskCredentials::for_image(&rootfs, user)?;
+    let (task, cpu) = spare[0]
+        .take()
+        .or_invariant("Missing guest init CPU")?
+        .start(
+            &mut memory,
+            &mut symbols,
+            &rootfs,
+            hwcap,
+            workspaces[0].clone(),
+        )?;
+    let env = environment.resolve(&home, stdin.tty, control.is_some());
+    task.credentials = credentials;
     task.write_credentials(&mut memory)?;
     let result = task.exec_command(
         &mut memory,
@@ -184,13 +235,13 @@ pub(crate) fn run_command(
         init.threads.controls.set_name(b"init");
         init.working_directory = rootfs
             .working_directory(working_dir, init.task.credentials.file_identity(false))
-            .map_err(std::io::Error::from_raw_os_error)
-            .with_context(|| {
-                format!(
+            .map_err(|errno| {
+                KernelError::Io(std::io::Error::from_raw_os_error(errno)).context(format!(
                     "Opening guest working directory {}",
                     String::from_utf8_lossy(working_dir)
-                )
-            })?;
+                ))
+            })?
+            .into();
         let egress = outbound.map(|(channel, policy)| egress::Egress::new(channel, policy));
         let network = Rc::new(RefCell::new(Network::new(egress)));
         init.network = Some(network.clone());
@@ -198,12 +249,13 @@ pub(crate) fn run_command(
             .jobs
             .borrow_mut()
             .start(init.task.pid, &init.task.credentials, stdin.tty);
+        init.publish_proc_links();
         let unix_sockets = init.unix_sockets.clone();
         let stdio = control.as_ref().is_some_and(|worker| worker.stdio());
         let mut control = control.map(|worker| {
             Controller::new(
                 worker,
-                env,
+                &env,
                 working_dir,
                 init.task.credentials.clone(),
                 spare.len(),
@@ -223,6 +275,7 @@ pub(crate) fn run_command(
             profile.ready();
         }
         let status = schedule(
+            parallel::Pool::new(workers, active.len()),
             &mut active,
             &mut spare,
             &workspaces,
@@ -237,9 +290,11 @@ pub(crate) fn run_command(
         drop(unix_sockets);
         ports
             .finish(&network)
-            .context("Flushing published TCP connections")?;
+            .map_err(|e| e.context("Flushing published TCP connections"))?;
         if let Some(egress) = network.borrow_mut().egress.as_mut() {
-            egress.finish().context("Flushing the network broker")?;
+            egress
+                .finish()
+                .map_err(|e| KernelError::Io(e).context("Flushing the network broker"))?;
         }
         status
     };
@@ -249,7 +304,7 @@ pub(crate) fn run_command(
     Ok(status)
 }
 
-fn boot_cpu(cpu: &mut CpuProbe, task: &ElfLoader<'_>, memory: &[u8]) -> anyhow::Result<()> {
+fn boot_cpu(cpu: &mut CpuProbe, task: &ElfLoader<'_>, memory: &[u8]) -> KernelResult<()> {
     let pc = read_u64(memory, task.stack + PT_REGS_PC)?;
     let sp = read_u64(memory, task.stack + PT_REGS_SP)?;
     cpu.boot(pc, sp)
@@ -272,6 +327,13 @@ enum Spare<'a, 'image> {
 }
 
 impl<'a, 'image> Spare<'a, 'image> {
+    fn recycle(task: &'a mut ElfLoader<'image>, cpu: &'a mut CpuProbe) -> Self {
+        task.user = Default::default();
+        task.files.clear();
+        task.program = Rc::default();
+        Self::Recycled(task, cpu)
+    }
+
     fn start(
         self,
         memory: &mut [u8],
@@ -279,35 +341,55 @@ impl<'a, 'image> Spare<'a, 'image> {
         rootfs: &'image super::Rootfs,
         hwcap: u64,
         workspace: Range<usize>,
-    ) -> anyhow::Result<(&'a mut ElfLoader<'image>, &'a mut CpuProbe)> {
+    ) -> KernelResult<(&'a mut ElfLoader<'image>, &'a mut CpuProbe)> {
+        Self::claim(&mut Some(self), memory, symbols, rootfs, hwcap, workspace)
+    }
+
+    // A rejected control command leaves its slot available for the next
+    // attempt. Do not remove the slot until all fallible work has finished.
+    fn claim(
+        slot: &mut Option<Self>,
+        memory: &mut [u8],
+        symbols: &mut Symbols,
+        rootfs: &'image super::Rootfs,
+        hwcap: u64,
+        workspace: Range<usize>,
+    ) -> KernelResult<(&'a mut ElfLoader<'image>, &'a mut CpuProbe)> {
+        let spare = slot.as_mut().or_invariant("Missing guest execution slot")?;
         // Even before the first fork, Linux clone may write the child task
         // header. A recycled slot may also contain the previous task's arena.
-        let end = match &self {
+        let end = match spare {
             Self::Fresh(..) => workspace.start + super::TASK_STRUCT_SIZE,
             Self::Recycled(task, _) => task.arena.next,
         };
         memory[workspace.start..end].fill(0);
         let loader = ElfLoader::in_workspace(memory, symbols, rootfs, true, hwcap, workspace)?;
-        Ok(match self {
-            Self::Fresh(task, cpu) => {
-                let cpu = match cpu {
-                    Some(cpu) => cpu,
-                    None => {
-                        let budget = rootfs
-                            .memory_budget
-                            .as_ref()
-                            .context("Missing Rust CPU memory budget")?;
-                        cpu.insert(CpuProbe::rust_with_limit(budget.capacity()))
-                    }
-                };
-                (task.insert(loader), cpu)
-            }
-            Self::Recycled(task, cpu) => {
+        if let Self::Fresh(_, cpu) = spare
+            && cpu.is_none()
+        {
+            let budget = rootfs
+                .memory_budget
+                .as_ref()
+                .or_invariant("Missing Rust CPU memory budget")?;
+            **cpu = Some(CpuProbe::rust(budget.capacity(), rootfs.monotonic));
+        }
+        match slot.take() {
+            Some(Self::Fresh(task, Some(cpu))) => Ok((task.insert(loader), cpu)),
+            Some(Self::Recycled(task, cpu)) => {
                 *task = loader;
-                (task, cpu)
+                Ok((task, cpu))
             }
-        })
+            missing @ (None | Some(Self::Fresh(_, None))) => {
+                *slot = missing;
+                bail!("Missing initialized guest CPU")
+            }
+        }
     }
+}
+
+enum ParentChange {
+    Exit(u64),
+    Exec,
 }
 
 struct Process<'a, 'image> {
@@ -316,7 +398,9 @@ struct Process<'a, 'image> {
     parent: Option<usize>,
     stop: ThreadStop,
     stopped: bool,
-    vfork_result: Option<u64>,
+    // The diagnostic CPU cannot hand off a live address space.
+    snapshot_vfork: Option<u64>,
+    wakes_vfork_parent: bool,
     thread_syscalls: u8,
 }
 
@@ -328,22 +412,32 @@ impl<'a, 'image> Process<'a, 'image> {
             parent,
             stop: ThreadStop::Ready { preempted: false },
             stopped: false,
-            vfork_result: None,
+            snapshot_vfork: None,
+            wakes_vfork_parent: false,
             thread_syscalls: 0,
         }
     }
 
+    fn account_cpu(&mut self, elapsed: Duration) -> bool {
+        self.kernel.threads.user_time += elapsed;
+        self.kernel.threads.process_user_time += elapsed;
+        let user_time = &self.kernel.task.rootfs.user_time;
+        user_time.set(user_time.get() + elapsed);
+        self.kernel.cpu_timers.active() && self.kernel.charge_user_timers(elapsed)
+    }
+
     fn step(
         &mut self,
+        completed: bool,
         memory: &mut [u8],
-        peers: &mut [Option<Process<'_, '_>>],
+        peers: &mut [Option<Self>],
         service_host_io: bool,
         observer: &mut impl Observer,
-    ) -> anyhow::Result<Step> {
+    ) -> KernelResult<Step> {
         self.kernel.notify_async_io();
         self.kernel.expire_timers();
         self.kernel.check_cpu_limit(memory)?;
-        if self.vfork_result.is_some() {
+        if self.snapshot_vfork.is_some() {
             return Ok(Step::Wait);
         }
         match self
@@ -354,7 +448,7 @@ impl<'a, 'image> Process<'a, 'image> {
                 self.stopped = false;
                 return Ok(Step::JobEvent(None));
             }
-            Some(Delivery::Default(signal @ (SIGSTOP | SIGTSTP | 21 | 22)))
+            Some(Delivery::Default(signal @ (SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU)))
                 if self.kernel.task.pid != 1 =>
             {
                 self.stopped = true;
@@ -376,16 +470,23 @@ impl<'a, 'image> Process<'a, 'image> {
         if self.stopped {
             return Ok(Step::Wait);
         }
-        // switch_thread skips futex sleepers. Count only the threads it can
+        if completed {
+            // The process has already used this turn's instruction budget.
+            // Deliver pending signals and service timers above on every turn.
+            self.thread_syscalls = 0;
+            self.kernel.switch_thread(memory, &mut self.stop, false)?;
+            return Ok(Step::Resume);
+        }
+        // switch_thread skips parked threads. Count only the threads it can
         // select so a blocked syscall is retried at most once in this turn.
         let mut visits = 1;
-        if self.kernel.threads.count() > 1 || matches!(self.stop, ThreadStop::Futex(_)) {
+        if self.kernel.threads.count() > 1 || self.stop.parked() {
             let now = Instant::now();
             self.stop.expire(now);
             visits += self.kernel.threads.expire_and_count_runnable(now);
         }
         for _ in 0..visits {
-            if !matches!(self.stop, ThreadStop::Futex(_)) {
+            if !self.stop.parked() {
                 match self.step_thread(memory, peers, service_host_io, observer)? {
                     Step::Wait => {}
                     Step::Resume => {
@@ -412,112 +513,140 @@ impl<'a, 'image> Process<'a, 'image> {
     fn step_thread(
         &mut self,
         memory: &mut [u8],
-        peers: &mut [Option<Process<'_, '_>>],
+        peers: &mut [Option<Self>],
         service_host_io: bool,
         observer: &mut impl Observer,
-    ) -> anyhow::Result<Step> {
+    ) -> KernelResult<Step> {
+        if let ThreadStop::Retry(event, _) = &self.stop
+            && self.kernel.pipe_read_sleeping(&event.registers)
+        {
+            return Ok(Step::Wait);
+        }
         self.kernel.cpu.reconcile_shared_pages()?;
         let retry = matches!(self.stop, ThreadStop::Retry(..));
         let mut cpu_signal = false;
-        let event = match std::mem::replace(&mut self.stop, ThreadStop::Ready { preempted: false })
-        {
-            ThreadStop::Retry(event, wait) => {
-                self.kernel.poll_wait = wait;
-                self.kernel.poll_wait.timer = None;
-                self.kernel.poll_wait.tcp_listener = false;
-                *event
-            }
-            ThreadStop::Complete(result) => {
-                self.kernel.cpu.syscall_result(result)?;
-                return Ok(Step::Resume);
-            }
-            ThreadStop::Ready { .. } => {
-                // exec can reset the CPU counter between slices.
-                let retired = self.kernel.cpu.retired;
-                let start = Instant::now();
-                let result = self.kernel.cpu.run_to_event(
-                    &self.kernel.task.user,
-                    service_host_io
+        let (event, dispatch_start) =
+            match std::mem::replace(&mut self.stop, ThreadStop::Ready { preempted: false }) {
+                ThreadStop::Retry(event, wait) => {
+                    self.kernel.poll_wait = wait;
+                    self.kernel.poll_wait.timer = None;
+                    self.kernel.poll_wait.stdout = false;
+                    self.kernel.poll_wait.stderr = false;
+                    self.kernel.poll_wait.allow_idle = false;
+                    self.kernel.poll_wait.progressed = false;
+                    (*event, Instant::now())
+                }
+                ThreadStop::Linger(wait) => {
+                    if wait.pending() {
+                        self.stop = ThreadStop::Linger(wait);
+                        return Ok(Step::Wait);
+                    }
+                    self.kernel.cpu.syscall_result(0)?;
+                    return Ok(Step::Resume);
+                }
+                ThreadStop::Complete(result) => {
+                    self.kernel.cpu.syscall_result(result)?;
+                    return Ok(Step::Resume);
+                }
+                ThreadStop::Ready { .. } => {
+                    // exec can reset the CPU counter between slices.
+                    let retired = self.kernel.cpu.retired;
+                    let start = Instant::now();
+                    let preempt = service_host_io
                         || self.kernel.threads.has_runnable()
                         || peers.iter().any(Option::is_some)
                         || self.kernel.timer_deadline().is_some()
                         || self.kernel.cpu_timers.active()
-                        || self.kernel.stdin.as_ref().is_some_and(|input| input.tty),
-                    observer,
-                );
-                let elapsed = start.elapsed();
-                if let Some(profile) = observer.profile() {
-                    profile.cpu(elapsed, self.kernel.cpu.retired - retired);
-                }
-                let event = match result {
-                    Ok(event) => event,
-                    Err(error)
-                        if self.kernel.task.rootfs.memory_budget.is_some()
-                            && error
-                                .downcast_ref::<std::io::Error>()
-                                .and_then(std::io::Error::raw_os_error)
-                                == Some(12) =>
-                    {
-                        return Ok(Step::Exit(ExitStatus::Signaled(SIGKILL)));
+                        || self.kernel.stdin.as_ref().is_some_and(|input| input.tty);
+                    let result =
+                        self.kernel
+                            .cpu
+                            .run_to_event(&mut self.kernel.task.user, preempt, observer);
+                    let stopped_at = Instant::now();
+                    let elapsed = stopped_at.duration_since(start);
+                    if let Some(profile) = observer.profile() {
+                        profile.cpu(elapsed, self.kernel.cpu.retired - retired);
                     }
-                    Err(error) => {
-                        return Err(error).with_context(|| {
-                            format!("Running guest PID {}", self.kernel.task.pid)
-                        });
-                    }
-                };
-                self.kernel.threads.cpu_time += elapsed;
-                self.kernel.threads.process_cpu_time += elapsed;
-                if self.kernel.cpu_timers.active() {
-                    cpu_signal = self.kernel.charge_user_timers(elapsed);
-                }
-                let cpu_time = &self.kernel.task.rootfs.cpu_time;
-                cpu_time.set(cpu_time.get() + elapsed);
-                if event.stop == Stop::Budget {
-                    self.stop = ThreadStop::Ready { preempted: true };
-                    return Ok(Step::Resume);
-                }
-                let fault = match event.stop {
-                    Stop::Illegal(word) => Some(CpuFault::Illegal(word)),
-                    Stop::Fault { address, access } => Some(CpuFault::Memory {
-                        address,
-                        access,
-                        mapped: self.kernel.task.user.permissions(address).is_some(),
-                    }),
-                    _ => None,
-                };
-                if let Some(fault) = fault {
-                    let step = match self.kernel.cpu_signal(memory, fault)? {
-                        Delivery::Default(signal) => Step::Exit(ExitStatus::Signaled(signal)),
-                        Delivery::Handler(info, action) => {
-                            if self
-                                .kernel
-                                .enter_signal(memory, &mut self.stop, info, action)?
-                            {
-                                Step::Resume
-                            } else {
-                                Step::Exit(ExitStatus::Signaled(SIGSEGV))
-                            }
+                    let event = match result {
+                        Ok(event) => event,
+                        Err(error) => {
+                            return Err(error
+                                .context(format!("Running guest PID {}", self.kernel.task.pid)));
                         }
                     };
-                    self.kernel
-                        .events()
-                        .cpu_fault(event.pc, fault, matches!(step, Step::Resume));
-                    return Ok(step);
+                    cpu_signal = self.account_cpu(elapsed);
+                    let fault = match event.stop {
+                        Stop::Budget => {
+                            self.stop = ThreadStop::Ready { preempted: true };
+                            return Ok(Step::Resume);
+                        }
+                        Stop::Syscall => None,
+                        #[cfg(kakuji_kwemu)]
+                        Stop::Interrupt => {
+                            bail!("Unexpected kwemu interrupt at PC {:#x}", event.pc)
+                        }
+                        Stop::OutOfMemory => return Ok(Step::Exit(ExitStatus::Signaled(SIGKILL))),
+                        Stop::Illegal(word) => Some(CpuFault::Illegal(word)),
+                        Stop::Breakpoint(word) => Some(CpuFault::Breakpoint(word)),
+                        Stop::Misaligned(address) => Some(CpuFault::Misaligned {
+                            address,
+                            instruction: event.pc & 3 != 0,
+                        }),
+                        Stop::Fault { address, access } => Some(CpuFault::Memory {
+                            address,
+                            access,
+                            cause: if self.kernel.task.user.permissions(address).is_some() {
+                                MemoryFault::Protection
+                            } else {
+                                MemoryFault::Unmapped
+                            },
+                        }),
+                        Stop::FileAccess { address, access } => Some(CpuFault::Memory {
+                            address,
+                            access,
+                            cause: MemoryFault::FileAccess,
+                        }),
+                    };
+                    if let Some(fault) = fault {
+                        let step = match self.kernel.cpu_signal(memory, fault)? {
+                            Delivery::Default(signal) => Step::Exit(ExitStatus::Signaled(signal)),
+                            Delivery::Handler(info, action) => {
+                                if self
+                                    .kernel
+                                    .enter_signal(memory, &mut self.stop, info, action)?
+                                {
+                                    Step::Resume
+                                } else {
+                                    Step::Exit(ExitStatus::Signaled(SIGSEGV))
+                                }
+                            }
+                        };
+                        self.kernel.events().cpu_fault(
+                            event.pc,
+                            fault,
+                            matches!(step, Step::Resume),
+                        );
+                        return Ok(step);
+                    }
+                    (event, stopped_at)
                 }
-                event
-            }
-            ThreadStop::Futex(_) => bail!("Attempted to run a sleeping guest thread"),
-        };
-        let timer = observer.profile().map(|_| Instant::now());
-        let kernel_start = self.kernel.cpu_timers.start_syscall()?;
+                ThreadStop::Futex(_) | ThreadStop::Vfork(_) => {
+                    bail!("Attempted to run a sleeping guest thread")
+                }
+            };
+        let kernel_start = self
+            .kernel
+            .cpu_timers
+            .start_syscall()
+            .map_err(KernelError::ThreadClock)?;
         if event.syscall() == SYS_RT_SIGRETURN {
             let result = self.kernel.return_from_signal(memory, event.sp);
-            if let Some(start) = kernel_start {
-                self.kernel.finish_syscall_timer(start)?;
-            }
-            if let (Some(profile), Some(start)) = (observer.profile(), timer) {
-                profile.syscall(event.syscall() as u32, retry, start.elapsed());
+            let elapsed = dispatch_start.elapsed();
+            self.kernel
+                .account_syscall(elapsed, kernel_start)
+                .map_err(KernelError::ThreadClock)?;
+            if let Some(profile) = observer.profile() {
+                profile.syscall(event.syscall() as u32, retry, elapsed);
             }
             return Ok(if result? {
                 Step::Resume
@@ -550,70 +679,121 @@ impl<'a, 'image> Process<'a, 'image> {
         if event.syscall() == syscall::SYS_PRLIMIT64 {
             self.kernel
                 .select_limit_target(memory, peers, event.registers[0] as u32)?;
-        }
-        let mut result =
+        } else if event.syscall() == syscall::SYS_GET_ROBUST_LIST {
             self.kernel
-                .dispatch_svc(memory, &self.symbols, &event.registers, event.pc, event.sp);
-        if matches!(event.syscall(), syscall::SYS_TGKILL | syscall::SYS_TKILL)
-            && matches!(result, Ok(0))
-        {
-            result = self.kernel.finish_thread_signal(peers);
-        } else if event.syscall() == syscall::SYS_OPENAT
-            && let Ok(fd) = result
-        {
-            self.kernel.finish_proc_snapshot(memory, peers, fd)?;
-        } else if event.syscall() == syscall::SYS_LSEEK && matches!(result, Ok(0)) {
-            self.kernel
-                .rewind_proc(memory, peers, event.registers[0] as u32)?;
+                .select_robust_peer(memory, peers, event.registers[0] as u32)?;
         }
-        if let (Some(profile), Some(start)) = (observer.profile(), timer) {
+        self.kernel.reserve_peer_slots(peers);
+        let restricted = self.kernel.task.user.dump_restricted;
+        let mut result = self.kernel.dispatch_svc(
+            peers,
+            memory,
+            &self.symbols,
+            &event.registers,
+            event.pc,
+            event.sp,
+        );
+        if restricted != self.kernel.task.user.dump_restricted {
+            self.kernel.publish_dump_policy(peers);
+        }
+        // The truncating task may not map the file at all. Drop private
+        // copies in every address space before another guest thread runs.
+        let shrinks = self.kernel.task.rootfs.temporary.borrow().take_shrinks();
+        for shrink in shrinks {
+            self.kernel
+                .cpu
+                .shrink_file(&mut self.kernel.task.user, shrink)?;
+            for peer in peers.iter_mut().flatten() {
+                peer.kernel
+                    .cpu
+                    .shrink_file(&mut peer.kernel.task.user, shrink)?;
+            }
+        }
+        if let Ok(Completion::Returned(value)) = result {
+            result = match event.syscall() {
+                syscall::SYS_TGKILL | syscall::SYS_TKILL if value == 0 => {
+                    match self.kernel.finish_thread_signal(peers) {
+                        Ok(register) => decode_return(register),
+                        Err(error) => Err(SyscallError::Internal(KernelError::Diagnostic(error))),
+                    }
+                }
+                syscall::SYS_OPENAT => self
+                    .kernel
+                    .finish_proc_snapshot(memory, peers, value)
+                    .map(|()| Completion::Returned(value))
+                    .map_err(SyscallError::Internal),
+                syscall::SYS_LSEEK if value == 0 => self
+                    .kernel
+                    .finish_proc_snapshot(memory, peers, u64::from(event.registers[0] as u32))
+                    .map(|()| Completion::Returned(value))
+                    .map_err(SyscallError::Internal),
+                _ => Ok(Completion::Returned(value)),
+            };
+        }
+        self.kernel.publish_files(memory, peers)?;
+        let elapsed = dispatch_start.elapsed();
+        cpu_signal |= self
+            .kernel
+            .account_syscall(elapsed, kernel_start)
+            .map_err(KernelError::ThreadClock)?;
+        if let Some(profile) = observer.profile() {
             let number = event.syscall() as u32;
-            profile.syscall(number, retry, start.elapsed());
-            if result.as_ref().is_ok_and(|&count| (count as i64) > 0) {
+            profile.syscall(number, retry, elapsed);
+            if matches!(result, Ok(Completion::Returned(count)) if (count as i64) > 0) {
                 self.kernel
                     .profile_stream(profile, number, event.registers[0] as u32);
             }
         }
-        if let Some(start) = kernel_start {
-            cpu_signal |= self.kernel.finish_syscall_timer(start)?;
-        }
         let poll_wait = std::mem::take(&mut self.kernel.poll_wait);
         let result = match result {
-            Ok(result) => result,
-            Err(error) => match error.downcast::<GuestExit>() {
-                Ok(GuestExit(status)) => {
-                    if event.syscall() == SYS_EXIT && self.kernel.threads.count() > 1 {
-                        self.kernel.clear_thread_tid(memory)?;
-                        self.kernel.switch_thread(memory, &mut self.stop, true)?;
-                        self.thread_syscalls = 0;
-                        return Ok(Step::Resume);
-                    }
-                    return Ok(Step::Exit(ExitStatus::Exited(status)));
+            Ok(Completion::Returned(value)) => value,
+            Err(SyscallError::Guest(errno)) => errno.encode(),
+            Ok(Completion::Exited(status)) => {
+                if event.syscall() == SYS_EXIT && self.kernel.threads.count() > 1 {
+                    let exiting = self.kernel.threads.tid();
+                    self.kernel.release_robust_lists(memory, false)?;
+                    self.kernel.clear_thread_tid(memory)?;
+                    self.kernel.switch_thread(memory, &mut self.stop, true)?;
+                    self.reparent_threads(peers, ParentChange::Exit(exiting));
+                    self.thread_syscalls = 0;
+                    return Ok(Step::Resume);
                 }
-                Err(error) => {
-                    return Err(error).with_context(|| {
-                        format!(
-                            "Handling ARM64 syscall {} ({}) at guest PC {:#x} (args {:x?})",
-                            event.syscall(),
-                            syscall::name_of(event.syscall()).unwrap_or("unknown"),
-                            event.pc,
-                            &event.registers[..6],
-                        )
-                    });
-                }
-            },
+                return Ok(Step::Exit(ExitStatus::Exited(status)));
+            }
+            Err(SyscallError::Internal(error)) => {
+                let number = event.syscall() as u32;
+                self.kernel
+                    .events()
+                    .aborted_syscall(number, syscall::short_name(number), event.pc);
+                return Err(error.context(format!(
+                    "Handling ARM64 syscall {} ({}) at guest PC {:#x} (args {:x?})",
+                    event.syscall(),
+                    syscall::name_of(event.syscall()).unwrap_or("unknown"),
+                    event.pc,
+                    &event.registers[..6],
+                )));
+            }
         };
         // A CPU timer can cross its deadline during the same step that
         // blocks. Give its signal a delivery turn before waiting for I/O.
+        if let Some(wait) = self.kernel.linger_wait.take() {
+            // The descriptor is already gone. Never retry close on its number.
+            self.stop = ThreadStop::Linger(wait);
+            return Ok(Step::Resume);
+        }
         if let Some(wait) = self.kernel.threads.take_wait() {
             self.stop = ThreadStop::Futex(wait);
             return Ok(if cpu_signal { Step::Resume } else { Step::Wait });
         }
         if std::mem::take(&mut self.kernel.waiting) {
+            if !retry {
+                self.kernel.hold_blocked_files(&event.registers)?;
+            }
             self.stop = ThreadStop::Retry(Box::new(event), poll_wait);
             // The new mask may have unblocked an already-pending signal.
             // Recheck delivery once before suspending the guest.
             if cpu_signal
+                || poll_wait.progressed
                 || (!retry
                     && poll_wait.restore_signal_mask.is_some()
                     && self.kernel.has_unblocked_signal(memory)?)
@@ -622,18 +802,17 @@ impl<'a, 'image> Process<'a, 'image> {
             }
             return Ok(Step::Wait);
         }
+        if retry {
+            self.kernel.release_blocked_files()?;
+        }
         if let Some(mask) = poll_wait.restore_signal_mask {
             self.kernel.restore_wait_mask(memory, mask)?;
         }
         if result == -38i64 as u64 && self.kernel.task.rootfs.event_log.is_some() {
             let number = event.syscall() as u32;
-            let operation =
-                (u64::from(number) == syscall::SYS_PRCTL).then_some(event.registers[0] as u32);
-            self.kernel.events().unsupported_syscall(
-                number,
-                syscall::short_name(number),
-                operation,
-            );
+            self.kernel
+                .events()
+                .unsupported_syscall(number, syscall::short_name(number));
         }
         if let Some(request) = self.kernel.take_exec() {
             return Ok(Step::Exec(request));
@@ -645,8 +824,17 @@ impl<'a, 'image> Process<'a, 'image> {
             );
             return Ok(Step::Fork(child));
         }
-        if let Some(status) = self.kernel.reported_status()? {
-            return Ok(Step::Exit(ExitStatus::Exited(status)));
+        use syscall::InitReportError;
+        match self.kernel.reported_status() {
+            Ok(None) => {}
+            Ok(Some(status)) => return Ok(Step::Exit(ExitStatus::Exited(status))),
+            Err(InitReportError::Encoding(error)) => return Err(KernelError::Utf8(error)),
+            Err(InitReportError::Status(error)) => {
+                return Err(KernelError::InitStatus(error));
+            }
+            Err(InitReportError::Mismatch(error)) => {
+                return Err(KernelError::Diagnostic(error));
+            }
         }
         self.kernel.install_thread(result)?;
         self.kernel.cpu.syscall_result(result)?;
@@ -660,15 +848,19 @@ impl<'a, 'image> Process<'a, 'image> {
         parent_index: usize,
         spare: &mut Option<Spare<'a, 'image>>,
         memory: &mut [u8],
-    ) -> anyhow::Result<Option<Self>> {
+    ) -> KernelResult<Option<Self>> {
         let kernel = &mut self.kernel;
         // CLONE_PIDFD writes only to the parent's address space. Snapshot
         // private memory before that write. A vfork shares the updated bytes.
-        let private = if child.vfork {
+        let live = child.share_vm && kernel.cpu.supports_shared_vm();
+        let private = if child.share_vm {
             None
         } else {
-            kernel.cpu.snapshot_memory(&mut kernel.task.user)?;
-            Some(kernel.task.user.fork(child.pid as u32))
+            Some(
+                kernel
+                    .cpu
+                    .fork_memory(&kernel.task.user, child.pid as u32)?,
+            )
         };
         if let Some((address, fd)) = child.pidfd
             && kernel
@@ -682,11 +874,14 @@ impl<'a, 'image> Process<'a, 'image> {
         }
         let user = if let Some(space) = private {
             space
+        } else if live {
+            // The caller hands its VM to the child after register setup.
+            Default::default()
         } else {
             kernel.cpu.snapshot_memory(&mut kernel.task.user)?;
             kernel.task.user.clone()
         };
-        let spare = spare.take().context("Missing guest child CPU")?;
+        let spare = spare.take().or_invariant("Missing guest child CPU")?;
         let mut symbols = Symbols::default();
         let (task, cpu) = spare.start(
             memory,
@@ -701,17 +896,36 @@ impl<'a, 'image> Process<'a, 'image> {
             "Linux clone allocated a different child task"
         );
         task.pid = child.pid;
+        // The translated brk path reads the mm layout in the child's
+        // kernel workspace, even for an ordinary copy-on-write fork.
+        let fields = super::ANON_12_FIELD_28..super::ANON_12_FIELD_38 + 8;
+        memory.copy_within(
+            kernel.task.mm as usize + fields.start..kernel.task.mm as usize + fields.end,
+            task.mm as usize + fields.start,
+        );
+        let personality = read_u32(
+            memory,
+            kernel.task.current_task + super::TASK_STRUCT_FIELD_50 as u64,
+        )?;
+        write_u32(
+            memory,
+            task.current_task + super::TASK_STRUCT_FIELD_50 as u64,
+            personality as u32,
+        )?;
         task.credentials.clone_from(&kernel.task.credentials);
         task.write_credentials(memory)?;
         task.set_parent(memory, kernel.task.current_task)?;
         task.user = user;
-        task.executable_path
-            .clone_from(&kernel.task.executable_path);
+        task.program = kernel.task.program.clone();
         task.exec_finalized = true;
         let files = kernel.inherited_files(memory, false)?;
         let mut spawned = SyscallContext::new(task, cpu, memory, &mut symbols)?;
         spawned.restore_limits(memory, &kernel.saved_limits(memory)?)?;
-        spawned.inherit_signals(kernel, memory)?;
+        spawned.inherit_signals(kernel, memory, child.share_vm && !child.vfork)?;
+        if child.clear_sighand {
+            // Match copy_sighand: reset caught handlers but keep SIG_IGN.
+            syscall::flush_signal_handlers(memory, &symbols, &mut spawned, child.task, 0)?;
+        }
         spawned.task.rootfs.jobs.borrow_mut().fork(
             kernel.task.pid,
             child.pid,
@@ -719,6 +933,9 @@ impl<'a, 'image> Process<'a, 'image> {
         )?;
         if let Some((_, fd)) = child.pidfd {
             kernel.finish_clone_pidfd(memory, child.pid, fd)?;
+        }
+        if child.share_undo {
+            kernel.share_process_undo(&mut spawned);
         }
         spawned.stdin = kernel.stdin.clone();
         spawned.working_directory = kernel.working_directory.clone();
@@ -734,25 +951,90 @@ impl<'a, 'image> Process<'a, 'image> {
         spawned.unix_sockets = kernel.unix_sockets.clone();
         spawned.umask = kernel.umask;
         spawned.restore_files(memory, files)?;
+        if child.share_files {
+            kernel.share_files_with(&mut spawned);
+        }
+        if live {
+            spawned.vm = kernel.vm.clone();
+            kernel.give_vm_to(&mut spawned, memory)?;
+        }
         spawned.install_child_tid(memory, child)?;
         if child.vfork {
-            self.vfork_result = Some(child.pid);
+            if child.share_vm && !live {
+                self.snapshot_vfork = Some(child.pid);
+            } else {
+                self.stop = ThreadStop::Vfork(child.pid);
+            }
         } else {
             kernel.cpu.syscall_result(child.pid)?;
         }
-        Ok(Some(Self::new(spawned, symbols, Some(parent_index))))
+        let mut process = Self::new(spawned, symbols, Some(parent_index));
+        process.wakes_vfork_parent = child.vfork;
+        Ok(Some(process))
+    }
+
+    fn notify_parent_death(&self, parent_pid: u64, uid: u32) {
+        let mut jobs = self.kernel.task.rootfs.jobs.borrow_mut();
+        for number in self.kernel.threads.parent_death_signals() {
+            jobs.queue_process_signal(
+                self.kernel.task.pid,
+                SignalInfo {
+                    number,
+                    code: 0, // SI_USER
+                    origin: SignalOrigin::Sender {
+                        pid: parent_pid as u32,
+                        uid,
+                    },
+                },
+            );
+        }
+    }
+
+    fn reparent_threads(&mut self, peers: &[Option<Process<'_, '_>>], change: ParentChange) {
+        if self.kernel.children.is_empty() {
+            return;
+        }
+        let pid = self.kernel.task.pid;
+        let tid = self.kernel.threads.tid();
+        let reaper = match change {
+            // Guest TIDs are allocated monotonically. The oldest surviving
+            // thread is the leader, or its first live sibling.
+            ParentChange::Exit(_) => self.kernel.threads.ids().fold(tid, u64::min),
+            ParentChange::Exec => pid,
+        };
+        for (&child_pid, child) in &mut self.kernel.children {
+            let notify = match change {
+                ParentChange::Exit(exiting) if child.parent_tid != exiting => continue,
+                ParentChange::Exit(_) => true,
+                // The exec caller survives under the group leader's ID.
+                ParentChange::Exec => child.parent_tid != tid,
+            };
+            child.parent_tid = reaper;
+            if notify
+                && let Some(child) = peers
+                    .iter()
+                    .flatten()
+                    .find(|p| p.kernel.task.pid == child_pid)
+            {
+                child.notify_parent_death(pid, self.kernel.task.credentials.user.real);
+            }
+        }
     }
 
     fn exec(
         mut self,
         request: ExecRequest,
         parent_task: u64,
-        parent_process: Option<&mut Self>,
+        peers: &mut [Option<Self>],
         workspace: Range<usize>,
         previous_workspace: &mut [u8],
         memory: &mut [u8],
-    ) -> anyhow::Result<Self> {
+    ) -> KernelResult<Self> {
         // Save just the used prefix, leaving unallocated file slots untouched.
+        let personality = read_u32(
+            memory,
+            self.kernel.task.current_task + super::TASK_STRUCT_FIELD_50 as u64,
+        )?;
         let old = workspace.start..self.kernel.task.arena.next;
         let previous_workspace = &mut previous_workspace[..old.len()];
         previous_workspace.copy_from_slice(&memory[old.clone()]);
@@ -767,6 +1049,16 @@ impl<'a, 'image> Process<'a, 'image> {
             workspace.clone(),
         )?;
         next_task.pid = self.kernel.task.pid;
+        // The translated ELF loader applies its own personality changes.
+        write_u32(
+            memory,
+            next_task.current_task + super::TASK_STRUCT_FIELD_50 as u64,
+            personality as u32,
+        )?;
+        // A procfs exec may refer to another process's unlinked executable.
+        if let Some(program) = request.retained {
+            next_task.program = program;
+        }
         next_task
             .credentials
             .clone_from(&self.kernel.task.credentials);
@@ -797,7 +1089,11 @@ impl<'a, 'image> Process<'a, 'image> {
         // Any extra bytes of the new image lie beyond the old task's arena.
         // Keep them in place while reading the old task's metadata.
         memory[old.clone()].swap_with_slice(previous_workspace);
-        if let Some(parent_process) = parent_process {
+        self.kernel.release_robust_lists(memory, true)?;
+        self.kernel.clear_sibling_tids()?;
+        self.reparent_threads(peers, ParentChange::Exec);
+        self.kernel.leave_vm(peers, memory)?;
+        if let Some(parent_process) = self.parent.and_then(|parent| peers[parent].as_mut()) {
             self.finish_vfork(parent_process, memory)?;
         }
         let Self {
@@ -824,8 +1120,8 @@ impl<'a, 'image> Process<'a, 'image> {
             .next()
             .unwrap_or_default();
         controls.set_name(name);
-        let cpu_time = kernel.threads.cpu_time;
-        let process_cpu_time = kernel.threads.process_cpu_time;
+        let user_time = kernel.threads.user_time;
+        let process_user_time = kernel.threads.process_user_time;
         let system_time = kernel.threads.system_time;
         let process_system_time = kernel.threads.process_system_time;
         let peak_resident_pages = kernel.cpu.peak_resident_pages;
@@ -834,6 +1130,7 @@ impl<'a, 'image> Process<'a, 'image> {
         let cpu_timers = kernel.cpu_timers;
         let signals = kernel.exec_signals(memory)?;
         let tid = kernel.threads.tid();
+        let semaphores = kernel.semaphores.exec(tid, kernel.task.pid);
         let children = std::mem::take(&mut kernel.children);
         let SyscallContext { task, cpu, .. } = kernel;
         memory[old].copy_from_slice(previous_workspace);
@@ -841,9 +1138,11 @@ impl<'a, 'image> Process<'a, 'image> {
         task.rootfs.jobs.borrow_mut().exec(task.pid, tid)?;
         boot_cpu(cpu, task, memory)?;
         let mut kernel = SyscallContext::new(task, cpu, memory, &mut symbols)?;
+        kernel.semaphores = semaphores;
         kernel.restore_limits(memory, &limits)?;
         kernel.stdin = stdin;
         kernel.working_directory = working_directory;
+        kernel.publish_proc_links();
         kernel.next_pid = next_pid;
         kernel.network = network;
         kernel.async_io = async_io;
@@ -852,8 +1151,8 @@ impl<'a, 'image> Process<'a, 'image> {
         kernel.umask = umask;
         kernel.clocks = clocks;
         kernel.threads.controls = controls;
-        kernel.threads.cpu_time = cpu_time;
-        kernel.threads.process_cpu_time = process_cpu_time;
+        kernel.threads.user_time = user_time;
+        kernel.threads.process_user_time = process_user_time;
         kernel.threads.system_time = system_time;
         kernel.threads.process_system_time = process_system_time;
         kernel.cpu.peak_resident_pages = peak_resident_pages;
@@ -866,9 +1165,12 @@ impl<'a, 'image> Process<'a, 'image> {
         Ok(Self::new(kernel, symbols, parent))
     }
 
-    fn finish_vfork(&mut self, parent: &mut Self, memory: &[u8]) -> anyhow::Result<()> {
+    fn finish_vfork(&mut self, parent: &mut Self, memory: &[u8]) -> KernelResult<()> {
+        if !self.wakes_vfork_parent {
+            return Ok(());
+        }
         let pid = self.kernel.task.pid;
-        if parent.vfork_result == Some(pid) {
+        if parent.snapshot_vfork == Some(pid) {
             self.kernel.clear_thread_tid(memory)?;
             self.kernel
                 .cpu
@@ -876,10 +1178,12 @@ impl<'a, 'image> Process<'a, 'image> {
             parent
                 .kernel
                 .cpu
-                .resume_vfork(&parent.kernel.task.user, &self.kernel.task.user)?;
+                .resume_vfork(&parent.kernel.task.user, &mut self.kernel.task.user)?;
             std::mem::swap(&mut parent.kernel.task.user, &mut self.kernel.task.user);
             parent.kernel.cpu.syscall_result(pid)?;
-            parent.vfork_result = None;
+            parent.snapshot_vfork = None;
+        } else {
+            parent.kernel.threads.finish_vfork(&mut parent.stop, pid);
         }
         Ok(())
     }
@@ -890,7 +1194,7 @@ fn task_counts(active: &[Option<Process<'_, '_>>]) -> (usize, usize) {
     let mut total = 0;
     for process in active.iter().flatten() {
         total += process.kernel.threads.count();
-        if !process.stopped && process.vfork_result.is_none() {
+        if !process.stopped && process.snapshot_vfork.is_none() {
             running += process.kernel.threads.running_siblings()
                 + usize::from(matches!(
                     process.stop,
@@ -902,6 +1206,7 @@ fn task_counts(active: &[Option<Process<'_, '_>>]) -> (usize, usize) {
 }
 
 fn schedule<'a, 'image>(
+    mut pool: Option<parallel::Pool>,
     active: &mut [Option<Process<'a, 'image>>],
     spare: &mut [Option<Spare<'a, 'image>>],
     workspaces: &[Range<usize>],
@@ -911,7 +1216,7 @@ fn schedule<'a, 'image>(
     ports: &mut PortBridge,
     mut control: Option<Controller<'_>>,
     observer: &mut impl Observer,
-) -> anyhow::Result<u8> {
+) -> KernelResult<u8> {
     let mut previous_workspace = vec![0; KERNEL_MEMORY];
     let mut last_sample = Instant::now();
     let mut next_control_check = last_sample;
@@ -927,7 +1232,7 @@ fn schedule<'a, 'image>(
         let elapsed = now.duration_since(last_sample);
         if elapsed >= super::load::INTERVAL {
             let intervals = elapsed.as_secs() / super::load::INTERVAL.as_secs();
-            let init = active[0].as_ref().context("Missing guest init")?;
+            let init = active[0].as_ref().or_invariant("Missing guest init")?;
             init.kernel
                 .task
                 .rootfs
@@ -940,9 +1245,14 @@ fn schedule<'a, 'image>(
         }
         if let Some(input) = &terminal_input {
             let mut signals = [0; 64];
-            let count = input.read_terminal_signals(&mut signals)?;
+            let count = match input.read_terminal_signals(&mut signals) {
+                Ok(count) => count,
+                Err(error @ (TerminalSignalError::Poll(e) | TerminalSignalError::Read(e))) => {
+                    return Err(KernelError::Os(e).context(error.to_string()));
+                }
+            };
             if count != 0 {
-                let init = active[0].as_ref().context("Missing guest init")?;
+                let init = active[0].as_ref().or_invariant("Missing guest init")?;
                 let mut jobs = init.kernel.task.rootfs.jobs.borrow_mut();
                 for &signal in &signals[..count] {
                     ensure!(
@@ -954,7 +1264,9 @@ fn schedule<'a, 'image>(
             }
         }
         let mut progressed = match gui.as_mut() {
-            Some(bridge) => bridge.pump().context("Forwarding the guest GUI")?,
+            Some(bridge) => bridge
+                .pump()
+                .map_err(|e| e.context("Forwarding the guest GUI"))?,
             None => false,
         };
         if let Some(control) = &mut control
@@ -977,12 +1289,15 @@ fn schedule<'a, 'image>(
             let relayed = network
                 .borrow_mut()
                 .pump_egress()
-                .context("Relaying guest network traffic")?;
+                .map_err(|e| KernelError::Io(e).context("Relaying guest network traffic"))?;
             if let Some(relayed) = relayed {
                 service_host_io = true;
                 progressed |= relayed;
-                progressed |= ports.pump(network).context("Forwarding guest ports")?;
+                progressed |= ports.pump(network);
             }
+        }
+        if let Some(pool) = &mut pool {
+            pool.run(active, control.as_ref(), observer)?;
         }
         for index in 0..active.len() {
             let Some(mut process) = active[index].take() else {
@@ -992,14 +1307,18 @@ fn schedule<'a, 'image>(
             process
                 .kernel
                 .set_child_task(child_slot.map(|slot| workspaces[slot].start as u64));
-            // Finish vfork children first so the parent can reclaim its
-            // address space before retiring its process slot.
-            let step = if process.vfork_result.is_none()
+            // A lone vfork caller can process timers and fatal signals
+            // without taking the child's pages back on every syscall.
+            if !matches!(process.stop, ThreadStop::Vfork(_)) || process.kernel.threads.count() > 1 {
+                process.kernel.activate_vm(active, memory)?;
+            }
+            let step = if process.snapshot_vfork.is_none()
                 && control.as_ref().is_some_and(|c| c.stopping(index))
             {
                 Step::Exit(ExitStatus::Signaled(SIGKILL))
             } else {
-                process.step(memory, active, service_host_io, observer)?
+                let completed = pool.as_ref().is_some_and(|pool| pool.completed(index));
+                process.step(completed, memory, active, service_host_io, observer)?
             };
             match step {
                 Step::Wait => {
@@ -1010,15 +1329,13 @@ fn schedule<'a, 'image>(
                 Step::JobEvent(signal) => {
                     if let Some(parent) = process.parent.and_then(|parent| active[parent].as_mut())
                     {
-                        parent.kernel.child_job_event(
-                            process.kernel.task.pid,
-                            signal,
-                            process.kernel.usage_for_parent(),
-                        )?;
+                        parent
+                            .kernel
+                            .child_job_event(memory, &process.kernel, signal)?;
                     }
                 }
                 Step::Fork(child) => {
-                    let slot = child_slot.context("Missing guest child CPU slot")?;
+                    let slot = child_slot.or_invariant("Missing guest child CPU slot")?;
                     active[slot] = process.fork(
                         child,
                         workspaces[slot].clone(),
@@ -1026,6 +1343,7 @@ fn schedule<'a, 'image>(
                         &mut spare[slot],
                         memory,
                     )?;
+                    process.kernel.publish_files(memory, active)?;
                     if active[slot].is_some()
                         && let Some(control) = &mut control
                     {
@@ -1036,24 +1354,30 @@ fn schedule<'a, 'image>(
                     ensure!(index != 0, "The initial task cannot replace its image");
                     let init_task = active[0]
                         .as_ref()
-                        .context("Missing guest init")?
+                        .or_invariant("Missing guest init")?
                         .kernel
                         .task
                         .current_task;
-                    let parent = process.parent.and_then(|parent| active[parent].as_mut());
-                    let parent_task = parent
-                        .as_ref()
+                    let parent_task = process
+                        .parent
+                        .and_then(|parent| active[parent].as_ref())
                         .map_or(init_task, |parent| parent.kernel.task.current_task);
                     process = process.exec(
                         request,
                         parent_task,
-                        parent,
+                        active,
                         workspaces[index].clone(),
                         &mut previous_workspace,
                         memory,
                     )?;
                 }
                 Step::Exit(status) => {
+                    process.kernel.activate_vm(active, memory)?;
+                    process.kernel.release_robust_lists(memory, true)?;
+                    if process.kernel.shares_vm() {
+                        process.kernel.clear_sibling_tids()?;
+                        process.kernel.leave_vm(active, memory)?;
+                    }
                     if index == 0 {
                         if let Some(control) = control.take() {
                             control.finish(status, &process.kernel.task.rootfs.jobs)?;
@@ -1063,23 +1387,16 @@ fn schedule<'a, 'image>(
                     if let Some(control) = &mut control {
                         control.exited(index, process.kernel.task.pid, status);
                     }
-                    for file in process.kernel.task.files.values() {
-                        process
-                            .kernel
-                            .task
-                            .rootfs
-                            .record_locks
-                            .close(file, process.kernel.task.pid);
-                    }
                     if let Some(parent) = process.parent.and_then(|parent| active[parent].as_mut())
                     {
                         process.finish_vfork(parent, memory)?;
                         parent.kernel.child_exited(
+                            memory,
                             process.kernel.task.pid,
                             status,
                             process.kernel.task.credentials.user.real,
                             process.kernel.usage_for_parent(),
-                            &process.kernel.saved_limits(memory)?,
+                            process.kernel.zombie_snapshot(memory)?,
                         )?;
                     } else {
                         process
@@ -1093,7 +1410,7 @@ fn schedule<'a, 'image>(
                     process.kernel.reap_zombie_children();
                     let init_task = active[0]
                         .as_ref()
-                        .context("Missing guest init")?
+                        .or_invariant("Missing guest init")?
                         .kernel
                         .task
                         .current_task;
@@ -1101,32 +1418,17 @@ fn schedule<'a, 'image>(
                         if child.parent == Some(index) {
                             child.kernel.task.set_parent(memory, init_task)?;
                             child.parent = None;
-                            let mut jobs = child.kernel.task.rootfs.jobs.borrow_mut();
                             let pid = child.kernel.task.pid;
-                            jobs.reparent(pid, 1);
-                            for number in child.kernel.threads.parent_death_signals() {
-                                jobs.queue_process_signal(
-                                    pid,
-                                    SignalInfo {
-                                        number,
-                                        code: 0, // SI_USER
-                                        origin: SignalOrigin::Sender {
-                                            pid: process.kernel.task.pid as u32,
-                                            uid: process.kernel.task.credentials.user.real,
-                                            status: 0,
-                                        },
-                                    },
-                                );
-                            }
+                            child.kernel.task.rootfs.jobs.borrow_mut().reparent(pid, 1);
+                            child.notify_parent_death(
+                                process.kernel.task.pid,
+                                process.kernel.task.credentials.user.real,
+                            );
                         }
                     }
                     let SyscallContext { task, cpu, .. } = process.kernel;
                     cpu.boot(0, 0)?;
-                    task.user = Default::default();
-                    // The reusable loader must not keep files alive until the next fork.
-                    // Other processes retain their own references to inherited files.
-                    task.files.clear();
-                    spare[index] = Some(Spare::Recycled(task, cpu));
+                    spare[index] = Some(Spare::recycle(task, cpu));
                     unix_sockets.roots_changed();
                     progressed = true;
                     continue;
@@ -1161,7 +1463,7 @@ fn wait_for_guest(
     ports: &PortBridge,
     control: Option<&Controller<'_>>,
     mut profile: Option<&mut Profile>,
-) -> anyhow::Result<()> {
+) -> KernelResult<()> {
     let network = active[0]
         .as_ref()
         .and_then(|init| init.kernel.network.as_ref());
@@ -1182,7 +1484,7 @@ fn wait_for_guest(
             deadline: process.kernel.timer_deadline(),
             ..PollWait::default()
         });
-        if !process.stopped && process.vfork_result.is_none() {
+        if !process.stopped && process.snapshot_vfork.is_none() {
             wait.include(process.stop.wait());
             process.kernel.threads.collect_waits(&mut wait);
             stdin = stdin.or(process.kernel.stdin.as_ref());
@@ -1213,25 +1515,44 @@ fn wait_for_guest(
                 let outbound = network
                     .as_ref()
                     .and_then(|network| network.egress.as_ref()?.poll_fd());
-                input.wait_for_io(
+                match input.wait_for_io(
                     wait.stdin,
-                    wait.tcp_listener && wait.deadline.is_none(),
+                    wait.allow_idle && wait.deadline.is_none(),
                     timeout.as_ref(),
-                    [gui.map(GuiBridge::poll_fd), outbound],
+                    [
+                        gui.map(GuiBridge::poll_fd),
+                        outbound,
+                        wait.stdout.then(|| Output::Stdout.interest()),
+                        wait.stderr.then(|| Output::Stderr.interest()),
+                    ],
                     control.map(Controller::poll_fd),
-                )?
+                ) {
+                    Ok(ready) => ready,
+                    Err(WaitError::LauncherClosed(closed)) => {
+                        return Err(KernelError::LauncherClosed(closed));
+                    }
+                    Err(error @ (WaitError::Poll(e) | WaitError::Probe(e))) => {
+                        return Err(KernelError::Os(e).context(error.to_string()));
+                    }
+                    Err(error @ (WaitError::UnexpectedEvents(_) | WaitError::UnexpectedData)) => {
+                        bail!("{error}")
+                    }
+                }
             }
             None => None,
         };
         let ready = match ready {
             Some(ready) => ready,
             None => {
-                wait.deadline.context("All guest processes are waiting")?;
+                wait.deadline
+                    .or_invariant("All guest processes are waiting")?;
                 match rustix::event::poll(&mut [], timeout.as_ref()) {
                     Ok(_) => false,
                     Err(rustix::io::Errno::INTR) => true,
                     Err(error) => {
-                        return Err(error).context("Waiting for a guest syscall deadline");
+                        return Err(
+                            KernelError::Os(error).context("Waiting for a guest syscall deadline")
+                        );
                     }
                 }
             }
@@ -1273,7 +1594,8 @@ fn continue_dynamic_loader(
         .rootfs
         .file(b"/usr/local/lib/libpython3.14.so.1.0")?;
     for _ in 0..1024 {
-        let name = syscall::name_of(event.syscall())?;
+        let name =
+            syscall::name_of(event.syscall()).context("Unknown Linux syscall table entry")?;
         let [address, size, prot, flags, fd, offset] = event.registers[..6].try_into()?;
         let pathname = if matches!(
             name,
@@ -1326,6 +1648,7 @@ fn continue_dynamic_loader(
                 | "__arm64_sys_clock_getres"
                 | "__arm64_sys_getpid"
                 | "__arm64_sys_gettid"
+                | "__arm64_sys_sched_getaffinity"
                 | "__arm64_sys_getuid"
                 | "__arm64_sys_geteuid"
                 | "__arm64_sys_getgid"
@@ -1374,9 +1697,16 @@ fn continue_dynamic_loader(
         } else {
             None
         };
-        let result = kernel.dispatch_svc(memory, symbols, &event.registers, event.pc, event.sp);
-        if let Err(error) = &result {
-            if let Some(GuestExit(status)) = error.downcast_ref::<GuestExit>() {
+        let result =
+            kernel.dispatch_svc(&[], memory, symbols, &event.registers, event.pc, event.sp);
+        let result = match result {
+            Ok(Completion::Returned(value)) => value,
+            Err(SyscallError::Guest(errno)) => errno.encode(),
+            Err(SyscallError::Internal(error)) => {
+                return Err(error)
+                    .with_context(|| format!("Handling {name} at PC {:#x}", event.pc));
+            }
+            Ok(Completion::Exited(status)) => {
                 ensure!(
                     stack_limit_read && python_entered && clock_read,
                     "Guest exit preceded CPython startup"
@@ -1387,7 +1717,7 @@ fn continue_dynamic_loader(
                     "Guest stderr: {}",
                     String::from_utf8_lossy(&kernel.stderr)
                 );
-                assert_eq!(*status, 7);
+                assert_eq!(status, 7);
                 println!(
                     "Guest stdout: {:?}",
                     String::from_utf8_lossy(&kernel.stdout)
@@ -1398,8 +1728,7 @@ fn continue_dynamic_loader(
                 );
                 return Ok(());
             }
-        }
-        let result = result.with_context(|| format!("Handling {name} at PC {:#x}", event.pc))?;
+        };
         match name {
             "__arm64_sys_mmap" => {
                 ensure!(
@@ -1449,6 +1778,16 @@ fn continue_dynamic_loader(
                 println!(
                     "Linux recorded the TID clear address {address:#x} for guest thread {result}."
                 );
+            }
+            "__arm64_sys_sched_getaffinity" => {
+                // With /proc/self/maps available, glibc also queries affinity
+                // while it discovers the initial thread's stack.
+                assert_eq!(result, 8);
+                let mask = kernel
+                    .cpu
+                    .user_read(&kernel.task.user, prot, 8)?
+                    .context("Missing guest CPU affinity mask")?;
+                assert_eq!(read_u64(&mask, 0)?, super::GUEST_CPU_MASK);
             }
             "__arm64_sys_set_robust_list" => {
                 assert_eq!(result, 0);
@@ -1569,7 +1908,7 @@ fn continue_dynamic_loader(
             _ => println!("{name}{displayed_path} returned {}", result as i64),
         }
         kernel.cpu.syscall_result(result)?;
-        event = kernel.cpu.until_syscall(&kernel.task.user)?;
+        event = kernel.cpu.until_syscall(&mut kernel.task.user)?;
     }
     bail!("Guest exceeded 1024 startup syscalls")
 }
@@ -1596,20 +1935,24 @@ fn resident_pages_follow_mapping_changes() -> anyhow::Result<()> {
         Some((super::FileSource::Image(FileData::Bytes(&instructions)), 0)),
     )?;
     vm.map(data, PAGE as u64, READ | WRITE, fixed, None)?;
-    assert_eq!(vm.write(data, &42u64.to_le_bytes()), 0);
-    vm.protect(page.clone(), VM_MAY_ACCESS | READ)?;
+    assert_eq!(vm.write(data, &42u64.to_le_bytes())?, 0);
+    vm.protect(page.clone(), VM_MAY_ACCESS | READ)
+        .expect("protect test pages");
     let mut cpu = CpuProbe::start(code, 0)?;
-    assert_eq!(cpu.until_syscall(&vm)?.registers[0], 42);
+    assert_eq!(cpu.until_syscall(&mut vm)?.registers[0], 42);
 
-    vm.protect(page.clone(), VM_MAY_ACCESS | READ | WRITE)?;
+    vm.protect(page.clone(), VM_MAY_ACCESS | READ | WRITE)
+        .expect("protect test pages");
     cpu.protect_pages(page.clone(), READ | WRITE)?;
     assert_eq!(cpu.user_write(&mut vm, data, &77u64.to_le_bytes())?, 0);
-    vm.protect(page.clone(), VM_MAY_ACCESS | READ)?;
+    vm.protect(page.clone(), VM_MAY_ACCESS | READ)
+        .expect("protect test pages");
     cpu.protect_pages(page.clone(), READ)?;
     cpu.snapshot_memory(&mut vm)?;
     assert_eq!(&vm.materialize(data)?[..8], &77u64.to_le_bytes());
 
-    vm.protect(page.clone(), VM_MAY_ACCESS)?;
+    vm.protect(page.clone(), VM_MAY_ACCESS)
+        .expect("protect test pages");
     cpu.protect_pages(page.clone(), 0)?;
     cpu.syscall_result(0)?;
     let fault = cpu.run()?;
@@ -1623,8 +1966,8 @@ fn resident_pages_follow_mapping_changes() -> anyhow::Result<()> {
 
     vm.map(data, PAGE as u64, READ | WRITE, fixed, None)?;
     cpu.invalidate_pages(page.clone())?;
-    assert_eq!(vm.write(data, &99u64.to_le_bytes()), 0);
-    assert_eq!(cpu.until_syscall(&vm)?.registers[0], 99);
+    assert_eq!(vm.write(data, &99u64.to_le_bytes())?, 0);
+    assert_eq!(cpu.until_syscall(&mut vm)?.registers[0], 99);
 
     vm.unmap(data, PAGE as u64)?;
     cpu.invalidate_pages(page)?;
@@ -1637,7 +1980,7 @@ fn resident_pages_follow_mapping_changes() -> anyhow::Result<()> {
             access: Access::Read
         }
     );
-    cpu.finish()
+    Ok(cpu.finish()?)
 }
 
 #[test]
@@ -1668,7 +2011,7 @@ fn loaded_programs_resume_after_linux_syscalls() -> anyhow::Result<()> {
         let initial_pc = read_u64(&memory, loader.stack + PT_REGS_PC)?;
         let initial_sp = read_u64(&memory, loader.stack + PT_REGS_SP)?;
         let mut cpu = CpuProbe::start(initial_pc, initial_sp)?;
-        let event = cpu.until_syscall(&loader.user)?;
+        let event = cpu.until_syscall(&mut loader.user)?;
         assert!(event.instructions > 0);
         assert_eq!(
             loader.user.read(event.pc - 4, 4)?,
@@ -1685,7 +2028,7 @@ fn loaded_programs_resume_after_linux_syscalls() -> anyhow::Result<()> {
         let initial_break = read_u64(&memory, brk_field)?;
         let mut kernel = SyscallContext::new(&mut loader, &mut cpu, &mut memory, &mut symbols)?;
         let result =
-            kernel.dispatch_svc(&mut memory, &symbols, &event.registers, event.pc, event.sp)?;
+            kernel.expect_return(&mut memory, &symbols, &event.registers, event.pc, event.sp)?;
         assert_eq!(result, initial_break);
         assert_ne!(result, 0);
         println!(
@@ -1696,27 +2039,30 @@ fn loaded_programs_resume_after_linux_syscalls() -> anyhow::Result<()> {
             kernel.cpu.resident_pages()
         );
         kernel.cpu.syscall_result(result)?;
-        let mut next = kernel.cpu.until_syscall(&kernel.task.user)?;
+        let mut next = kernel.cpu.until_syscall(&mut kernel.task.user)?;
         assert!(next.instructions > event.instructions);
         if path == b"/init" {
             assert_eq!(next.syscall(), SYS_BRK);
             let requested = next.registers[0];
             assert!(requested > initial_break);
             let result =
-                kernel.dispatch_svc(&mut memory, &symbols, &next.registers, next.pc, next.sp)?;
+                kernel.expect_return(&mut memory, &symbols, &next.registers, next.pc, next.sp)?;
             assert_eq!(result, requested);
             assert_eq!(read_u64(&memory, brk_field)?, result);
             assert_eq!(kernel.task.user.permissions(result - 1), Some(READ | WRITE));
             assert_eq!(kernel.task.user.read(result - 4, 4)?, [0; 4]);
             println!("Linux extended /init's heap to {result:#x}.");
             kernel.cpu.syscall_result(result)?;
-            next = kernel.cpu.until_syscall(&kernel.task.user)?;
+            next = kernel.cpu.until_syscall(&mut kernel.task.user)?;
             assert_eq!(
-                syscall::name_of(next.syscall())?,
-                "__arm64_sys_set_tid_address"
+                syscall::name_of(next.syscall()),
+                Some("__arm64_sys_set_tid_address")
             );
         } else {
-            assert_eq!(syscall::name_of(next.syscall())?, "__arm64_sys_readlinkat");
+            assert_eq!(
+                syscall::name_of(next.syscall()),
+                Some("__arm64_sys_readlinkat")
+            );
             assert_eq!(next.registers[0] as i32, -100);
             let UserString::Value(path) = kernel
                 .cpu
@@ -1730,7 +2076,7 @@ fn loaded_programs_resume_after_linux_syscalls() -> anyhow::Result<()> {
             let guard = buffer + expected.len() as u64;
             let previous_byte = kernel.cpu.user_read(&kernel.task.user, guard, 1)?;
             let result =
-                kernel.dispatch_svc(&mut memory, &symbols, &next.registers, next.pc, next.sp)?;
+                kernel.expect_return(&mut memory, &symbols, &next.registers, next.pc, next.sp)?;
             assert_eq!(result, expected.len() as u64);
             assert_eq!(
                 kernel
@@ -1749,8 +2095,11 @@ fn loaded_programs_resume_after_linux_syscalls() -> anyhow::Result<()> {
                 String::from_utf8_lossy(&path)
             );
             kernel.cpu.syscall_result(result)?;
-            next = kernel.cpu.until_syscall(&kernel.task.user)?;
-            assert_eq!(syscall::name_of(next.syscall())?, "__arm64_sys_faccessat");
+            next = kernel.cpu.until_syscall(&mut kernel.task.user)?;
+            assert_eq!(
+                syscall::name_of(next.syscall()),
+                Some("__arm64_sys_faccessat")
+            );
             let UserString::Value(path) = kernel
                 .cpu
                 .user_c_string(&kernel.task.user, next.registers[1])?
@@ -1759,15 +2108,15 @@ fn loaded_programs_resume_after_linux_syscalls() -> anyhow::Result<()> {
             };
             assert_eq!(path, b"/etc/ld.so.preload");
             let result =
-                kernel.dispatch_svc(&mut memory, &symbols, &next.registers, next.pc, next.sp)?;
+                kernel.expect_return(&mut memory, &symbols, &next.registers, next.pc, next.sp)?;
             assert_eq!(result as i64, -2);
             println!(
                 "Linux checked for {} in the guest rootfs and returned ENOENT.",
                 String::from_utf8_lossy(&path)
             );
             kernel.cpu.syscall_result(result)?;
-            next = kernel.cpu.until_syscall(&kernel.task.user)?;
-            assert_eq!(syscall::name_of(next.syscall())?, "__arm64_sys_openat");
+            next = kernel.cpu.until_syscall(&mut kernel.task.user)?;
+            assert_eq!(syscall::name_of(next.syscall()), Some("__arm64_sys_openat"));
             let UserString::Value(path) = kernel
                 .cpu
                 .user_c_string(&kernel.task.user, next.registers[1])?
@@ -1775,7 +2124,7 @@ fn loaded_programs_resume_after_linux_syscalls() -> anyhow::Result<()> {
                 bail!("Python supplied an unreadable openat path");
             };
             let fd =
-                kernel.dispatch_svc(&mut memory, &symbols, &next.registers, next.pc, next.sp)?;
+                kernel.expect_return(&mut memory, &symbols, &next.registers, next.pc, next.sp)?;
             assert_eq!(
                 fd,
                 3,
@@ -1789,13 +2138,13 @@ fn loaded_programs_resume_after_linux_syscalls() -> anyhow::Result<()> {
                 String::from_utf8_lossy(&path)
             );
             kernel.cpu.syscall_result(fd)?;
-            next = kernel.cpu.until_syscall(&kernel.task.user)?;
-            assert_eq!(syscall::name_of(next.syscall())?, "__arm64_sys_read");
+            next = kernel.cpu.until_syscall(&mut kernel.task.user)?;
+            assert_eq!(syscall::name_of(next.syscall()), Some("__arm64_sys_read"));
             assert_eq!(next.registers[0], fd);
             let count = usize::try_from(next.registers[2])?.min(library.len());
             let address = next.registers[1];
             let result =
-                kernel.dispatch_svc(&mut memory, &symbols, &next.registers, next.pc, next.sp)?;
+                kernel.expect_return(&mut memory, &symbols, &next.registers, next.pc, next.sp)?;
             assert_eq!(result, count as u64);
             assert!(count >= 64 && library.starts_with(b"\x7fELF"));
             assert_eq!(
@@ -1808,12 +2157,15 @@ fn loaded_programs_resume_after_linux_syscalls() -> anyhow::Result<()> {
             assert_eq!(kernel.file_position(&memory, fd)?, result);
             println!("Linux read {count} bytes of the guest library into the loader's buffer.");
             kernel.cpu.syscall_result(result)?;
-            next = kernel.cpu.until_syscall(&kernel.task.user)?;
-            assert_eq!(syscall::name_of(next.syscall())?, "__arm64_sys_newfstat");
+            next = kernel.cpu.until_syscall(&mut kernel.task.user)?;
+            assert_eq!(
+                syscall::name_of(next.syscall()),
+                Some("__arm64_sys_newfstat")
+            );
             assert_eq!(next.registers[0], fd);
             let address = next.registers[1];
             let result =
-                kernel.dispatch_svc(&mut memory, &symbols, &next.registers, next.pc, next.sp)?;
+                kernel.expect_return(&mut memory, &symbols, &next.registers, next.pc, next.sp)?;
             assert_eq!(result, 0);
             let bytes = kernel
                 .cpu
@@ -1833,8 +2185,8 @@ fn loaded_programs_resume_after_linux_syscalls() -> anyhow::Result<()> {
                 library.len()
             );
             kernel.cpu.syscall_result(result)?;
-            next = kernel.cpu.until_syscall(&kernel.task.user)?;
-            assert_eq!(syscall::name_of(next.syscall())?, "__arm64_sys_mmap");
+            next = kernel.cpu.until_syscall(&mut kernel.task.user)?;
+            assert_eq!(syscall::name_of(next.syscall()), Some("__arm64_sys_mmap"));
             assert_eq!(next.registers[4] as i64, -1);
             assert_ne!(next.registers[3] & 0x20, 0);
             assert_eq!(next.registers[5], 0);
@@ -1849,7 +2201,7 @@ fn loaded_programs_resume_after_linux_syscalls() -> anyhow::Result<()> {
         }
         println!(
             "Stopped at {} (ARM64 syscall {}) after {} instructions, PC {:#x}, LR {:#x}, args {:x?}.",
-            syscall::name_of(next.syscall())?,
+            syscall::name_of(next.syscall()).context("Unknown Linux syscall table entry")?,
             next.syscall(),
             next.instructions,
             next.pc,

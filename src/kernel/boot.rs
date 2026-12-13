@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+use crate::diagnostic::{DiagnosticError, Required as _};
+use crate::diagnostic::{bail, ensure};
+use crate::kernel::{KernelError, KernelResult};
 use std::collections::BTreeMap;
 #[cfg(test)]
 use std::io::Read;
@@ -7,9 +10,12 @@ use std::ops::Range;
 
 #[cfg(test)]
 use crate::guest::memory::read_u32;
-use crate::guest::memory::{read_byte, read_c_string, read_u64, write_u64};
-use anyhow::{Context as _, bail, ensure};
-use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
+use crate::guest::memory::{
+    EarlyKernelError, KernelMemoryError, read_byte, read_c_string, read_u64, write_u64,
+};
+#[cfg(test)]
+use anyhow::Context as _;
+use object::{Error as ObjectError, Object as _, ObjectSection as _, ObjectSymbol as _};
 
 #[allow(dead_code)]
 mod translated {
@@ -24,6 +30,40 @@ mod memblock {
 mod memblock_data;
 use memblock_data::{AllocationRequest, MemblockData};
 
+// Loading the embedded objects finishes before any guest task can run.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum BootDataError {
+    #[error(transparent)]
+    Object(#[from] object::Error),
+    #[error(transparent)]
+    Size(#[from] std::num::TryFromIntError),
+    #[error(transparent)]
+    Allocation(#[from] std::collections::TryReserveError),
+    #[error(transparent)]
+    Memory(#[from] crate::guest::memory::KernelMemoryError),
+    #[error(transparent)]
+    Layout(#[from] crate::diagnostic::DiagnosticError),
+}
+
+impl BootDataError {
+    pub(super) fn abort(self) -> KernelError {
+        match self {
+            Self::Layout(error) => KernelError::Diagnostic(error),
+            Self::Memory(fault) => KernelError::Memory(fault),
+            Self::Object(_) | Self::Size(_) | Self::Allocation(_) => KernelError::BootData(self),
+        }
+    }
+}
+
+fn abort_boot(error: EarlyKernelError) -> KernelError {
+    match error {
+        EarlyKernelError::Memory(fault) => KernelError::Memory(fault),
+        EarlyKernelError::Bug | EarlyKernelError::MemblockResizeBeforeEnabled => {
+            KernelError::Boot(error)
+        }
+    }
+}
+
 const RESERVED_FLAGS: u64 = 0x20;
 const KERNEL_PREFIX_SIZE: u64 = 2 * 1024 * 1024;
 const PAGE_SIZE: u64 = 4096;
@@ -31,11 +71,14 @@ const PAGE_SIZE: u64 = 4096;
 struct Symbols(BTreeMap<&'static str, u64>);
 
 impl Symbols {
-    fn address(&self, name: &str) -> anyhow::Result<u64> {
+    fn address(&self, name: &str) -> KernelResult<u64> {
         self.0
             .get(name)
             .copied()
-            .with_context(|| format!("Unresolved boot symbol: {name}"))
+            .ok_or_else(|| KernelError::UnresolvedSymbol {
+                stage: "boot",
+                name: name.to_owned(),
+            })
     }
 }
 
@@ -45,11 +88,11 @@ struct BootStack {
 }
 
 impl BootStack {
-    fn allocate_pointer(&mut self) -> anyhow::Result<u64> {
+    fn allocate_pointer(&mut self) -> Result<u64, DiagnosticError> {
         let address = self.next;
         let next = address
             .checked_add(8)
-            .context("Boot stack address overflow")?;
+            .or_invariant("Boot stack address overflow")?;
         ensure!(next <= self.end, "Boot stack is full");
         self.next = next;
         Ok(address)
@@ -57,25 +100,25 @@ impl BootStack {
 }
 
 trait EarlyPlatform {
-    fn smp_setup_processor_id(&mut self) -> anyhow::Result<()>;
-    fn mask_irq_and_fiq(&mut self) -> anyhow::Result<()>;
-    fn boot_cpu_init(&mut self, memory: &[u8], symbols: &Symbols) -> anyhow::Result<()>;
-    fn printk(&mut self, memory: &[u8], format: u64, args: &[u64]) -> anyhow::Result<u64>;
+    fn smp_setup_processor_id(&mut self);
+    fn mask_irq_and_fiq(&mut self);
+    fn boot_cpu_init(&mut self, memory: &[u8], symbols: &Symbols) -> KernelResult<()>;
+    fn printk(&mut self, memory: &[u8], format: u64, args: &[u64]) -> KernelResult<u64>;
     fn setup_arch(
         &mut self,
         memory: &mut [u8],
         symbols: &Symbols,
         command_line: u64,
-    ) -> anyhow::Result<()>;
-    fn mm_core_init_early(&mut self, memory: &[u8]) -> anyhow::Result<()>;
-    fn jump_label_init(&mut self) -> anyhow::Result<()>;
+    ) -> KernelResult<()>;
+    fn mm_core_init_early(&mut self, memory: &[u8]) -> KernelResult<()>;
+    fn jump_label_init(&mut self);
     fn memblock_alloc_or_panic(
         &mut self,
         memory: &mut [u8],
         size: u64,
         align: u64,
         caller: u64,
-    ) -> anyhow::Result<u64>;
+    ) -> KernelResult<u64>;
 }
 
 struct PlatformProbe {
@@ -90,18 +133,16 @@ struct PlatformProbe {
 }
 
 impl EarlyPlatform for PlatformProbe {
-    fn smp_setup_processor_id(&mut self) -> anyhow::Result<()> {
+    fn smp_setup_processor_id(&mut self) {
         self.events.push("smp_setup_processor_id");
-        Ok(())
     }
 
-    fn mask_irq_and_fiq(&mut self) -> anyhow::Result<()> {
+    fn mask_irq_and_fiq(&mut self) {
         self.irq_mask |= 0b11;
         self.events.push("mask_irq_and_fiq");
-        Ok(())
     }
 
-    fn boot_cpu_init(&mut self, memory: &[u8], symbols: &Symbols) -> anyhow::Result<()> {
+    fn boot_cpu_init(&mut self, memory: &[u8], symbols: &Symbols) -> KernelResult<()> {
         ensure!(
             self.irq_mask == 0b11,
             "CPU initialization ran with unmasked interrupts"
@@ -112,11 +153,14 @@ impl EarlyPlatform for PlatformProbe {
         Ok(())
     }
 
-    fn printk(&mut self, memory: &[u8], format: u64, args: &[u64]) -> anyhow::Result<u64> {
+    fn printk(&mut self, memory: &[u8], format: u64, args: &[u64]) -> KernelResult<u64> {
         let format = read_c_string(memory, format)?;
-        let [1, b'0'..=b'7', format @ ..] = format else {
+        let [1, level @ b'0'..=b'7', format @ ..] = format else {
             bail!("Unknown printk level")
         };
+        // Retain the guest priority for syslog(2). The prefix does not
+        // count toward the number of characters printed by printk.
+        self.log.extend_from_slice(&[b'<', *level, b'>']);
         let start = self.log.len();
         match (format, args) {
             (b"%s", &[text]) => self.log.extend_from_slice(read_c_string(memory, text)?),
@@ -142,7 +186,7 @@ impl EarlyPlatform for PlatformProbe {
             _ => bail!("Unsupported early printk format"),
         }
         self.events.push("printk");
-        Ok(u64::try_from(self.log.len() - start)?)
+        Ok((self.log.len() - start) as u64)
     }
 
     fn setup_arch(
@@ -150,7 +194,7 @@ impl EarlyPlatform for PlatformProbe {
         memory: &mut [u8],
         symbols: &Symbols,
         command_line: u64,
-    ) -> anyhow::Result<()> {
+    ) -> KernelResult<()> {
         ensure!(
             read_u64(memory, command_line)? == 0,
             "Command line output slot was not initialized"
@@ -158,7 +202,9 @@ impl EarlyPlatform for PlatformProbe {
         let base = self.physical_base;
         let size = self.physical_size;
         ensure!(
-            memblock::memblock_add_range(memory, self.memblock.ram, base, size, 0)? == 0,
+            memblock::memblock_add_range(memory, self.memblock.ram, base, size, 0)
+                .map_err(abort_boot)?
+                == 0,
             "memblock refused the boot RAM range"
         );
         ensure!(
@@ -168,14 +214,16 @@ impl EarlyPlatform for PlatformProbe {
                 base,
                 KERNEL_PREFIX_SIZE,
                 RESERVED_FLAGS
-            )? == 0,
+            )
+            .map_err(abort_boot)?
+                == 0,
             "memblock refused the kernel reservation"
         );
         if let Some(initrd) = &self.initrd {
             let length = initrd.end - initrd.start;
             let reserved = length
                 .checked_next_multiple_of(PAGE_SIZE)
-                .context("Initrd reservation overflow")?;
+                .or_invariant("Initrd reservation overflow")?;
             ensure!(
                 memblock::memblock_add_range(
                     memory,
@@ -183,7 +231,9 @@ impl EarlyPlatform for PlatformProbe {
                     initrd.start,
                     reserved,
                     RESERVED_FLAGS
-                )? == 0,
+                )
+                .map_err(abort_boot)?
+                    == 0,
                 "memblock refused the initrd reservation"
             );
             write_u64(memory, symbols.address("initrd_start")?, initrd.start)?;
@@ -195,7 +245,7 @@ impl EarlyPlatform for PlatformProbe {
         Ok(())
     }
 
-    fn mm_core_init_early(&mut self, memory: &[u8]) -> anyhow::Result<()> {
+    fn mm_core_init_early(&mut self, memory: &[u8]) -> KernelResult<()> {
         ensure!(
             memblock::memblock_is_region_memory(
                 memory,
@@ -209,9 +259,8 @@ impl EarlyPlatform for PlatformProbe {
         Ok(())
     }
 
-    fn jump_label_init(&mut self) -> anyhow::Result<()> {
+    fn jump_label_init(&mut self) {
         self.events.push("jump_label_init adapter");
-        Ok(())
     }
 
     fn memblock_alloc_or_panic(
@@ -220,16 +269,19 @@ impl EarlyPlatform for PlatformProbe {
         size: u64,
         align: u64,
         caller: u64,
-    ) -> anyhow::Result<u64> {
-        let address = self.memblock.allocate(
-            memory,
-            AllocationRequest {
-                size,
-                align,
-                start: 0,
-                end: 0,
-            },
-        )?;
+    ) -> KernelResult<u64> {
+        let address = self
+            .memblock
+            .allocate(
+                memory,
+                AllocationRequest {
+                    size,
+                    align,
+                    start: 0,
+                    end: 0,
+                },
+            )
+            .map_err(abort_boot)?;
         if address == 0 {
             let caller = read_c_string(memory, caller)?;
             bail!(
@@ -237,17 +289,26 @@ impl EarlyPlatform for PlatformProbe {
                 String::from_utf8_lossy(caller)
             );
         }
-        let dest = memory
-            .get_mut(usize::try_from(address)?..)
+        let dest = usize::try_from(address)
+            .ok()
+            .and_then(|offset| memory.get_mut(offset..))
             .and_then(|tail| tail.get_mut(..usize::try_from(size).ok()?))
-            .context("Guest memblock allocation fell outside the memory backing")?;
+            .or_invariant("Guest memblock allocation fell outside the memory backing")?;
         dest.fill(0);
         self.events.push("memblock allocation");
         Ok(address)
     }
 }
 
-fn kernel_object(bytes: &[u8]) -> anyhow::Result<object::File<'_>> {
+#[derive(Debug, thiserror::Error)]
+pub(super) enum KernelObjectError {
+    #[error(transparent)]
+    Object(#[from] ObjectError),
+    #[error(transparent)]
+    Layout(#[from] DiagnosticError),
+}
+
+fn kernel_object(bytes: &[u8]) -> Result<object::File<'_>, KernelObjectError> {
     let object = object::File::parse(bytes)?;
     ensure!(
         object.architecture() == object::Architecture::Aarch64 && object.is_little_endian(),
@@ -260,42 +321,62 @@ fn kernel_object(bytes: &[u8]) -> anyhow::Result<object::File<'_>> {
     Ok(object)
 }
 
-fn append(memory: &mut Vec<u8>, bytes: &[u8], alignment: usize) -> anyhow::Result<u64> {
+fn append(
+    memory: &mut Vec<u8>,
+    bytes: &[u8],
+    alignment: usize,
+) -> Result<u64, crate::diagnostic::DiagnosticError> {
     let address = memory
         .len()
         .checked_next_multiple_of(alignment)
-        .context("Guest memory layout overflow")?;
+        .or_invariant("Guest memory layout overflow")?;
     memory.resize(address, 0);
     memory.extend_from_slice(bytes);
-    Ok(u64::try_from(address)?)
+    Ok(address as u64)
 }
 
-fn load_init_task(memory: &mut Vec<u8>, init_stack: u64) -> anyhow::Result<u64> {
-    let object = kernel_object(crate::artifacts::bytes!("init_task.o"))?;
+#[derive(Debug, thiserror::Error)]
+enum InitTaskError {
+    #[error(transparent)]
+    Object(#[from] ObjectError),
+    #[error(transparent)]
+    Layout(#[from] DiagnosticError),
+    #[error(transparent)]
+    Memory(#[from] KernelMemoryError),
+}
+
+fn load_init_task(memory: &mut Vec<u8>, init_stack: u64) -> Result<u64, InitTaskError> {
+    let object = match kernel_object(crate::artifacts::bytes!("init_task.o")) {
+        Ok(object) => object,
+        Err(KernelObjectError::Object(error)) => return Err(InitTaskError::Object(error)),
+        Err(KernelObjectError::Layout(error)) => {
+            return Err(InitTaskError::Layout(error));
+        }
+    };
     let symbol = object
         .symbol_by_name("init_task")
-        .context("Missing init_task data")?;
+        .or_invariant("Missing init_task data")?;
     let section = object.section_by_index(
         symbol
             .section_index()
-            .context("Missing init_task section")?,
+            .or_invariant("Missing init_task section")?,
     )?;
     let initial = section
         .data_range(symbol.address(), symbol.size())?
-        .context("Truncated init_task initializer")?;
+        .or_invariant("Truncated init_task initializer")?;
     ensure!(
         initial.len() == translated::TASK_STRUCT_SIZE,
         "init_task layout differs from fork IR"
     );
-    let field = u64::try_from(translated::TASK_STRUCT_FIELD_3)?;
+    let field = translated::TASK_STRUCT_FIELD_3 as u64;
     let relocation_address = symbol
         .address()
         .checked_add(field)
-        .context("init_task stack field overflow")?;
+        .or_invariant("init_task stack field overflow")?;
     let (_, relocation) = section
         .relocations()
         .find(|(address, _)| *address == relocation_address)
-        .context("Missing stack relocation for init_task")?;
+        .or_invariant("Missing stack relocation for init_task")?;
     let object::RelocationTarget::Symbol(target) = relocation.target() else {
         bail!("Unexpected init_task stack relocation target");
     };
@@ -331,14 +412,20 @@ fn linked_banner() -> anyhow::Result<&'static [u8]> {
         .context("Truncated version banner")
 }
 
-const UTS_FIELD_BYTES: usize = 65;
-const UTS_NAME_BYTES: usize = 6 * UTS_FIELD_BYTES;
+pub(in crate::kernel) fn version_banner() -> &'static [u8] {
+    translated::LINUX_BANNER
+        .strip_suffix(&[0])
+        .unwrap_or(translated::LINUX_BANNER)
+}
 
-pub(in crate::kernel) fn guest_uts_name() -> anyhow::Result<[u8; UTS_NAME_BYTES]> {
+pub(in crate::kernel) const UTS_FIELD_BYTES: usize = 65;
+pub(in crate::kernel) const UTS_NAME_BYTES: usize = 6 * UTS_FIELD_BYTES;
+
+pub(super) fn initial_uts_name() -> Result<[u8; UTS_NAME_BYTES], KernelObjectError> {
     let object = kernel_object(crate::artifacts::bytes!("version.o"))?;
     let symbol = object
         .symbol_by_name("init_uts_ns")
-        .context("Missing initial UTS namespace")?;
+        .or_invariant("Missing initial UTS namespace")?;
     ensure!(
         symbol.size() >= UTS_NAME_BYTES as u64,
         "Invalid initial UTS namespace size"
@@ -346,15 +433,17 @@ pub(in crate::kernel) fn guest_uts_name() -> anyhow::Result<[u8; UTS_NAME_BYTES]
     let section = object.section_by_index(
         symbol
             .section_index()
-            .context("Missing UTS namespace section")?,
+            .or_invariant("Missing UTS namespace section")?,
     )?;
     let mut name: [u8; UTS_NAME_BYTES] = section
         .data_range(symbol.address(), UTS_NAME_BYTES as u64)?
-        .context("Truncated initial UTS name")?
-        .try_into()?;
+        .and_then(|data| data.first_chunk())
+        .copied()
+        .or_invariant("Truncated initial UTS name")?;
     let nodename = &mut name[UTS_FIELD_BYTES..2 * UTS_FIELD_BYTES];
     nodename.fill(0);
-    nodename[..b"kakuji".len()].copy_from_slice(b"kakuji");
+    let hostname = crate::kernel::DEFAULT_HOSTNAME.as_bytes();
+    nodename[..hostname.len()].copy_from_slice(hostname);
     Ok(name)
 }
 
@@ -375,10 +464,21 @@ impl BootProbe {
         boot_command_line: &[u8],
         arch_command_line: &[u8],
         minimum_ram: u64,
-    ) -> anyhow::Result<Self> {
+    ) -> KernelResult<Self> {
         let mut memory = vec![0; 8 + padding];
         let init_stack = append(&mut memory, &[0; 16 * 1024], 16 * 1024)?;
-        let task = load_init_task(&mut memory, init_stack)?;
+        let task = match load_init_task(&mut memory, init_stack) {
+            Ok(task) => task,
+            Err(InitTaskError::Object(error)) => {
+                return Err(KernelError::BootData(BootDataError::Object(error)));
+            }
+            Err(InitTaskError::Layout(error)) => {
+                return Err(KernelError::Diagnostic(error));
+            }
+            Err(InitTaskError::Memory(fault)) => {
+                return Err(KernelError::Memory(fault));
+            }
+        };
         let flag = append(&mut memory, &[translated::EARLY_IRQ_FLAG_INITIALIZER], 1)?;
         let format = append(&mut memory, translated::PRINTK_FORMAT, 1)?;
         let banner = append(&mut memory, translated::LINUX_BANNER, 1)?;
@@ -407,17 +507,21 @@ impl BootProbe {
         for (name, bytes) in translated::BOOT_LITERALS {
             symbols.insert(name, append(&mut memory, bytes, 1)?);
         }
-        let memblock = MemblockData::load(&mut memory, crate::artifacts::bytes!("memblock.o"))?;
+        let memblock = MemblockData::load(&mut memory, crate::artifacts::bytes!("memblock.o"))
+            .map_err(BootDataError::abort)?;
         let physical_base = memory
             .len()
             .checked_next_multiple_of(PAGE_SIZE as usize)
-            .context("Boot RAM alignment overflow")?;
+            .or_invariant("Boot RAM alignment overflow")?;
         // A zeroed allocation lets the host back unused process slots lazily.
         // Extending the boot data vector with resize would touch every page.
-        let physical_size = usize::try_from(minimum_ram)?.max(4 * 1024 * 1024);
+        let physical_size = usize::try_from(minimum_ram)
+            .ok()
+            .or_invariant("Guest RAM size exceeds the host address space")?
+            .max(4 * 1024 * 1024);
         let total = physical_base
             .checked_add(physical_size)
-            .context("Boot memory size overflow")?;
+            .or_invariant("Boot memory size overflow")?;
         let mut ram = vec![0; total];
         ram[..memory.len()].copy_from_slice(&memory);
         Ok(Self {
@@ -433,7 +537,7 @@ impl BootProbe {
                 irq_mask: 0,
                 log: Vec::new(),
                 memblock,
-                physical_base: u64::try_from(physical_base)?,
+                physical_base: physical_base as u64,
                 physical_size: physical_size as u64,
                 initrd: None,
             },
@@ -453,16 +557,16 @@ impl BootProbe {
     ) -> anyhow::Result<Range<u64>> {
         let start = (self.platform.physical_base + KERNEL_PREFIX_SIZE)
             .checked_add(workspace)
-            .context("Initrd start address overflow")?;
+            .or_invariant("Initrd start address overflow")?;
         let end = start
             .checked_add(length)
-            .context("Initrd address overflow")?;
+            .or_invariant("Initrd address overflow")?;
         let reserve_end = end
             .checked_next_multiple_of(PAGE_SIZE)
-            .context("Initrd rounding overflow")?;
+            .or_invariant("Initrd rounding overflow")?;
         let memory_end = reserve_end
             .checked_add(2 * PAGE_SIZE)
-            .context("No address space for boot allocations")?;
+            .or_invariant("No address space for boot allocations")?;
         self.platform.physical_size = self
             .platform
             .physical_size
@@ -476,7 +580,7 @@ impl BootProbe {
         Ok(start..end)
     }
 
-    fn run(&mut self) -> anyhow::Result<()> {
+    fn run(&mut self) -> KernelResult<()> {
         translated::start_kernel_prefix(
             &mut self.memory,
             &self.symbols,
@@ -486,17 +590,12 @@ impl BootProbe {
     }
 
     #[cfg(test)]
-    fn global(&self, name: &str) -> anyhow::Result<u64> {
+    fn global(&self, name: &str) -> KernelResult<u64> {
         Ok(read_u64(&self.memory, self.symbols.address(name)?)?)
     }
 
     #[cfg(test)]
-    fn check(
-        &self,
-        expected_banner: &[u8],
-        boot_cmd: &[u8],
-        arch_cmd: &[u8],
-    ) -> anyhow::Result<()> {
+    fn check(&self, expected_banner: &[u8], boot_cmd: &[u8], arch_cmd: &[u8]) -> KernelResult<()> {
         assert_eq!(
             self.platform.events,
             [
@@ -511,7 +610,10 @@ impl BootProbe {
                 "memblock allocation"
             ]
         );
-        assert_eq!(self.platform.log, expected_banner);
+        assert_eq!(
+            self.platform.log.strip_prefix(b"<5>"),
+            Some(expected_banner)
+        );
         assert_eq!(read_u64(&self.memory, self.init_stack)?, 0x57ac6e9d);
         let command_line_pointer = read_u64(&self.memory, self.stack_start)?;
         assert_eq!(read_c_string(&self.memory, command_line_pointer)?, arch_cmd);
@@ -612,6 +714,21 @@ impl BootProbe {
         }
         Ok(())
     }
+}
+
+#[test]
+fn boot_stack_keeps_its_cursor_when_allocation_fails() -> anyhow::Result<()> {
+    let mut stack = BootStack { next: 8, end: 16 };
+    assert_eq!(stack.allocate_pointer()?, 8);
+    assert!(stack.allocate_pointer().is_err());
+    assert_eq!(stack.next, 16);
+    stack.end = 24;
+    assert_eq!(stack.allocate_pointer()?, 16);
+    stack.next = u64::MAX - 7;
+    stack.end = u64::MAX;
+    assert!(stack.allocate_pointer().is_err());
+    assert_eq!(stack.next, u64::MAX - 7);
+    Ok(())
 }
 
 #[test]
@@ -752,42 +869,52 @@ fn boot_initrd(source: impl Read, length: u64) -> anyhow::Result<(BootProbe, Ran
 }
 
 pub(crate) struct BootMemory {
+    pub log: Vec<u8>,
     pub memory: Vec<u8>,
     pub workspace: Range<usize>,
     pub init_task: u64,
 }
 
-pub(crate) fn boot_with_workspace(work_bytes: usize) -> anyhow::Result<BootMemory> {
-    let size = u64::try_from(work_bytes)?
+pub(crate) fn boot_with_workspace(work_bytes: usize) -> KernelResult<BootMemory> {
+    let size = (work_bytes as u64)
         .checked_next_multiple_of(PAGE_SIZE)
-        .context("Boot workspace size overflow")?;
+        .or_invariant("Boot workspace size overflow")?;
     let required = KERNEL_PREFIX_SIZE
         .checked_add(size)
         .and_then(|size| size.checked_add(PAGE_SIZE * 32))
-        .context("Boot memory size overflow")?;
+        .or_invariant("Boot memory size overflow")?;
     let mut guest = BootProbe::new(0, b"console=ttyAMA0", b"console=ttyAMA0\0", required)?;
     guest.run()?;
     let ram_end = guest.platform.physical_base + guest.platform.physical_size;
-    let start = guest.platform.memblock.allocate(
-        &mut guest.memory,
-        AllocationRequest {
-            size,
-            align: PAGE_SIZE,
-            start: guest.platform.physical_base + KERNEL_PREFIX_SIZE,
-            end: ram_end,
-        },
-    )?;
+    let start = guest
+        .platform
+        .memblock
+        .allocate(
+            &mut guest.memory,
+            AllocationRequest {
+                size,
+                align: PAGE_SIZE,
+                start: guest.platform.physical_base + KERNEL_PREFIX_SIZE,
+                end: ram_end,
+            },
+        )
+        .map_err(abort_boot)?;
     let end = start
         .checked_add(size)
-        .context("Boot workspace end address overflow")?;
+        .or_invariant("Boot workspace end address overflow")?;
     ensure!(
         start != 0 && end <= ram_end,
         "Linux memblock did not allocate the guest workspace"
     );
+    ensure!(
+        end <= guest.memory.len() as u64,
+        "Boot workspace outside the memory backing"
+    );
     let init_task = guest.symbols.address("init_task")?;
     Ok(BootMemory {
+        log: guest.platform.log,
         memory: guest.memory,
-        workspace: usize::try_from(start)?..usize::try_from(end)?,
+        workspace: start as usize..end as usize,
         init_task,
     })
 }

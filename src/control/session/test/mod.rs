@@ -31,6 +31,97 @@ fn started() -> anyhow::Result<Client> {
 }
 
 #[test]
+fn malformed_complete_frame_does_not_discard_the_next_request() -> anyhow::Result<()> {
+    let mut c = client()?;
+    c.input
+        .extend(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"stream\":0}}\n");
+    c.input
+        .extend(wire::encode(Format::Json, Message::Inspect { id: 8 })?);
+    let mut next = 12;
+    assert!(!c.process(&mut next)?);
+    assert!(!c.closing && c.input.is_empty());
+    assert!(matches!(
+        wire::decode(Format::Json, &c.output[0].bytes)?,
+        Some((
+            Message::Error {
+                id: Some(7),
+                code: -32600,
+                ..
+            },
+            _
+        ))
+    ));
+    assert!(matches!(
+        c.pending.pop_front(),
+        Some(Command::Inspect { stream: 12 })
+    ));
+    assert_eq!(c.requests.get(&12), Some(&8));
+    Ok(())
+}
+
+#[test]
+fn exhausted_stream_numbers_leave_inspection_available() -> anyhow::Result<()> {
+    let mut c = client()?;
+    c.next = wire::MAX_ID + 1;
+    let mut next = 1;
+    c.request(
+        Message::Exec {
+            id: 5,
+            argv: vec![b"cat".to_vec()],
+            tty: None,
+        },
+        &mut next,
+    )?;
+    assert!(matches!(
+        wire::decode(Format::Json, &c.output[0].bytes)?,
+        Some((
+            Message::Error {
+                id: Some(5),
+                code: -32000,
+                ..
+            },
+            _
+        ))
+    ));
+    assert!(c.sessions.is_empty() && !c.closing);
+    c.request(Message::Inspect { id: 6 }, &mut next)?;
+    assert!(matches!(
+        c.pending.pop_front(),
+        Some(Command::Inspect { stream: 1 })
+    ));
+    Ok(())
+}
+
+#[test]
+fn exhausted_tokens_reject_one_request_without_wrapping() -> anyhow::Result<()> {
+    let mut c = client()?;
+    let mut next = u64::MAX;
+    c.request(Message::Inspect { id: 9 }, &mut next)?;
+    assert_eq!(next, u64::MAX);
+    assert!(c.pending.is_empty() && !c.closing);
+    assert!(matches!(
+        wire::decode(Format::Json, &c.output[0].bytes)?,
+        Some((
+            Message::Error {
+                id: Some(9),
+                code: -32000,
+                ..
+            },
+            _
+        ))
+    ));
+    c.request(
+        Message::Subscribe {
+            id: 10,
+            events: vec![],
+        },
+        &mut next,
+    )?;
+    assert_eq!(c.subscription_request, Some(10));
+    Ok(())
+}
+
+#[test]
 fn pipelined_filter_changes_wait_for_their_own_confirmation() -> anyhow::Result<()> {
     let mut c = client()?;
     for message in [

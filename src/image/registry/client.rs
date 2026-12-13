@@ -1,9 +1,11 @@
+use crate::diagnostic::{bail, ensure};
+use crate::image::{ImageError, ImageResult};
 use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context as _, bail, ensure};
+use anyhow::Context as _;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use ureq::Agent;
@@ -70,7 +72,7 @@ struct Blob {
 }
 
 impl Blob {
-    fn archive_path(&self) -> anyhow::Result<String> {
+    fn archive_path(&self) -> ImageResult<String> {
         Ok(format!("blobs/sha256/{}", digest_hex(&self.digest)?))
     }
 }
@@ -101,7 +103,7 @@ impl Registry<'_> {
         reference: &ImageReference,
         output: impl Write,
         progress: &mut dyn Write,
-    ) -> anyhow::Result<String> {
+    ) -> ImageResult<String> {
         let token = self.anonymous_token(&reference.repository)?;
         let repository = Repository {
             registry: self,
@@ -124,7 +126,8 @@ impl Registry<'_> {
                             })
                             .then_some(entry.blob)
                     })
-                    .context("The image index does not contain linux/arm64")?;
+                    .context("The image index does not contain linux/arm64")
+                    .map_err(ImageError::Anyhow)?;
                 digest_hex(&descriptor.digest)?;
                 repository
                     .manifest(&descriptor.digest, Some(descriptor.size))?
@@ -138,7 +141,7 @@ impl Registry<'_> {
         Ok(digest)
     }
 
-    fn anonymous_token(&self, repository: &str) -> anyhow::Result<Option<String>> {
+    fn anonymous_token(&self, repository: &str) -> ImageResult<Option<String>> {
         let Some(endpoint) = self.token_endpoint else {
             return Ok(None);
         };
@@ -148,14 +151,17 @@ impl Registry<'_> {
             .query("service", "registry.docker.io")
             .query("scope", format!("repository:{repository}:pull"))
             .call()
-            .context("Requesting an anonymous Docker Hub token")?;
+            .context("Requesting an anonymous Docker Hub token")
+            .map_err(ImageError::Anyhow)?;
         let token: Token = serde_json::from_slice(&read_json(token.into_body().into_reader())?)
-            .context("Reading the anonymous Docker Hub token")?;
+            .context("Reading the anonymous Docker Hub token")
+            .map_err(ImageError::Anyhow)?;
         let token = token
             .token
             .or(token.access_token)
             .filter(|value| !value.is_empty())
-            .context("Docker Hub returned an empty token")?;
+            .context("Docker Hub returned an empty token")
+            .map_err(ImageError::Anyhow)?;
         Ok(Some(token))
     }
 }
@@ -183,7 +189,7 @@ struct Repository<'a> {
 }
 
 impl Repository<'_> {
-    fn get(&self, kind: &str, name: &str) -> anyhow::Result<ureq::Body> {
+    fn get(&self, kind: &str, name: &str) -> ImageResult<ureq::Body> {
         let url = format!("{}/v2/{}/{kind}/{name}", self.registry.endpoint, self.name);
         let mut request = self.registry.agent.get(&url);
         if kind == "manifests" {
@@ -194,7 +200,8 @@ impl Repository<'_> {
         }
         Ok(request
             .call()
-            .context("Fetching image from the registry")?
+            .context("Fetching image from the registry")
+            .map_err(ImageError::Anyhow)?
             .into_body())
     }
 
@@ -202,7 +209,7 @@ impl Repository<'_> {
         &self,
         selector: &str,
         size: Option<u64>,
-    ) -> anyhow::Result<(ManifestContent, String)> {
+    ) -> ImageResult<(ManifestContent, String)> {
         let raw = read_json(self.get("manifests", selector)?.into_reader())?;
         if let Some(size) = size {
             ensure!(
@@ -214,8 +221,9 @@ impl Repository<'_> {
         if selector.starts_with("sha256:") {
             ensure!(digest == selector, "Image manifest digest mismatch");
         }
-        let document: Document =
-            serde_json::from_slice(&raw).context("Reading the registry image manifest")?;
+        let document: Document = serde_json::from_slice(&raw)
+            .context("Reading the registry image manifest")
+            .map_err(ImageError::Anyhow)?;
         ensure!(
             document.schema_version == 2,
             "Unsupported registry manifest schema"
@@ -229,7 +237,7 @@ impl Repository<'_> {
         layers: &[Blob],
         output: impl Write,
         progress: &mut dyn Write,
-    ) -> anyhow::Result<()> {
+    ) -> ImageResult<()> {
         ensure!(
             config.size <= MAX_JSON_BYTES,
             "Image configuration is too large"
@@ -267,7 +275,8 @@ impl Repository<'_> {
         config_body.read_to_end(&mut config_bytes)?;
         config_body.verify(config)?;
         let metadata: Config = serde_json::from_slice(&config_bytes)
-            .context("Reading the registry image configuration")?;
+            .context("Reading the registry image configuration")
+            .map_err(ImageError::Anyhow)?;
         ensure!(
             (metadata.os.as_str(), metadata.architecture.as_str()) == ("linux", "arm64"),
             "Expected a linux/arm64 image"
@@ -305,7 +314,7 @@ impl Repository<'_> {
         Ok(())
     }
 
-    fn blob(&self, blob: &Blob) -> anyhow::Result<VerifiedBody<impl Read>> {
+    fn blob(&self, blob: &Blob) -> ImageResult<VerifiedBody<impl Read>> {
         digest_hex(&blob.digest)?;
         let body = self
             .get("blobs", &blob.digest)?
@@ -318,7 +327,7 @@ impl Repository<'_> {
     }
 }
 
-fn read_json(body: impl Read) -> anyhow::Result<Vec<u8>> {
+fn read_json(body: impl Read) -> ImageResult<Vec<u8>> {
     let mut bytes = Vec::new();
     body.take(MAX_JSON_BYTES + 1).read_to_end(&mut bytes)?;
     ensure!(
@@ -358,7 +367,7 @@ impl<R: Read> Read for VerifiedBody<R> {
 }
 
 impl<R: Read> VerifiedBody<R> {
-    fn verify(mut self, blob: &Blob) -> anyhow::Result<()> {
+    fn verify(mut self, blob: &Blob) -> ImageResult<()> {
         ensure!(
             self.body.limit() == 0 && self.body.get_mut().read(&mut [0])? == 0,
             "Image blob size mismatch: {}",

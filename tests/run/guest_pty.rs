@@ -311,3 +311,200 @@ print('reverse splice', flush=True)
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn pty_flow_control_preserves_input_and_wakes_the_writer() -> anyhow::Result<()> {
+    let script = r#"
+import errno, os, select, termios as t
+m, s = os.openpty()
+os.set_blocking(s, False)
+a = t.tcgetattr(s)
+a[0] = (a[0] | t.IXON) & ~t.IXANY
+a[3] |= t.ECHO | t.ICANON
+a[6][t.VSTOP], a[6][t.VSTART] = b'\x13', b'\x11'
+t.tcsetattr(s, t.TCSANOW, a)
+def writable():
+    return bool(select.select([], [s], [], 0)[1])
+with select.epoll() as ep:
+    ep.register(s, select.EPOLLOUT | select.EPOLLET)
+    assert ep.poll(1) == [(s, select.EPOLLOUT)]
+    os.write(s, b'before')
+    os.write(m, b'\x13line\n')
+    assert select.select([s], [], [], 1)[0] == [s]
+    assert os.read(s, 64) == b'line\n'
+    assert not writable()
+    try:
+        os.write(s, b'blocked')
+    except BlockingIOError as exc:
+        assert exc.errno == errno.EAGAIN
+    else:
+        raise AssertionError('write while stopped')
+    assert os.read(m, 64) == b'before'
+    assert not select.select([m], [], [], 0)[0]
+    os.write(m, b'\x11')
+    assert ep.poll(1) == [(s, select.EPOLLOUT)]
+    assert os.read(m, 64) == b'line\r\n'
+
+a[3] &= ~t.ECHO
+a[0] |= t.IXANY
+t.tcsetattr(s, t.TCSANOW, a)
+os.write(m, b'\x13x\n')
+assert select.select([s], [], [], 1)[0] and os.read(s, 64) == b'x\n'
+assert writable()
+t.tcflow(s, t.TCOOFF)
+os.write(m, b'\x11y\n')
+assert select.select([s], [], [], 1)[0] and os.read(s, 64) == b'y\n'
+assert not writable()
+t.tcflow(s, t.TCOON)
+assert writable()
+for op, char in [(t.TCIOFF, b'\x13'), (t.TCION, b'\x11')]:
+    t.tcflow(s, op)
+    assert os.read(m, 1) == char
+a[0] &= ~t.IXANY
+t.tcsetattr(s, t.TCSANOW, a)
+os.write(m, b'\x13z\n')
+assert select.select([s], [], [], 1)[0] and os.read(s, 64) == b'z\n'
+assert not writable()
+a[0] &= ~t.IXON
+t.tcsetattr(s, t.TCSANOW, a)
+assert writable()
+os.write(m, b'\x13\x11\n')
+assert select.select([s], [], [], 1)[0] and os.read(s, 64) == b'\x13\x11\n'
+os.close(s)
+os.close(m)
+print('flow-ok')
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"flow-ok\n");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn pty_canonical_editing_respects_utf8_and_extended_controls() -> anyhow::Result<()> {
+    let script = r#"
+import os, termios as t
+m, s = os.openpty()
+a = t.tcgetattr(s)
+a[0] |= 0x4000  # IUTF8
+a[1] = t.OPOST | t.OCRNL | t.ONLCR
+a[3] = (a[3] | t.ICANON | t.IEXTEN) & ~t.ECHO
+a[6][t.VERASE], a[6][t.VWERASE] = b'\x7f', b'\x17'
+t.tcsetattr(s, t.TCSANOW, a)
+os.write(m, 'aé\x7f\nabc x_1  \x17\n'.encode())
+assert os.read(s, 64) == b'a\n'
+assert os.read(s, 64) == b'abc \n'
+os.write(s, b'\r\n')
+assert os.read(m, 64) == b'\n\r\n'
+a[0] &= ~0x4000
+a[3] &= ~t.IEXTEN
+t.tcsetattr(s, t.TCSANOW, a)
+os.write(m, 'aé\x7f\x17\n'.encode())
+assert os.read(s, 64) == b'a\xc3\x17\n'
+os.close(s)
+os.close(m)
+print('editing-ok')
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"editing-ok\n");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn pty_job_control_preserves_transfers_and_detaches_only_the_caller() -> anyhow::Result<()> {
+    let script = r#"
+import errno, fcntl, os, select, signal, termios as t
+
+def rejected(code, fn, *args):
+    try:
+        fn(*args)
+    except OSError as e:
+        assert e.errno == code, (e, code)
+    else:
+        raise AssertionError(fn)
+
+leader = os.fork()
+if not leader:
+    os.setsid()
+    m, s = os.openpty()
+    fcntl.ioctl(s, t.TIOCSCTTY, 0)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+    a = t.tcgetattr(s)
+    a[3] = (a[3] | t.TOSTOP) & ~t.ECHO
+    t.tcsetattr(s, t.TCSANOW, a)
+    assert os.tcgetpgrp(s) == os.getpgrp()
+    os.write(m, b'one\ntwo\n')
+    for number in (signal.SIGTTIN, signal.SIGTTOU):
+        pid = os.fork()
+        if not pid:
+            signal.signal(number, signal.SIG_DFL)
+            os.setpgid(0, 0)
+            if number == signal.SIGTTIN:
+                assert os.read(s, 32) == b'one\n'
+            else:
+                assert os.write(s, b'resumed') == 7
+            os._exit(0)
+        child, status = os.waitpid(pid, os.WUNTRACED)
+        assert child == pid and os.WIFSTOPPED(status) and os.WSTOPSIG(status) == number, status
+        os.tcsetpgrp(s, pid)
+        os.kill(pid, signal.SIGCONT)
+        assert os.waitpid(pid, 0) == (pid, 0)
+        os.tcsetpgrp(s, os.getpgrp())
+    assert os.read(m, 64) == b'resumed'
+
+    pid = os.fork()
+    if not pid:
+        os.setpgid(0, 0)
+        signal.signal(signal.SIGTTIN, signal.SIG_IGN)
+        rejected(errno.EIO, os.read, s, 1)
+        assert os.writev(s, [b'a', b'b']) == 2
+        signal.signal(signal.SIGTTIN, signal.SIG_DFL)
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTTIN})
+        rejected(errno.EIO, os.readv, s, [bytearray(1)])
+        fcntl.ioctl(s, t.TIOCNOTTY, 0)
+        rejected(errno.ENXIO, os.open, '/dev/tty', os.O_RDONLY | os.O_NONBLOCK)
+        rejected(errno.ENOTTY, os.tcgetpgrp, s)
+        rejected(errno.ENOTTY, fcntl.ioctl, s, t.TIOCNOTTY, 0)
+        grandchild = os.fork()
+        if not grandchild:
+            rejected(errno.ENXIO, os.open, '/dev/tty', os.O_RDONLY | os.O_NONBLOCK)
+            assert os.read(s, 32) == b'two\n'
+            os._exit(0)
+        assert os.waitpid(grandchild, 0) == (grandchild, 0)
+        os._exit(0)
+    assert os.waitpid(pid, 0) == (pid, 0)
+    assert os.tcgetpgrp(s) == os.getpgrp()
+    assert os.read(m, 64) == b'ab'
+    assert not select.select([m], [], [], 0)[0]
+    os.close(os.open('/dev/tty', os.O_RDWR))
+    os.close(s)
+    os.close(m)
+    os._exit(0)
+assert os.waitpid(leader, 0) == (leader, 0)
+print('jobs-ok')
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"jobs-ok\n");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}

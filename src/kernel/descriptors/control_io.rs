@@ -1,9 +1,11 @@
 // The scheduler owns the opposite ends of ordinary guest pipes or a guest
 // PTY. Only the process ends enter the descriptor table and survive fork.
+use crate::diagnostic::Required as _;
+use crate::diagnostic::{DiagnosticError, bail, ensure};
+use crate::kernel::KernelResult;
 use std::cell::RefCell;
+use std::convert::Infallible;
 use std::rc::Rc;
-
-use anyhow::{Context as _, bail, ensure};
 
 use super::super::{
     Device, EventFile, FMODE_CAN_READ, FMODE_CAN_WRITE, FMODE_READ, FMODE_STREAM, FMODE_WRITE,
@@ -13,6 +15,7 @@ use super::PipeEnd;
 use crate::control::bridge::Size;
 use crate::kernel::job_control::JobControl;
 use crate::kernel::pty::{self, Endpoint};
+use crate::kernel::run::control::InstallError;
 
 pub(in crate::kernel::run) struct ControlIo {
     ports: Ports,
@@ -43,35 +46,32 @@ fn winsize(size: Size) -> [u8; 8] {
 }
 
 impl ControlIo {
-    pub(in crate::kernel::run) fn open(
-        tty: Option<Size>,
+    pub(in crate::kernel::run) fn pipes() -> (Self, ProcessIo) {
+        let [stdin, input] = PipeEnd::pair(0);
+        let [out, stdout] = PipeEnd::pair(0);
+        let [err, stderr] = PipeEnd::pair(0);
+        let ports = Ports::Pipes {
+            input: Some(input),
+            output: [out, err],
+        };
+        let ends = ProcessEnds::Pipes([stdin, stdout, stderr]);
+        (Self { ports }, ProcessIo { ends })
+    }
+
+    pub(in crate::kernel::run) fn terminal(
+        size: Size,
         jobs: &Rc<RefCell<JobControl>>,
         uid: u32,
     ) -> Result<(Self, ProcessIo), i32> {
-        let (ports, ends) = match tty {
-            None => {
-                let [stdin, input] = PipeEnd::pair(0);
-                let [out, stdout] = PipeEnd::pair(0);
-                let [err, stderr] = PipeEnd::pair(0);
-                (
-                    Ports::Pipes {
-                        input: Some(input),
-                        output: [out, err],
-                    },
-                    ProcessEnds::Pipes([stdin, stdout, stderr]),
-                )
-            }
-            Some(size) => {
-                let master = jobs
-                    .borrow_mut()
-                    .ptys
-                    .allocate(Rc::downgrade(jobs), uid, true)?;
-                master.pty.locked.set(false);
-                master.pty.size.set(winsize(size));
-                let slave = master.pty.open(false)?;
-                (Ports::Terminal(master), ProcessEnds::Terminal(slave))
-            }
-        };
+        let master = jobs
+            .borrow_mut()
+            .ptys
+            .allocate(Rc::downgrade(jobs), uid, true)?;
+        master.pty.locked.set(false);
+        master.pty.size.set(winsize(size));
+        let slave = master.pty.open(false)?;
+        let ports = Ports::Terminal(master);
+        let ends = ProcessEnds::Terminal(slave);
         Ok((Self { ports }, ProcessIo { ends }))
     }
 
@@ -92,19 +92,22 @@ impl ControlIo {
         &mut self,
         jobs: &RefCell<JobControl>,
         bytes: &[u8],
-    ) -> anyhow::Result<usize> {
+    ) -> Result<usize, DiagnosticError> {
         match &mut self.ports {
             Ports::Pipes { input, .. } => {
                 let Some(pipe) = input else {
                     return Ok(bytes.len());
                 };
-                match pipe.write(bytes.len() as u64, |n| Ok(Some(bytes[..n].to_vec())))? as i64 {
+                let Ok(written) =
+                    pipe.write::<Infallible>(bytes.len() as u64, |n| Ok(Some(bytes[..n].to_vec())));
+                match written as i64 {
                     -11 => Ok(0),
                     -32 => {
                         *input = None;
                         Ok(bytes.len())
                     }
-                    n => Ok(usize::try_from(n)?),
+                    n if n >= 0 && n as u64 <= bytes.len() as u64 => Ok(n as usize),
+                    n => bail!("Unexpected guest pipe write result ({n})"),
                 }
             }
             Ports::Terminal(master) => {
@@ -125,17 +128,17 @@ impl ControlIo {
     pub(in crate::kernel::run) fn close_input(
         &mut self,
         jobs: &RefCell<JobControl>,
-    ) -> anyhow::Result<bool> {
+    ) -> Result<bool, DiagnosticError> {
         match &mut self.ports {
             Ports::Pipes { input, .. } => {
                 *input = None;
                 Ok(true)
             }
             Ports::Terminal(master) => {
-                // A PTY has no half-close. Deliver the configured EOF character
-                // while keeping the master open for output and window changes.
+                // A PTY has no half-close. Preserve the output side even when
+                // the current line discipline has no way to signal input EOF.
                 let (eof, count) = master.pty.eof_input();
-                Ok(self.write(jobs, &[eof; 2][..count])? == count)
+                Ok(count == 0 || self.write(jobs, &[eof; 2][..count])? == count)
             }
         }
     }
@@ -145,26 +148,28 @@ impl ControlIo {
         &self,
         stderr: bool,
         max: usize,
-    ) -> anyhow::Result<Option<Vec<u8>>> {
+    ) -> Result<Option<Vec<u8>>, DiagnosticError> {
         ensure!(max > 0, "Missing control output credit");
         let mut bytes = Vec::new();
         match &self.ports {
             Ports::Pipes { output, .. } => {
                 let pipe = &output[usize::from(stderr)];
-                let n = pipe.read(max as u64, |_, chunk| {
+                let Ok(n) = pipe.read::<Infallible>(max as u64, |_, chunk| {
                     bytes.extend_from_slice(chunk);
                     Ok(chunk.len())
-                })? as i64;
+                });
+                let n = n as i64;
                 if n == -11 {
                     return Ok(None);
                 }
                 ensure!(n >= 0, "Reading guest pipe failed ({n})");
             }
             Ports::Terminal(master) if !stderr => {
-                match master.read(max, false, |data| {
+                let Ok(result) = master.read::<Infallible>(max, false, |data| {
                     bytes.extend_from_slice(data);
                     Ok(data.len())
-                })? {
+                });
+                match result {
                     Ok(_) | Err(5) => {} // EIO after the last slave closes.
                     Err(11) => return Ok(None),
                     Err(error) => bail!("Reading guest terminal failed ({error})"),
@@ -181,34 +186,43 @@ impl ProcessIo {
         self,
         kernel: &mut SyscallContext<'_, '_>,
         memory: &mut [u8],
-    ) -> anyhow::Result<()> {
-        kernel.stream_files.clear();
-        let pid = kernel.task.pid;
+    ) -> Result<(), InstallError> {
         if let ProcessEnds::Terminal(slave) = &self.ends {
             kernel
                 .task
                 .rootfs
                 .jobs
-                .borrow()
-                .attach_pty(pid, &slave.pty)
-                .map_err(std::io::Error::from_raw_os_error)?;
+                .borrow_mut()
+                .attach_pty(kernel.task.pid, &slave.pty)
+                .map_err(InstallError::Terminal)?;
         }
+        // Standard descriptors and their kernel backing already exist.
+        // Only corrupted worker state can prevent their replacement.
+        self.replace_streams(kernel, memory)
+            .map_err(InstallError::Internal)
+    }
+
+    fn replace_streams(
+        self,
+        kernel: &mut SyscallContext<'_, '_>,
+        memory: &mut [u8],
+    ) -> KernelResult<()> {
+        kernel.stream_files.clear();
         for fd in 0..3 {
             let file = kernel
                 .descriptor_file(fd as u32)
-                .context("Missing standard descriptor")?;
+                .or_invariant("Missing standard descriptor")?;
             let handle = kernel
                 .task
                 .files
                 .get_mut(&file)
-                .context("Missing standard file")?;
+                .or_invariant("Missing standard file")?;
             match &self.ends {
                 ProcessEnds::Pipes(ends) => {
                     let metadata = handle
                         .metadata
                         .as_mut()
-                        .context("Missing guest pipe metadata")?;
-                    metadata.inode = (1u64 << 63) | (pid << 32) | fd as u64;
+                        .or_invariant("Missing guest pipe metadata")?;
                     metadata.owner = kernel.task.credentials.effective();
                     kernel.pipes.insert(file, ends[fd].clone());
                 }
@@ -242,25 +256,25 @@ mod tests {
     fn terminal_eof_delivers_an_unterminated_line_then_a_zero_length_read() -> anyhow::Result<()> {
         let jobs = Rc::new(RefCell::new(JobControl::default()));
         let size = Size { rows: 24, cols: 80 };
-        let (mut io, process) = ControlIo::open(Some(size), &jobs, 0).unwrap();
+        let (mut io, process) = ControlIo::terminal(size, &jobs, 0).unwrap();
         let ProcessEnds::Terminal(slave) = process.ends else {
             panic!("expected a PTY");
         };
         assert_eq!(io.write(&jobs, b"abc")?, 3);
         assert!(io.close_input(&jobs)?);
-        let bytes = slave.read(80, false, |data| {
+        let bytes = slave.read::<Infallible>(80, false, |data| {
             assert_eq!(data, b"abc");
             Ok(data.len())
         })?;
         assert_eq!(bytes, Ok(3));
-        assert_eq!(slave.read(80, false, |_| Ok(0))?, Ok(0));
+        assert_eq!(slave.read::<Infallible>(80, false, |_| Ok(0))?, Ok(0));
         Ok(())
     }
 
     #[test]
     fn full_stdin_and_half_close_leave_both_outputs_readable() -> anyhow::Result<()> {
         let jobs = Rc::new(RefCell::new(JobControl::default()));
-        let (mut io, process) = ControlIo::open(None, &jobs, 0).unwrap();
+        let (mut io, process) = ControlIo::pipes();
         let ProcessEnds::Pipes([stdin, stdout, stderr]) = process.ends else {
             panic!("expected pipes");
         };
@@ -269,17 +283,17 @@ mod tests {
         assert_eq!(io.write(&jobs, b"x")?, 0);
         assert!(io.close_input(&jobs)?);
         let mut received = Vec::new();
-        stdin.read(stdin.capacity(), |_, chunk| {
+        stdin.read::<Infallible>(stdin.capacity(), |_, chunk| {
             received.extend_from_slice(chunk);
             Ok(chunk.len())
         })?;
         assert_eq!(received, data);
-        assert_eq!(stdin.read(1, |_, _| unreachable!())?, 0);
+        assert_eq!(stdin.read::<Infallible>(1, |_, _| unreachable!())?, 0);
 
         assert_eq!(io.read(false, 2)?, None);
         assert_eq!(io.read(true, 2)?, None);
-        stdout.write(3, |_| Ok(Some(vec![0, 255, 1])))?;
-        stderr.write(1, |_| Ok(Some(vec![2])))?;
+        stdout.write::<Infallible>(3, |_| Ok(Some(vec![0, 255, 1])))?;
+        stderr.write::<Infallible>(1, |_| Ok(Some(vec![2])))?;
         drop((stdout, stderr));
         assert_eq!(io.read(false, 2)?, Some(vec![0, 255]));
         assert_eq!(io.read(true, 2)?, Some(vec![2]));

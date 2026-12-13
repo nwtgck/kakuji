@@ -256,6 +256,22 @@ fn idle_header_read_times_out_and_thread_exits() -> anyhow::Result<()> {
 }
 
 #[test]
+fn unix_request_eof_keeps_the_response_open() -> io::Result<()> {
+    let (mut c, mut client) = pair()?;
+    client.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")?;
+    client.shutdown(Shutdown::Write)?;
+    c.request()?;
+    assert!(!c.disconnected()?);
+    let mut stream = c.stream(200, "text/plain")?;
+    assert!(!stream.disconnected()?);
+    stream.write_all(b"hi")?;
+    stream.finish()?;
+    drop(c);
+    assert!(response(client)?.ends_with("\r\n\r\n2\r\nhi\r\n0\r\n\r\n"));
+    Ok(())
+}
+
+#[test]
 fn peer_close_wakes_body_reader_and_is_detected_by_writer() -> anyhow::Result<()> {
     let (mut c, mut client) = pair()?;
     client.write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nx")?;

@@ -1,3 +1,5 @@
+use crate::cli::{CliError, CliResult};
+use std::io::{self, IsTerminal as _};
 use std::path::PathBuf;
 
 use anyhow::Context as _;
@@ -22,12 +24,20 @@ pub(super) struct PrepareArgs {
     output: Option<PathBuf>,
 }
 
-pub(super) fn prepare(args: PrepareArgs) -> anyhow::Result<u8> {
+pub(super) fn prepare(args: PrepareArgs) -> CliResult<u8> {
     let output = match args.output {
         Some(path) => PrepareOutput::Path(path),
-        None => PrepareOutput::Stream(
-            super::output::reserve_stdout().context("Reserving stdout for the prepared image")?,
-        ),
+        None => {
+            crate::diagnostic::ensure!(
+                !io::stdout().is_terminal(),
+                "Use -o FILE or redirect standard output to save the prepared image"
+            );
+            PrepareOutput::Stream(
+                super::output::reserve_stdout()
+                    .context("Reserving stdout for the prepared image")
+                    .map_err(CliError::Anyhow)?,
+            )
+        }
     };
     let executable = process::current_executable()?;
     let source = match args.source {
@@ -37,16 +47,20 @@ pub(super) fn prepare(args: PrepareArgs) -> anyhow::Result<u8> {
         Some(path) if path.as_os_str() != "-" => PrepareSource::Tar(path),
         _ => PrepareSource::Stdin,
     };
-    process::prepare_worker(&executable, source, output)
+    process::prepare_worker(&executable, source, output).map_err(CliError::Host)
 }
 
-pub(super) fn worker(stored: bool) -> anyhow::Result<u8> {
+pub(super) fn worker(stored: bool) -> CliResult<u8> {
     if stored {
         let [image, output] = process::receive_prepare_files()?;
-        crate::image::copy_prepared(image, output).context("Writing the stored Kakuji image")?;
+        crate::image::copy_prepared(image, output)
+            .context("Writing the stored Kakuji image")
+            .map_err(CliError::Anyhow)?;
     } else {
         let [image, spool, output] = process::receive_prepare_files()?;
-        crate::image::prepare(image, spool, output).context("Preparing the local Docker image")?;
+        crate::image::prepare(image, spool, output)
+            .context("Preparing the local Docker image")
+            .map_err(CliError::Anyhow)?;
     }
     Ok(0)
 }

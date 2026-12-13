@@ -1,10 +1,11 @@
+use crate::error::{BuildError, BuildResult, ensure};
 use std::env;
 use std::path::Path;
 use std::process::Command;
 
-use anyhow::{Context as _, ensure};
+use anyhow::Context as _;
 
-pub(crate) fn compile_ir(input: &Path, output: &Path, options: &[&str]) -> anyhow::Result<()> {
+pub(crate) fn compile_ir(input: &Path, output: &Path, options: &[&str]) -> BuildResult<()> {
     checked(
         clang()
             .args(["--target=aarch64-unknown-linux-gnu", "-x", "ir", "-c"])
@@ -15,7 +16,7 @@ pub(crate) fn compile_ir(input: &Path, output: &Path, options: &[&str]) -> anyho
     )
 }
 
-pub(crate) fn compile_guest_init(repo: &Path, output: &Path) -> anyhow::Result<()> {
+pub(crate) fn compile_guest_init(repo: &Path, output: &Path) -> BuildResult<()> {
     let target = repo.join("target/guest-init");
     checked(
         Command::new(env!("CARGO"))
@@ -37,7 +38,7 @@ pub(crate) fn compile_cpu(
     upstream: &Path,
     prefix: &Path,
     output: &Path,
-) -> anyhow::Result<()> {
+) -> BuildResult<()> {
     let cpu = repo.join("cpu/kwemu");
     let mut source = std::ffi::OsString::from("-Dupstream=");
     source.push(upstream);
@@ -65,7 +66,7 @@ pub(crate) fn compile_cpu(
     )
 }
 
-pub(crate) fn compile_worker_sandbox(repo: &Path, output: &Path) -> anyhow::Result<()> {
+pub(crate) fn compile_worker_sandbox(repo: &Path, output: &Path) -> BuildResult<()> {
     checked(
         clang()
             .args([
@@ -87,10 +88,11 @@ fn clang() -> Command {
     Command::new(env::var_os("CLANG").unwrap_or_else(|| "clang".into()))
 }
 
-fn checked(command: &mut Command) -> anyhow::Result<()> {
+fn checked(command: &mut Command) -> BuildResult<()> {
     let status = command
         .status()
-        .with_context(|| format!("Starting {command:?}"))?;
+        .with_context(|| format!("Starting {command:?}"))
+        .map_err(BuildError::Anyhow)?;
     ensure!(status.success(), "{command:?} failed with {status}");
     Ok(())
 }

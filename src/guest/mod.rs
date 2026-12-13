@@ -1,3 +1,4 @@
+use crate::kernel::{KernelError, KernelResult};
 pub(crate) mod diagnostic;
 pub(crate) mod io;
 pub(crate) mod memory;
@@ -8,11 +9,39 @@ mod test;
 
 use std::ffi::OsString;
 
-use anyhow::Context as _;
-
 use crate::host::process::WorkerFiles;
 use crate::image::{self, Launch};
 use io::GuestInput;
+
+pub(crate) struct EnvironmentConfig {
+    configured: Vec<String>,
+    overrides: crate::host::environment::GuestEnv,
+}
+
+impl EnvironmentConfig {
+    pub(crate) fn resolve(&mut self, home: &str, tty: bool, control: bool) -> Environments<'_> {
+        // Supply guest defaults before applying overrides. An explicit empty
+        // value or a request to remove a variable must survive this step.
+        for (prefix, value) in [
+            ("HOME=", home),
+            ("HOSTNAME=", crate::kernel::DEFAULT_HOSTNAME),
+            (
+                "PATH=",
+                "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            ),
+        ] {
+            if !self.configured.iter().any(|s| s.starts_with(prefix)) {
+                self.configured.push(format!("{prefix}{value}"));
+            }
+        }
+        let build = |tty| guest_environment(&self.configured, tty, self.overrides.entries());
+        Environments {
+            primary: build(tty),
+            primary_tty: tty,
+            alternate: control.then(|| build(!tty)),
+        }
+    }
+}
 
 // The image and explicit overrides are identical for every command. Only
 // the default TERM depends on whether this particular command has a PTY.
@@ -38,34 +67,24 @@ fn guest_environment<'a>(
     tty: bool,
     overrides: impl IntoIterator<Item = &'a [u8]>,
 ) -> Vec<&'a [u8]> {
-    let mut env: Vec<_> = configured.iter().map(String::as_bytes).collect();
-    // Describe the guest PTY without forwarding the host's environment. Keep
-    // explicit image settings, including TERM=dumb and an empty TERM.
-    if tty && !env.iter().any(|entry| entry.starts_with(b"TERM=")) {
-        env.push(b"TERM=xterm");
-    }
-    let mut overrides = overrides.into_iter().peekable();
-    if overrides.peek().is_none() {
-        return env;
-    }
-    let name = |entry: &'a [u8]| entry.split(|&b| b == b'=').next().unwrap_or_default();
-    let mut positions = std::collections::HashMap::new();
-    for (index, entry) in env.iter_mut().enumerate() {
-        // Image metadata can contain duplicate names. Avoid leaving stale
-        // copies behind when a variable is replaced or removed.
-        if *positions.entry(name(entry)).or_insert(index) != index {
-            *entry = &[];
-        }
-    }
-    // Keep the image's order. A bare override removes the variable, while
-    // NAME= is an explicit empty value. The last occurrence wins.
-    for entry in overrides {
-        let index = *positions.entry(name(entry)).or_insert_with(|| {
-            env.push(&[]);
+    let mut env = Vec::with_capacity(configured.len() + usize::from(tty));
+    let mut positions = std::collections::HashMap::with_capacity(configured.len());
+    // Resolve duplicate names the same way whether or not the command line
+    // supplied overrides. Keep the first position and the last value.
+    for entry in configured.iter().map(String::as_bytes).chain(overrides) {
+        let name = entry.split(|&b| b == b'=').next().unwrap_or_default();
+        let index = *positions.entry(name).or_insert_with(|| {
+            env.push(entry);
             env.len() - 1
         });
         env[index] = entry;
     }
+    // Describe the guest PTY without forwarding the host's environment. Keep
+    // explicit image settings, including TERM=dumb and an empty TERM.
+    if tty && !positions.contains_key(b"TERM".as_slice()) {
+        env.push(b"TERM=xterm");
+    }
+    // A bare override removes the variable, while NAME= is an empty value.
     env.retain(|entry| entry.contains(&b'='));
     env
 }
@@ -73,7 +92,7 @@ fn guest_environment<'a>(
 pub(crate) fn run_image(
     mut files: WorkerFiles,
     command: Option<Vec<OsString>>,
-) -> anyhow::Result<u8> {
+) -> KernelResult<u8> {
     let clock = std::cell::OnceCell::new();
     let start = || *clock.get_or_init(std::time::Instant::now);
     let events = (files.event_log.is_some() || files.control.is_some()).then(|| {
@@ -92,11 +111,15 @@ pub(crate) fn run_image(
     } else {
         launch(files, command, events, &mut ())
     };
+    worker_status(result)
+}
+
+fn worker_status(result: KernelResult<u8>) -> KernelResult<u8> {
     match result {
-        // The launcher went away during an idle wait. Report a hangup to
-        // the worker's reaper without printing a guest execution failure.
-        Err(error) if error.is::<io::LauncherClosed>() => Ok(129),
-        result => result,
+        Ok(status) => Ok(status),
+        // Report a hangup to the worker's reaper without printing a guest failure.
+        Err(error) if error.is_launcher_closed() => Ok(129),
+        Err(error) => Err(error),
     }
 }
 
@@ -105,7 +128,7 @@ fn launch(
     command: Option<Vec<OsString>>,
     events: Option<diagnostic::JsonLines>,
     observer: &mut impl crate::kernel::Observer,
-) -> anyhow::Result<u8> {
+) -> KernelResult<u8> {
     let (
         Launch {
             argv,
@@ -114,7 +137,8 @@ fn launch(
             user,
         },
         rootfs,
-    ) = image::load(files.image, files.spool, command).context("Preparing the guest rootfs")?;
+    ) = image::load(files.image, files.spool, command)
+        .map_err(|e| KernelError::Image(e).context("Preparing the guest rootfs"))?;
     if let Some(profile) = observer.profile() {
         profile.image_loaded();
     }
@@ -122,22 +146,17 @@ fn launch(
         .iter()
         .map(|arg| arg.as_encoded_bytes())
         .collect::<Vec<_>>();
-    let environments = Environments {
-        primary: guest_environment(&env, files.tty, files.env.entries()),
-        primary_tty: files.tty,
-        alternate: files
-            .control
-            .as_ref()
-            .map(|_| guest_environment(&env, !files.tty, files.env.entries())),
-    };
     crate::kernel::run_command(
         rootfs,
         files.cpu,
         &argv,
-        &environments,
+        EnvironmentConfig {
+            configured: env,
+            overrides: files.env,
+        },
         working_dir.as_bytes(),
         &user,
-        GuestInput::new(files.stdin, files.tty, files.signals),
+        GuestInput::new(files.stdin, files.tty, files.signals, files.stream_modes),
         files.mounts,
         files.gui,
         files.egress,

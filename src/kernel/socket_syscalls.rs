@@ -1,12 +1,16 @@
 use super::super::inet::{Family, Inet};
+use super::Iovec;
+use super::unix_socket_syscalls::MessageError;
+use crate::kernel::FileSlotError;
+use crate::kernel::{KernelError, KernelResult};
 use std::cell::Cell;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::rc::Rc;
 
 use crate::image::FileData;
-use anyhow::Context as _;
 
 use super::super::initramfs::FileMetadata;
+use super::super::netlink::RouteSocket;
 use super::super::tcp_loopback::{BUFFER_SIZE, WOULD_BLOCK};
 use super::super::udp::UdpSocket;
 use super::super::unix_socket::UnixSocket;
@@ -20,6 +24,8 @@ use super::{
     O_NONBLOCK, SyscallContext, TcpSocket, entry, io, read_u64, write_u16, write_u32, write_u64,
 };
 
+#[path = "netlink_syscalls.rs"]
+mod netlink_syscalls;
 #[path = "socket_options.rs"]
 mod socket_options;
 
@@ -41,14 +47,33 @@ pub(super) const MSG_NOSIGNAL: u64 = 0x4000;
 pub(super) const MSG_MORE: u64 = 0x8000;
 const TCP_SEND_FLAGS: u64 = MSG_DONTWAIT | MSG_NOSIGNAL | MSG_MORE;
 pub(super) const EFAULT: i32 = 14;
+pub(super) const SOCKADDR_STORAGE: u32 = 128;
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum AddressError {
+    #[error("Socket address rejected with errno {0}")]
+    Guest(i32),
+    #[error(transparent)]
+    Internal(KernelError),
+}
 
 pub(super) fn errno(error: i32) -> u64 {
     (-i64::from(error)) as u64
 }
 
+// Only for calls whose successful completion has no payload.
+pub(super) fn address_result(result: Result<(), AddressError>) -> KernelResult<u64> {
+    match result {
+        Ok(()) => Ok(0),
+        Err(AddressError::Guest(error)) => Ok(errno(error)),
+        Err(AddressError::Internal(error)) => Err(error),
+    }
+}
+
 pub(in super::super) enum Socket<'image> {
     Tcp(TcpSocket),
     Udp(UdpSocket),
+    Route(RouteSocket),
     Unix(UnixSocket<'image>),
 }
 
@@ -57,7 +82,7 @@ impl Socket<'_> {
         match self {
             Self::Tcp(tcp) => Some(&tcp.inet),
             Self::Udp(udp) => Some(&udp.inet),
-            Self::Unix(_) => None,
+            Self::Unix(_) | Self::Route(_) => None,
         }
     }
 
@@ -66,6 +91,7 @@ impl Socket<'_> {
             Self::Tcp(socket) => &socket.nonblocking,
             Self::Udp(socket) => &socket.nonblocking,
             Self::Unix(socket) => &socket.nonblocking,
+            Self::Route(socket) => &socket.nonblocking,
         }
     }
 
@@ -73,6 +99,7 @@ impl Socket<'_> {
         match self {
             Self::Tcp(socket) => socket.poll_events(),
             Self::Udp(socket) => socket.poll_state().0,
+            Self::Route(socket) => socket.poll_state().0,
             Self::Unix(socket) => socket.poll_events(),
         }
     }
@@ -81,6 +108,7 @@ impl Socket<'_> {
         match self {
             Self::Tcp(socket) => socket.poll_state(edge),
             Self::Udp(socket) => socket.poll_state(),
+            Self::Route(socket) => socket.poll_state(),
             Self::Unix(socket) => (socket.poll_events(), socket.poll_revisions()),
         }
     }
@@ -92,7 +120,7 @@ impl<'image> SyscallContext<'_, 'image> {
         memory: &mut [u8],
         call: u64,
         regs: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         if call == SYS_SOCKETPAIR {
             return self.socketpair(memory, regs);
         }
@@ -103,10 +131,17 @@ impl<'image> SyscallContext<'_, 'image> {
             if first == u64::from(super::unix_socket_syscalls::AF_UNIX) {
                 return self.open_unix_socket(memory, second as u32, third);
             }
+            if first == netlink_syscalls::AF_NETLINK && third == 0 {
+                return self.open_route_socket(memory, second as u32);
+            }
             let family = match first {
                 2 => Family::V4,
                 10 => Family::V6,
-                _ => return Ok(errno(97)), // EAFNOSUPPORT
+                _ => {
+                    self.events()
+                        .unsupported_family(first as i32, second as i32, third as i32);
+                    return Ok(errno(97)); // EAFNOSUPPORT
+                }
             };
             let kind = second as u32;
             let Some(network) = self.network.clone() else {
@@ -145,7 +180,7 @@ impl<'image> SyscallContext<'_, 'image> {
         let Some(socket) = self.sockets.get(&file).cloned() else {
             return Ok(errno(88)); // ENOTSOCK
         };
-        if receiving && !matches!(&*socket, Socket::Udp(_)) {
+        if receiving && matches!(&*socket, Socket::Tcp(_) | Socket::Unix(_)) {
             return self.receive_call(memory, socket, call, regs, second, third);
         }
         if matches!(call, SYS_SETSOCKOPT | SYS_GETSOCKOPT)
@@ -154,6 +189,7 @@ impl<'image> SyscallContext<'_, 'image> {
             return self.socket_option(memory, &socket, call, regs, second, third);
         }
         let result = match &*socket {
+            Socket::Route(route) => self.route_call(memory, call, regs, route, second, third),
             Socket::Tcp(tcp) => self.tcp_call(memory, call, regs, tcp, second, third),
             Socket::Udp(udp) => self.udp_call(memory, call, regs, udp, second, third),
             Socket::Unix(unix) => self.unix_socket_call(memory, unix, &socket, call, regs),
@@ -164,6 +200,7 @@ impl<'image> SyscallContext<'_, 'image> {
         {
             let protocol = match &*socket {
                 Socket::Tcp(_) => "tcp",
+                Socket::Route(_) => "netlink",
                 Socket::Udp(_) => "udp",
                 Socket::Unix(_) => "unix",
             };
@@ -189,12 +226,13 @@ impl<'image> SyscallContext<'_, 'image> {
         socket: &TcpSocket,
         second: u64,
         third: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         let result = match call {
             SYS_BIND | SYS_CONNECT => {
-                let address = match self.read_socket_address(&socket.inet, second, third as u32)? {
+                let address = match self.read_socket_address(&socket.inet, second, third as u32) {
                     Ok(address) => address,
-                    Err(error) => return Ok(errno(error)),
+                    Err(AddressError::Guest(error)) => return Ok(errno(error)),
+                    Err(AddressError::Internal(error)) => return Err(error),
                 };
                 if call == SYS_BIND {
                     socket.bind(address)
@@ -203,7 +241,7 @@ impl<'image> SyscallContext<'_, 'image> {
                 }
             }
             SYS_LISTEN => socket.listen(second as i32),
-            SYS_SHUTDOWN if second == 1 => socket.peer_addr().map(|_| socket.shutdown_write()),
+            SYS_SHUTDOWN => socket.shutdown(second as u32),
             SYS_SETSOCKOPT | SYS_GETSOCKOPT => {
                 const TCP_NODELAY: u64 = 1;
                 const TCP_KEEPIDLE: u64 = 4;
@@ -233,7 +271,7 @@ impl<'image> SyscallContext<'_, 'image> {
                         (IPPROTO_TCP, TCP_KEEPCNT) => u32::from(keepalive.probes),
                         _ => return Ok(errno(92)), // ENOPROTOOPT
                     };
-                    return self.store_socket_value(value, len, &option.to_le_bytes(), false);
+                    return self.store_socket_option(value, len, &option.to_le_bytes());
                 }
                 if len < 4 {
                     return Ok(errno(22));
@@ -276,7 +314,7 @@ impl<'image> SyscallContext<'_, 'image> {
                         Err(error) => return Ok(errno(error)),
                     }
                 };
-                self.write_socket_address(second, third, address)?
+                return address_result(self.write_socket_address(second, third, address));
             }
             SYS_ACCEPT | SYS_ACCEPT4 => {
                 let flags = if call == SYS_ACCEPT4 {
@@ -294,14 +332,19 @@ impl<'image> SyscallContext<'_, 'image> {
                     Ok(accepted) => accepted,
                     Err(error) => {
                         let result = self.socket_result(socket.nonblocking.get(), Err(error), 0);
-                        self.poll_wait.tcp_listener = self.waiting;
+                        self.poll_wait.allow_idle = self.waiting;
                         return Ok(result);
                     }
                 };
                 if second != 0 {
-                    let peer = accepted.peer_addr().ok().context("Missing accepted peer")?;
-                    if let Err(error) = self.write_socket_address(second, third, peer)? {
-                        return Ok(errno(error));
+                    let peer = match accepted.peer_addr() {
+                        Ok(peer) => peer,
+                        Err(error) => return Ok(errno(error)),
+                    };
+                    match self.write_socket_address(second, third, peer) {
+                        Ok(()) => {}
+                        Err(AddressError::Guest(error)) => return Ok(errno(error)),
+                        Err(AddressError::Internal(error)) => return Err(error),
                     }
                 }
                 return self.install_socket(memory, fd, Socket::Tcp(accepted), flags);
@@ -322,20 +365,22 @@ impl<'image> SyscallContext<'_, 'image> {
         fd: u32,
         socket: Socket<'image>,
         flags: u32,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         const S_IFSOCK: u16 = 0o140000;
-        let file = self.task.open(memory, FileData::Bytes(b""))?;
-        let handle = self
-            .task
-            .files
-            .get_mut(&file)
-            .context("Missing socket file")?;
+        let inode = self.task.rootfs.new_stream_inode();
+        let owner = self.task.credentials.effective();
+        let (file, handle) = match self.task.open(memory, FileData::Bytes(b"")) {
+            Ok(pair) => pair,
+            Err(FileSlotError::Full) => return Ok(-23i64 as u64),
+            Err(FileSlotError::Occupied(error)) => return Err(KernelError::Diagnostic(error)),
+            Err(FileSlotError::Memory(error)) => return Err(KernelError::Memory(error)),
+        };
         let mode = S_IFSOCK | 0o777;
         write_u16(memory, handle.inode, mode)?;
         handle.metadata = Some(FileMetadata {
-            inode: (3u64 << 62) | self.task.pid << 32 | u64::from(fd),
+            inode,
             mode,
-            owner: (0, 0),
+            owner,
             links: 1,
             size: 0,
             device: 0,
@@ -363,10 +408,30 @@ impl<'image> SyscallContext<'_, 'image> {
         );
         let socket = Rc::new(socket);
         if matches!(&*socket, Socket::Unix(_)) {
-            self.unix_sockets.track(&socket);
+            self.unix_sockets.track(inode, &socket);
         }
         self.sockets.insert(file, socket);
         Ok(u64::from(fd))
+    }
+
+    // Linux move_addr_to_kernel copies the entire declared range before
+    // any protocol-specific fields are inspected.
+    pub(super) fn load_sockaddr(
+        &mut self,
+        address: u64,
+        length: u32,
+    ) -> Result<Vec<u8>, AddressError> {
+        if length > SOCKADDR_STORAGE {
+            return Err(AddressError::Guest(22)); // EINVAL, including negative lengths
+        }
+        match self
+            .cpu
+            .user_read(&self.task.user, address, length as usize)
+        {
+            Ok(Some(bytes)) => Ok(bytes),
+            Ok(None) => Err(AddressError::Guest(EFAULT)),
+            Err(error) => Err(AddressError::Internal(error)),
+        }
     }
 
     fn read_socket_address(
@@ -374,27 +439,27 @@ impl<'image> SyscallContext<'_, 'image> {
         inet: &Inet,
         address: u64,
         length: u32,
-    ) -> anyhow::Result<Result<SocketAddr, i32>> {
+    ) -> Result<SocketAddr, AddressError> {
+        let bytes = self.load_sockaddr(address, length)?;
         // Linux accepts the legacy sockaddr_in6 without sin6_scope_id.
         // Neither loopback nor a wildcard address needs a scope.
         let size = match inet.family {
             Family::V4 => SOCKADDR_IN_SIZE,
             Family::V6 => SOCKADDR_IN6_SIZE - 4,
         };
-        if length < size as u32 {
-            return Ok(Err(22)); // EINVAL
+        if bytes.len() < size {
+            return Err(AddressError::Guest(22)); // EINVAL
         }
-        let Some(bytes) = self.cpu.user_read(&self.task.user, address, size)? else {
-            return Ok(Err(EFAULT));
-        };
         if u16::from_le_bytes([bytes[0], bytes[1]]) != inet.family as u16 {
-            return Ok(Err(97)); // EAFNOSUPPORT
+            return Err(AddressError::Guest(97)); // EAFNOSUPPORT
         }
         let port = u16::from_be_bytes([bytes[2], bytes[3]]);
         let addr = match inet.family {
             Family::V4 => (Ipv4Addr::new(bytes[4], bytes[5], bytes[6], bytes[7]), port).into(),
             Family::V6 => {
-                let ip = Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[8..24])?);
+                let mut address = [0; 16];
+                address.copy_from_slice(&bytes[8..24]);
+                let ip = Ipv6Addr::from(address);
                 if let Some(v4) = ip.to_ipv4_mapped() {
                     (v4, port).into()
                 } else {
@@ -402,7 +467,7 @@ impl<'image> SyscallContext<'_, 'image> {
                 }
             }
         };
-        Ok(Ok(addr))
+        Ok(addr)
     }
 
     fn write_socket_address(
@@ -410,11 +475,7 @@ impl<'image> SyscallContext<'_, 'image> {
         address: u64,
         length: u64,
         endpoint: SocketAddr,
-    ) -> anyhow::Result<Result<(), i32>> {
-        let Some(size) = self.cpu.user_read(&self.task.user, length, 4)? else {
-            return Ok(Err(EFAULT));
-        };
-        let size = u32::from_le_bytes(size.try_into().expect("four-byte socklen_t"));
+    ) -> Result<(), AddressError> {
         let mut bytes = [0; SOCKADDR_IN6_SIZE];
         bytes[2..4].copy_from_slice(&endpoint.port().to_be_bytes());
         let written = match endpoint {
@@ -429,12 +490,56 @@ impl<'image> SyscallContext<'_, 'image> {
                 SOCKADDR_IN6_SIZE
             }
         };
-        if self.store_user(address, &bytes[..written.min(size as usize)])? != 0
-            || self.store_user(length, &(written as u32).to_le_bytes())? != 0
-        {
-            return Ok(Err(EFAULT));
+        self.store_sockaddr(address, length, &bytes[..written])
+    }
+
+    // move_addr_to_user reports the full length even when the address is truncated.
+    pub(super) fn store_sockaddr(
+        &mut self,
+        address: u64,
+        length: u64,
+        value: &[u8],
+    ) -> Result<(), AddressError> {
+        let size = match self.cpu.user_read(&self.task.user, length, 4) {
+            Ok(Some(bytes)) => i32::from_le_bytes(bytes.as_chunks::<4>().0[0]),
+            Ok(None) => return Err(AddressError::Guest(EFAULT)),
+            Err(error) => return Err(AddressError::Internal(error)),
+        };
+        if size < 0 {
+            return Err(AddressError::Guest(22));
         }
-        Ok(Ok(()))
+        let bytes = &value[..value.len().min(size as usize)];
+        let full_size = (value.len() as u32).to_le_bytes();
+        for (pointer, data) in [(length, full_size.as_slice()), (address, bytes)] {
+            match self.store_user(pointer, data) {
+                Ok(0) => {}
+                Ok(_) => return Err(AddressError::Guest(EFAULT)),
+                Err(error) => return Err(AddressError::Internal(error)),
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn store_socket_option(
+        &mut self,
+        address: u64,
+        length: u64,
+        value: &[u8],
+    ) -> KernelResult<u64> {
+        let Some(size) = self.cpu.user_read(&self.task.user, length, 4)? else {
+            return Ok(errno(EFAULT));
+        };
+        let size = u32::from_le_bytes(size.as_chunks::<4>().0[0]);
+        if (size as i32) < 0 {
+            return Ok(errno(22));
+        }
+        let count = value.len().min(size as usize);
+        if self.store_user(address, &value[..count])? != 0
+            || self.store_user(length, &(count as u32).to_le_bytes())? != 0
+        {
+            return Ok(errno(EFAULT));
+        }
+        Ok(0)
     }
 
     pub(super) fn send_socket(
@@ -443,31 +548,79 @@ impl<'image> SyscallContext<'_, 'image> {
         address: u64,
         count: u64,
         flags: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         match socket {
+            Socket::Route(socket) => self.route_send(socket, address, count, flags),
             Socket::Tcp(socket) => self.tcp_send(socket, address, count, flags),
             Socket::Udp(socket) => self.udp_send(socket, address, count, flags, None),
             Socket::Unix(socket) => self.unix_send(socket, address, count, flags),
         }
     }
 
+    pub(super) fn write_socket_vectors(
+        &mut self,
+        socket: &Socket<'image>,
+        vectors: &[Iovec],
+        count: u64,
+    ) -> KernelResult<u64> {
+        let result = match socket {
+            Socket::Unix(socket) => {
+                let sender = self.message_credentials();
+                socket.send(count, sender, Default::default(), |limit| {
+                    self.load_vectors(vectors, 0, limit)
+                })?
+            }
+            Socket::Udp(socket) => {
+                if count > crate::network::MAX_DATAGRAM as u64 {
+                    return Ok(errno(90)); // EMSGSIZE
+                }
+                let Some(bytes) = self.load_vectors(vectors, 0, count as usize)? else {
+                    return Ok(errno(EFAULT));
+                };
+                socket.send(&bytes, None, false, self.events())
+            }
+            Socket::Route(socket) => {
+                if count > super::super::netlink::MAX_REQUEST as u64 {
+                    return Ok(errno(90));
+                }
+                let Some(bytes) = self.load_vectors(vectors, 0, count as usize)? else {
+                    return Ok(errno(EFAULT));
+                };
+                socket.send(&bytes, self.task.pid as u32)
+            }
+            Socket::Tcp(socket) => {
+                let Some(bytes) =
+                    self.load_vectors(vectors, 0, count.min(BUFFER_SIZE as u64) as usize)?
+                else {
+                    return Ok(errno(EFAULT));
+                };
+                socket.send(&bytes)
+            }
+        };
+        Ok(self.socket_result(socket.nonblocking().get(), result, 0))
+    }
+
     pub(super) fn read_socket(
         &mut self,
         socket: &Socket<'image>,
-        address: u64,
+        vectors: &[Iovec],
         count: u64,
-    ) -> anyhow::Result<u64> {
-        let store = |bytes: &[u8]| Ok(bytes.len() - self.store_user(address, bytes)?);
+    ) -> KernelResult<u64> {
+        let store = |bytes: &[u8]| self.store_socket_chunk(vectors, 0, bytes);
         let result = match socket {
             Socket::Tcp(socket) => {
                 socket.receive(count.min(BUFFER_SIZE as u64) as usize, false, store)?
             }
-            Socket::Udp(socket) => return self.udp_receive(socket, address, count, 0, None),
+            Socket::Route(socket) => {
+                return self.route_receive_vectors(socket, vectors, 0, None, None);
+            }
+            Socket::Udp(socket) => return self.udp_receive(socket, vectors, count, 0, None),
             Socket::Unix(socket) => {
                 let received = socket.receive(count as usize, false, false, store)?;
-                if received
-                    .as_ref()
-                    .is_ok_and(|result| !result.files.is_empty())
+                if matches!(received, Err(EFAULT))
+                    || received
+                        .as_ref()
+                        .is_ok_and(|result| !result.files.is_empty())
                 {
                     self.unix_sockets.roots_changed();
                 }
@@ -483,7 +636,7 @@ impl<'image> SyscallContext<'_, 'image> {
         address: u64,
         count: u64,
         flags: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         if flags & !TCP_SEND_FLAGS != 0 {
             return Ok(errno(95)); // EOPNOTSUPP
         }
@@ -494,32 +647,24 @@ impl<'image> SyscallContext<'_, 'image> {
         Ok(self.socket_result(socket.nonblocking.get(), socket.send(&bytes), flags))
     }
 
-    fn tcp_sendmsg(&mut self, socket: &TcpSocket, address: u64, flags: u64) -> anyhow::Result<u64> {
+    fn tcp_sendmsg(&mut self, socket: &TcpSocket, address: u64, flags: u64) -> KernelResult<u64> {
         if flags & !TCP_SEND_FLAGS != 0 {
             return Ok(errno(95));
         }
-        let message = match self.load_message(address)? {
+        let message = match self.load_message(address) {
             Ok(message) => message,
-            Err(error) => return Ok(errno(error)),
+            Err(MessageError::InvalidLength) => return Ok(errno(22)),
+            Err(MessageError::TooManyVectors) => return Ok(errno(90)),
+            Err(MessageError::Fault) => return Ok(errno(EFAULT)),
+            Err(MessageError::Internal(error)) => return Err(error),
         };
         let count = message.len.min(BUFFER_SIZE as u64) as usize;
         if message.control_len != 0 {
             return Ok(errno(95));
         }
-        let mut data = Vec::with_capacity(count);
-        for vector in &message.vectors {
-            if data.len() == count {
-                break;
-            }
-            let length = vector.len.min((count - data.len()) as u64) as usize;
-            let Some(bytes) = self
-                .cpu
-                .user_read(&self.task.user, vector.address, length)?
-            else {
-                return Ok(errno(EFAULT));
-            };
-            data.extend_from_slice(&bytes);
-        }
+        let Some(data) = self.load_vectors(&message.vectors, 0, count)? else {
+            return Ok(errno(EFAULT));
+        };
         Ok(self.socket_result(socket.nonblocking.get(), socket.send(&data), flags))
     }
 

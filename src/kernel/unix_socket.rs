@@ -60,6 +60,14 @@ struct Span<'image> {
     files: Vec<OpenFile<'image>>,
 }
 
+#[derive(Debug, thiserror::Error)]
+enum CopyError {
+    #[error("Failed to copy queued socket data")]
+    Retained,
+    #[error("Discarded a packet with {rights} descriptors after a failed copy")]
+    DiscardedPacket { rights: usize },
+}
+
 enum Queue<'image> {
     Stream {
         bytes: VecDeque<u8>,
@@ -150,13 +158,13 @@ impl<'image> Queue<'image> {
         }
     }
 
-    fn receive(
+    fn receive<E>(
         &mut self,
         count: usize,
         peek: bool,
         pass_credentials: bool,
-        store: impl FnOnce(&[u8]) -> anyhow::Result<usize>,
-    ) -> anyhow::Result<Result<Received<'image>, i32>> {
+        store: impl FnOnce(&[u8]) -> Result<usize, E>,
+    ) -> Result<Result<Received<'image>, CopyError>, E> {
         let (data, packet_size, sender, rights) = match self {
             Self::Stream { bytes, spans } => {
                 let sender = spans
@@ -194,8 +202,10 @@ impl<'image> Queue<'image> {
         };
         let count = data.len().min(count);
         let copied = store(&data[..count])?;
-        if count != 0 && copied == 0 {
-            return Ok(Err(EFAULT));
+        // A fault leaves stream bytes queued. A non-peeking datagram read
+        // has already taken the record, including any attached descriptors.
+        if copied != count && (peek || packet_size.is_none()) {
+            return Ok(Err(CopyError::Retained));
         }
         let files = match (&mut *self, rights) {
             (Self::Stream { spans, .. }, Some((index, start))) if copied > start => {
@@ -227,6 +237,11 @@ impl<'image> Queue<'image> {
                     *queued_bytes -= length;
                 }
             }
+        }
+        if copied != count {
+            return Ok(Err(CopyError::DiscardedPacket {
+                rights: files.len(),
+            }));
         }
         Ok(Ok(Received {
             copied,
@@ -365,6 +380,34 @@ impl<'image> UnixSocket<'image> {
         self.bound.set(name).map_err(|_| 22)
     }
 
+    fn append_row(&self, bytes: &mut Vec<u8>, inode: u64) {
+        let flags = if self.listening() { 0x10000 } else { 0 };
+        let state = if inode == 0 {
+            2
+        } else if self.peer_name().is_ok() {
+            3
+        } else {
+            1
+        };
+        // Count the table, file or accept queue, and a live peer. Duplicating
+        // the file descriptor does not create another socket or peer.
+        let peer = self
+            .connection
+            .get()
+            .is_some_and(|c| Rc::strong_count(&c.endpoints) > 1);
+        let refs = 2 + u32::from(peer);
+        let kind = self.kind();
+        bytes.extend_from_slice(
+            format!("00000000: {refs:08X} 00000000 {flags:08X} {kind:04X} {state:02X} {inode:5}")
+                .as_bytes(),
+        );
+        if !self.local_name().is_empty() {
+            bytes.push(b' ');
+            bytes.extend_from_slice(self.local_name());
+        }
+        bytes.push(b'\n');
+    }
+
     pub(super) fn local_name(&self) -> &[u8] {
         self.bound.get().map_or(b"", Vec::as_slice)
     }
@@ -480,13 +523,13 @@ impl<'image> UnixSocket<'image> {
         }
     }
 
-    pub(super) fn send(
+    pub(super) fn send<E>(
         &self,
         count: u64,
         sender: Credentials,
         ancillary: Ancillary<'image>,
-        load: impl FnOnce(usize) -> anyhow::Result<Option<Vec<u8>>>,
-    ) -> anyhow::Result<Result<usize, i32>> {
+        load: impl FnOnce(usize) -> Result<Option<Vec<u8>>, E>,
+    ) -> Result<Result<usize, i32>, E> {
         let Some(connection) = self.connection.get() else {
             return Ok(Err(107));
         };
@@ -558,13 +601,13 @@ impl<'image> UnixSocket<'image> {
             })
     }
 
-    pub(super) fn receive(
+    pub(super) fn receive<E>(
         &self,
         count: usize,
         peek: bool,
         dont_wait: bool,
-        store: impl FnOnce(&[u8]) -> anyhow::Result<usize>,
-    ) -> anyhow::Result<Result<Received<'image>, i32>> {
+        store: impl FnOnce(&[u8]) -> Result<usize, E>,
+    ) -> Result<Result<Received<'image>, i32>, E> {
         if matches!(self.kind, SocketKind::Stream) && count == 0 {
             return Ok(Ok(Received::default()));
         }
@@ -593,9 +636,16 @@ impl<'image> UnixSocket<'image> {
                 Err(EAGAIN)
             });
         }
-        let result = queue.receive(count, peek, endpoint.pass_credentials, store)?;
-        if !peek && let Ok(received) = &result {
-            endpoint.queued_rights -= received.files.len();
+        let (result, rights) = match queue.receive(count, peek, endpoint.pass_credentials, store)? {
+            Ok(received) => {
+                let rights = received.files.len();
+                (Ok(received), rights)
+            }
+            Err(CopyError::Retained) => return Ok(Err(EFAULT)),
+            Err(CopyError::DiscardedPacket { rights }) => (Err(EFAULT), rights),
+        };
+        if !peek {
+            endpoint.queued_rights -= rights;
             endpoint.write_revision = endpoint.write_revision.wrapping_add(1);
         }
         Ok(result)
@@ -708,7 +758,7 @@ impl Drop for UnixSocket<'_> {
 // tables and messages reachable from them keep those queues alive.
 #[derive(Default)]
 pub(super) struct UnixSocketRegistry<'image> {
-    sockets: RefCell<Vec<Weak<Socket<'image>>>>,
+    sockets: RefCell<Vec<(u64, Weak<Socket<'image>>)>>,
     bound: RefCell<BTreeMap<u64, Weak<Socket<'image>>>>,
     has_passed_sockets: Cell<bool>,
     dirty: Cell<bool>,
@@ -725,12 +775,32 @@ impl<'image> UnixSocketRegistry<'image> {
         self.bound.borrow().get(&inode).and_then(Weak::upgrade)
     }
 
-    pub(super) fn track(&self, socket: &Rc<Socket<'image>>) {
+    pub(super) fn track(&self, inode: u64, socket: &Rc<Socket<'image>>) {
         let mut sockets = self.sockets.borrow_mut();
         if sockets.len() == sockets.capacity() {
-            sockets.retain(|socket| socket.strong_count() != 0);
+            sockets.retain(|(_, socket)| socket.strong_count() != 0);
         }
-        sockets.push(Rc::downgrade(socket));
+        sockets.push((inode, Rc::downgrade(socket)));
+    }
+
+    pub(super) fn listing(&self) -> Vec<u8> {
+        let mut bytes = b"Num       RefCount Protocol Flags    Type St Inode Path\n".to_vec();
+        for (inode, socket) in self.sockets.borrow().iter() {
+            let Some(socket) = socket.upgrade() else {
+                continue;
+            };
+            let Socket::Unix(endpoint) = &*socket else {
+                continue;
+            };
+            endpoint.append_row(&mut bytes, *inode);
+            if let Some(listener) = endpoint.listener.borrow().as_ref() {
+                for pending in &listener.pending {
+                    // A connection waiting for accept has no file inode yet.
+                    pending.append_row(&mut bytes, 0);
+                }
+            }
+        }
+        bytes
     }
 
     pub(super) fn passed_sockets(&self) {
@@ -755,20 +825,25 @@ impl<'image> UnixSocketRegistry<'image> {
             }
         }
         let mut sockets = self.sockets.borrow_mut();
-        for socket in sockets.iter().filter_map(Weak::upgrade) {
+        for socket in sockets.iter().filter_map(|(_, socket)| socket.upgrade()) {
             if !live.contains(&Rc::as_ptr(&socket))
                 && let Socket::Unix(endpoint) = &*socket
             {
                 endpoint.discard_incoming();
             }
         }
-        sockets.retain(|socket| socket.strong_count() != 0);
+        sockets.retain(|(_, socket)| socket.strong_count() != 0);
     }
 }
 
 impl Drop for UnixSocketRegistry<'_> {
     fn drop(&mut self) {
-        for socket in self.sockets.get_mut().iter().filter_map(Weak::upgrade) {
+        for socket in self
+            .sockets
+            .get_mut()
+            .iter()
+            .filter_map(|(_, socket)| socket.upgrade())
+        {
             if let Socket::Unix(endpoint) = &*socket {
                 endpoint.discard_incoming();
             }

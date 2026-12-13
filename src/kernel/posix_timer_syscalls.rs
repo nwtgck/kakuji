@@ -1,5 +1,6 @@
 //! AArch64 POSIX timer ABI. Timers belong to the thread group and are
 //! discarded on exec, unlike the process's ITIMER_REAL alarm.
+use crate::kernel::KernelResult;
 use std::time::{Duration, Instant};
 
 use crate::kernel::job_control::{Notification, SIGALRM};
@@ -20,7 +21,7 @@ const SIGEV_THREAD: u64 = 2;
 const SIGEV_THREAD_ID: u64 = 4;
 
 impl SyscallContext<'_, '_> {
-    fn create_posix_timer(&mut self, clock: u64, event: u64, output: u64) -> anyhow::Result<u64> {
+    fn create_posix_timer(&mut self, clock: u64, event: u64, output: u64) -> KernelResult<u64> {
         match clock {
             CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_BOOTTIME | CLOCK_TAI => {}
             8 | 9 => return Ok(errno(1)), // Alarm clocks require CAP_WAKE_ALARM.
@@ -82,7 +83,7 @@ impl SyscallContext<'_, '_> {
         memory: &[u8],
         call: u64,
         regs: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         let first = read_u32(memory, regs)?;
         let second = read_u64(memory, regs + 8)?;
         if call == SYS_TIMER_CREATE {
@@ -107,7 +108,7 @@ impl SyscallContext<'_, '_> {
             let Some(bytes) = self.cpu.user_read(&self.task.user, input, 32)? else {
                 return Ok(errno(14));
             };
-            let Some(spec) = read_itimerspec(&bytes)? else {
+            let Some(spec) = read_itimerspec(&bytes) else {
                 return Ok(errno(22));
             };
             Some(spec)
@@ -126,10 +127,10 @@ impl SyscallContext<'_, '_> {
         };
         let output = if let Some((interval, value)) = new {
             let origin = if second & TIMER_ABSTIME != 0 {
-                let Some(origin) = self.clocks.time(clock)? else {
-                    return Ok(errno(22));
-                };
-                origin
+                match self.clocks.time(clock) {
+                    Ok(origin) => origin,
+                    Err(error) => return Ok(error.errno()),
+                }
             } else {
                 Duration::ZERO
             };

@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 
+use crate::error::{BuildError, BuildResult, bail, ensure};
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 
-use anyhow::{Context as _, bail, ensure};
+use anyhow::Context as _;
 
 mod boot_translate;
 mod elf_translate;
@@ -15,6 +16,8 @@ mod layout;
 mod pipeline;
 mod syntax;
 mod syscall_translate;
+#[cfg(test)]
+mod test;
 
 use ir::{
     Address, Call, Comparison, Expression, Function, FunctionMode, Instruction, Operand,
@@ -191,8 +194,18 @@ fn emit_expression(expression: &Expression) -> String {
                 Comparison::UnsignedLess => ("<", 'u'),
                 Comparison::UnsignedLessOrEqual => ("<=", 'u'),
             };
-            let ty = format!("{signedness}{}", width.bits().max(8));
-            format!("u64::from(({left} as {ty}) {operator} ({right} as {ty}))")
+            let operand = |value: &Operand| {
+                let bits = width.bits();
+                if bits < 8 {
+                    // Align the IR sign bit with bit 7 before interpreting the
+                    // byte. The same shift preserves unsigned ordering.
+                    let shift = 8 - bits;
+                    format!("(({value} << {shift}) as {signedness}8)")
+                } else {
+                    format!("({value} as {signedness}{bits})")
+                }
+            };
+            format!("u64::from({} {operator} {})", operand(left), operand(right))
         }
         Expression::AddressCompare(comparison, left, right) => {
             let operator = match comparison {
@@ -222,6 +235,7 @@ fn emit_expression(expression: &Expression) -> String {
         Expression::SignedDiv64(value, divisor) => {
             format!("(({value} as i64) / {divisor}) as u64")
         }
+        Expression::UnsignedDiv64(value, divisor) => format!("{value} / {divisor}u64"),
         Expression::And32(left, right) => format!("u64::from(({left} as u32) & ({right} as u32))"),
         Expression::Select(condition, yes, no) => {
             format!("if {condition} != 0 {{ {yes} }} else {{ {no} }}")
@@ -277,7 +291,7 @@ fn emit_expression(expression: &Expression) -> String {
             QuadBinary::Max => format!("{left}.max({right})"),
         },
         Expression::MemblockResizeBeforeEnabled => {
-            "Err::<u64, _>(EarlyKernelFault::MemblockResizeBeforeEnabled)?".to_owned()
+            "Err::<u64, _>(EarlyKernelError::MemblockResizeBeforeEnabled)?".to_owned()
         }
         Expression::ByteSwapWord(value) => format!("u64::from(({value} as u32).swap_bytes())"),
         Expression::ReverseThreeBits(value) => {
@@ -362,7 +376,7 @@ fn emit_function(
     spec: &FunctionSpec,
     function: &Function,
     emission: Emission,
-) -> anyhow::Result<()> {
+) -> BuildResult<()> {
     let local_allocations = function.blocks[0]
         .instructions
         .iter()
@@ -389,8 +403,12 @@ fn emit_function(
     for (name, bytes, alignment) in local_allocations {
         let offset = frame_bytes
             .checked_next_multiple_of(alignment)
-            .context("Frame alignment overflow")?;
-        frame_bytes = offset.checked_add(bytes).context("Frame size overflow")?;
+            .context("Frame alignment overflow")
+            .map_err(BuildError::Anyhow)?;
+        frame_bytes = offset
+            .checked_add(bytes)
+            .context("Frame size overflow")
+            .map_err(BuildError::Anyhow)?;
         slots.push((name, offset));
     }
     let tracks_predecessor = function.blocks.iter().any(|block| !block.phis.is_empty());
@@ -420,9 +438,9 @@ fn emit_function(
     let memory_type = if writes { "&mut [u8]" } else { "&[u8]" };
     let result_type = if spec.returns == "void" { "()" } else { "u64" };
     let error_type = if can_trap {
-        "EarlyKernelFault"
+        "EarlyKernelError"
     } else {
-        "MemoryFault"
+        "KernelMemoryError"
     };
     if frame_bytes != 0 {
         writeln!(
@@ -435,7 +453,13 @@ fn emit_function(
         output,
         "#[allow(unused_assignments, unused_variables, non_camel_case_types, non_snake_case)]"
     )?;
-    write!(output, "pub fn {}(memory: {memory_type}", spec.name)?;
+    let peers = emission == Emission::Syscall && syscall_translate::uses_peers(spec.name);
+    let lifetimes = if peers { "<'a, 'image>" } else { "" };
+    write!(
+        output,
+        "pub fn {}{lifetimes}(memory: {memory_type}",
+        spec.name
+    )?;
     if spec.takes_memblock {
         write!(output, ", memblock_address: u64")?;
     }
@@ -447,6 +471,10 @@ fn emit_function(
         )?,
         Emission::Initramfs => write!(output, ", symbols: &Symbols, rootfs: &mut Rootfs")?,
         Emission::Elf => write!(output, ", symbols: &Symbols, loader: &mut ElfLoader<'_>")?,
+        Emission::Syscall if peers => write!(
+            output,
+            ", symbols: &Symbols, loader: &mut SyscallContext<'a, 'image>, peers: super::super::Peers<'_, 'a, 'image>"
+        )?,
         Emission::Syscall => write!(
             output,
             ", symbols: &Symbols, loader: &mut SyscallContext<'_, '_>"
@@ -460,7 +488,7 @@ fn emit_function(
         write!(output, ", {name}: u64")?;
     }
     if emission != Emission::Plain {
-        writeln!(output, ") -> anyhow::Result<{result_type}> {{")?;
+        writeln!(output, ") -> crate::kernel::KernelResult<{result_type}> {{")?;
     } else {
         writeln!(output, ") -> Result<{result_type}, {error_type}> {{")?;
     }
@@ -592,22 +620,29 @@ fn emit_function(
                     emission == Emission::Syscall,
                     "Unexpected unreachable instruction"
                 );
-                writeln!(
-                    output,
-                    "                anyhow::bail!(\"Linux reached an unreachable instruction in {}\");",
-                    spec.name
-                )?;
+                // do_exit never returns to Linux. Once the runtime has
+                // recorded the exit, return to the scheduler via the normal
+                // Rust return path rather than unwinding with an error.
+                if let Some(Instruction::Call(call)) = block.instructions.last()
+                    && matches!(call.target.as_str(), "do_exit" | "do_group_exit")
+                {
+                    let value = if spec.returns == "void" { "()" } else { "0" };
+                    writeln!(output, "                return Ok({value});")?;
+                } else {
+                    writeln!(
+                        output,
+                        "                crate::diagnostic::bail!(\"Linux reached an unreachable instruction in {}\");",
+                        spec.name
+                    )?;
+                }
             }
             Terminator::KernelBug => {
-                let conversion = if emission == Emission::Plain {
-                    ""
+                let error = if emission == Emission::Plain {
+                    "EarlyKernelError::Bug"
                 } else {
-                    ".into()"
+                    "crate::kernel::KernelError::Boot(EarlyKernelError::Bug)"
                 };
-                writeln!(
-                    output,
-                    "                return Err(EarlyKernelFault::Bug{conversion});"
-                )?;
+                writeln!(output, "                return Err({error});")?;
             }
             Terminator::Jump(target) => {
                 writeln!(output, "                block = Block::{target};")?
@@ -653,7 +688,7 @@ fn emit_function(
                 let remaining = if emission == Emission::Syscall {
                     format!("loader.store_user({address}, {bytes})?")
                 } else {
-                    format!("loader.user.write({address}, {bytes})")
+                    format!("loader.user.write({address}, {bytes})?")
                 };
                 writeln!(
                     output,
@@ -666,16 +701,17 @@ fn emit_function(
                 default,
                 arms,
             } => {
-                let bits = width.bits().max(8);
-                writeln!(
-                    output,
-                    "                block = match {value} as u{bits} {{"
-                )?;
+                let selector = if width.bits() < 8 {
+                    format!("{value} & {}", width.mask())
+                } else {
+                    format!("{value} as u{}", width.bits())
+                };
+                writeln!(output, "                block = match {selector} {{")?;
                 for (value, target) in arms {
                     let Operand::Bits(value) = value else {
                         bail!("Switch requires integer cases")
                     };
-                    let masked = value & (u64::MAX >> (64 - bits));
+                    let masked = value & width.mask();
                     writeln!(output, "                    {masked} => Block::{target},")?;
                 }
                 writeln!(
@@ -695,7 +731,7 @@ fn translate_module(
     specs: &[FunctionSpec],
     layout: Option<&Layout>,
     emission: Emission,
-) -> anyhow::Result<()> {
+) -> BuildResult<()> {
     let mut seen = BTreeSet::new();
     let mut line = String::new();
     while reader.read_line(&mut line)? != 0 {
@@ -718,9 +754,11 @@ fn translate_module(
                 };
                 let function =
                     Function::parse(&mut reader, params, spec.returns, spec.params, layout, mode)
-                        .with_context(|| format!("Reading LLVM function {name}"))?;
+                        .with_context(|| format!("Reading LLVM function {name}"))
+                        .map_err(BuildError::Anyhow)?;
                 emit_function(output, spec, &function, emission)
-                    .with_context(|| format!("Emitting Rust for Linux function {name}"))?;
+                    .with_context(|| format!("Emitting Rust for Linux function {name}"))
+                    .map_err(BuildError::Anyhow)?;
             }
         }
         line.clear();
@@ -735,8 +773,10 @@ fn translate_module(
     Ok(())
 }
 
-fn open_ir(path: &Path) -> anyhow::Result<BufReader<File>> {
+fn open_ir(path: &Path) -> BuildResult<BufReader<File>> {
     Ok(BufReader::new(
-        File::open(path).with_context(|| format!("Reading {}", path.display()))?,
+        File::open(path)
+            .with_context(|| format!("Reading {}", path.display()))
+            .map_err(BuildError::Anyhow)?,
     ))
 }

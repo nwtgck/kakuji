@@ -9,6 +9,25 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use super::{image, runner};
 
 #[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn a_mount_does_not_replace_the_image_account_for_launch() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(
+        dir.path().join("passwd"),
+        b"root:x:0:0::/different:/bin/sh\n",
+    )?;
+    let output = runner()
+        .arg("--mount")
+        .arg(format!("{}=/etc", dir.path().display()))
+        .arg(image()?)
+        .args(["--", "sh", "-c", "echo \"$HOME\"; cat /etc/passwd"])
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"/root\nroot:x:0:0::/different:/bin/sh\n");
+    Ok(())
+}
+
+#[test]
 fn reverse_mounts_fail_before_image_lookup_or_host_changes() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     for option in ["--mount", "--mount-rw"] {
@@ -98,7 +117,7 @@ fn writable_mounts_reflect_updates_while_the_guest_runs() -> anyhow::Result<()> 
 import os, sys
 os.chdir('/data')
 assert os.getcwd() == '/data'
-with open('input', 'rb', buffering=0) as held:
+with open('input', 'rb', buffering=0) as held, open('input', 'ab', buffering=0) as append:
     assert held.read() == b'original'
     os.mkdir('out')
     with open('out/staging', 'xb') as output:
@@ -107,7 +126,11 @@ with open('input', 'rb', buffering=0) as held:
     print('ready', flush=True)
     assert sys.stdin.readline() == 'continue\n'
     assert set(os.listdir('.')) == {'input', 'held', 'out'}
-    assert os.pread(held.fileno(), 32, 0) == b'updated'
+    assert os.fstat(held.fileno()).st_size == len(b'updated by host')
+    assert os.lseek(held.fileno(), 0, os.SEEK_END) == len(b'updated by host')
+    assert append.write(b'+guest') == 6
+    assert os.fstat(held.fileno()).st_size == len(b'updated by host+guest')
+    assert os.pread(held.fileno(), 32, 0) == b'updated by host+guest'
     assert open('input', 'rb').read() == b'replaced'
 os.unlink('held')
 with open('input', 'r+b') as changed:
@@ -138,7 +161,7 @@ os.rmdir('out')
         anyhow::ensure!(fs::read(data.join("out/ready"))? == b"from guest");
         // A fresh lookup must see the replacement. The open descriptor
         // must still refer to the file that the host renamed.
-        fs::write(data.join("input"), b"updated")?;
+        fs::write(data.join("input"), b"updated by host")?;
         fs::rename(data.join("input"), data.join("held"))?;
         fs::write(data.join("input"), b"replaced")?;
         child
@@ -263,6 +286,8 @@ assert os.stat('one/two/source').st_ino == os.stat('alias/two/source').st_ino
 with open('alias/two/source', 'r+b') as original:
     with mmap.mmap(original.fileno(), 0, access=mmap.ACCESS_COPY) as view:
         assert view[:] == b'sample file'
+        rows = [line.split(None, 5) for line in open('/proc/self/maps', 'rb') if b'two/source' in line]
+        assert len(rows) == 1 and rows[0][5].strip() == b'/work/project/data/one/two/source', rows
         view[0] = ord('!')
     assert original.read() == b'sample file'
     os.rename('one/two/source', 'result')

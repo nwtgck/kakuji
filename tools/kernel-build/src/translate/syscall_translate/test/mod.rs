@@ -40,3 +40,25 @@ fn translated_calls_resolve_to_one_module() {
         }
     }
 }
+
+#[test]
+fn peer_access_is_limited_to_dispatch_and_filesystem_operations() {
+    for name in [
+        "do_el0_svc",
+        "vfs_statx",
+        "do_sys_openat2",
+        "__arm64_sys_lseek",
+        "__arm64_sys_getdents64",
+    ] {
+        assert!(super::uses_peers(name), "{name}");
+    }
+    for name in [
+        "__arm64_sys_getpid",
+        "__arm64_sys_read",
+        "__arm64_sys_write",
+        "do_sys_poll",
+        "do_mmap",
+    ] {
+        assert!(!super::uses_peers(name), "{name}");
+    }
+}

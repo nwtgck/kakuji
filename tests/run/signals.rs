@@ -466,3 +466,317 @@ os.close(r)
     assert!(output.stderr.is_empty(), "{output:?}");
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn invalid_clone_flags_leave_the_guest_able_to_start_threads() -> anyhow::Result<()> {
+    let script = r#"
+import ctypes, errno, threading
+libc = ctypes.CDLL(None, use_errno=True)
+SIGHAND, THREAD = 0x800, 0x10000
+for flags in (THREAD, THREAD | SIGHAND, SIGHAND):
+    assert libc.syscall(220, flags, 0, 0, 0, 0) == -1
+    assert ctypes.get_errno() == errno.EINVAL
+    args = (ctypes.c_uint64 * 11)(flags)
+    assert libc.syscall(435, args, ctypes.sizeof(args)) == -1
+    assert ctypes.get_errno() == errno.EINVAL
+completed = []
+worker = threading.Thread(target=lambda: completed.append(True))
+worker.start()
+worker.join()
+assert completed == [True]
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn clone3_can_reset_handlers_while_preserving_ignored_and_blocked_signals() -> anyhow::Result<()> {
+    let script = r#"
+import ctypes, errno, os, signal
+libc = ctypes.CDLL(None, use_errno=True)
+CLONE_CLEAR_SIGHAND, CLONE_SIGHAND = 1 << 32, 0x800
+def action(sig):
+    # Python caches the handlers set through signal.signal().
+    # Read the actual arm64 kernel disposition, flags, restorer and mask.
+    value = (ctypes.c_uint64 * 4)()
+    assert libc.syscall(134, sig, None, value, 8) == 0
+    return tuple(value)
+def clone(flags):
+    args = (ctypes.c_uint64 * 11)(flags, 0, 0, 0, signal.SIGCHLD)
+    return libc.syscall(435, args, ctypes.sizeof(args))
+signal.signal(signal.SIGUSR1, lambda *_: None)
+signal.signal(signal.SIGUSR2, signal.SIG_IGN)
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
+parent = action(signal.SIGUSR1), action(signal.SIGUSR2)
+assert parent[0][0] > 1 and parent[1][0] == 1
+assert clone(CLONE_CLEAR_SIGHAND | CLONE_SIGHAND) == -1
+assert ctypes.get_errno() == errno.EINVAL
+for flags in (0, CLONE_CLEAR_SIGHAND):
+    pid = clone(flags)
+    assert pid >= 0, ctypes.get_errno()
+    if pid == 0:
+        expected = ((0, 0, 0, 0), (1, 0, 0, 0)) if flags else parent
+        actual = action(signal.SIGUSR1), action(signal.SIGUSR2)
+        assert actual == expected, (flags, actual, expected)
+        assert signal.SIGUSR1 in signal.pthread_sigmask(signal.SIG_BLOCK, set())
+        os._exit(27)
+    assert os.waitpid(pid, 0) == (pid, 27 << 8)
+    assert (action(signal.SIGUSR1), action(signal.SIGUSR2)) == parent
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn child_notifications_follow_the_parent_disposition_and_include_cpu_time() -> anyhow::Result<()> {
+    let script = r#"
+import ctypes, os, signal, struct, time
+libc = ctypes.CDLL(None, use_errno=True)
+chld, cont = signal.SIGCHLD, signal.SIGCONT
+signal.pthread_sigmask(signal.SIG_BLOCK, {chld})
+def disposition(handler, flags):
+    act = (ctypes.c_uint64 * 4)(handler, flags, 0, 0)
+    assert libc.syscall(134, chld, act, None, 8) == 0
+def notice(pid, code, status):
+    info = signal.sigtimedwait({chld}, 1)
+    assert info and (info.si_pid, info.si_uid, info.si_code, info.si_status) == (
+        pid, os.getuid(), code, status), info
+
+for handler, flags in [(1, 0), (0, 2)]:  # SIG_IGN, SA_NOCLDWAIT
+    disposition(handler, flags)
+    pid = os.fork()
+    if not pid:
+        os._exit(37)
+    try:
+        os.waitpid(pid, 0)
+        raise AssertionError('unexpected waitable zombie')
+    except ChildProcessError:
+        pass
+    if handler == 0:
+        notice(pid, os.CLD_EXITED, 37)
+    assert signal.sigtimedwait({chld}, 0) is None
+
+for flags in (0, 1):  # SA_NOCLDSTOP
+    disposition(0, flags)
+    read, write = os.pipe()
+    pid = os.fork()
+    if not pid:
+        os.close(write)
+        seen = []
+        signal.signal(cont, lambda sig, frame: seen.append(sig))
+        signal.pthread_sigmask(signal.SIG_BLOCK, {cont})
+        os.kill(os.getpid(), signal.SIGSTOP)
+        assert cont in signal.sigpending() and not seen
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {cont})
+        assert os.read(read, 1) == b'!'
+        assert seen == [cont], seen
+        until = time.process_time() + .05
+        while time.process_time() < until:
+            sum(range(100))
+        os._exit(42)
+    os.close(read)
+    assert os.waitpid(pid, os.WUNTRACED) == (pid, (signal.SIGSTOP << 8) | 127)
+    if not flags:
+        notice(pid, os.CLD_STOPPED, signal.SIGSTOP)
+    assert signal.sigtimedwait({chld}, 0) is None
+    os.kill(pid, cont)
+    assert os.waitpid(pid, os.WCONTINUED) == (pid, 0xffff)
+    if not flags:
+        notice(pid, os.CLD_CONTINUED, cont)
+    assert signal.sigtimedwait({chld}, 0) is None
+    os.write(write, b'!')
+    os.close(write)
+    assert os.waitpid(pid, 0) == (pid, 42 << 8)
+    mask = ctypes.c_uint64(1 << (chld - 1))
+    if not flags:
+        info = ctypes.create_string_buffer(128)
+        timeout = (ctypes.c_long * 2)(1, 0)
+        assert libc.syscall(137, ctypes.byref(mask), info, timeout, 8) == chld
+        reported, uid, status, user, system = struct.unpack_from('<III4xQQ', info.raw, 16)
+    else:
+        fd = libc.syscall(74, -1, ctypes.byref(mask), 8, os.O_NONBLOCK)
+        assert fd >= 0
+        info = os.read(fd, 128)
+        os.close(fd)
+        reported, uid, status, user, system = struct.unpack_from('<II20xI12xQQ', info, 12)
+    assert (reported, uid, status) == (pid, os.getuid(), 42)
+    assert user + system >= 4, (user, system)
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn wait_and_parent_death_follow_the_thread_that_created_the_child() -> anyhow::Result<()> {
+    let script = r#"
+import ctypes, os, signal, threading, warnings
+libc = ctypes.CDLL(None, use_errno=True)
+WNOTHREAD = 0x20000000
+pid = os.fork()
+if pid == 0:
+    os._exit(12)
+assert os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT).si_status == 12
+results = []
+def wait():
+    try:
+        results.append(os.waitpid(pid, WNOTHREAD | os.WNOHANG))
+    except ChildProcessError:
+        results.append('no child')
+other = threading.Thread(target=wait)
+other.start()
+other.join()
+assert results == ['no child'], results
+assert os.waitpid(pid, WNOTHREAD) == (pid, 12 << 8)
+
+ready, notify = os.pipe()
+release, finish = os.pipe()
+def create():
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', DeprecationWarning)
+        child = os.fork()
+    if not child:
+        sig = signal.SIGUSR1
+        signal.pthread_sigmask(signal.SIG_BLOCK, {sig})
+        assert libc.prctl(1, sig, 0, 0, 0) == 0  # PR_SET_PDEATHSIG
+        os.write(notify, b'r')
+        assert os.read(release, 1) == b'x'
+        info = signal.sigtimedwait({sig}, 1)
+        os._exit(71 if info and info.si_pid == os.getppid() else 91)
+    assert os.read(ready, 1) == b'r'
+    results.append(child)
+creator = threading.Thread(target=create)
+creator.start()
+creator.join()
+os.write(finish, b'x')
+child = results[-1]
+assert os.waitpid(child, WNOTHREAD) == (child, 71 << 8)
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn orphaned_process_groups_ignore_default_terminal_stops_but_not_sigstop() -> anyhow::Result<()> {
+    let script = r#"
+import os, signal
+for orphan in (True, False):
+    child = os.fork()
+    if not child:
+        if orphan:
+            os.setsid()
+        else:
+            os.setpgid(0, 0)
+        for sig in (signal.SIGTSTP, signal.SIGTTIN, signal.SIGTTOU, signal.SIGSTOP):
+            if sig != signal.SIGSTOP:
+                signal.signal(sig, signal.SIG_DFL)
+            os.kill(os.getpid(), sig)
+        os._exit(12)
+    expected = [signal.SIGSTOP] if orphan else [signal.SIGTSTP, signal.SIGTTIN, signal.SIGTTOU, signal.SIGSTOP]
+    stopped = []
+    while True:
+        pid, status = os.waitpid(child, os.WUNTRACED)
+        if not os.WIFSTOPPED(status):
+            assert status == 12 << 8
+            break
+        stopped.append(os.WSTOPSIG(status))
+        os.kill(pid, signal.SIGCONT)
+    assert stopped == expected, (stopped, expected)
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn inherited_epoll_tracks_the_original_signalfd_wait_queue_until_reregistered() -> anyhow::Result<()>
+{
+    let script = r#"
+import ctypes, os, signal, select
+sig = signal.SIGUSR1
+signal.pthread_sigmask(signal.SIG_BLOCK, {sig})
+libc = ctypes.CDLL(None, use_errno=True)
+mask = (ctypes.c_ulong * 16)()
+assert libc.sigaddset(mask, sig) == 0
+fd = libc.signalfd(-1, mask, os.O_NONBLOCK)
+assert fd >= 0
+p = select.poll()
+p.register(fd, select.POLLIN)
+for mode in ['idle', 'mod-idle', 'mod-ready', 're-add', 'parent-before']:
+    ep = select.epoll()
+    if mode == 'parent-before':
+        os.kill(os.getpid(), sig)
+        assert len(os.read(fd, 128)) == 128
+    ep.register(fd, select.EPOLLIN)
+    child = os.fork()
+    if child == 0:
+        if mode == 'mod-idle':
+            ep.modify(fd, select.EPOLLIN)
+        if mode == 're-add':
+            ep.unregister(fd)
+            ep.register(fd, select.EPOLLIN)
+        os.kill(os.getpid(), sig)
+        if mode == 'mod-ready':
+            ep.modify(fd, select.EPOLLIN)
+        assert p.poll(0) == [(fd, select.POLLIN)]
+        expected = [(fd, select.EPOLLIN)] if mode in ('mod-ready', 're-add') else []
+        assert ep.poll(0) == expected
+        assert ep.poll(0) == expected
+        assert len(os.read(fd, 128)) == 128
+        assert not ep.poll(0)
+        os.kill(os.getpid(), sig)
+        assert bool(ep.poll(0)) == (mode == 're-add')
+        assert len(os.read(fd, 128)) == 128
+        assert not ep.poll(0)
+        os._exit(0)
+    assert os.waitpid(child, 0) == (child, 0)
+    assert not ep.poll(0)
+    os.kill(os.getpid(), sig)
+    assert bool(ep.poll(0)) == (mode != 're-add')
+    assert len(os.read(fd, 128)) == 128
+    ep.close()
+os.close(fd)
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}

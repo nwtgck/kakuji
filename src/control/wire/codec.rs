@@ -1,7 +1,8 @@
+use crate::control::ControlResult;
+use crate::diagnostic::{DiagnosticError, bail, ensure};
 use std::borrow::Cow;
 use std::io::{Cursor, ErrorKind};
 
-use anyhow::{Context as _, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ciborium::Value;
 use serde::{Deserialize, Serialize};
@@ -50,7 +51,7 @@ struct Frame<T = Value> {
     error: Option<Value>,
 }
 
-fn safe(value: u64) -> anyhow::Result<u64> {
+fn safe(value: u64) -> Result<u64, DiagnosticError> {
     ensure!(
         value <= MAX_ID,
         "IDs and stream numbers must be safe integers"
@@ -58,17 +59,31 @@ fn safe(value: u64) -> anyhow::Result<u64> {
     Ok(value)
 }
 
-fn size(rows: u16, cols: u16) -> anyhow::Result<Size> {
+fn size(rows: u16, cols: u16) -> Result<Size, DiagnosticError> {
     ensure!(rows > 0 && cols > 0, "Terminal dimensions must be positive");
     Ok(Size { rows, cols })
 }
 
-fn check_argv(argv: &[Vec<u8>]) -> anyhow::Result<()> {
+fn check_argv(argv: &[Vec<u8>]) -> Result<(), DiagnosticError> {
     ensure!(valid_args(argv), "Invalid or oversized command arguments");
     Ok(())
 }
 
-fn arg(format: Format, value: Value) -> anyhow::Result<Vec<u8>> {
+// A missing ID here means the method schema and decoder disagree. The
+// caller has already checked the client's ID or supplied one for HTTP.
+#[derive(Debug, thiserror::Error)]
+enum CallError {
+    #[error("Missing request ID in the control decoder")]
+    MissingId,
+    #[error(transparent)]
+    Invalid(#[from] DiagnosticError),
+    #[error(transparent)]
+    Field(#[from] ciborium::value::Error),
+    #[error(transparent)]
+    Base64(#[from] base64::DecodeError),
+}
+
+fn arg(format: Format, value: Value) -> Result<Vec<u8>, CallError> {
     match value {
         Value::Text(s) => Ok(s.into_bytes()),
         Value::Bytes(bytes) if format == Format::Cbor => Ok(bytes),
@@ -106,26 +121,26 @@ impl Frame<Params> {
         }
     }
 
-    fn call(id: Option<u64>, params: impl Into<Params>) -> anyhow::Result<Self> {
+    fn call(id: Option<u64>, params: impl Into<Params>) -> Self {
         let params = params.into();
-        Ok(Self {
+        Self {
             method: Some(params.name().into()),
             params: Some(params),
             ..Self::new(id)
-        })
+        }
     }
 
-    fn reply(id: u64, result: impl Serialize) -> anyhow::Result<Self> {
+    fn reply(id: u64, result: impl Serialize) -> ControlResult<Self> {
         Ok(Self {
             result: Some(Value::serialized(&result)?),
             ..Self::new(Some(id))
         })
     }
 
-    fn from_message(format: Format, message: Message) -> anyhow::Result<Self> {
-        match message {
+    fn from_message(format: Format, message: Message) -> ControlResult<Self> {
+        Ok(match message {
             Message::Inspect { id } => Self::call(Some(id), Inspect {}),
-            Message::Snapshot { id, snapshot } => Self::reply(id, snapshot),
+            Message::Snapshot { id, snapshot } => return Self::reply(id, snapshot),
             Message::Subscribe { id, events } => Self::call(
                 Some(id),
                 Subscribe {
@@ -134,7 +149,7 @@ impl Frame<Params> {
             ),
             Message::Unsubscribe { id } => Self::call(Some(id), Unsubscribe {}),
             Message::Subscription { id, subscribed } => {
-                Self::reply(id, Subscription { subscribed })
+                return Self::reply(id, Subscription { subscribed });
             }
             Message::Event { record } => {
                 ensure!(record.is_object(), "Expected an event record object");
@@ -142,7 +157,7 @@ impl Frame<Params> {
             }
             Message::Dropped { count } => Self::call(None, Dropped { count }),
             Message::Hello { id, accept } => Self::call(Some(id), Hello { accept }),
-            Message::Selected { id, format } => Self::reply(id, Selected { format }),
+            Message::Selected { id, format } => return Self::reply(id, Selected { format }),
             Message::Exec { id, argv, tty } => {
                 check_argv(&argv)?;
                 if let Some(t) = tty {
@@ -160,18 +175,18 @@ impl Frame<Params> {
             }
             Message::Started { id, stream } => {
                 ensure!(stream != 0, "Stream 0 is reserved for the main command");
-                Self::reply(
+                return Self::reply(
                     id,
                     Started {
                         stream: safe(stream)?,
                     },
-                )
+                );
             }
-            Message::Error { id, code, message } => Ok(Self {
+            Message::Error { id, code, message } => Self {
                 id: Some(id),
                 error: Some(Value::serialized(&Fault { code, message })?),
                 ..Self::new(None)
-            }),
+            },
             Message::Data { stream, fd, bytes } => {
                 ensure!(bytes.len() <= CHUNK, "Control data exceeds {CHUNK} bytes");
                 let (encoding, data) = match format {
@@ -246,12 +261,12 @@ impl Frame<Params> {
                     message,
                 },
             ),
-        }
+        })
     }
 }
 
 impl Frame {
-    fn message(self, format: Format, consumed: usize) -> anyhow::Result<Message> {
+    fn message(self, format: Format, consumed: usize) -> Result<Message, RequestError> {
         let id = self.id.flatten();
         let notification = self.id.is_none() && self.method.is_some() && self.jsonrpc == "2.0";
         let err = |code, description: &str| RequestError {
@@ -262,7 +277,7 @@ impl Frame {
             message: description.chars().take(256).collect(),
         };
         if self.jsonrpc != "2.0" || id.is_some_and(|v| v > MAX_ID) {
-            return Err(err(-32600, "Invalid control request").into());
+            return Err(err(-32600, "Invalid control request"));
         }
         match (self.id, self.method, self.params, self.result, self.error) {
             (id, Some(name), params, None, None) => {
@@ -272,50 +287,65 @@ impl Frame {
                     return Err(err(
                         -32600,
                         "Requests require an integer ID and notifications omit it",
-                    )
-                    .into());
+                    ));
                 }
                 let params = match (method, params) {
                     (_, Some(params)) => params,
                     (Method::Subscribe | Method::Unsubscribe | Method::Inspect, None) => {
                         Value::Map(Vec::new())
                     }
-                    _ => return Err(err(-32602, "Missing control parameters").into()),
+                    _ => return Err(err(-32602, "Missing control parameters")),
                 };
-                decode_call(format, method, id.flatten(), params)
-                    .map_err(|e| err(-32602, &e.to_string()).into())
+                match decode_call(format, method, id.flatten(), params) {
+                    Ok(message) => Ok(message),
+                    Err(CallError::MissingId) => Err(err(-32603, "Control schema mismatch")),
+                    Err(
+                        e @ (CallError::Invalid(_) | CallError::Field(_) | CallError::Base64(_)),
+                    ) => Err(err(-32602, &e.to_string())),
+                }
             }
             (Some(Some(id)), None, None, Some(result), None) => {
                 if let Ok(Started { stream }) = result.deserialized() {
-                    ensure!(stream != 0, "Stream 0 is reserved for the main command");
-                    Ok(Message::Started {
-                        id,
-                        stream: safe(stream)?,
-                    })
+                    if !(1..=MAX_ID).contains(&stream) {
+                        return Err(err(-32600, "Invalid execution stream"));
+                    }
+                    Ok(Message::Started { id, stream })
                 } else if let Ok(Subscription { subscribed }) = result.deserialized() {
                     Ok(Message::Subscription { id, subscribed })
                 } else if let Ok(snapshot) = result.deserialized() {
                     // Both counters are required even when their value is null.
                     // Serde alone also accepts omitted Option fields.
-                    ensure!(
-                        result
-                            .as_map()
-                            .is_some_and(|fields| fields.len() == Snapshot::FIELDS.len()),
-                        "Incomplete inspection result"
-                    );
+                    if !result
+                        .as_map()
+                        .is_some_and(|fields| fields.len() == Snapshot::FIELDS.len())
+                    {
+                        return Err(err(-32600, "Incomplete inspection result"));
+                    }
                     Ok(Message::Snapshot { id, snapshot })
                 } else {
-                    let Selected { format } = result.deserialized()?;
+                    let Selected { format } = result
+                        .deserialized()
+                        .map_err(|_| err(-32600, "Invalid control result"))?;
                     Ok(Message::Selected { id, format })
                 }
             }
             (Some(id), None, None, None, Some(error)) => {
-                let Fault { code, message } = error.deserialized()?;
+                let Fault { code, message } = error
+                    .deserialized()
+                    .map_err(|_| err(-32600, "Invalid control error"))?;
                 Ok(Message::Error { id, code, message })
             }
-            _ => Err(err(-32600, "Invalid control message").into()),
+            _ => Err(err(-32600, "Invalid control message")),
         }
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(in crate::control) enum HttpCallError {
+    #[error("Invalid control parameters")]
+    Invalid,
+    #[error("Control schema mismatch")]
+    Schema,
 }
 
 // HTTP specifies the method in the path. Reuse exactly the same argument
@@ -324,27 +354,28 @@ pub(in crate::control) fn http_call(
     path: &str,
     format: Format,
     bytes: &[u8],
-) -> anyhow::Result<(Message, bool)> {
+) -> Result<(Message, bool), HttpCallError> {
     let method = match path {
         "/exec" => Method::Exec,
         "/inspect" => Method::Inspect,
         "/events/subscribe" => Method::Subscribe,
-        _ => bail!("Unknown HTTP operation"),
+        // The HTTP adapter only forwards supported paths.
+        _ => return Err(HttpCallError::Schema),
     };
     let mut params: Value = match format {
-        Format::Json => serde_json::from_slice(bytes)?,
+        Format::Json => serde_json::from_slice(bytes).map_err(|_| HttpCallError::Invalid)?,
         Format::Cbor => {
             let mut reader = Cursor::new(bytes);
-            let params = ciborium::de::from_reader_with_recursion_limit(&mut reader, 16)?;
-            ensure!(
-                reader.position() as usize == bytes.len(),
-                "Expected a single CBOR map"
-            );
+            let params = ciborium::de::from_reader_with_recursion_limit(&mut reader, 16)
+                .map_err(|_| HttpCallError::Invalid)?;
+            if reader.position() as usize != bytes.len() {
+                return Err(HttpCallError::Invalid);
+            }
             params
         }
     };
     let Value::Map(fields) = &mut params else {
-        bail!("Expected a parameter object")
+        return Err(HttpCallError::Invalid);
     };
     let mut upload = false;
     if matches!(method, Method::Exec)
@@ -354,37 +385,45 @@ pub(in crate::control) fn http_call(
     {
         let (_, flag) = fields.remove(i);
         let Value::Bool(enabled) = flag else {
-            bail!("Expected a boolean stdin flag")
+            return Err(HttpCallError::Invalid);
         };
         upload = enabled;
     }
-    Ok((decode_call(format, method, Some(1), params)?, upload))
+    match decode_call(format, method, Some(1), params) {
+        Ok(message) => Ok((message, upload)),
+        Err(CallError::Invalid(_) | CallError::Field(_) | CallError::Base64(_)) => {
+            Err(HttpCallError::Invalid)
+        }
+        Err(CallError::MissingId) => Err(HttpCallError::Schema),
+    }
 }
 
+// Frame::message checks ID presence against the method schema. HTTP
+// adapters supply their own ID for requests before reaching this point.
 fn decode_call(
     format: Format,
     method: Method,
     id: Option<u64>,
     params: Value,
-) -> anyhow::Result<Message> {
+) -> Result<Message, CallError> {
     Ok(match method {
         Method::Inspect => {
             let Inspect {} = params.deserialized()?;
             Message::Inspect {
-                id: id.context("Missing inspection ID")?,
+                id: id.ok_or(CallError::MissingId)?,
             }
         }
         Method::Subscribe => {
             let Subscribe { events } = params.deserialized()?;
             Message::Subscribe {
-                id: id.context("Missing subscription ID")?,
+                id: id.ok_or(CallError::MissingId)?,
                 events: events.unwrap_or_default(),
             }
         }
         Method::Unsubscribe => {
             let Unsubscribe {} = params.deserialized()?;
             Message::Unsubscribe {
-                id: id.context("Missing subscription ID")?,
+                id: id.ok_or(CallError::MissingId)?,
             }
         }
         Method::Event => {
@@ -399,7 +438,7 @@ fn decode_call(
         Method::Hello => {
             let Hello { accept } = params.deserialized()?;
             Message::Hello {
-                id: id.context("Missing hello ID")?,
+                id: id.ok_or(CallError::MissingId)?,
                 accept,
             }
         }
@@ -414,7 +453,7 @@ fn decode_call(
             let argv = argv
                 .into_iter()
                 .map(|a| arg(format, a))
-                .collect::<anyhow::Result<Vec<_>>>()?;
+                .collect::<Result<Vec<_>, CallError>>()?;
             check_argv(&argv)?;
             let tty = if tty.unwrap_or(false) {
                 Some(size(rows.unwrap_or(24), cols.unwrap_or(80))?)
@@ -426,7 +465,7 @@ fn decode_call(
                 None
             };
             Message::Exec {
-                id: id.context("Missing exec ID")?,
+                id: id.ok_or(CallError::MissingId)?,
                 argv,
                 tty,
             }
@@ -499,7 +538,7 @@ fn decode_call(
 }
 
 // Consume each message so the wire representation can reuse its payload.
-pub(crate) fn encode(format: Format, message: Message) -> anyhow::Result<Vec<u8>> {
+pub(crate) fn encode(format: Format, message: Message) -> ControlResult<Vec<u8>> {
     let capacity = match &message {
         // Reserve room for the CBOR envelope before appending the byte string.
         Message::Data { bytes, .. } if format == Format::Cbor => bytes.len().saturating_add(96),
@@ -523,12 +562,17 @@ pub(crate) fn encode(format: Format, message: Message) -> anyhow::Result<Vec<u8>
 
 // Parse exactly one item. Use the same bounded slice for complete and partial
 // frames so a second item can follow the first in the same read.
-pub(crate) fn decode(format: Format, bytes: &[u8]) -> anyhow::Result<Option<(Message, usize)>> {
+pub(crate) fn decode(format: Format, bytes: &[u8]) -> ControlResult<Option<(Message, usize)>> {
+    decode_frame(format, bytes).map_err(crate::control::ControlError::Request)
+}
+
+// A server must distinguish a bad complete frame from a lost frame boundary.
+// A client waiting for a specific response can propagate either failure.
+pub(in crate::control) fn decode_frame(
+    format: Format,
+    bytes: &[u8],
+) -> Result<Option<(Message, usize)>, RequestError> {
     let bytes = &bytes[..bytes.len().min(MAX_FRAME)];
-    let incomplete = || {
-        ensure!(bytes.len() < MAX_FRAME, "Control message too large");
-        Ok(None)
-    };
     let parse_error = |consumed| RequestError {
         consumed,
         reply: true,
@@ -543,6 +587,16 @@ pub(crate) fn decode(format: Format, bytes: &[u8]) -> anyhow::Result<Option<(Mes
         code: -32600,
         message: "Invalid control message structure".into(),
     };
+    let incomplete = || {
+        if bytes.len() == MAX_FRAME {
+            Err(RequestError {
+                message: "Control message too large".into(),
+                ..parse_error(None)
+            })
+        } else {
+            Ok(None)
+        }
+    };
     let (frame, consumed): (Frame, _) = match format {
         Format::Json => {
             let Some(end) = bytes.iter().position(|&b| b == b'\n') else {
@@ -552,7 +606,7 @@ pub(crate) fn decode(format: Format, bytes: &[u8]) -> anyhow::Result<Option<(Mes
             // must always be objects, including when fields are in order.
             let line = &bytes[..end];
             if line.trim_ascii_start().starts_with(b"[") {
-                return Err(invalid(end + 1).into());
+                return Err(invalid(end + 1));
             }
             let frame = serde_json::from_slice(line).map_err(|e| {
                 if e.is_data() {
@@ -576,14 +630,14 @@ pub(crate) fn decode(format: Format, bytes: &[u8]) -> anyhow::Result<Option<(Mes
                     input.set_position(0);
                     match ciborium::de::from_reader_with_recursion_limit::<Value, _>(&mut input, 16)
                     {
-                        Ok(_) => return Err(invalid(input.position() as usize).into()),
+                        Ok(_) => return Err(invalid(input.position() as usize)),
                         Err(ciborium::de::Error::Io(e)) if e.kind() == ErrorKind::UnexpectedEof => {
                             return incomplete();
                         }
-                        Err(_) => return Err(parse_error(None).into()),
+                        Err(_) => return Err(parse_error(None)),
                     }
                 }
-                Err(_) => return Err(parse_error(None).into()),
+                Err(_) => return Err(parse_error(None)),
             };
             (frame, input.position() as usize)
         }

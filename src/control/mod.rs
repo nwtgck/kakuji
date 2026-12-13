@@ -1,3 +1,5 @@
+mod error;
+pub(crate) use error::{ControlError, ControlResult};
 pub(crate) mod bridge;
 mod endpoint;
 mod http;

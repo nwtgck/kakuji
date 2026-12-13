@@ -1,3 +1,6 @@
+mod error;
+pub use error::CliFailure;
+pub(crate) use error::{CliError, CliResult};
 mod container;
 mod control;
 mod exec;
@@ -56,6 +59,8 @@ enum Command {
     Prepare(PrepareArgs),
     #[command(name = crate::host::process::RUN_WORKER_COMMAND, hide = true)]
     RunWorker(WorkerArgs),
+    #[command(name = crate::host::process::PARALLEL_WORKER_COMMAND, hide = true)]
+    ParallelWorker,
     #[command(name = crate::host::process::PREPARE_WORKER_COMMAND, hide = true)]
     PrepareWorker {
         #[arg(long)]
@@ -63,7 +68,7 @@ enum Command {
     },
 }
 
-pub fn run_cli() -> anyhow::Result<u8> {
+pub(crate) fn run_cli() -> CliResult<u8> {
     let Cli {
         global_args: _global_args,
         command,
@@ -76,6 +81,11 @@ pub fn run_cli() -> anyhow::Result<u8> {
         Command::Container(args) => container::dispatch(args),
         Command::Prepare(args) => prepare::prepare(args),
         Command::RunWorker(args) => run::worker(args),
+        Command::ParallelWorker => {
+            let stream = crate::host::process::receive_parallel_file()?;
+            crate::kernel::parallel_worker(stream)?;
+            Ok(0)
+        }
         Command::PrepareWorker { stored } => prepare::worker(stored),
     }
 }

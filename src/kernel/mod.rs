@@ -1,11 +1,18 @@
 #![forbid(unsafe_code)]
+mod error;
+pub(crate) use error::{KernelError, KernelResult};
+
+use crate::diagnostic::Required as _;
+use crate::diagnostic::{DiagnosticError, bail, ensure};
+pub(crate) const DEFAULT_HOSTNAME: &str = "kakuji";
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use crate::guest::memory::{read_byte, read_u32, read_u64, write_u32, write_u64};
-use crate::image::FileData;
-use anyhow::{Context as _, bail, ensure};
+use crate::guest::memory::{
+    KernelMemoryError, read_byte, read_u32, read_u64, write_u32, write_u64,
+};
+use crate::image::{FileData, FileReadError};
 #[cfg(test)]
 use object::{
     LittleEndian, Object as _,
@@ -16,6 +23,7 @@ use object::{
 #[path = "address_space.rs"]
 mod address_space;
 mod cpu;
+pub(crate) use cpu::parallel::parallel_worker;
 mod credentials;
 mod event_log;
 mod futex_wait;
@@ -27,9 +35,14 @@ pub(crate) use run::{Observer, Profile, run_command};
 mod initramfs;
 mod inotify;
 mod job_control;
+mod kernel_log;
 mod load;
+mod monotonic;
 mod pty;
 mod record_locks;
+mod sysv_ipc;
+mod sysv_msg;
+mod sysv_sem;
 mod sysv_shm;
 mod timer;
 mod tmpfs;
@@ -85,12 +98,25 @@ const TEST_RANDOM: &[u8; 16] = b"ELF probe random";
 struct Symbols(BTreeMap<&'static str, u64>);
 
 impl Symbols {
-    fn address(&self, name: &str) -> anyhow::Result<u64> {
+    fn address(&self, name: &str) -> KernelResult<u64> {
         self.0
             .get(name)
             .copied()
-            .with_context(|| format!("Unresolved ELF loader symbol: {name}"))
+            .ok_or_else(|| KernelError::UnresolvedSymbol {
+                stage: "ELF loader",
+                name: name.to_owned(),
+            })
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+enum FileSlotError {
+    #[error("Guest file table is full")]
+    Full,
+    #[error(transparent)]
+    Occupied(DiagnosticError),
+    #[error(transparent)]
+    Memory(KernelMemoryError),
 }
 
 struct Arena {
@@ -99,18 +125,18 @@ struct Arena {
 }
 
 impl Arena {
-    fn allocate(&mut self, bytes: usize) -> anyhow::Result<u64> {
+    fn allocate(&mut self, bytes: usize) -> Result<u64, DiagnosticError> {
         self.allocate_aligned(bytes, 16)
     }
 
-    fn allocate_aligned(&mut self, bytes: usize, alignment: usize) -> anyhow::Result<u64> {
+    fn allocate_aligned(&mut self, bytes: usize, alignment: usize) -> Result<u64, DiagnosticError> {
         let address = self
             .next
             .checked_next_multiple_of(alignment)
-            .context("Kernel metadata alignment overflow")?;
+            .or_invariant("Kernel metadata alignment overflow")?;
         let next = address
             .checked_add(bytes)
-            .context("Kernel metadata size overflow")?;
+            .or_invariant("Kernel metadata size overflow")?;
         ensure!(
             next <= self.end,
             "ELF probe exhausted its kernel metadata arena"
@@ -118,13 +144,31 @@ impl Arena {
         self.next = next;
         Ok(address as u64)
     }
+
+    // Exec argument storage grows from the opposite end, independent of
+    // persistent task, credential and file allocations made during exec.
+    fn exec_scratch(&mut self, bytes: usize, alignment: usize) -> Result<u64, DiagnosticError> {
+        let address = self
+            .end
+            .checked_sub(bytes)
+            .map(|n| n - n % alignment)
+            .filter(|&n| n >= self.next)
+            .or_invariant("Guest exec exceeded its temporary workspace")?;
+        self.end = address;
+        Ok(address as u64)
+    }
 }
 
 struct FileHandle<'a> {
-    // Extra descriptors for the same translated file in this process.
+    // Extra references from duplicate descriptors and in-flight I/O in this process.
     // Fork and exec rebuild this count from the inherited descriptor table.
     duplicates: u32,
+    // Local aliases use the same address. Allocate an identity only when
+    // exporting a description to another table or a Unix socket.
+    exported: std::cell::OnceCell<Rc<()>>,
     opener: Rc<()>,
+    // An open maps report must not follow a PID into a new exec image.
+    maps_image: Option<std::rc::Weak<GuestProgram>>,
     data: FileData<'a>,
     inode: u64,
     metadata: Option<initramfs::FileMetadata>,
@@ -132,7 +176,7 @@ struct FileHandle<'a> {
     directory_path: Option<Vec<u8>>,
     binding: guest_bind::Binding,
     temporary: Option<Rc<tmpfs::TempNode>>,
-    notify_open: Option<Rc<inotify::OpenFile>>,
+    open_node: Option<Rc<tmpfs::OpenNode>>,
 }
 
 #[derive(Clone)]
@@ -142,15 +186,37 @@ enum FileSource<'a> {
 }
 
 impl FileSource<'_> {
-    fn len(&self) -> u64 {
+    fn len(&self) -> Result<u64, i32> {
         match self {
-            Self::Image(data) => data.len(),
-            Self::Temporary(node) => node.metadata().size,
+            Self::Image(data) => data.len().map_err(|_| 5), // EIO on redirected input
+            Self::Temporary(node) => node.content_size(),
         }
     }
 }
 
 impl<'a> FileHandle<'a> {
+    fn content_size(&self) -> Result<u64, i32> {
+        match &self.temporary {
+            Some(node) => node.content_size(),
+            None => self.data.len().map_err(|_| 5), // EIO on redirected input
+        }
+    }
+
+    fn live_metadata(
+        &self,
+        mut snapshot: initramfs::FileMetadata,
+    ) -> Result<initramfs::FileMetadata, i32> {
+        if matches!(self.data, FileData::Input(_))
+            || self
+                .temporary
+                .as_ref()
+                .is_some_and(|node| node.host_mount_id().is_some())
+        {
+            snapshot.size = self.content_size()?;
+        }
+        Ok(snapshot)
+    }
+
     fn source(&self) -> FileSource<'a> {
         match &self.temporary {
             Some(node) => FileSource::Temporary(node.clone()),
@@ -167,7 +233,7 @@ struct StackStrings {
 
 impl StackStrings {
     #[cfg(test)]
-    fn push(&mut self, value: &[u8]) -> anyhow::Result<()> {
+    fn push(&mut self, value: &[u8]) -> KernelResult<()> {
         ensure!(!value.contains(&0), "Embedded NUL in guest stack string");
         self.bytes.extend_from_slice(value);
         self.bytes.push(0);
@@ -175,10 +241,28 @@ impl StackStrings {
     }
 }
 
+#[derive(Default)]
+struct GuestProgram {
+    path: Vec<u8>,
+    text: Option<Rc<tmpfs::TextFile>>,
+}
+
+impl GuestProgram {
+    fn path(&self, rootfs: &Rootfs) -> std::borrow::Cow<'_, [u8]> {
+        use std::borrow::Cow;
+        if let Some(text) = &self.text
+            && let Some(name) = rootfs.temporary.borrow().absolute_path(&text.node, true)
+        {
+            return text.binding.visible(Cow::Owned(name));
+        }
+        Cow::Borrowed(&self.path)
+    }
+}
+
 struct ElfLoader<'a> {
     credentials: credentials::TaskCredentials,
     rootfs: &'a Rootfs,
-    executable_path: Vec<u8>,
+    program: Rc<GuestProgram>,
     arena: Arena,
     allocations: BTreeSet<u64>,
     files: BTreeMap<u64, FileHandle<'a>>,
@@ -204,7 +288,12 @@ struct ElfLoader<'a> {
     exec_argument_pages: BTreeMap<u64, u64>,
 }
 
-fn compare_guest_strings(memory: &[u8], left: u64, right: u64, count: u64) -> anyhow::Result<u64> {
+fn compare_guest_strings(
+    memory: &[u8],
+    left: u64,
+    right: u64,
+    count: u64,
+) -> Result<u64, KernelMemoryError> {
     for offset in 0..count {
         let a = read_byte(memory, left + offset)?;
         let b = read_byte(memory, right + offset)?;
@@ -218,11 +307,16 @@ fn compare_guest_strings(memory: &[u8], left: u64, right: u64, count: u64) -> an
     Ok(0)
 }
 
-fn destination(memory: &mut [u8], address: u64, count: usize) -> anyhow::Result<&mut [u8]> {
-    memory
-        .get_mut(usize::try_from(address)?..)
+fn destination(
+    memory: &mut [u8],
+    address: u64,
+    count: usize,
+) -> Result<&mut [u8], KernelMemoryError> {
+    usize::try_from(address)
+        .ok()
+        .and_then(|start| memory.get_mut(start..))
         .and_then(|tail| tail.get_mut(..count))
-        .context("ELF write outside kernel memory")
+        .ok_or(KernelMemoryError(address))
 }
 
 impl<'a> ElfLoader<'a> {
@@ -232,7 +326,7 @@ impl<'a> ElfLoader<'a> {
         symbols: &mut Symbols,
         rootfs: &'a Rootfs,
         lse: bool,
-    ) -> anyhow::Result<Self> {
+    ) -> KernelResult<Self> {
         Self::in_workspace(
             memory,
             symbols,
@@ -250,7 +344,7 @@ impl<'a> ElfLoader<'a> {
         lse: bool,
         hwcap: u64,
         workspace: std::ops::Range<usize>,
-    ) -> anyhow::Result<Self> {
+    ) -> KernelResult<Self> {
         ensure!(
             workspace.start > 0 && workspace.start < workspace.end && workspace.end <= memory.len(),
             "ELF workspace lies outside guest RAM"
@@ -306,7 +400,7 @@ impl<'a> ElfLoader<'a> {
             hwcap,
             capabilities_ready: true,
             pid: 1,
-            executable_path: Vec::new(),
+            program: Rc::default(),
             files: BTreeMap::new(),
             free_files: Vec::new(),
             allocations: BTreeSet::new(),
@@ -322,35 +416,64 @@ impl<'a> ElfLoader<'a> {
         })
     }
 
-    fn open(&mut self, memory: &mut [u8], data: FileData<'a>) -> anyhow::Result<u64> {
-        let (file, inode) = match self.free_files.pop() {
-            Some(slot) => slot,
-            None => (
-                self.arena.allocate(FILE_SIZE)?,
-                self.arena.allocate(INODE_SIZE)?,
-            ),
+    fn available_file_slots(&self) -> usize {
+        let free = self.arena.next.next_multiple_of(16);
+        self.free_files.len() + self.arena.end.saturating_sub(free) / FILE_SLOT_BYTES
+    }
+
+    fn open(
+        &mut self,
+        memory: &mut [u8],
+        data: FileData<'a>,
+    ) -> Result<(u64, &mut FileHandle<'a>), FileSlotError> {
+        // Reserve file and inode together. Do not consume a reusable slot or
+        // advance the arena until the entire pair has been initialized.
+        let (file, inode) = match self.free_files.last() {
+            Some(pair) => *pair,
+            None => {
+                let start = self.arena.next.next_multiple_of(16);
+                if self.arena.end.saturating_sub(start) < FILE_SLOT_BYTES {
+                    return Err(FileSlotError::Full);
+                }
+                (
+                    start as u64,
+                    (start + FILE_SIZE.next_multiple_of(16)) as u64,
+                )
+            }
         };
-        destination(memory, file, FILE_SIZE)?.fill(0);
-        destination(memory, inode, INODE_SIZE)?.fill(0);
-        self.files.insert(
-            file,
-            FileHandle {
-                duplicates: 0,
-                opener: self.credentials.instance.clone(),
-                data,
-                inode,
-                metadata: None,
-                directory: None,
-                directory_path: None,
-                binding: guest_bind::Binding::default(),
-                temporary: None,
-                notify_open: None,
-            },
-        );
-        write_u64(memory, file + FILE_FIELD_2 as u64, self.file_ops)?;
-        write_u64(memory, file + FILE_FIELD_5 as u64, inode)?;
-        write_u32(memory, inode + INODE_FIELD_38 as u64, (-1i32) as u32)?;
-        Ok(file)
+        let std::collections::btree_map::Entry::Vacant(slot) = self.files.entry(file) else {
+            return Err(FileSlotError::Occupied(DiagnosticError::new(
+                "Guest file slot is still in use".into(),
+            )));
+        };
+        let mut initialize = || -> Result<(), KernelMemoryError> {
+            destination(memory, file, FILE_SIZE)?.fill(0);
+            destination(memory, inode, INODE_SIZE)?.fill(0);
+            write_u64(memory, file + FILE_FIELD_2 as u64, self.file_ops)?;
+            write_u64(memory, file + FILE_FIELD_5 as u64, inode)?;
+            write_u32(memory, inode + INODE_FIELD_38 as u64, (-1i32) as u32)
+        };
+        if let Err(error) = initialize() {
+            return Err(FileSlotError::Memory(error));
+        }
+        if self.free_files.pop().is_none() {
+            self.arena.next = file as usize + FILE_SLOT_BYTES;
+        }
+        let handle = slot.insert(FileHandle {
+            duplicates: 0,
+            exported: Default::default(),
+            opener: self.credentials.instance.clone(),
+            maps_image: None,
+            data,
+            inode,
+            metadata: None,
+            directory: None,
+            directory_path: None,
+            binding: guest_bind::Binding::default(),
+            temporary: None,
+            open_node: None,
+        });
+        Ok((file, handle))
     }
 
     #[cfg(test)]
@@ -361,13 +484,17 @@ impl<'a> ElfLoader<'a> {
         argv: &[&[u8]],
         env: &[&[u8]],
     ) -> anyhow::Result<()> {
-        self.executable_path = self
+        let path_name = self
             .rootfs
             .executable(path, self.credentials.file_identity(false))
             .map_err(std::io::Error::from_raw_os_error)?
-            .0;
+            .path;
+        self.program = Rc::new(GuestProgram {
+            path: path_name,
+            text: None,
+        });
         let bytes = self.rootfs.file(path)?;
-        let file = self.open(memory, FileData::Bytes(bytes))?;
+        let (file, _) = self.open(memory, FileData::Bytes(bytes))?;
         write_u64(memory, self.bprm + LINUX_BINPRM_FIELD_11 as u64, file)?;
         let count = bytes.len().min(LINUX_BINPRM_SIZE - LINUX_BINPRM_FIELD_25);
         destination(memory, self.bprm + LINUX_BINPRM_FIELD_25 as u64, count)?
@@ -390,24 +517,19 @@ impl<'a> ElfLoader<'a> {
         Ok(())
     }
 
-    fn executable_alias(&self, path: &[u8]) -> Option<&[u8]> {
-        matches!(path, b"/proc/self/exe" | b"proc/self/exe")
-            .then_some(self.executable_path.as_slice())
-    }
-
-    fn close_handle(&mut self, file: u64) -> anyhow::Result<()> {
+    fn close_handle(&mut self, file: u64) -> Result<(), DiagnosticError> {
         let handle = self
             .files
             .remove(&file)
-            .context("Invalid guest file release")?;
+            .or_invariant("Invalid guest file release")?;
         self.free_files.push((file, handle.inode));
         Ok(())
     }
 
-    fn file(&self, file: u64) -> anyhow::Result<&FileHandle<'a>> {
+    fn file(&self, file: u64) -> Result<&FileHandle<'a>, DiagnosticError> {
         self.files
             .get(&file)
-            .context("Invalid guest ELF file handle")
+            .or_invariant("Invalid guest ELF file handle")
     }
 
     fn kernel_read(
@@ -417,34 +539,45 @@ impl<'a> ElfLoader<'a> {
         dest: u64,
         count: u64,
         pos: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> KernelResult<u64> {
         let handle = self.file(file)?;
         let offset = read_u64(memory, pos)?;
         if (offset as i64) < 0 {
             return Ok(-22i64 as u64);
         }
-        let len = match &handle.temporary {
-            Some(node) => node.metadata().size,
-            None => handle.data.len(),
+        let len = match handle.content_size() {
+            Ok(size) => size,
+            Err(error) => return Ok(-i64::from(error) as u64),
         };
-        let count = len.saturating_sub(offset).min(count);
-        let output = destination(memory, dest, usize::try_from(count)?)?;
+        let Ok(count) = usize::try_from(len.saturating_sub(offset).min(count)) else {
+            return Ok(-22i64 as u64); // EINVAL
+        };
+        let output = destination(memory, dest, count)?;
         let copied = if let Some(node) = &handle.temporary {
             match node.read_at(offset, output) {
                 Ok(copied) => copied,
                 Err(error) => return Ok(-i64::from(error) as u64),
             }
         } else {
-            handle.data.read_at(offset, output)?
+            match handle.data.read_at(offset, output) {
+                Ok(copied) => copied,
+                Err(FileReadError::Io(_)) => return Ok(-5i64 as u64), // EIO
+                Err(FileReadError::InvalidOffset) => bail!("Image file offset overflow"),
+            }
         };
         write_u64(memory, pos, offset + copied as u64)?;
         Ok(copied as u64)
     }
 
-    fn call(&mut self, memory: &mut [u8], function: &str, args: &[u64]) -> anyhow::Result<u64> {
+    fn call(&mut self, memory: &mut [u8], function: &str, args: &[u64]) -> KernelResult<u64> {
         match (function, args) {
             ("__kmalloc_noprof", &[size, _]) | ("__kmalloc_cache_noprof", &[_, _, size]) => {
-                let address = self.arena.allocate(usize::try_from(size)?)?;
+                let Ok(size) = usize::try_from(size) else {
+                    return Ok(0);
+                };
+                // ELF program headers and interpreter paths are freed by
+                // the loader. They need no file table storage after exec.
+                let address = self.arena.exec_scratch(size, 16)?;
                 self.allocations.insert(address);
                 return Ok(address);
             }
@@ -456,7 +589,7 @@ impl<'a> ElfLoader<'a> {
             }
             ("bprm_open_interpreter", &[bprm, address]) => {
                 ensure!(bprm == self.bprm, "Unexpected ELF interpreter bprm");
-                return self.open_exec_file(memory, address, false);
+                return self.open_exec_file(memory, address, exec::ExecFile::DynamicLinker);
             }
             ("kernel_read", &[file, dest, count, pos]) => {
                 return self.kernel_read(memory, file, dest, count, pos);
@@ -474,8 +607,16 @@ impl<'a> ElfLoader<'a> {
                     bprm == self.bprm && !self.exec_started,
                     "Unexpected ELF exec transition"
                 );
-                self.commit_exec_credentials(memory)?;
-                self.exec_started = true;
+                use exec::CommitCredentialsError;
+                match self.commit_exec_credentials(memory) {
+                    Ok(()) => self.exec_started = true,
+                    Err(CommitCredentialsError::Memory(fault)) => {
+                        return Err(KernelError::Memory(fault));
+                    }
+                    Err(CommitCredentialsError::MissingGuard(error)) => {
+                        return Err(KernelError::Diagnostic(error));
+                    }
+                }
             }
             ("finalize_exec", &[bprm]) => {
                 ensure!(
@@ -504,14 +645,19 @@ impl<'a> ElfLoader<'a> {
                         0
                     };
                 let stack = USER_STACK_BOTTOM..USER_END;
-                if let Err(error) =
-                    self.user
-                        .install_mapping(stack, prot | VM_MAY_ACCESS | VM_GROWSDOWN, None)
-                {
+                if let Err(error) = self.user.install_mapping(
+                    stack,
+                    prot | VM_MAY_ACCESS | VM_GROWSDOWN,
+                    None,
+                    None,
+                ) {
                     return Ok(error.errno());
                 }
                 if !self.exec_argument_pages.is_empty() {
-                    self.move_exec_argument_pages(memory)?;
+                    let result = self.move_exec_argument_pages(memory)?;
+                    if result != 0 {
+                        return Ok(result);
+                    }
                     let start = read_u64(memory, bprm + LINUX_BINPRM_FIELD_6 as u64)?;
                     write_u64(memory, self.mm + ANON_12_FIELD_35 as u64, start)?;
                     return Ok(0);
@@ -522,10 +668,9 @@ impl<'a> ElfLoader<'a> {
                     "Probe argument strings exceed the guest stack"
                 );
                 let start = top - strings.bytes.len() as u64;
-                ensure!(
-                    self.user.write(start, &strings.bytes) == 0,
-                    "Could not copy guest stack strings"
-                );
+                if self.user.write(start, &strings.bytes)? != 0 {
+                    return Ok(-12i64 as u64); // ENOMEM
+                }
                 write_u64(memory, bprm + LINUX_BINPRM_FIELD_6 as u64, start)?;
                 write_u64(
                     memory,
@@ -541,10 +686,14 @@ impl<'a> ElfLoader<'a> {
                 } else {
                     Some((self.file(file)?.source(), offset))
                 };
-                return Ok(self
-                    .user
-                    .map(address, len, prot, flags, backing)
-                    .unwrap_or_else(|error| error.errno()));
+                let mapped = match self.user.map(address, len, prot, flags, backing) {
+                    Ok(mapped) => mapped,
+                    Err(error) => return Ok(error.errno()),
+                };
+                if let Some(handle) = self.files.get(&file) {
+                    self.user.bind_mapping(mapped, &handle.binding);
+                }
+                return Ok(mapped);
             }
             ("vm_munmap", &[address, len]) => {
                 if let Err(error) = self.user.unmap(address, len) {
@@ -564,7 +713,7 @@ impl<'a> ElfLoader<'a> {
                 }
             }
             ("__arch_clear_user", &[address, len]) => {
-                return Ok(self.user.clear_user(address, len));
+                return self.user.clear_user(address, len);
             }
             ("arch_align_stack", &[address]) => return Ok(address & !15),
             ("get_random_bytes", &[address, len]) => {
@@ -575,11 +724,14 @@ impl<'a> ElfLoader<'a> {
                 destination(memory, address, TEST_RANDOM.len())?.copy_from_slice(TEST_RANDOM);
             }
             ("__arch_copy_to_user", &[address, source, count]) => {
-                let data = destination(memory, source, usize::try_from(count)?)?;
-                return Ok(self.user.write(address, data));
+                let Ok(size) = usize::try_from(count) else {
+                    return Ok(count);
+                };
+                let data = destination(memory, source, size)?;
+                return self.user.write(address, data);
             }
             ("strnlen_user", &[address, limit]) => {
-                return Ok(self.user.strnlen_user(address, limit));
+                return self.user.strnlen_user(address, limit);
             }
             ("cpu_get_elf_hwcap", []) => return Ok(self.hwcap),
             ("cpu_get_elf_hwcap2" | "cpu_get_elf_hwcap3", []) => {}
@@ -619,6 +771,71 @@ impl<'a> ElfLoader<'a> {
         }
         Ok(0)
     }
+}
+
+#[test]
+fn file_slot_failure_preserves_the_arena_and_reusable_pairs() -> anyhow::Result<()> {
+    let rootfs = Rootfs::default();
+    let mut memory = vec![0; KERNEL_MEMORY];
+    let mut symbols = Symbols::default();
+    let mut task = ElfLoader::new(&mut memory, &mut symbols, &rootfs, true)?;
+    // Enough space for one complete pair and a file without its inode.
+    task.arena.end = task.arena.next.next_multiple_of(16) + FILE_SLOT_BYTES + FILE_SIZE;
+    assert_eq!(task.available_file_slots(), 1);
+    let (file, _) = task.open(&mut memory, FileData::Bytes(b"existing"))?;
+    let next = task.arena.next;
+    for _ in 0..3 {
+        assert!(matches!(
+            task.open(&mut memory, FileData::Bytes(b"")),
+            Err(FileSlotError::Full)
+        ));
+        assert_eq!(task.arena.next, next);
+        assert_eq!(task.available_file_slots(), 0);
+        assert_eq!(task.file(file)?.source().len(), Ok(8));
+    }
+    // A corrupted free list must leave the existing file and list intact.
+    let pair = (file, task.file(file)?.inode);
+    task.free_files.push(pair);
+    assert!(matches!(
+        task.open(&mut memory, FileData::Bytes(b"")),
+        Err(FileSlotError::Occupied(_))
+    ));
+    assert_eq!(task.file(file)?.source().len(), Ok(8));
+    assert_eq!(task.free_files.pop(), Some(pair));
+    task.close_handle(file)?;
+    assert!(matches!(
+        task.open(&mut [], FileData::Bytes(b"")),
+        Err(FileSlotError::Memory(_))
+    ));
+    assert_eq!(task.available_file_slots(), 1);
+    let (reused, _) = task.open(&mut memory, FileData::Bytes(b"new"))?;
+    assert_eq!(reused, file);
+    assert_eq!(task.file(reused)?.source().len(), Ok(3));
+    assert_eq!(task.arena.next, next);
+    Ok(())
+}
+
+#[test]
+fn rejected_exec_zeros_and_releases_argument_storage() -> anyhow::Result<()> {
+    let rootfs = Rootfs::default();
+    let mut memory = vec![0; KERNEL_MEMORY];
+    let mut symbols = Symbols::default();
+    let mut task = ElfLoader::new(&mut memory, &mut symbols, &rootfs, true)?;
+    let end = task.arena.end;
+    let result = task.exec_command(
+        &mut memory,
+        &mut symbols,
+        0,
+        b"/unused",
+        &[b"arg", b"not\0valid"],
+        &[],
+        exec::ExecEntry::Child,
+    );
+    assert!(matches!(result, Err(KernelError::Diagnostic(_))));
+    assert_eq!(task.arena.end, end);
+    assert!(memory[end - 64..end].iter().all(|&byte| byte == 0));
+    assert!(task.exec_argument_pages.is_empty());
+    Ok(())
 }
 
 #[cfg(test)]
@@ -776,7 +993,7 @@ fn loads_python_interpreter_and_init() -> anyhow::Result<()> {
         assert_eq!(pc, interpreter_base + interp_elf.entry());
         assert_eq!(loader.user.permissions(pc), Some(READ | EXECUTE));
         let instruction = loader.user.read(pc, 4)?;
-        assert_eq!(loader.user.write(pc, &[0; 4]), 4);
+        assert_eq!(loader.user.write(pc, &[0; 4])?, 4);
         assert_eq!(loader.user.read(pc, 4)?, instruction);
         assert_eq!(read_u64(&memory, loader.mm + ANON_12_FIELD_34 as u64)?, sp);
         println!(

@@ -1,8 +1,9 @@
+use crate::error::{BuildError, BuildResult, bail, ensure};
 use std::collections::BTreeSet;
 use std::io::{BufRead, Write};
 use std::path::Path;
 
-use anyhow::{Context as _, bail, ensure};
+use anyhow::Context as _;
 
 use super::ir::{Address, Call, Function, FunctionMode, Instruction, Operand, Terminator};
 use super::layout::Layout;
@@ -26,7 +27,7 @@ const BOOT_FUNCTIONS: &[FunctionSpec] = &[
     },
 ];
 
-fn read_declaration(path: &Path, name: &str) -> anyhow::Result<String> {
+fn read_declaration(path: &Path, name: &str) -> BuildResult<String> {
     let prefix = format!("@{name} = ");
     for line in open_ir(path)?.lines() {
         let line = line?;
@@ -37,12 +38,12 @@ fn read_declaration(path: &Path, name: &str) -> anyhow::Result<String> {
     bail!("Missing LLVM declaration for {name}")
 }
 
-fn read_c_bytes(path: &Path, name: &str) -> anyhow::Result<Vec<u8>> {
+fn read_c_bytes(path: &Path, name: &str) -> BuildResult<Vec<u8>> {
     let declaration = read_declaration(path, name)?;
     decode_c_bytes(&declaration, name)
 }
 
-pub(super) fn decode_c_bytes(declaration: &str, name: &str) -> anyhow::Result<Vec<u8>> {
+pub(super) fn decode_c_bytes(declaration: &str, name: &str) -> BuildResult<Vec<u8>> {
     let bytes = decode_byte_array(declaration, name)?;
     ensure!(
         bytes.last() == Some(&0),
@@ -51,22 +52,35 @@ pub(super) fn decode_c_bytes(declaration: &str, name: &str) -> anyhow::Result<Ve
     Ok(bytes)
 }
 
-pub(super) fn decode_byte_array(declaration: &str, name: &str) -> anyhow::Result<Vec<u8>> {
+pub(super) fn decode_byte_array(declaration: &str, name: &str) -> BuildResult<Vec<u8>> {
     let (kind, encoded) = declaration
         .split_once(" x i8] c\"")
-        .context("Expected an LLVM byte array")?;
-    let (_, length) = kind.rsplit_once('[').context("Missing byte array length")?;
-    let (encoded, _) = encoded.split_once('"').context("Unclosed byte array")?;
+        .context("Expected an LLVM byte array")
+        .map_err(BuildError::Anyhow)?;
+    let (_, length) = kind
+        .rsplit_once('[')
+        .context("Missing byte array length")
+        .map_err(BuildError::Anyhow)?;
+    let (encoded, _) = encoded
+        .split_once('"')
+        .context("Unclosed byte array")
+        .map_err(BuildError::Anyhow)?;
     let length = length.parse::<usize>()?;
     let mut bytes = Vec::new();
     let mut encoded = encoded.as_bytes().iter().copied();
     while let Some(byte) = encoded.next() {
         if byte == b'\\' {
-            let high = encoded.next().context("Incomplete byte escape")?;
+            let high = encoded
+                .next()
+                .context("Incomplete byte escape")
+                .map_err(BuildError::Anyhow)?;
             if high == b'\\' {
                 bytes.push(b'\\');
             } else {
-                let low = encoded.next().context("Incomplete byte escape")?;
+                let low = encoded
+                    .next()
+                    .context("Incomplete byte escape")
+                    .map_err(BuildError::Anyhow)?;
                 bytes.push(u8::from_str_radix(std::str::from_utf8(&[high, low])?, 16)?);
             }
         } else {
@@ -85,7 +99,7 @@ fn read_function(
     name: &str,
     types: &[&str],
     through_call: Option<&str>,
-) -> anyhow::Result<Function> {
+) -> BuildResult<Function> {
     let mut reader = open_ir(path)?;
     let mut line = String::new();
     let symbol = format!(" void @{name}(");
@@ -97,7 +111,8 @@ fn read_function(
             let params = super::syntax::arguments(rest)?;
             let mode = FunctionMode::Boot { through_call };
             return Function::parse(&mut reader, params, "void", types, None, mode)
-                .with_context(|| format!("Reading LLVM boot function {name}"));
+                .with_context(|| format!("Reading LLVM boot function {name}"))
+                .map_err(BuildError::Anyhow);
         }
         line.clear();
     }
@@ -108,7 +123,7 @@ pub(super) fn emit_call(
     output: &mut impl Write,
     call: &Call,
     straight_line: bool,
-) -> anyhow::Result<()> {
+) -> BuildResult<()> {
     let expression = match (
         call.target.as_str(),
         call.arguments.as_slice(),
@@ -125,10 +140,10 @@ pub(super) fn emit_call(
         ("set_task_stack_end_magic", [task], None) => {
             format!("set_task_stack_end_magic(memory, {})?", emit_address(task))
         }
-        ("smp_setup_processor_id", [], None) => "platform.smp_setup_processor_id()?".into(),
+        ("smp_setup_processor_id", [], None) => "platform.smp_setup_processor_id()".into(),
         ("boot_cpu_init", [], None) => "platform.boot_cpu_init(memory, symbols)?".into(),
         ("mm_core_init_early", [], None) => "platform.mm_core_init_early(memory)?".into(),
-        ("jump_label_init", [], None) => "platform.jump_label_init()?".into(),
+        ("jump_label_init", [], None) => "platform.jump_label_init()".into(),
         ("get_boot_config_from_initrd", [], None) => {
             "get_boot_config_from_initrd(memory, symbols, platform)?".into()
         }
@@ -203,7 +218,7 @@ pub fn translate(
     strings: &Path,
     layout: &Layout,
     output: &mut impl Write,
-) -> anyhow::Result<()> {
+) -> BuildResult<()> {
     let start = read_function(main, "start_kernel", &[], Some("setup_command_line"))?;
     let [entry] = start.blocks.as_slice() else {
         bail!("Expected a straight-line boot prefix")
@@ -227,30 +242,35 @@ pub fn translate(
             }
             _ => None,
         })
-        .context("Missing printk of the banner in start_kernel")?;
+        .context("Missing printk of the banner in start_kernel")
+        .map_err(BuildError::Anyhow)?;
     let format = read_c_bytes(main, format_name)?;
     let banner = read_c_bytes(version, banner_name)?;
     let irq_disabled = read_declaration(main, "early_boot_irqs_disabled")?;
     let (_, initializer) = irq_disabled
         .split_once(" global i8 ")
-        .context("Expected early IRQ flag to be an i8")?;
+        .context("Expected early IRQ flag to be an i8")
+        .map_err(BuildError::Anyhow)?;
     let (initializer, _) = initializer
         .split_once(',')
-        .context("Missing early IRQ flag initializer")?;
+        .context("Missing early IRQ flag initializer")
+        .map_err(BuildError::Anyhow)?;
     let initializer = initializer.parse::<u8>()?;
     let boot_command_line = read_declaration(main, "boot_command_line")?;
     let (_, boot_data) = boot_command_line
         .split_once(" global [")
-        .context("Missing boot command line storage")?;
+        .context("Missing boot command line storage")
+        .map_err(BuildError::Anyhow)?;
     let (boot_size, _) = boot_data
         .split_once(" x i8] zeroinitializer")
-        .context("Expected a zero-initialized boot command line")?;
+        .context("Expected a zero-initialized boot command line")
+        .map_err(BuildError::Anyhow)?;
     let boot_size = boot_size.parse::<usize>()?;
 
     let support = BOOT_FUNCTIONS
         .iter()
         .map(|spec| Ok((spec, read_function(main, spec.name, spec.params, None)?)))
-        .collect::<anyhow::Result<Vec<_>>>()?;
+        .collect::<BuildResult<Vec<_>>>()?;
     let literal_names = support
         .iter()
         .flat_map(|(_, function)| &function.blocks)
@@ -276,7 +296,7 @@ pub fn translate(
     )?;
     writeln!(
         output,
-        "use crate::guest::memory::{{MemoryFault, compare_guest_bytes, read_byte, read_c_string, read_u32, read_u64, write_byte, write_u32, write_u64}};"
+        "use crate::guest::memory::{{KernelMemoryError, compare_guest_bytes, read_byte, read_c_string, read_u32, read_u64, write_byte, write_u32, write_u64}};"
     )?;
     writeln!(output, "use super::{{BootStack, EarlyPlatform, Symbols}};")?;
     writeln!(
@@ -321,7 +341,7 @@ pub fn translate(
         "    memory: &mut [u8], symbols: &Symbols, stack: &mut BootStack,"
     )?;
     writeln!(output, "    platform: &mut impl EarlyPlatform,")?;
-    writeln!(output, ") -> anyhow::Result<()> {{")?;
+    writeln!(output, ") -> crate::kernel::KernelResult<()> {{")?;
     for instruction in &entry.instructions {
         match instruction {
             Instruction::AllocateWord(name) => {
@@ -338,7 +358,7 @@ pub fn translate(
                 output,
                 "    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);"
             )?,
-            Instruction::MaskIrqAndFiq => writeln!(output, "    platform.mask_irq_and_fiq()?;")?,
+            Instruction::MaskIrqAndFiq => writeln!(output, "    platform.mask_irq_and_fiq();")?,
             Instruction::Assign(name, expression) => {
                 writeln!(output, "    let {name} = {};", emit_expression(expression))?
             }

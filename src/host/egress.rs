@@ -1,5 +1,7 @@
 mod channel;
 mod datagram;
+#[cfg(test)]
+mod test;
 
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::io::{self, Read as _, Write as _};
@@ -11,6 +13,7 @@ use std::time::{Duration, Instant};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::io::Errno;
 
+use crate::host::{HostError, HostResult};
 use crate::network::{
     Direction, NetworkPolicy, NetworkTarget, TcpKeepalive, Transport, is_reserved,
 };
@@ -23,7 +26,7 @@ const MAX_DIALS: usize = 16;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const IO_BATCH: usize = 64;
 
-pub(super) fn open(policy: NetworkPolicy) -> io::Result<Channel> {
+pub(super) fn open(policy: NetworkPolicy) -> HostResult<Channel> {
     let (launcher, worker) = Channel::pair()?;
     let broker = Broker::new(launcher, policy)?;
     std::thread::Builder::new()
@@ -60,7 +63,7 @@ struct Broker {
 }
 
 impl Broker {
-    fn new(channel: Channel, policy: NetworkPolicy) -> io::Result<Self> {
+    fn new(channel: Channel, policy: NetworkPolicy) -> HostResult<Self> {
         let (reply, replies) = mpsc::channel();
         let (wake, notify) = UnixDatagram::pair()?;
         wake.set_nonblocking(true)?;
@@ -68,9 +71,8 @@ impl Broker {
         let mut listeners = Vec::new();
         for forward in &policy.forwards {
             if forward.direction == Direction::ToGuest && forward.transport == Transport::Tcp {
-                let listener = TcpListener::bind(forward.host).map_err(|error| {
-                    io::Error::new(error.kind(), format!("Binding {forward}: {error}"))
-                })?;
+                let listener = TcpListener::bind(forward.host)
+                    .map_err(|error| HostError::Io(error).context(format!("Binding {forward}")))?;
                 listener.set_nonblocking(true)?;
                 if forward.host.port() == 0 {
                     eprintln!(
@@ -191,13 +193,9 @@ impl Broker {
     fn accept(&mut self, index: usize) -> io::Result<()> {
         let (listener, port) = &self.listeners[index];
         for _ in self.incoming_count()..MAX_STREAMS {
-            let peer = match listener.accept() {
-                Ok((peer, _)) => peer,
-                Err(error) if retry(&error) => break,
-                Err(error) => return Err(error),
+            let Some(peer) = super::tcp::accept(listener)? else {
+                break;
             };
-            peer.set_nonblocking(true)?;
-            peer.set_nodelay(true)?;
             let id = self.incoming_id;
             self.incoming_id = id.checked_add(1).ok_or_else(invalid_packet)?;
             self.streams.insert(

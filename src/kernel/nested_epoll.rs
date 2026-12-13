@@ -32,10 +32,11 @@ impl WatchTarget<'_> {
             Self::Timer(timer) => timer.as_ptr().cast(),
             Self::Counter(counter) => counter.as_ptr().cast(),
             Self::Inotify(instance) => instance.as_ptr().cast(),
-            Self::Signals(signals) => signals.as_ptr().cast(),
+            Self::Signals(signals, _) => signals.as_ptr().cast(),
             Self::Stdio(stream) => stream.as_ptr().cast(),
             Self::Process(process) => process.as_ptr().cast(),
             Self::Pty(end) => end.as_ptr().cast(),
+            Self::Tun(tun) => tun.as_ptr().cast(),
             Self::Poll(epoll) => epoll.as_ptr().cast(),
         }
     }

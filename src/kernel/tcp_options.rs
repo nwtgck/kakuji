@@ -100,45 +100,98 @@ impl TcpSocket {
 
 pub(super) struct Closing {
     pub(super) handle: SocketHandle,
-    pub(super) deadline: Option<HostInstant>,
+    pub(super) waiting: Option<Rc<()>>,
+}
+
+pub(in super::super) struct LingerTarget {
+    network: SharedNetwork,
+    handle: SocketHandle,
+    seconds: u32,
+}
+
+pub(in super::super) struct LingerWait {
+    completion: std::rc::Weak<()>,
+    pub(in super::super) deadline: HostInstant,
+}
+
+impl LingerWait {
+    pub(in super::super) fn pending(&self) -> bool {
+        self.completion.strong_count() != 0 && HostInstant::now() < self.deadline
+    }
+}
+
+impl TcpSocket {
+    pub(in super::super) fn linger_target(&self) -> Option<LingerTarget> {
+        let (enabled, seconds) = self.linger.get();
+        if !enabled || seconds == 0 {
+            return None;
+        }
+        let Endpoint::Stream { handle, .. } = self.endpoint.get() else {
+            return None;
+        };
+        Some(LingerTarget {
+            network: self.network.clone(),
+            handle,
+            seconds,
+        })
+    }
+}
+
+impl LingerTarget {
+    // Check immediately after fput. A duplicate, inherited descriptor or
+    // in-flight reference keeps the socket open, so no close is pending.
+    pub(in super::super) fn after_close(self) -> Option<LingerWait> {
+        let mut network = self.network.borrow_mut();
+        let index = network
+            .closing
+            .iter()
+            .position(|entry| entry.handle == self.handle)?;
+        if !awaiting_fin_ack(network.sockets.get::<tcp::Socket>(self.handle).state()) {
+            return None;
+        }
+        // Track this specific close even if another thread reuses the fd
+        // or smoltcp reuses the slot before the closing thread runs again.
+        let completion = Rc::new(());
+        let wait = LingerWait {
+            completion: Rc::downgrade(&completion),
+            deadline: HostInstant::now() + Duration::from_secs(self.seconds.into()),
+        };
+        network.closing[index].waiting = Some(completion);
+        Some(wait)
+    }
+}
+
+pub(super) fn awaiting_fin_ack(state: State) -> bool {
+    matches!(state, State::FinWait1 | State::Closing | State::LastAck)
 }
 
 impl Network {
     pub(super) fn close_local(&mut self, handle: SocketHandle, linger: (bool, u32)) {
-        let deadline = linger
-            .0
-            .then(|| HostInstant::now() + Duration::from_secs(linger.1.into()));
         self.resets.remove(&handle);
-        self.sockets.get_mut::<tcp::Socket>(handle).close();
-        self.closing.push(Closing { handle, deadline });
-    }
-
-    pub(super) fn expire_linger(&mut self) {
-        let now = HostInstant::now();
-        for closing in &mut self.closing {
-            if !closing.deadline.is_some_and(|deadline| now >= deadline) {
-                continue;
-            }
-            closing.deadline = None;
-            let socket = self.sockets.get::<tcp::Socket>(closing.handle);
-            // Once the peer acknowledged the FIN it may still use the read
-            // half. A positive linger timeout must not turn EOF into a reset.
-            if socket.state() == State::FinWait2 {
-                continue;
-            }
-            let (local, remote) = (socket.local_endpoint(), socket.remote_endpoint());
-            if let (Some(local), Some(remote)) = (local, remote) {
-                for (handle, other) in self.sockets.iter() {
+        self.abort_on_data.remove(&handle);
+        let socket = self.sockets.get::<tcp::Socket>(handle);
+        // A positive timeout bounds only the caller's wait. Transmission
+        // continues after timeout or interruption. Zero requests a reset.
+        if linger == (true, 0) {
+            if let (Some(local), Some(remote)) = (socket.local_endpoint(), socket.remote_endpoint())
+            {
+                for (peer, other) in self.sockets.iter() {
                     let smoltcp::socket::Socket::Tcp(other) = other;
                     if other.local_endpoint() == Some(remote)
                         && other.remote_endpoint() == Some(local)
                     {
-                        self.resets.insert(handle);
+                        self.resets.insert(peer, reset_errno(other));
                         break;
                     }
                 }
             }
-            self.sockets.get_mut::<tcp::Socket>(closing.handle).abort();
+            self.sockets.get_mut::<tcp::Socket>(handle).abort();
+        } else {
+            self.sockets.get_mut::<tcp::Socket>(handle).close();
         }
+        self.closing.push(Closing {
+            handle,
+            waiting: None,
+        });
     }
 }

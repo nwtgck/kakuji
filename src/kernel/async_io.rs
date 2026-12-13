@@ -1,6 +1,7 @@
 //! Guest signal-driven I/O. The owner and O_ASYNC belong to an open file
 //! description, including when another process holds the last reference.
 
+use crate::kernel::KernelResult;
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
@@ -127,7 +128,7 @@ impl<'image> SyscallContext<'_, 'image> {
         0
     }
 
-    pub(super) fn set_io_owner_ex(&mut self, file: u64, address: u64) -> anyhow::Result<u64> {
+    pub(super) fn set_io_owner_ex(&mut self, file: u64, address: u64) -> KernelResult<u64> {
         let Some(data) = self.cpu.user_read(&self.task.user, address, 8)? else {
             return Ok(errno(14));
         };
@@ -143,7 +144,7 @@ impl<'image> SyscallContext<'_, 'image> {
         Ok(self.set_io_owner(file, owner))
     }
 
-    pub(super) fn io_owner(&mut self, file: u64, output: Option<u64>) -> anyhow::Result<u64> {
+    pub(super) fn io_owner(&mut self, file: u64, output: Option<u64>) -> KernelResult<u64> {
         let Some(target) = self.stream_watch(file) else {
             return Ok(errno(22));
         };
