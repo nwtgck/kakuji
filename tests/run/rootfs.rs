@@ -22,8 +22,9 @@ with open('/root/.kakuji-history', 'a+') as f:
     f.write('first\n')
     f.flush()
     assert os.readlink(f'/proc/self/fd/{f.fileno()}') == '/root/.kakuji-history'
-    assert os.fstat(f.fileno()).st_dev == parent.st_dev
-    assert os.fstatvfs(f.fileno()).f_fsid == os.statvfs('/').f_fsid
+    # A regular file and its parent can have different st_dev on OverlayFS.
+    assert os.path.samestat(os.fstat(f.fileno()), os.stat('/root/.kakuji-history'))
+    assert os.fstatvfs(f.fileno()).f_fsid == os.statvfs('/root').f_fsid == os.statvfs('/').f_fsid
     assert os.fstatvfs(f.fileno()).f_bavail > 0
     assert set(os.listdir('/root')) == original | {'.kakuji-history'}
     subprocess.run([sys.executable, '-S', '-c', '''
@@ -48,20 +49,37 @@ os.rename('/root/.cache-kakuji', '/kakuji-moved')
 assert os.getcwd() == '/kakuji-moved/a/b'
 assert 'kakuji-moved' in os.listdir('/')
 assert 'passwd' in os.listdir('/etc')
-fails(errno.EXDEV, os.rename, '/root/.kakuji-history', '/tmp/history')
+# /tmp is part of the root mount. /dev/shm is a separate tmpfs.
+os.rename('/root/.kakuji-history', '/tmp/kakuji-history')
+assert not os.path.exists('/root/.kakuji-history')
+fails(errno.EXDEV, os.rename, '/tmp/kakuji-history', '/dev/shm/kakuji-history')
+assert not os.path.exists('/dev/shm/kakuji-history')
+os.rename('/tmp/kakuji-history', '/root/.kakuji-history')
+assert open('/root/.kakuji-history').read() == 'first\nsecond\n'
 fails(errno.ENOENT, open, '/root/uncreated-dir/file', 'w')
-fails(errno.EROFS, open, '/proc/kakuji-file', 'w')
-fails(errno.EROFS, open, '/sys/kakuji-file', 'w')
-fails(errno.EROFS, open, '/dev/kakuji-file', 'w')
+fails(errno.ENOENT, open, '/proc/kakuji-file', 'w')
+fails(errno.EACCES, open, '/sys/kakuji-file', 'w')
+with open('/dev/kakuji-file', 'x') as f:
+    f.write('guest')
+assert open('/dev/kakuji-file').read() == 'guest'
 os.chdir('/')
+os.chmod('/root/.kakuji-history', 0o600)
 os.setuid(65534)
+with open('/tmp/kakuji-user', 'x') as f:
+    f.write('user')
+assert open('/tmp/kakuji-user').read() == 'user'
+fails(errno.EACCES, open, '/dev/kakuji-denied', 'w')
 fails(errno.EACCES, open, '/etc/kakuji-denied', 'w')
 fails(errno.EACCES, open, '/root/.kakuji-history', 'r')
 "#;
     let image = image()?;
     for program in [
         script,
-        "import os; assert not os.path.exists('/root/.kakuji-history') and not os.path.exists('/kakuji-moved')",
+        r#"
+import os
+for path in ('/root/.kakuji-history', '/kakuji-moved', '/dev/kakuji-file', '/tmp/kakuji-user'):
+    assert not os.path.lexists(path), path
+"#,
     ] {
         let output = run(
             Path::new(&image),
@@ -96,6 +114,19 @@ def fails(code, fn, *args):
 def read(path):
     with open(path, 'rb') as f:
         return f.read()
+def check_mount(source, target, parent=b'/'):
+    # Compare the bind with its source and parent mounts. Device numbers,
+    # mount IDs and mount options depend on the guest's boot sequence.
+    mounts = {row[4]: row for row in map(bytes.split, read('/proc/self/mountinfo').splitlines())}
+    root, entry = mounts[b'/'], mounts[target]
+    assert entry[0] != root[0] and entry[1] == mounts[parent][0]
+    assert entry[2] == root[2] and entry[3] == source, entry
+    assert b'rw' in entry[5].split(b',')
+    kind, device = root[root.index(b'-') + 1:][:2]
+    assert entry[entry.index(b'-') + 1:][:2] == [kind, device]
+    listed = [row for row in map(bytes.split, read('/proc/mounts').splitlines()) if row[1] == target]
+    assert len(listed) == 1 and listed[0][0:3] == [device, target, kind], listed
+    assert b'rw' in listed[0][3].split(b',')
 
 os.chdir('/')
 os.mkdir('/my-test')
@@ -105,8 +136,7 @@ bind(b'/var', b'/my-test/')
 assert os.path.samefile('/var', '/my-test')
 assert os.path.samefile('/var/log', '/my-test/log')
 assert not os.path.exists('/my-test/hidden')
-assert b' 0:1 /var /my-test rw - ramfs rootfs rw\n' in read('/proc/self/mountinfo')
-assert b'rootfs /my-test ramfs rw 0 0\n' in read('/proc/mounts')
+check_mount(b'/var', b'/my-test')
 with open('/my-test/file', 'wb') as f:
     f.write(b'written')
     assert os.readlink('/proc/self/fd/%d' % f.fileno()) == '/my-test/file'
@@ -138,10 +168,18 @@ bind(b'/tmp/source', b'alias')
 assert os.path.samefile('point/link', 'sibling')
 assert os.path.samefile('point/..', '.')
 assert os.path.samefile('point/sub/../..', '.')
-assert b' 0:2 /source /target/point rw - tmpfs tmpfs rw\n' in read('/proc/self/mountinfo')
+check_mount(b'/tmp/source', b'/target/point')
 fails(errno.EBUSY, os.rmdir, 'point')
-fails(errno.EBUSY, os.rename, '/tmp/source', '/tmp/elsewhere')
-fails(errno.EBUSY, os.rename, '/target', '/elsewhere')
+fails(errno.EBUSY, os.rename, 'point', 'elsewhere')
+# Both the original directory and the mount's parent may be renamed.
+os.rename('/tmp/source', '/tmp/elsewhere')
+assert os.path.samefile('/tmp/elsewhere/sub', 'point/sub')
+check_mount(b'/tmp/elsewhere', b'/target/point')
+os.rename('/tmp/elsewhere', '/tmp/source')
+os.rename('/target', '/elsewhere')
+assert os.getcwd() == '/elsewhere' and os.path.samefile('/tmp/source', 'point')
+check_mount(b'/tmp/source', b'/elsewhere/point')
+os.rename('/elsewhere', '/target')
 with open('point/sub/from', 'w') as f:
     f.write('ok')
 fails(errno.EXDEV, os.link, 'point/sub/from', '/tmp/source/to')
@@ -160,14 +198,36 @@ os.close(fd)
 unmount(b'alias', 8, error=errno.EINVAL)
 unmount(b'alias')
 assert os.listdir('point') == []
-bind(b'/tmp/source', b'/tmp/source/moved', error=errno.EINVAL)
-bind(b'/tmp/source', b'/target/point', 4096 | 16384, error=errno.EOPNOTSUPP)
+# A non-recursive bind on a descendant only copies the original mount.
+bind(b'/tmp/source', b'/tmp/source/moved')
+assert os.path.samefile('/tmp/source', '/tmp/source/moved')
+assert read('/tmp/source/moved/moved/to') == b'ok'
+unmount(b'/tmp/source/moved')
+
+# MS_REC copies nested mounts too. The two trees unmount independently.
+bind(b'/var', b'/tmp/source/moved')
+bind(b'/tmp/source', b'/target/point')
+assert read('point/moved/to') == b'ok'
+unmount(b'/target/point')
+bind(b'/tmp/source', b'/target/point', 4096 | 16384)
+assert os.path.samefile('point/moved/log', '/var/log')
+check_mount(b'/var', b'/target/point/moved', b'/target/point')
+unmount(b'/target/point', error=errno.EBUSY)
+unmount(b'/target/point/moved')
+assert read('point/moved/to') == b'ok'
+assert os.path.samefile('/tmp/source/moved/log', '/var/log')
+unmount(b'/target/point')
+unmount(b'/tmp/source/moved')
 bind(b'/tmp/source', b'/target/missing', error=errno.ENOENT)
 bind(b'/tmp/source', b'/my-test/hidden', error=errno.ENOTDIR)
-bind(b'/', b'/target/point', error=errno.EOPNOTSUPP)
+bind(b'/', b'/target/point')
+assert os.path.samefile('/target/point', '/')
+assert os.path.samefile('/target/point/etc/passwd', '/etc/passwd')
+assert not os.path.exists('/target/point/proc/self')
+unmount(b'/target/point')
 os.mkdir(b'/tmp/space \t\n\\\xff')
 bind(b'/var', b'/tmp/space \t\n\\\xff')
-assert b' 2 0:1 /var /tmp/space\\040\\011\\012\\134\xff rw ' in read('/proc/self/mountinfo')
+check_mount(b'/var', b'/tmp/space\\040\\011\\012\\134\xff')
 unmount(b'/tmp/space \t\n\\\xff')
 os.makedirs('/nested/middle/new')
 bind(b'/nested/middle/new', b'/target/point')
@@ -217,6 +277,38 @@ with open('/tmp/data', 'wb') as output:
     sync(output.fileno())
 os.sync()
 assert open('/tmp/data', 'rb').read() == b'persist for this guest'
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn copying_an_image_file_to_its_hard_link_preserves_the_contents() -> anyhow::Result<()> {
+    let script = r#"
+import os, shutil
+source = shutil.__file__
+alias = '/tmp/image-alias'
+with open(source, 'rb') as f:
+    original = f.read()
+assert original
+os.link(source, alias)
+try:
+    shutil.copyfile(source, alias)
+except shutil.SameFileError:
+    pass
+else:
+    raise AssertionError('copy to a hard link was not rejected')
+assert os.path.samefile(source, alias)
+for name in (source, alias):
+    with open(name, 'rb') as f:
+        assert f.read() == original
 "#;
     let output = run(
         Path::new(&image()?),

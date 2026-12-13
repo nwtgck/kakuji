@@ -1,18 +1,8 @@
-use crate::kernel::{KernelError, KernelResult};
 pub(crate) mod diagnostic;
-pub(crate) mod io;
-pub(crate) mod memory;
-pub(crate) mod memory_budget;
-pub(crate) mod shared_memory;
+pub(crate) mod streams;
 #[cfg(test)]
 mod test;
-
 use std::ffi::OsString;
-
-use crate::host::process::WorkerFiles;
-use crate::image::{self, Launch};
-use io::GuestInput;
-
 pub(crate) struct EnvironmentConfig {
     configured: Vec<String>,
     overrides: crate::host::environment::GuestEnv,
@@ -24,7 +14,7 @@ impl EnvironmentConfig {
         // value or a request to remove a variable must survive this step.
         for (prefix, value) in [
             ("HOME=", home),
-            ("HOSTNAME=", crate::kernel::DEFAULT_HOSTNAME),
+            ("HOSTNAME=", "kakuji"),
             (
                 "PATH=",
                 "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -89,79 +79,65 @@ fn guest_environment<'a>(
     env
 }
 
-pub(crate) fn run_image(
-    mut files: WorkerFiles,
-    command: Option<Vec<OsString>>,
-) -> KernelResult<u8> {
-    let clock = std::cell::OnceCell::new();
-    let start = || *clock.get_or_init(std::time::Instant::now);
-    let events = (files.event_log.is_some() || files.control.is_some()).then(|| {
-        diagnostic::JsonLines::events(
-            files.event_log.take(),
-            files.control.as_ref().map(|c| c.observer()),
-            start(),
-        )
-    });
-    let result = if let Some(file) = files.profile.take() {
-        let log = diagnostic::JsonLines::new(file, "profile", start());
-        let mut profile = crate::kernel::Profile::new(log, files.tty);
-        let result = launch(files, command, events, &mut profile);
-        profile.finish(result.as_ref().ok().copied());
-        result
-    } else {
-        launch(files, command, events, &mut ())
+// A terminal command can have the opposite TTY mode from the main process.
+// Preserve the difference between an implicit TERM and an explicit value
+// (including TERM=xterm, an empty value or a request to remove it).
+pub(crate) fn control_settings(
+    image: &[String],
+    overrides: &crate::host::environment::GuestEnv,
+    stdio: bool,
+) -> &'static [u8] {
+    let explicit_term = image.iter().any(|entry| entry.starts_with("TERM="))
+        || overrides
+            .entries()
+            .any(|entry| entry == b"TERM" || entry.starts_with(b"TERM="));
+    match (stdio, explicit_term) {
+        (false, true) => b"",
+        (false, false) => b"default-term",
+        (true, true) => b"stdio",
+        (true, false) => b"stdio-default-term",
+    }
+}
+
+// NUL-delimited byte strings preserve Unix arguments without shell quoting.
+// HOME without '=' requests guest-side account lookup. A bare host override
+// has already removed the variable and must not be defaulted again.
+pub(crate) fn launch(
+    argv: Vec<OsString>,
+    env: Vec<String>,
+    cwd: String,
+    user: String,
+    overrides: crate::host::environment::GuestEnv,
+    streams: [u8; 3],
+) -> Vec<u8> {
+    let tty = streams == streams::TTY;
+    let default_home = !env.iter().any(|x| x.starts_with("HOME="))
+        && !overrides
+            .entries()
+            .any(|x| x == b"HOME" || x.starts_with(b"HOME="));
+    let mut config = EnvironmentConfig {
+        configured: env,
+        overrides,
     };
-    worker_status(result)
-}
-
-fn worker_status(result: KernelResult<u8>) -> KernelResult<u8> {
-    match result {
-        Ok(status) => Ok(status),
-        // Report a hangup to the worker's reaper without printing a guest failure.
-        Err(error) if error.is_launcher_closed() => Ok(129),
-        Err(error) => Err(error),
+    let env = config.resolve("", tty, false);
+    let mut data = Vec::new();
+    let mut push = |s: &[u8]| {
+        data.extend_from_slice(s);
+        data.push(0);
+    };
+    push(&streams);
+    push(cwd.as_bytes());
+    push(user.as_bytes());
+    push(argv.len().to_string().as_bytes());
+    for arg in argv {
+        push(arg.as_encoded_bytes());
     }
-}
-
-fn launch(
-    files: WorkerFiles,
-    command: Option<Vec<OsString>>,
-    events: Option<diagnostic::JsonLines>,
-    observer: &mut impl crate::kernel::Observer,
-) -> KernelResult<u8> {
-    let (
-        Launch {
-            argv,
-            env,
-            working_dir,
-            user,
-        },
-        rootfs,
-    ) = image::load(files.image, files.spool, command)
-        .map_err(|e| KernelError::Image(e).context("Preparing the guest rootfs"))?;
-    if let Some(profile) = observer.profile() {
-        profile.image_loaded();
+    for &entry in env.for_tty(tty) {
+        push(if default_home && entry == b"HOME=" {
+            b"HOME"
+        } else {
+            entry
+        });
     }
-    let argv = argv
-        .iter()
-        .map(|arg| arg.as_encoded_bytes())
-        .collect::<Vec<_>>();
-    crate::kernel::run_command(
-        rootfs,
-        files.cpu,
-        &argv,
-        EnvironmentConfig {
-            configured: env,
-            overrides: files.env,
-        },
-        working_dir.as_bytes(),
-        &user,
-        GuestInput::new(files.stdin, files.tty, files.signals, files.stream_modes),
-        files.mounts,
-        files.gui,
-        files.egress,
-        events,
-        files.control,
-        observer,
-    )
+    data
 }

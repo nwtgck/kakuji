@@ -1,9 +1,9 @@
 use crate::diagnostic::Required as _;
+use crate::host::process::Startup;
 use crate::host::{HostError, HostResult};
 use std::fs::File;
 use std::io::{self, Write as _};
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::net::UnixStream;
 use std::process::Command;
 
 use filedescriptor::OwnedHandle;
@@ -11,7 +11,7 @@ use portable_pty::{PtySize, native_pty_system};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{Mode, OFlags};
 use rustix::io::{Errno, retry_on_intr};
-use rustix::termios::{self, LocalModes, OptionalActions, SpecialCodeIndex, Termios};
+use rustix::termios::{self, OptionalActions, Termios};
 
 pub(super) struct Terminal {
     master: OwnedHandle,
@@ -55,6 +55,10 @@ impl Terminal {
             OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
             Mode::empty(),
         )?);
+        // Linux in the guest owns echo, editing, newline conversion and signals.
+        let mut modes = termios::tcgetattr(&slave)?;
+        modes.make_raw();
+        termios::tcsetattr(&slave, OptionalActions::Now, &modes)?;
         Ok(Self {
             master,
             size,
@@ -69,20 +73,20 @@ impl Terminal {
         Ok(())
     }
 
-    pub(super) fn relay(self, control: &mut UnixStream, attach_input: bool) -> HostResult<()> {
+    pub(super) fn relay(self, attach_input: bool, mut startup: Option<Startup>) -> HostResult<()> {
         let Self {
             master,
             size: mut last_size,
             slave,
         } = self;
         drop(slave);
-        let _raw_mode = attach_input.then(RawInput::start).transpose()?;
+        let mut input_open = attach_input && startup.is_none();
+        let mut _raw_mode = input_open.then(RawInput::start).transpose()?;
         let stdin = io::stdin();
         let mut output = io::stdout().lock();
         let mut to_guest = [0; 4096];
         let mut to_host = [0; 8192];
         let (mut start, mut end) = (0, 0);
-        let mut input_open = attach_input;
         let timeout = Timespec {
             tv_sec: 0,
             tv_nsec: 100_000_000,
@@ -92,11 +96,18 @@ impl Terminal {
             if start != end {
                 master_events |= PollFlags::OUT;
             }
-            let mut inputs = [
-                PollFd::new(&master, master_events),
-                PollFd::new(&stdin, PollFlags::IN),
-            ];
-            let count = if input_open && start == end { 2 } else { 1 };
+            // Keep draining PTY output, including startup diagnostics.
+            // Standard input stays untouched until the image is accepted.
+            let source = match &startup {
+                Some(wait) => PollFd::new(&wait.notice, PollFlags::IN),
+                None => PollFd::new(&stdin, PollFlags::IN),
+            };
+            let mut inputs = [PollFd::new(&master, master_events), source];
+            let count = if startup.is_some() || (input_open && start == end) {
+                2
+            } else {
+                1
+            };
             match poll(&mut inputs[..count], Some(&timeout)) {
                 Err(Errno::INTR) => continue,
                 Ok(_) => {}
@@ -118,10 +129,17 @@ impl Terminal {
                     }
                 }
             }
-            if inputs[0]
-                .revents()
-                .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR)
+            let [master_ready, input_ready] = inputs.map(|fd| fd.revents());
+            let readable = PollFlags::IN | PollFlags::HUP | PollFlags::ERR;
+            if count == 2
+                && input_ready.intersects(readable)
+                && let Some(wait) = startup.take()
             {
+                input_open = wait.validated()? && attach_input;
+                _raw_mode = input_open.then(RawInput::start).transpose()?;
+                continue;
+            }
+            if master_ready.intersects(readable) {
                 match rustix::io::read(&master, &mut to_host) {
                     Ok(0) | Err(Errno::IO) => return Ok(()),
                     Ok(len) => {
@@ -132,47 +150,23 @@ impl Terminal {
                     Err(error) => return Err(error.into()),
                 }
             }
-            if count == 2
-                && inputs[1]
-                    .revents()
-                    .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR)
-            {
+            if count == 2 && input_ready.intersects(readable) {
                 let len = match rustix::io::read(&stdin, &mut to_guest) {
                     Ok(len) => len,
                     Err(Errno::AGAIN | Errno::INTR) => continue,
-                    Err(error) => return Err(error.into()),
-                };
-                let modes = match retry_on_intr(|| termios::tcgetattr(&master)) {
-                    Ok(modes) => modes,
-                    Err(Errno::IO) => {
-                        input_open = false;
-                        continue;
-                    }
                     Err(error) => return Err(error.into()),
                 };
                 start = 0;
                 end = len;
                 if len == 0 {
                     input_open = false;
-                    if modes.local_modes.contains(LocalModes::ICANON) {
-                        to_guest[..2].fill(modes.special_codes[SpecialCodeIndex::VEOF]);
-                        end = 2;
-                    }
-                } else if modes.local_modes.contains(LocalModes::ISIG) {
-                    match forward_signals(control, &modes, &to_guest[..len]) {
-                        Ok(()) => {}
-                        Err(error) => match error.kind() {
-                            // Guest input is gone. Drain any remaining PTY output.
-                            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => {
-                                input_open = false;
-                                end = 0;
-                            }
-                            _ => return Err(error.into()),
-                        },
-                    }
+                    // A PTY cannot half-close. Send the default Linux EOF
+                    // twice so a partial canonical input line is flushed first.
+                    to_guest[..2].fill(4);
+                    end = 2;
                 }
             }
-            if start != end && inputs[0].revents().contains(PollFlags::OUT) {
+            if start != end && master_ready.contains(PollFlags::OUT) {
                 match rustix::io::write(&master, &to_guest[start..end]) {
                     Ok(written) => start += written,
                     Err(Errno::AGAIN | Errno::INTR) => {}
@@ -185,23 +179,6 @@ impl Terminal {
             }
         }
     }
-}
-
-fn forward_signals(control: &mut UnixStream, modes: &Termios, input: &[u8]) -> io::Result<()> {
-    let signal_keys = [
-        (SpecialCodeIndex::VINTR, 2),
-        (SpecialCodeIndex::VQUIT, 3),
-        (SpecialCodeIndex::VSUSP, 20),
-    ];
-    for &byte in input {
-        if let Some((_, signal)) = signal_keys
-            .iter()
-            .find(|(key, _)| byte != 0 && byte == modes.special_codes[*key])
-        {
-            control.write_all(&[*signal])?;
-        }
-    }
-    Ok(())
 }
 
 pub(crate) fn window_size() -> Option<PtySize> {

@@ -4,10 +4,11 @@ mod artifacts;
 mod cli;
 mod control;
 mod diagnostic;
+mod framed;
 mod guest;
 mod host;
 mod image;
-mod kernel;
+mod machine;
 mod network;
 
 #[doc(hidden)]

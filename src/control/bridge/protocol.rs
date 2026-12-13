@@ -1,0 +1,82 @@
+//! Private messages from the launcher to the execution supervisor.
+use std::io;
+
+// Shared by the guest supervisor, launcher admission limits and control spec.
+// This counts additional commands, independently of Linux's process budget.
+pub(crate) const MAX_CHILDREN: usize = 16;
+pub(crate) const MAX_PROCESSES: usize = 512;
+pub(crate) const MAX_COMM: usize = 64;
+pub(crate) const CHUNK: usize = 16 * 1024;
+pub(crate) const WINDOW: usize = 128 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Size {
+    pub rows: u16,
+    pub cols: u16,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Command {
+    Inspect {
+        stream: u64,
+    },
+    Exec {
+        stream: u64,
+        argv: Vec<Vec<u8>>,
+        tty: Option<Size>,
+    },
+    Data {
+        stream: u64,
+        bytes: Vec<u8>,
+    },
+    Eof {
+        stream: u64,
+    },
+    Cancel {
+        stream: u64,
+    },
+    Resize {
+        stream: u64,
+        size: Size,
+    },
+    // Return output credit after the launcher has drained bytes to the client.
+    // On stream 0, zero bytes acknowledge one output EOF.
+    Credit {
+        stream: u64,
+        bytes: u32,
+    },
+}
+
+pub(crate) const CAPACITY: usize = 50 * 1024;
+pub(crate) const HEADER: usize = 9;
+pub(crate) const MAX_ARGS: usize = 256;
+pub(crate) const MAX_ARG_BYTES: usize = 48 * 1024;
+
+pub(crate) fn invalid() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "Invalid internal execution message",
+    )
+}
+pub(crate) fn fixed<const N: usize>(bytes: &[u8]) -> io::Result<[u8; N]> {
+    bytes.try_into().map_err(|_| invalid())
+}
+pub(crate) fn valid_args(argv: &[Vec<u8>]) -> bool {
+    !argv.is_empty()
+        && !argv[0].is_empty()
+        && argv.len() <= MAX_ARGS
+        && argv.iter().all(|arg| !arg.contains(&0))
+        && argv.iter().map(|arg| arg.len() + 4).sum::<usize>() <= MAX_ARG_BYTES
+}
+
+pub(crate) mod event {
+    pub(crate) const STARTED: u8 = 1;
+    pub(crate) const REJECTED: u8 = 2;
+    pub(crate) const STDOUT: u8 = 3;
+    pub(crate) const STDERR: u8 = 4;
+    pub(crate) const OUT_END: u8 = 5;
+    pub(crate) const ERR_END: u8 = 6;
+    pub(crate) const EXIT: u8 = 7;
+    pub(crate) const CONSUMED: u8 = 8;
+    pub(crate) const SNAPSHOT: u8 = 9;
+}

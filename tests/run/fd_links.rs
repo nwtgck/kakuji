@@ -144,13 +144,84 @@ cat <(printf "left\n") <(printf "right\n")
 printf "stdin\n" | cat /dev/stdin
 printf "stdout\n" >/dev/stdout
 printf "stderr\n" >/dev/stderr
-printf "tee\n" | tee >(cat) >/dev/null
-wait
+# Create the process substitution in this shell. In a pipeline the reader
+# is a child of the pipeline stage, so the shell cannot wait for it.
+exec {sink}> >(cat)
+reader=$!
+printf "tee\n" | tee "/dev/fd/$sink" >/dev/null
+exec {sink}>&-
+wait "$reader"
 "#;
     let output = run(Path::new(&image()?), &["--", "bash", "-c", script], b"")?;
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"left\nright\nstdin\nstdout\ntee\n");
     assert_eq!(output.stderr, b"stderr\n");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn guest_streams_can_be_reopened_and_outlive_the_primary_command() -> anyhow::Result<()> {
+    let script = r#"
+import os, stat, time
+for fd in (0, 1, 2):
+    assert stat.S_ISFIFO(os.fstat(fd).st_mode)
+with open('/dev/stdin', 'rb') as source:
+    data = source.read()
+assert data == b'payload'
+if not os.fork():
+    time.sleep(30)
+    os.write(1, b'unexpected')
+    os._exit(0)
+for path in ('/dev/stdout', '/dev/stderr'):
+    with open(path, 'wb') as out:
+        out.write(data * 8192)
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"payload",
+    )?;
+    assert!(output.status.success(), "{}", output.status);
+    let expected = b"payload".repeat(8192);
+    assert!(
+        output.stdout == expected,
+        "stdout: {} bytes",
+        output.stdout.len()
+    );
+    assert!(
+        output.stderr == expected,
+        "stderr: {} bytes",
+        output.stderr.len()
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn reopening_stdin_redirected_inside_linux_has_an_independent_offset() -> anyhow::Result<()> {
+    let script = r#"
+import os
+assert os.fstat(0).st_size == 6
+assert os.read(0, 1) == b'a'
+with open('/dev/stdin', 'rb', buffering=0) as copy:
+    assert copy.read(3) == b'abc'
+assert os.read(0, 1) == b'b'
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &[
+            "--",
+            "sh",
+            "-ec",
+            r#"printf abcdef >/tmp/input; exec python3 -S -c "$1" </tmp/input"#,
+            "sh",
+            script,
+        ],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
     Ok(())
 }
 

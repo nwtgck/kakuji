@@ -1,28 +1,6 @@
 use super::guest_environment;
 
 #[test]
-fn only_launcher_disconnects_become_worker_hangups() -> anyhow::Result<()> {
-    use super::{KernelError, io::LauncherClosed, worker_status};
-    use std::io::ErrorKind;
-
-    assert_eq!(worker_status(Ok(42))?, 42);
-    let closed = || KernelError::LauncherClosed(LauncherClosed);
-    assert_eq!(worker_status(Err(closed()))?, 129);
-    assert_eq!(
-        worker_status(Err(closed().context("waiting").context("control")))?,
-        129
-    );
-
-    let reset = KernelError::Io(ErrorKind::ConnectionReset.into()).context("unrelated channel");
-    assert!(matches!(
-        worker_status(Err(reset)),
-        Err(KernelError::Context { context, source })
-            if context == "unrelated channel" && matches!(*source, KernelError::Io(_))
-    ));
-    Ok(())
-}
-
-#[test]
 fn pty_supplies_a_terminal_type_if_the_image_has_none() {
     let configured = ["TERMINFO=/etc/terminfo".to_owned()];
     assert_eq!(
@@ -42,6 +20,30 @@ fn image_terminal_type_is_preserved_with_or_without_a_pty() {
             );
         }
     }
+}
+
+#[test]
+fn control_only_supplies_implicit_term() -> anyhow::Result<()> {
+    use crate::host::environment::GuestEnv;
+    let defaults = GuestEnv::default();
+    assert_eq!(
+        super::control_settings(&["TERMINFO=/etc/terminfo".into()], &defaults, false),
+        b"default-term"
+    );
+    assert_eq!(
+        super::control_settings(&[], &defaults, true),
+        b"stdio-default-term"
+    );
+    for entry in ["TERM=", "TERM=dumb", "TERM=xterm"] {
+        assert_eq!(
+            super::control_settings(&[entry.into()], &defaults, true),
+            b"stdio"
+        );
+        assert!(super::control_settings(&[entry.into()], &defaults, false).is_empty());
+        let overrides = GuestEnv::default().arguments(vec![entry.into()])?;
+        assert!(super::control_settings(&[], &overrides, false).is_empty());
+    }
+    Ok(())
 }
 
 #[test]

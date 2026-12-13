@@ -17,8 +17,6 @@ pub(crate) enum HostError {
     DescriptorCount,
     #[error(transparent)]
     Control(ControlError),
-    #[error("Starting a parallel CPU worker")]
-    StartWorker(#[source] std::io::Error),
     #[error(transparent)]
     Descriptor(#[from] filedescriptor::Error),
     #[error(transparent)]
@@ -55,7 +53,6 @@ impl HostError {
                 .or_else(|| Trace::from_diagnostic(context)),
             Self::MissingDataDirectory
             | Self::DescriptorCount
-            | Self::StartWorker(_)
             | Self::Descriptor(_)
             | Self::Range(_)
             | Self::Json(_)

@@ -447,14 +447,8 @@ assert os.read(r, 8192) == b'y'*4096
 expect(errno.EPERM, fcntl.fcntl, w, setsize, maximum * 2)
 assert fcntl.fcntl(r, get) == 8192
 "#;
-    let output = run(
-        Path::new(&image()?),
-        &["--", "python3", "-S", "-c", script],
-        b"",
-    )?;
-    assert!(output.status.success(), "{output:?}");
-    assert!(output.stderr.is_empty(), "{output:?}");
-    Ok(())
+    // CAP_SYS_RESOURCE lets guest root raise a pipe beyond pipe-max-size.
+    super::run_unprivileged_python(script)
 }
 
 #[test]
@@ -507,52 +501,32 @@ os.close(23)
 
 #[test]
 #[ignore = "requires a linux/arm64 Python image tar"]
-fn process_limit_counts_init_and_reuses_reaped_slots() -> anyhow::Result<()> {
+fn guest_can_keep_32_children_alive_and_reap_them() -> anyhow::Result<()> {
     let script = r#"
-import errno, os, sys
+import os
 for _ in range(2):
     read, write = os.pipe()
     children = []
-    for n in range(int(sys.argv[1]) - 2):
+    for n in range(32):
         child = os.fork()
         if child == 0:
             os.close(write)
             assert os.read(read, 1) == b''
             os._exit(n)
         children.append(child)
-    try:
-        child = os.fork()
-    except OSError as e:
-        assert e.errno == errno.EAGAIN, e
-    else:
-        if child == 0:
-            os._exit(1)
-        raise AssertionError('process limit exceeded')
+    assert os.waitpid(-1, os.WNOHANG) == (0, 0)
     os.close(read)
     os.close(write)
     for n, child in enumerate(children):
         assert os.waitpid(child, 0) == (child, n << 8)
 "#;
-    let default = if super::test_kwemu() { "8" } else { "24" };
-    for limit in [Some("2"), Some("4"), None] {
-        let mut command = super::runner();
-        if let Some(count) = limit {
-            command.args(["--process-limit", count]);
-        }
-        let output = command
-            .arg(image()?)
-            .args([
-                "--",
-                "python3",
-                "-S",
-                "-c",
-                script,
-                limit.unwrap_or(default),
-            ])
-            .output()?;
-        assert!(output.status.success(), "{output:?}");
-        assert!(output.stderr.is_empty(), "{output:?}");
-    }
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
     Ok(())
 }
 
@@ -602,6 +576,50 @@ assert get() == 0
 allow()
 os.seteuid(0)
 assert get() == 0
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn guest_can_run_32_threads_and_exec_with_an_unreaped_child() -> anyhow::Result<()> {
+    let script = r#"
+import os, threading
+r,w = os.pipe()
+child = os.fork()
+if child == 0:
+    os.close(w)
+    with os.fdopen(r, 'rb') as pipe:
+        assert pipe.read() == b'x' * 32
+    os._exit(23)
+os.close(r)
+ready = threading.Event()
+def send():
+    ready.wait()
+    os.write(w, b'x')
+threads = [threading.Thread(target=send) for _ in range(32)]
+try:
+    for thread in threads:
+        thread.start()
+    assert all(thread.is_alive() for thread in threads)
+finally:
+    ready.set()
+for thread in threads:
+    thread.join()
+os.close(w)
+assert os.waitid(os.P_PID, child, os.WEXITED | os.WNOWAIT).si_status == 23
+next_child = os.fork()
+if next_child == 0:
+    os.execl('/bin/true','true')
+assert os.waitpid(next_child,0) == (next_child,0)
+assert os.waitpid(child,0) == (child,23 << 8)
 "#;
     let output = run(
         Path::new(&image()?),

@@ -2,11 +2,15 @@ mod error;
 use crate::diagnostic::ensure;
 pub(crate) use error::{ImageError, ImageResult};
 mod archive;
-mod data;
+mod sha256;
+
+pub(crate) mod disk;
 mod launch;
+mod pipeline;
 mod prepared;
 pub(crate) mod registry;
 mod rootfs;
+pub(crate) use pipeline::{Stream, can_overlap, stream_image};
 
 use std::ffi::OsString;
 use std::fs::File;
@@ -16,9 +20,9 @@ use anyhow::Context as _;
 
 use archive::Image;
 pub(crate) use archive::MAX_ARCHIVE_BYTES;
-pub(crate) use data::{Device, FileData, FileReadError};
+
 pub(crate) use launch::Launch;
-pub(crate) use rootfs::{Content, ImageNode, ImageRootfs};
+use rootfs::{Content, ImageNode, ImageRootfs};
 
 fn regular_file_size(file: &File) -> ImageResult<u64> {
     let metadata = rustix::fs::fstat(file)?;

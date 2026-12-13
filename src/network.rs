@@ -1,33 +1,10 @@
 use crate::host::HostResult;
 use std::fmt;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::str::FromStr;
 
 mod forward;
 pub(crate) use forward::{Direction, Forward, Transport, parse_publish};
-
-pub(crate) const DNS_ADDRESS: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
-pub(crate) const PROXY_ADDRESS: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
-pub(crate) const MAX_DATAGRAM: usize = 65_507;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct TcpKeepalive {
-    pub(crate) enabled: bool,
-    pub(crate) idle: u16,
-    pub(crate) interval: u16,
-    pub(crate) probes: u8,
-}
-
-impl Default for TcpKeepalive {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            idle: 7200,
-            interval: 75,
-            probes: 9,
-        }
-    }
-}
 
 pub(crate) fn is_reserved(address: Ipv4Addr) -> bool {
     matches!(address.octets(), [198, 18 | 19, ..])
@@ -121,31 +98,6 @@ pub(crate) enum Destination<'a> {
     Name(&'a str, u16),
 }
 
-pub(crate) enum NetworkTarget {
-    Ip(SocketAddrV4),
-    Name(String, u16),
-    Forward(u16),
-}
-
-impl NetworkTarget {
-    pub(crate) fn destination(&self) -> Option<Destination<'_>> {
-        match self {
-            Self::Ip(address) => Some(Destination::Ip(*address)),
-            Self::Name(name, port) => Some(Destination::Name(name, *port)),
-            Self::Forward(_) => None,
-        }
-    }
-}
-
-impl From<Destination<'_>> for NetworkTarget {
-    fn from(destination: Destination<'_>) -> Self {
-        match destination {
-            Destination::Ip(address) => Self::Ip(address),
-            Destination::Name(name, port) => Self::Name(name.to_owned(), port),
-        }
-    }
-}
-
 impl NetworkPolicy {
     pub(crate) fn enabled(&self) -> bool {
         self.egress_enabled() || !self.forwards.is_empty()
@@ -171,17 +123,6 @@ impl NetworkPolicy {
         Ok(())
     }
 
-    pub(crate) fn forward_to_host(&self, port: u16, transport: Transport) -> Option<SocketAddr> {
-        self.forwards
-            .iter()
-            .find(|rule| {
-                rule.direction == Direction::ToHost
-                    && rule.transport == transport
-                    && rule.guest == port
-            })
-            .map(|rule| rule.host)
-    }
-
     pub(crate) fn allows_lookup(&self, name: &str) -> bool {
         self.all || self.rules.iter().any(|rule| rule.matches_name(name))
     }
@@ -193,7 +134,7 @@ impl NetworkPolicy {
                     || address.ip().is_unspecified()
                     || address.ip().is_broadcast()
                     || address.ip().is_multicast()
-                    || *address.ip() == Ipv4Addr::LOCALHOST =>
+                    || address.ip().is_loopback() =>
             {
                 return false;
             }

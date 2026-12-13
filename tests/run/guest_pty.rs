@@ -20,7 +20,11 @@ def readable(fd, timeout=0):
 m = os.posix_openpt(os.O_RDWR | os.O_NOCTTY)
 name = os.ptsname(m)
 assert name.startswith('/dev/pts/'), name
-assert os.ttyname(m) == '/dev/pts/ptmx'
+# devtmpfs and devpts can expose distinct nodes for the same multiplexer.
+master = os.fstat(m)
+assert os.path.samestat(os.stat(os.ttyname(m)), master)
+assert stat.S_ISCHR(master.st_mode)
+assert master.st_rdev == os.stat('/dev/pts/ptmx').st_rdev
 assert stat.S_ISCHR(os.stat(name).st_mode)
 assert name.split('/')[-1] in os.listdir('/dev/pts')
 error(errno.EIO, os.open, name, os.O_RDWR | os.O_NOCTTY)

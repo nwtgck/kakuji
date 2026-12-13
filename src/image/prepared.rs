@@ -43,6 +43,21 @@ pub(super) fn write(
     output.write_all(&u32::try_from(config.len())?.to_le_bytes())?;
     output.write_all(&u32::try_from(entries.len())?.to_le_bytes())?;
     output.write_all(&config)?;
+    write_entries(&mut output, entries)?;
+    for range in ranges {
+        files.seek(SeekFrom::Start(range.start))?;
+        let len = range.end - range.start;
+        let copied = io::copy(&mut Read::by_ref(&mut files).take(len), &mut output)?;
+        ensure!(copied == len, "Truncated rootfs file data");
+    }
+    output.flush()?;
+    Ok(())
+}
+
+pub(super) fn write_entries(
+    output: &mut impl Write,
+    entries: BTreeMap<Vec<u8>, ImageNode>,
+) -> ImageResult<()> {
     for (path, node) in entries {
         output.write_all(&node.inode.to_le_bytes())?;
         output.write_all(&node.mode.to_le_bytes())?;
@@ -64,13 +79,6 @@ pub(super) fn write(
             }
         }
     }
-    for range in ranges {
-        files.seek(SeekFrom::Start(range.start))?;
-        let len = range.end - range.start;
-        let copied = io::copy(&mut Read::by_ref(&mut files).take(len), &mut output)?;
-        ensure!(copied == len, "Truncated rootfs file data");
-    }
-    output.flush()?;
     Ok(())
 }
 
@@ -116,33 +124,45 @@ pub(super) fn read(file: File, size: u64) -> ImageResult<(ImageConfig, ImageRoot
     let mut input = BufReader::with_capacity(128 * 1024, file);
     let config_len = u32::from_le_bytes(read_array(&mut input)?) as usize;
     let count = u32::from_le_bytes(read_array(&mut input)?) as usize;
-    ensure!(count <= MAX_ENTRIES, "Prepared rootfs has too many entries");
     let config = read_bytes(&mut input, config_len, MAX_JSON_BYTES as usize)?;
     let config = serde_json::from_slice(&config)
         .context("Invalid prepared image configuration")
         .map_err(ImageError::Anyhow)?;
+    let mut entries = read_entries(&mut input, count)?;
+    validate_entries(&mut entries, input.stream_position()?, size)?;
+    Ok((
+        config,
+        ImageRootfs {
+            files: input.into_inner(),
+            entries,
+        },
+    ))
+}
+
+pub(super) fn read_entries(
+    input: &mut impl Read,
+    count: usize,
+) -> ImageResult<BTreeMap<Vec<u8>, ImageNode>> {
+    ensure!(count <= MAX_ENTRIES, "Prepared rootfs has too many entries");
     let mut entries = BTreeMap::new();
     for _ in 0..count {
-        let inode = u32::from_le_bytes(read_array(&mut input)?);
-        let mode = u16::from_le_bytes(read_array(&mut input)?);
-        let uid = u32::from_le_bytes(read_array(&mut input)?);
-        let gid = u32::from_le_bytes(read_array(&mut input)?);
-        let seconds = i64::from_le_bytes(read_array(&mut input)?);
-        let nanos = u32::from_le_bytes(read_array(&mut input)?);
+        let inode = u32::from_le_bytes(read_array(input)?);
+        let mode = u16::from_le_bytes(read_array(input)?);
+        let uid = u32::from_le_bytes(read_array(input)?);
+        let gid = u32::from_le_bytes(read_array(input)?);
+        let seconds = i64::from_le_bytes(read_array(input)?);
+        let nanos = u32::from_le_bytes(read_array(input)?);
         ensure!(nanos < 1_000_000_000, "Invalid prepared image mtime");
-        let path = read_path(&mut input)?;
-        ensure!(
-            path != b"init" && guest_path(&path)? == path,
-            "Invalid prepared rootfs path"
-        );
+        let path = read_path(input)?;
+        ensure!(guest_path(&path)? == path, "Invalid prepared rootfs path");
         let content = match mode & TYPE_MASK {
             DIRECTORY => Content::Empty,
             REGULAR => Content::File {
-                offset: u64::from_le_bytes(read_array(&mut input)?),
-                len: u64::from_le_bytes(read_array(&mut input)?),
+                offset: u64::from_le_bytes(read_array(input)?),
+                len: u64::from_le_bytes(read_array(input)?),
             },
             SYMLINK => {
-                let target = read_path(&mut input)?;
+                let target = read_path(input)?;
                 ensure!(!target.contains(&0), "Invalid prepared symbolic link");
                 Content::Symlink(target)
             }
@@ -163,7 +183,14 @@ pub(super) fn read(file: File, size: u64) -> ImageResult<(ImageConfig, ImageRoot
             "Duplicate prepared rootfs path"
         );
     }
-    let data = input.stream_position()?;
+    Ok(entries)
+}
+
+pub(super) fn validate_entries(
+    entries: &mut BTreeMap<Vec<u8>, ImageNode>,
+    data: u64,
+    size: u64,
+) -> ImageResult<()> {
     let capacity = size
         .checked_sub(data)
         .context("Truncated prepared image metadata")
@@ -181,14 +208,7 @@ pub(super) fn read(file: File, size: u64) -> ImageResult<(ImageConfig, ImageRoot
             *offset += data;
         }
     }
-    validate_tree(&entries)?;
-    Ok((
-        config,
-        ImageRootfs {
-            files: input.into_inner(),
-            entries,
-        },
-    ))
+    validate_tree(entries)
 }
 
 fn validate_tree(entries: &BTreeMap<Vec<u8>, ImageNode>) -> ImageResult<()> {

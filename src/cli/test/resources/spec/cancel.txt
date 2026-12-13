@@ -4,6 +4,8 @@ cancel (client notification)
   Client
     {"jsonrpc":"2.0","method":"cancel","params":{"stream":7}}
 
+This runtime supports up to 16 simultaneous additional commands per guest over direct sockets, HTTP or stdio. Available resources may allow fewer commands. Inspect reads guest Linux state on demand. Event subscriptions report unsupported Linux system calls, outbound network policy denials and selected guest CPU exceptions.
+
 Read stdout and stderr concurrently. Each preserves its own byte order. A terminal merges both into stdout. After both output EOFs expect exit. A failed notification ends the execution abnormally. A disconnect before completion leaves the result unknown.
 
 Closing a connection cancels its additional executions. The guest ends when its main command exits. The protocol and the prepared image format may change independently.

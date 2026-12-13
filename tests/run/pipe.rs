@@ -2,6 +2,53 @@ use super::{Path, image, run};
 
 #[test]
 #[ignore = "requires a linux/arm64 Python image tar"]
+fn redirected_write_only_input_grants_neither_read_nor_write_access() -> anyhow::Result<()> {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+
+    let mut source = tempfile::NamedTempFile::new()?;
+    source.write_all(b"original")?;
+    let mut input = std::fs::File::options().write(true).open(source.path())?;
+    input.seek(SeekFrom::Start(1))?;
+    let script = r#"
+import errno, fcntl, os, stat
+assert stat.S_ISREG(os.fstat(0).st_mode)
+assert fcntl.fcntl(0, fcntl.F_GETFL) & os.O_ACCMODE == os.O_WRONLY
+def expect(code, fn, *args):
+    try:
+        fn(*args)
+    except OSError as e:
+        assert e.errno == code, (fn, e)
+    else:
+        raise AssertionError(fn)
+out = os.open('/tmp/out', os.O_CREAT | os.O_RDWR, 0o600)
+r, w = os.pipe()
+expect(errno.EBADF, os.read, 0, 1)
+expect(errno.EBADF, os.pread, 0, 1, 0)
+expect(errno.EBADF, os.sendfile, out, 0, 0, 1)
+expect(errno.EBADF, os.splice, 0, w, 1)
+expect(errno.EBADF, os.copy_file_range, 0, out, 1)
+expect(errno.EBADF, os.write, 0, b'x')
+expect(errno.EACCES, os.open, '/proc/self/fd/0', os.O_RDONLY)
+expect(errno.EROFS, os.open, '/dev/stdin', os.O_WRONLY)
+assert os.lseek(0, 0, os.SEEK_CUR) == 1
+assert os.fstat(out).st_size == 0
+os.close(w)
+assert os.read(r, 1) == b''
+"#;
+    let result = super::runner()
+        .arg("--no-tty")
+        .arg(image()?)
+        .args(["--", "python3", "-S", "-c", script])
+        .stdin(input.try_clone()?)
+        .output()?;
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(input.stream_position()?, 1);
+    assert_eq!(std::fs::read(source.path())?, b"original");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
 fn redirected_stream_errors_reach_the_calling_guest() -> anyhow::Result<()> {
     use std::fs::File;
 
@@ -144,6 +191,108 @@ os.write(3 - fd, b'continued\n')
             output.stdout
         };
         assert_eq!(marker, b"continued\n");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn read_only_host_outputs_do_not_expose_their_contents() -> anyhow::Result<()> {
+    use std::io::Write as _;
+    let mut source = tempfile::NamedTempFile::new()?;
+    source.write_all(b"private")?;
+    let script = r#"
+import errno, os, sys
+fd = int(sys.argv[1])
+assert os.read(fd, 100) == b''
+try:
+    os.write(fd, b'x')
+except OSError as e:
+    assert e.errno == errno.EBADF, e
+else:
+    raise AssertionError('unexpected write access')
+os.write(3 - fd, b'continued\n')
+"#;
+    let image = image()?;
+    for fd in ["1", "2"] {
+        let mut command = super::runner();
+        command
+            .arg(&image)
+            .args(["--", "python3", "-S", "-c", script, fd]);
+        let file = std::fs::File::open(source.path())?;
+        if fd == "1" {
+            command.stdout(file);
+        } else {
+            command.stderr(file);
+        }
+        let result = command.output()?;
+        assert!(result.status.success(), "{fd}: {result:?}");
+        assert_eq!(
+            if fd == "1" {
+                result.stderr
+            } else {
+                result.stdout
+            },
+            b"continued\n"
+        );
+    }
+    assert_eq!(std::fs::read(source.path())?, b"private");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn a_departing_pipe_reader_disconnects_only_its_guest_stream() -> anyhow::Result<()> {
+    use std::io::{Read as _, Write as _};
+    use std::process::Stdio;
+
+    let image = image()?;
+    let script = r#"
+import os, select, signal, sys
+fd = int(sys.argv[1])
+signal.alarm(15)
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGPIPE})
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+os.write(fd, b'ready')
+assert os.read(0, 1) == b'x'
+p = select.poll()
+p.register(fd, 0)
+assert p.poll(10000) == [(fd, select.POLLERR)]
+try:
+    os.write(fd, b'y')
+except BrokenPipeError:
+    info = signal.sigtimedwait({signal.SIGPIPE}, 0)
+    assert info and info.si_signo == signal.SIGPIPE
+else:
+    raise AssertionError('write to disconnected pipe succeeded')
+os.write(3 - fd, b'continued\n')
+"#;
+    for fd in ["1", "2"] {
+        let mut child = super::runner()
+            .arg(&image)
+            .args(["--", "python3", "-S", "-c", script, fd])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut marker = [0; 5];
+        if fd == "1" {
+            child.stdout.take().unwrap().read_exact(&mut marker)?;
+        } else {
+            child.stderr.take().unwrap().read_exact(&mut marker)?;
+        }
+        assert_eq!(&marker, b"ready");
+        child.stdin.take().unwrap().write_all(b"x")?;
+        let result = child.wait_with_output()?;
+        assert!(result.status.success(), "{fd}: {result:?}");
+        assert_eq!(
+            if fd == "1" {
+                result.stderr
+            } else {
+                result.stdout
+            },
+            b"continued\n"
+        );
     }
     Ok(())
 }

@@ -4,45 +4,14 @@ use rustix::event::PollFd;
 use std::io;
 use std::rc::Rc;
 
-pub(crate) const CHUNK: usize = 16 * 1024;
-pub(crate) const WINDOW: usize = 128 * 1024;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Size {
-    pub rows: u16,
-    pub cols: u16,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Command {
-    Inspect {
-        stream: u64,
-    },
-    Exec {
-        stream: u64,
-        argv: Vec<Vec<u8>>,
-        tty: Option<Size>,
-    },
-    Data {
-        stream: u64,
-        bytes: Vec<u8>,
-    },
-    Eof {
-        stream: u64,
-    },
-    Cancel {
-        stream: u64,
-    },
-    Resize {
-        stream: u64,
-        size: Size,
-    },
-    // Return output credit after the launcher has drained bytes to the client.
-    Credit {
-        stream: u64,
-        bytes: u32,
-    },
-}
+#[cfg(test)]
+mod decode;
+mod protocol;
+mod snapshot;
+use protocol::{CAPACITY, HEADER, event, fixed, invalid};
+pub(crate) use protocol::{
+    CHUNK, Command, MAX_ARG_BYTES, MAX_ARGS, MAX_CHILDREN, Size, WINDOW, valid_args,
+};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Event {
@@ -80,13 +49,7 @@ pub(crate) enum Event {
 
 use crate::host::channel::FramedChannel;
 use rustix::event::PollFlags;
-use std::fs::File;
 use std::os::fd::{AsFd, BorrowedFd};
-
-const CAPACITY: usize = 50 * 1024;
-const HEADER: usize = 9;
-pub(crate) const MAX_ARGS: usize = 256;
-pub(crate) const MAX_ARG_BYTES: usize = 48 * 1024;
 
 // The endpoints are created together and never exposed to clients. Both sides
 // are nonblocking. A short write transfers ownership of just that one frame.
@@ -95,17 +58,10 @@ struct Link {
     buffer: Box<[u8; CAPACITY]>,
     blocked: bool,
 }
-pub(crate) struct Worker(Link, bool, Rc<Observer>);
+// The machine relays the descriptor as a raw serial stream. Only the
+// protocol tests emulate a worker on this side of the link.
+pub(crate) struct Worker(Link);
 pub(super) struct Launcher(Link);
-
-impl Worker {
-    pub(crate) fn stdio(&self) -> bool {
-        self.1
-    }
-    pub(crate) fn from_file(socket: File, stdio: bool) -> Self {
-        Self(Link::new(socket.into()), stdio, Rc::default())
-    }
-}
 
 impl AsFd for Worker {
     fn as_fd(&self) -> BorrowedFd<'_> {
@@ -115,10 +71,7 @@ impl AsFd for Worker {
 
 pub(super) fn pair() -> io::Result<(Launcher, Worker)> {
     let (a, b) = FramedChannel::pair()?;
-    Ok((
-        Launcher(Link::new(a)),
-        Worker(Link::new(b), false, Rc::default()),
-    ))
+    Ok((Launcher(Link::new(a)), Worker(Link::new(b))))
 }
 
 impl Link {
@@ -158,44 +111,15 @@ impl Link {
     }
 }
 
-fn invalid() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        "Invalid internal execution message",
-    )
-}
-fn fixed<const N: usize>(bytes: &[u8]) -> io::Result<[u8; N]> {
-    bytes.try_into().map_err(|_| invalid())
-}
 impl Size {
     fn bytes(self) -> [u8; 4] {
         let [a, b] = self.rows.to_le_bytes();
         let [c, d] = self.cols.to_le_bytes();
         [a, b, c, d]
     }
-    fn parse(bytes: &[u8]) -> io::Result<Self> {
-        let [a, b, c, d] = fixed(bytes)?;
-        let size = Self {
-            rows: u16::from_le_bytes([a, b]),
-            cols: u16::from_le_bytes([c, d]),
-        };
-        if size.rows == 0 || size.cols == 0 {
-            return Err(invalid());
-        }
-        Ok(size)
-    }
-}
-
-pub(crate) fn valid_args(argv: &[Vec<u8>]) -> bool {
-    !argv.is_empty()
-        && !argv[0].is_empty()
-        && argv.len() <= MAX_ARGS
-        && argv.iter().all(|arg| !arg.contains(&0))
-        && argv.iter().map(|arg| arg.len() + 4).sum::<usize>() <= MAX_ARG_BYTES
 }
 
 pub(super) enum Notice {
-    Execution(Event),
     FilterApplied(u64),
     Record {
         generation: u64,
@@ -242,7 +166,7 @@ impl Launcher {
             Command::Credit { stream, bytes } => self.0.send(7, *stream, &bytes.to_le_bytes()),
         }
     }
-    pub(super) fn try_recv(&mut self) -> io::Result<Option<Notice>> {
+    pub(super) fn try_observation(&mut self) -> io::Result<Option<Notice>> {
         let Some((tag, stream, payload)) = self.0.receive()? else {
             return Ok(None);
         };
@@ -260,28 +184,36 @@ impl Launcher {
                 }));
             }
             12 if payload.is_empty() => return Ok(Some(Notice::FilterApplied(stream))),
-            _ => {}
+            _ => Err(invalid()),
         }
-        Ok(Some(Notice::Execution(match tag {
-            9 => Event::Snapshot {
-                stream,
-                snapshot: serde_json::from_slice(payload)?,
+    }
+    pub(super) fn try_recv(&mut self) -> io::Result<Option<Event>> {
+        let Some((tag, stream, payload)) = self.0.receive()? else {
+            return Ok(None);
+        };
+        Ok(Some(match tag {
+            event::SNAPSHOT => match snapshot::decode(payload) {
+                Some(snapshot) => Event::Snapshot { stream, snapshot },
+                None => Event::Rejected {
+                    stream,
+                    message: "Invalid guest snapshot".into(),
+                },
             },
-            1 if payload.is_empty() => Event::Started { stream },
-            2 => Event::Rejected {
+            event::STARTED if payload.is_empty() => Event::Started { stream },
+            event::REJECTED => Event::Rejected {
                 stream,
                 message: String::from_utf8(payload.to_vec()).map_err(|_| invalid())?,
             },
-            3 | 4 if payload.len() <= CHUNK => Event::Data {
+            event::STDOUT | event::STDERR if payload.len() <= CHUNK => Event::Data {
                 stream,
-                stderr: tag == 4,
+                stderr: tag == event::STDERR,
                 bytes: payload.to_vec(),
             },
-            5 | 6 if payload.is_empty() => Event::Eof {
+            event::OUT_END | event::ERR_END if payload.is_empty() => Event::Eof {
                 stream,
-                stderr: tag == 6,
+                stderr: tag == event::ERR_END,
             },
-            7 => {
+            event::EXIT => {
                 let [code, sig] = fixed(payload)?;
                 Event::Exit {
                     stream,
@@ -289,103 +221,101 @@ impl Launcher {
                     signal: (sig != 0).then_some(sig),
                 }
             }
-            8 => Event::Consumed {
-                stream,
-                bytes: u32::from_le_bytes(fixed(payload)?),
-            },
-            _ => return Err(invalid()),
-        })))
-    }
-}
-
-impl Worker {
-    pub(crate) fn poll_fd(&self) -> PollFd<'_> {
-        self.0.poll_fd()
-    }
-    pub(crate) fn observer(&self) -> Rc<Observer> {
-        self.2.clone()
-    }
-    pub(crate) fn flush(&mut self) -> io::Result<bool> {
-        if !self.0.channel.flush_pending()? {
-            return Ok(false);
-        }
-        self.2
-            .flush(|tag, generation, data| self.0.send(tag, generation, data))?;
-        Ok(!self.2.confirming() && self.0.channel.flush_pending()?)
-    }
-    pub(crate) fn try_recv(&mut self) -> io::Result<Option<Command>> {
-        if self.2.confirming() {
-            return Ok(None);
-        }
-        let Some((tag, stream, payload)) = self.0.receive()? else {
-            return Ok(None);
-        };
-        Ok(Some(match tag {
-            9 if payload.len() == 1 => {
-                self.2.subscribe(stream, payload[0]);
-                // An idle guest may sleep until the next command. Send the
-                // confirmation now or arrange for a writable wakeup.
-                self.flush()?;
-                return Ok(None);
-            }
-            8 if payload.is_empty() => Command::Inspect { stream },
-            1 | 2 => {
-                let (tty, args) = if tag == 2 {
-                    let (size, args) = payload.split_at_checked(4).ok_or_else(invalid)?;
-                    (Some(Size::parse(size)?), args)
-                } else {
-                    (None, payload)
-                };
-                let args = args.strip_suffix(&[0]).ok_or_else(invalid)?;
-                let argv: Vec<_> = args
-                    .split(|b| *b == 0)
-                    .take(MAX_ARGS + 1)
-                    .map(<[u8]>::to_vec)
-                    .collect();
-                if !valid_args(&argv) {
-                    return Err(invalid());
-                }
-                Command::Exec { stream, argv, tty }
-            }
-            3 if payload.len() <= CHUNK => Command::Data {
-                stream,
-                bytes: payload.to_vec(),
-            },
-            4 if payload.is_empty() => Command::Eof { stream },
-            5 if payload.is_empty() => Command::Cancel { stream },
-            6 => Command::Resize {
-                stream,
-                size: Size::parse(payload)?,
-            },
-            7 => Command::Credit {
+            event::CONSUMED => Event::Consumed {
                 stream,
                 bytes: u32::from_le_bytes(fixed(payload)?),
             },
             _ => return Err(invalid()),
         }))
     }
-    pub(crate) fn try_send(&mut self, message: &Event) -> io::Result<bool> {
-        if self.2.confirming() {
-            return Ok(false);
+}
+
+// The private observation channel ends in the virtual CPU, not in the
+// guest. Guest-originated frames cannot acknowledge or fabricate a filter.
+pub(crate) struct EventChannel {
+    link: Link,
+    pub(crate) observer: Rc<Observer>,
+}
+
+impl EventChannel {
+    pub(crate) fn new(file: std::fs::File) -> Self {
+        Self {
+            link: Link::new(file.into()),
+            observer: Rc::default(),
         }
+    }
+
+    pub(crate) fn poll_fd(&self) -> PollFd<'_> {
+        self.link.poll_fd()
+    }
+
+    pub(crate) fn service(&mut self) -> io::Result<()> {
+        if !self.link.channel.flush_pending()? {
+            return Ok(());
+        }
+        if !self.observer.confirming()
+            && let Some((tag, generation, payload)) = self.link.receive()?
+        {
+            let (9, [mask]) = (tag, payload) else {
+                return Err(invalid());
+            };
+            self.observer.subscribe(generation, *mask);
+        }
+        self.observer
+            .flush(|tag, generation, data| self.link.send(tag, generation, data))
+    }
+}
+
+#[cfg(test)]
+impl Worker {
+    pub(crate) fn flush(&mut self) -> io::Result<bool> {
+        self.0.channel.flush_pending()
+    }
+    pub(crate) fn try_recv(&mut self) -> io::Result<Option<Command>> {
+        let Some((tag, stream, payload)) = self.0.receive()? else {
+            return Ok(None);
+        };
+        decode::decode(tag, stream, payload).map(Some)
+    }
+    pub(crate) fn try_send(&mut self, message: &Event) -> io::Result<bool> {
         match message {
-            Event::Snapshot { stream, snapshot } => {
-                self.0.send(9, *stream, &serde_json::to_vec(snapshot)?)
+            Event::Snapshot { .. } => Err(invalid()),
+            Event::Started { stream } => self.0.send(event::STARTED, *stream, &[]),
+            Event::Rejected { stream, message } => {
+                self.0.send(event::REJECTED, *stream, message.as_bytes())
             }
-            Event::Started { stream } => self.0.send(1, *stream, &[]),
-            Event::Rejected { stream, message } => self.0.send(2, *stream, message.as_bytes()),
             Event::Data {
                 stream,
                 stderr,
                 bytes,
-            } => self.0.send(if *stderr { 4 } else { 3 }, *stream, bytes),
-            Event::Eof { stream, stderr } => self.0.send(if *stderr { 6 } else { 5 }, *stream, &[]),
+            } => self.0.send(
+                if *stderr {
+                    event::STDERR
+                } else {
+                    event::STDOUT
+                },
+                *stream,
+                bytes,
+            ),
+            Event::Eof { stream, stderr } => self.0.send(
+                if *stderr {
+                    event::ERR_END
+                } else {
+                    event::OUT_END
+                },
+                *stream,
+                &[],
+            ),
             Event::Exit {
                 stream,
                 code,
                 signal,
-            } => self.0.send(7, *stream, &[*code, signal.unwrap_or(0)]),
-            Event::Consumed { stream, bytes } => self.0.send(8, *stream, &bytes.to_le_bytes()),
+            } => self
+                .0
+                .send(event::EXIT, *stream, &[*code, signal.unwrap_or(0)]),
+            Event::Consumed { stream, bytes } => {
+                self.0.send(event::CONSUMED, *stream, &bytes.to_le_bytes())
+            }
         }
     }
 }

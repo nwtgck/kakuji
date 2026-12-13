@@ -24,6 +24,9 @@ mod fd_tables;
 mod futex;
 #[path = "run/guest_pty.rs"]
 mod guest_pty;
+#[cfg(target_os = "linux")]
+#[path = "run/host_memory.rs"]
+mod host_memory;
 #[path = "run/inet_options.rs"]
 mod inet_options;
 #[path = "run/ipv6.rs"]
@@ -32,6 +35,8 @@ mod ipv6;
 mod limits;
 #[path = "run/links.rs"]
 mod links;
+#[path = "run/linux_abi.rs"]
+mod linux_abi;
 #[path = "run/memory.rs"]
 mod memory;
 #[path = "run/mounts.rs"]
@@ -69,16 +74,9 @@ mod vectored_io;
 
 const KAKUJI_BIN: &str = env!("CARGO_BIN_EXE_kakuji");
 
-fn test_kwemu() -> bool {
-    std::env::var("KAKUJI_TEST_KWEMU").as_deref() == Ok("1")
-}
-
 fn runner() -> Command {
     let mut command = Command::new(KAKUJI_BIN);
     command.arg("run");
-    if test_kwemu() {
-        command.arg("--use-kwemu");
-    }
     command
 }
 
@@ -98,9 +96,62 @@ fn run(image: &Path, args: &[&str], stdin: &[u8]) -> anyhow::Result<Output> {
     Ok(child.wait_with_output()?)
 }
 
+// Guest root can inspect otherwise non-dumpable peers. Drop credentials before
+// exec so the script starts dumpable without CAP_SYS_PTRACE.
+fn run_unprivileged_python(script: &str) -> anyhow::Result<()> {
+    let launcher = r#"
+import os, sys
+os.setgroups([])
+os.setgid(1000)
+os.setuid(1000)
+assert os.getresuid() == os.getresgid() == (1000, 1000, 1000)
+os.execv(sys.executable, [sys.executable, '-S', '-c', sys.argv[1]])
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", launcher, script],
+        b"",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
 fn image() -> anyhow::Result<OsString> {
     std::env::var_os("KAKUJI_TEST_IMAGE")
         .context("Set KAKUJI_TEST_IMAGE to a linux/arm64 Python image tar")
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn linux_realtime_is_seeded_at_launch_without_a_port_relay() -> anyhow::Result<()> {
+    use std::time::SystemTime;
+    let before = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
+    let output = run(
+        Path::new(&image()?),
+        &[
+            "python3",
+            "-c",
+            "import os, time; assert not os.path.exists('/dev/vport0p6'); print(time.time_ns(), time.monotonic_ns())",
+        ],
+        b"",
+    )?;
+    anyhow::ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = std::str::from_utf8(&output.stdout)?;
+    let (realtime, monotonic) = text.trim().split_once(' ').context("Missing clocks")?;
+    let wall = realtime.parse::<u128>()?;
+    let uptime = monotonic.parse::<u128>()?;
+    let after = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
+    // The initial wall clock is sampled after boot. CPU work must never
+    // advance it faster than the host monotonic clock.
+    assert!(wall >= before.as_nanos());
+    assert!(uptime < Duration::from_secs(3600).as_nanos());
+    assert!(wall <= after.as_nanos());
+    Ok(())
 }
 
 #[test]
@@ -120,7 +171,10 @@ with socket.socket() as server, socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     datagram.bind(('0.0.0.0', 5353))
     print('ready', flush=True)
     peer, address = server.accept()
+    second, address = server.accept()
     with peer:
+        with second:
+            second.sendall(read_all(second))
         peer.sendall(read_all(peer))
     for _ in range(3):
         data, address = datagram.recvfrom(65535)
@@ -133,12 +187,15 @@ with socket.socket() as server, socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         client.connect(('127.0.0.1', 5053))
         client.send(b'guest udp')
         assert client.recv(65535) == b'guest udp'
-        try:
-            client.sendto(b'unlisted', ('127.0.0.2', 5053))
-        except PermissionError:
-            pass
-        else:
-            raise AssertionError('Unlisted UDP destination was allowed')
+        # The relay listens on 127.0.0.1 only. Another loopback address
+        # must remain a regular guest socket, even at the same port.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as local:
+            local.settimeout(5)
+            local.bind(('127.0.0.2', 5053))
+            client.sendto(b'guest only', local.getsockname())
+            assert local.recv(65535) == b'guest only'
+        client.send(b'last')
+        assert client.recv(65535) == b'last'
 "#;
     let mut child = runner()
         .args([
@@ -193,6 +250,17 @@ with socket.socket() as server, socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         let mut peer = TcpStream::connect_timeout(&published_tcp, timeout)?;
         peer.set_read_timeout(Some(timeout))?;
         peer.set_write_timeout(Some(timeout))?;
+        let mut second = TcpStream::connect_timeout(&published_tcp, timeout)?;
+        second.set_read_timeout(Some(timeout))?;
+        second.set_write_timeout(Some(timeout))?;
+        second.write_all(b"second")?;
+        second.shutdown(Shutdown::Write)?;
+        let mut other = Vec::new();
+        second.read_to_end(&mut other)?;
+        anyhow::ensure!(
+            other == b"second",
+            "Second TCP stream stalled or data crossed"
+        );
         let payload = b"forwarded TCP".repeat(20_000);
         peer.write_all(&payload)?;
         peer.shutdown(Shutdown::Write)?;
@@ -231,6 +299,12 @@ with socket.socket() as server, socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         let (length, source) = udp.recv_from(&mut datagram)?;
         anyhow::ensure!(&datagram[..length] == b"guest udp");
         udp.send_to(&datagram[..length], source)?;
+        let (length, peer) = udp.recv_from(&mut datagram)?;
+        anyhow::ensure!(
+            peer == source && &datagram[..length] == b"last",
+            "Unexpected UDP delivery"
+        );
+        udp.send_to(b"last", peer)?;
         Ok(())
     })();
     if exchange.is_err() {
@@ -241,6 +315,11 @@ with socket.socket() as server, socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     stderr.read_to_string(&mut errors)?;
     exchange.with_context(|| format!("Guest errors: {errors}"))?;
     anyhow::ensure!(status.success(), "{errors}");
+    udp.set_nonblocking(true)?;
+    assert_eq!(
+        udp.recv_from(&mut [0; 64]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     Ok(())
 }
 
@@ -250,10 +329,9 @@ fn guest_tcp_uses_only_allowed_destinations() -> anyhow::Result<()> {
     let image = image()?;
     let host_name = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let port = host_name.local_addr()?.port();
-    let host_ip = TcpListener::bind((Ipv4Addr::new(127, 0, 0, 2), 0))?;
-    let ip_port = host_ip.local_addr()?.port();
-    let host_cidr = TcpListener::bind((Ipv4Addr::new(127, 0, 0, 5), 0))?;
-    let cidr_port = host_cidr.local_addr()?.port();
+    let denied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let denied_port = denied.local_addr()?.port();
+    denied.set_nonblocking(true)?;
     let server = |listener: TcpListener, connections| {
         std::thread::spawn(move || -> anyhow::Result<()> {
             for _ in 0..connections {
@@ -272,6 +350,7 @@ fn guest_tcp_uses_only_allowed_destinations() -> anyhow::Result<()> {
                 peer.set_read_timeout(Some(Duration::from_secs(10)))?;
                 peer.set_write_timeout(Some(Duration::from_secs(10)))?;
                 let mut data = Vec::new();
+                peer.write_all(b"!")?;
                 peer.read_to_end(&mut data)?;
                 anyhow::ensure!(data == b"test data".repeat(40_000));
                 peer.write_all(&data)?;
@@ -279,9 +358,7 @@ fn guest_tcp_uses_only_allowed_destinations() -> anyhow::Result<()> {
             Ok(())
         })
     };
-    let named = server(host_name, 1);
-    let ip = server(host_ip, 2);
-    let cidr = server(host_cidr, 1);
+    let named = server(host_name, 3);
     let common = r#"
 import errno, socket, sys
 
@@ -305,6 +382,7 @@ def echo(address, port):
             client.setsockopt(socket.IPPROTO_TCP, option, value)
             assert client.getsockopt(socket.IPPROTO_TCP, option) == value
         client.connect((address, port))
+        assert client.recv(1) == b'!'
         client.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 4)
         assert client.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL) == 4
         client.sendall(data)
@@ -330,18 +408,18 @@ def echo(address, port):
     };
     run(
         &[],
-        &format!("rejected('127.0.0.2', {ip_port}, errno.ENETUNREACH)"),
+        &format!("rejected('198.18.0.254', {port}, errno.ENETUNREACH)"),
     )?;
     run(
         &[
             "--allow-net",
             &format!("LOCALHOST.:{port}"),
             "--allow-net",
-            &format!("127.0.0.2:{ip_port}"),
-            "--allow-net",
-            &format!("127.0.0.4/30:{cidr_port}"),
+            "198.18.0.0/15",
             "--allow-net",
             &format!("*.demo.test:{port}"),
+            "--port",
+            &format!("guest:22134=host:{port}"),
         ],
         &format!(
             r#"
@@ -351,6 +429,9 @@ def resolve(name):
 assert resolve('localhost') == resolve('LOCALHOST.') == '198.18.0.3'
 assert resolve('foo.demo.test') == '198.18.0.4'
 assert resolve('deep.foo.demo.test') == '198.18.0.5'
+# Repeated lookups must not use up all forwarding slots.
+for _ in range(80):
+    assert resolve('foo.demo.test') == '198.18.0.4'
 for name in ('demo.test', 'onedemo.test', 'demo.test.invalid'):
     try:
         resolve(name)
@@ -358,27 +439,35 @@ for name in ('demo.test', 'onedemo.test', 'demo.test.invalid'):
         pass
     else:
         raise AssertionError(name)
-wrong_port = {port} % 65535 + 1
-rejected('198.18.0.3', wrong_port, errno.EACCES)
-rejected('198.18.0.4', wrong_port, errno.EACCES)
-rejected('198.18.0.254', {port}, errno.EACCES)
-rejected('127.0.0.2', {ip_port} % 65535 + 1, errno.EACCES)
-rejected('127.0.0.3', {cidr_port}, errno.EACCES)
+rejected('198.18.0.3', {denied_port}, errno.ECONNREFUSED)
+rejected('198.18.0.254', {port}, errno.ECONNREFUSED)
 echo('localhost', {port})
-echo('127.0.0.2', {ip_port})
-echo('127.0.0.5', {cidr_port})
+echo('127.0.0.1', 22134)
 "#
         ),
     )?;
+    assert_eq!(
+        denied.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     run(
         &["--allow-net-all"],
-        &format!("echo('127.0.0.2', {ip_port})"),
+        &format!(
+            r#"
+rejected('127.0.0.1', {denied_port}, errno.ECONNREFUSED)
+echo('localhost', {port})
+# The launcher has closed its listener. Failure must reach connect itself.
+rejected('localhost', {port}, errno.ECONNREFUSED)
+"#
+        ),
     )?;
-    for server in [named, ip, cidr] {
-        server
-            .join()
-            .map_err(|_| anyhow::anyhow!("TCP fixture panicked"))??;
-    }
+    assert_eq!(
+        denied.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    named
+        .join()
+        .map_err(|_| anyhow::anyhow!("TCP fixture panicked"))??;
     Ok(())
 }
 
@@ -1605,16 +1694,20 @@ with open('/proc/self/mountinfo') as f:
 with open('/proc/mounts') as f:
     mounts = {row[1]: row for row in map(str.split, f)}
 for path in ('/', '/tmp', '/dev/shm', '/proc'):
-    row = entries[path]
+    # /tmp can be part of the root mount.
+    point = path
+    while point not in entries:
+        assert point != '/', entries
+        point = os.path.dirname(point)
+    row = entries[point]
     dev = os.stat(path).st_dev
     assert row[2] == f'{os.major(dev)}:{os.minor(dev)}'
     kind, source = row[row.index('-')+1:][:2]
-    assert (kind, source) == (mounts[path][2], mounts[path][0])
+    assert (kind, source) == (mounts[point][2], mounts[point][0])
     fs = os.statvfs(path)
-    readonly = path == '/proc'
-    assert bool(fs.f_flag & os.ST_RDONLY) == readonly
-    for flags in (row[5], mounts[path][3]):
-        assert ('ro' if readonly else 'rw') in flags.split(',')
+    access = 'ro' if fs.f_flag & os.ST_RDONLY else 'rw'
+    for flags in (row[5], mounts[point][3]):
+        assert {'rw', 'ro'}.intersection(flags.split(',')) == {access}
     fd = os.open(path, os.O_PATH)
     assert os.fstatvfs(fd).f_fsid == fs.f_fsid
     os.close(fd)
@@ -1639,16 +1732,24 @@ error(errno.ENOTDIR, os.statvfs, '/dev/null/child')
 libc = ctypes.CDLL(None, use_errno=True)
 assert libc.statfs(b'/', None) == -1 and ctypes.get_errno() == errno.EFAULT
 
-before = os.statvfs('/tmp')
+# Create the parent before sampling so overlayfs has already copied up
+# /tmp. A sparse truncate alone does not allocate data blocks on Linux.
+directory = '/tmp/statfs'
+os.mkdir(directory)
+before = os.statvfs(directory)
+shm = os.statvfs('/dev/shm')
 assert 0 < before.f_bavail <= before.f_bfree <= before.f_blocks
-fd = os.open('/tmp/file', os.O_CREAT | os.O_RDWR, 0o600)
-os.ftruncate(fd, 2 * before.f_frsize)
-os.unlink('/tmp/file')
+path = directory + '/file'
+fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+data = b'x' * (2 * before.f_frsize)
+assert os.write(fd, data) == len(data)
+os.unlink(path)
+assert os.pread(fd, len(data), 0) == data
 used = os.fstatvfs(fd)
 assert used.f_fsid == before.f_fsid
 assert used.f_bfree == before.f_bfree - 2
 assert used.f_ffree == before.f_ffree - 1
-assert os.statvfs('/dev/shm').f_bfree == used.f_bfree
+assert used.f_fsid != shm.f_fsid
 assert libc.fstatfs(fd, None) == -1 and ctypes.get_errno() == errno.EFAULT
 other = os.dup(fd)
 os.close(fd)
@@ -1656,7 +1757,9 @@ error(errno.EBADF, os.fstatvfs, fd)
 os.ftruncate(other, before.f_frsize)
 assert os.statvfs('/tmp').f_bfree == before.f_bfree - 1
 os.close(other)
-assert os.statvfs('/tmp') == before
+assert os.statvfs(directory) == before
+assert os.statvfs('/dev/shm') == shm
+os.rmdir(directory)
 print('statfs ok')
 "#;
     let output = runner()
@@ -1962,45 +2065,54 @@ import mmap
 import os
 import signal
 import struct
+import sys
 
-assert int(open('/proc/meminfo').readline().split()[1]) == 64 * 1024
+size = int(sys.argv[1]) << 20
+total = int(open('/proc/meminfo').readline().split()[1]) << 10
 info = ctypes.create_string_buffer(112)
 assert ctypes.CDLL(None).sysinfo(info) == 0
-assert struct.unpack_from('<Q', info, 32)[0] == 64 * 1024**2
+totalram = struct.unpack_from('<Q', info, 32)[0]
+unit = struct.unpack_from('<I', info, 104)[0]
+assert totalram * unit == total, (totalram, unit, total)
+# Linux reserves RAM for the kernel and its page metadata.
+assert size * 3 // 4 < total < size, (size, total)
 
 flags = mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
-data = mmap.mmap(-1, 32 * 1024**2, flags=flags)
-for offset in range(0, len(data), 4096):
-    data[offset] = 1
+page = mmap.PAGESIZE
+length = size // 2
+data = mmap.mmap(-1, length, flags=flags)
+data[::page] = b'A' * (length // page)
 child = os.fork()
 if child == 0:
-    another = mmap.mmap(-1, len(data), flags=flags)
-    for offset in range(0, len(another), 4096):
-        another[offset] = 2
+    # Keep the parent available to check the result of guest memory pressure.
+    with open('/proc/self/oom_score_adj', 'w') as f:
+        f.write('1000')
+    another = mmap.mmap(-1, length, flags=flags)
+    another[::page] = b'B' * (length // page)
     os._exit(3)
 status = os.waitpid(child, 0)[1]
 assert os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGKILL, status
-assert data[0] == 1
-# With the child gone, overwriting all 32 MiB must not need a second copy.
-for offset in range(0, len(data), 4096):
-    data[offset] = 3
-assert data[-4096] == 3
+assert data[::page] == b'A' * (length // page)
+data[::page] = b'C' * (length // page)
+assert data[::page] == b'C' * (length // page)
 data.madvise(mmap.MADV_DONTNEED)
-assert data[0] == 0
+assert data[::page] == bytes(length // page)
 print('guest memory budget ok')
 "#;
-    let output = Command::new(KAKUJI_BIN)
-        .args(["run", "--memory", "64M"])
-        .arg(image)
-        .args(["--", "python3", "-c", script])
-        .stdin(Stdio::null())
-        .output()?;
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(output.stdout, b"guest memory budget ok\n");
+    for mib in ["64", "128"] {
+        let output = Command::new(KAKUJI_BIN)
+            .args(["run", "--memory", &format!("{mib}M")])
+            .arg(&image)
+            .args(["--", "python3", "-c", script, mib])
+            .stdin(Stdio::null())
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{mib} MiB: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"guest memory budget ok\n", "{mib} MiB");
+    }
     Ok(())
 }
 
@@ -2864,6 +2976,9 @@ assert address != c.c_void_p(-1).value, c.get_errno()
 assert metadata(segment) == (key, os.getuid(), os.getgid(), 0o600, 3 * page, 1)
 c.c_char.from_address(address).value = b'A'
 assert libc.mprotect(address + 2 * page, page, mmap.PROT_READ) == 0
+# Linux counts attached VMAs. Protecting the last page splits the mapping,
+# and fork duplicates both parts in the child.
+assert metadata(segment)[-1] == 2
 
 reader, writer = os.pipe()
 pid = os.fork()
@@ -2875,7 +2990,7 @@ if pid == 0:
     os._exit(0)
 
 os.close(reader)
-assert metadata(segment)[-1] == 2
+assert metadata(segment)[-1] == 4
 assert libc.shmctl(segment, 0, None) == 0
 assert libc.shmget(key, 0, 0) == -1 and c.get_errno() == errno.ENOENT
 assert metadata(segment)[0] == 0 and metadata(segment)[3] & 0o1000
@@ -2885,7 +3000,7 @@ assert libc.shmctl(replacement, 0, None) == 0
 assert os.write(writer, b'!') == 1
 os.close(writer)
 assert os.waitpid(pid, 0) == (pid, 0)
-assert metadata(segment)[-1] == 1
+assert metadata(segment)[-1] == 2
 assert c.c_char.from_address(address).value == b'B'
 
 assert libc.munmap(address + page, page) == 0
@@ -3328,13 +3443,17 @@ fn redirected_stdin_preserves_file_type_and_position() -> anyhow::Result<()> {
     let script = r#"import errno, mmap, os, select, stat
 info = os.fstat(0)
 assert stat.S_ISREG(info.st_mode) and info.st_size == 256 * 1024 + 6
-with select.epoll() as epoll:
+with select.epoll() as epoll, open('/tmp/local', 'w+b') as local:
+    # Linux FUSE supplies a poll handler. Its default mask makes the
+    # redirected file ready even without a userspace poll implementation.
+    epoll.register(0, select.EPOLLIN)
+    assert epoll.poll(0) == [(0, select.EPOLLIN)]
     try:
-        epoll.register(0, select.EPOLLIN)
+        epoll.register(local, select.EPOLLIN)
     except PermissionError as e:
         assert e.errno == errno.EPERM
     else:
-        raise AssertionError('epoll accepted a regular file')
+        raise AssertionError('epoll accepted a local regular file')
 other = os.dup(0)
 assert os.read(other, 2) == b'bc'
 assert os.pread(0, 3, 0) == b'abc'
@@ -3361,6 +3480,52 @@ else:
     assert!(output.status.success(), "{output:?}");
     assert_eq!(input.stream_position()?, input.metadata()?.len() - 2);
     Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn failed_read_does_not_consume_piped_input() -> anyhow::Result<()> {
+    let script = r#"
+import ctypes, errno, os
+libc = ctypes.CDLL(None, use_errno=True)
+assert os.read(0, 0) == b''
+assert libc.read(0, None, 2) == -1 and ctypes.get_errno() == errno.EFAULT
+assert os.read(0, 1) == b'a'
+assert os.read(0, 2) == b'b'
+assert os.read(0, 1) == b''
+"#;
+    let output = run(
+        Path::new(&image()?),
+        &["--", "python3", "-S", "-c", script],
+        b"ab",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn tty_interrupt_is_delivered_as_a_signal_and_preserves_later_input() -> anyhow::Result<()> {
+    let script = r#"
+import os, signal
+signals = {signal.SIGINT}
+signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+print('INPUT> ', end='', flush=True)
+info = signal.sigtimedwait(signals, 10)
+assert info and info.si_signo == signal.SIGINT, info
+print('interrupted')
+print('INPUT> ', end='', flush=True)
+assert os.read(0, 16) == b'after\n'
+"#;
+    tty_session(
+        &["python3", "-S", "-u", "-c", script],
+        "INPUT> ",
+        b"\x03",
+        "interrupted\r\n",
+        b"after\n",
+        0,
+    )
 }
 
 #[test]
@@ -3488,7 +3653,7 @@ fn tty_session(
         let mut input = child.stdin.take().context("Missing Kakuji stdin")?;
         let output = child.stdout.as_mut().context("Missing Kakuji stdout")?;
         let timeout = Timespec {
-            tv_sec: if test_kwemu() { 15 } else { 45 },
+            tv_sec: 45,
             tv_nsec: 0,
         };
         let mut wait_for_prompt = |after: &str| -> anyhow::Result<()> {

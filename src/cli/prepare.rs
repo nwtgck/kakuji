@@ -50,8 +50,13 @@ pub(super) fn prepare(args: PrepareArgs) -> CliResult<u8> {
     process::prepare_worker(&executable, source, output).map_err(CliError::Host)
 }
 
-pub(super) fn worker(stored: bool) -> CliResult<u8> {
-    if stored {
+pub(super) fn worker(stored: bool, stream: bool) -> CliResult<u8> {
+    if stream {
+        let [image, spool, channel] = process::receive_prepare_files()?;
+        crate::image::stream_image(image, spool, channel)
+            .context("Streaming image metadata")
+            .map_err(CliError::Anyhow)?;
+    } else if stored {
         let [image, output] = process::receive_prepare_files()?;
         crate::image::copy_prepared(image, output)
             .context("Writing the stored Kakuji image")

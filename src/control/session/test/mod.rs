@@ -55,7 +55,7 @@ fn malformed_complete_frame_does_not_discard_the_next_request() -> anyhow::Resul
         c.pending.pop_front(),
         Some(Command::Inspect { stream: 12 })
     ));
-    assert_eq!(c.requests.get(&12), Some(&8));
+    assert_eq!(c.requests.get(&12).map(|v| v.0), Some(8));
     Ok(())
 }
 
@@ -117,7 +117,7 @@ fn exhausted_tokens_reject_one_request_without_wrapping() -> anyhow::Result<()> 
         },
         &mut next,
     )?;
-    assert_eq!(c.subscription_request, Some(10));
+    assert_eq!(c.subscription_request.map(|r| r.0), Some(10));
     Ok(())
 }
 
@@ -260,5 +260,110 @@ fn http_body_is_never_accepted_as_a_direct_command() -> anyhow::Result<()> {
     c.process(&mut next)?;
     assert!(c.closing && c.pending.is_empty() && c.sessions.is_empty());
     assert_eq!(next, 1);
+    Ok(())
+}
+
+#[test]
+fn expired_inspection_does_not_block_execution() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    let mut c = client()?;
+    let mut token = 10;
+    c.request(Message::Inspect { id: 1 }, &mut token)?;
+    c.requests.get_mut(&10).context("missing timer")?.1 -= std::time::Duration::from_secs(3);
+    c.expire_observations()?;
+    let reply = c.output.pop_front().context("missing error reply")?;
+    assert!(matches!(
+        wire::decode(Format::Json, &reply.bytes)?,
+        Some((Message::Error { code: -32002, .. }, _))
+    ));
+    assert!(c.pending.is_empty() && !c.owns(10) && !c.awaiting_observation());
+    c.request(
+        Message::Exec {
+            id: 4,
+            argv: vec![b"cat".to_vec()],
+            tty: None,
+        },
+        &mut token,
+    )?;
+    assert!(matches!(
+        c.pending.pop_front(),
+        Some(Command::Exec { stream: 11, .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn primary_acknowledges_delivered_eof_and_finishes_missing_output() -> anyhow::Result<()> {
+    let (socket, _peer) = UnixStream::pair()?;
+    let writer = File::from(OwnedFd::from(socket));
+    let mut client = Client::new(writer.try_clone()?, writer, true);
+    client.first = false;
+    client.event(
+        0,
+        Event::Eof {
+            stream: 0,
+            stderr: true,
+        },
+    )?;
+    assert!(client.pending.is_empty());
+    client.write()?;
+    assert_eq!(
+        client.pending.pop_front(),
+        Some(Command::Credit {
+            stream: 0,
+            bytes: 0
+        })
+    );
+    client.finish(125)?;
+    assert_eq!(client.output.len(), 2);
+    assert!(matches!(
+        wire::decode(Format::Json, &client.output[0].bytes)?,
+        Some((
+            Message::Eof {
+                stream: 0,
+                fd: Fd::Stdout
+            },
+            _
+        ))
+    ));
+    assert!(matches!(
+        wire::decode(Format::Json, &client.output[1].bytes)?,
+        Some((
+            Message::Exit {
+                stream: 0,
+                code: 125,
+                ..
+            },
+            _
+        ))
+    ));
+    Ok(())
+}
+
+#[test]
+fn subscription_timeout_removes_the_filter_and_discards_late_confirmations() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    let mut c = client()?;
+    c.request(
+        Message::Subscribe {
+            id: 4,
+            events: vec![],
+        },
+        &mut 1,
+    )?;
+    c.subscription_request
+        .as_mut()
+        .context("missing pending subscription")?
+        .1 -= std::time::Duration::from_secs(3);
+    c.changed = false;
+    c.expire_observations()?;
+    assert!(!c.awaiting_observation() && c.changed && c.filter == 0);
+    c.filter_applied(2)?;
+    assert_eq!(c.output.len(), 1);
+    let reply = c.output.pop_front().context("missing timeout")?;
+    assert!(matches!(
+        wire::decode(Format::Json, &reply.bytes)?,
+        Some((Message::Error { code: -32002, .. }, _))
+    ));
     Ok(())
 }

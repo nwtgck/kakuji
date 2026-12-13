@@ -43,6 +43,12 @@ enum ExchangeError {
     Stream,
 }
 
+// Keep room for one event subscription alongside a full set of commands.
+// Each command may have a separate upload. Allow cancellation and inspection
+// even while those uploads are live.
+const MAX_STREAMS: usize = super::bridge::MAX_CHILDREN + 1;
+pub(super) const MAX_CLIENTS: usize = 2 * MAX_STREAMS + 2;
+
 pub(super) struct Service {
     shared: Arc<Shared>,
     threads: Vec<JoinHandle<()>>,
@@ -148,11 +154,7 @@ struct Adapter {
 
 impl Drop for Adapter {
     fn drop(&mut self) {
-        if self.registered
-            && let Ok(mut streams) = self.shared.streams.lock()
-        {
-            streams.remove(&self.number);
-        }
+        self.unregister();
         // Also close any duplicate held by an unfinished stdin upload.
         let _ = self.peer.shutdown(Shutdown::Both);
     }
@@ -192,8 +194,7 @@ impl Adapter {
 
     fn register(&mut self) -> Result<bool, ExchangeError> {
         let mut streams = self.shared.streams()?;
-        // Leave room for a concurrent upload per execution and for cancellation.
-        if streams.len() >= 6 || streams.contains_key(&self.number) {
+        if streams.len() >= MAX_STREAMS || streams.contains_key(&self.number) {
             return Ok(false);
         }
         streams.insert(
@@ -205,6 +206,16 @@ impl Adapter {
         );
         self.registered = true;
         Ok(true)
+    }
+
+    // A caller can submit another command as soon as it sees rejection or
+    // completion. Return the slot before writing that response, not on drop.
+    fn unregister(&mut self) {
+        if std::mem::take(&mut self.registered)
+            && let Ok(mut streams) = self.shared.streams.lock()
+        {
+            streams.remove(&self.number);
+        }
     }
 
     fn forward(
@@ -223,6 +234,7 @@ impl Adapter {
             .next(|| conn.disconnected())
             .map_err(ExchangeError::Control)?;
         if single || matches!(first, Message::Error { .. }) {
+            self.unregister();
             let status = if matches!(first, Message::Error { .. }) {
                 422
             } else {
@@ -268,6 +280,9 @@ impl Adapter {
                 .next(|| body.disconnected())
                 .map_err(ExchangeError::Control)?;
             let finished = matches!(item, Message::Exit { .. } | Message::Failed { .. });
+            if finished {
+                self.unregister();
+            }
             body.write_all(&wire::encode(output, item).map_err(ExchangeError::Control)?)?;
             if finished {
                 body.finish()?;

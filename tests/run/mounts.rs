@@ -113,19 +113,28 @@ fn writable_mounts_reflect_updates_while_the_guest_runs() -> anyhow::Result<()> 
     let data = temp.path().join("data");
     fs::create_dir(&data)?;
     fs::write(data.join("input"), b"original")?;
+    fs::create_dir(data.join("directory"))?;
+    fs::write(data.join("directory/old"), b"")?;
     let script = r#"
 import os, sys
 os.chdir('/data')
 assert os.getcwd() == '/data'
 with open('input', 'rb', buffering=0) as held, open('input', 'ab', buffering=0) as append:
     assert held.read() == b'original'
+    directory = os.open('directory', os.O_DIRECTORY)
+    inode = os.fstat(directory).st_ino
     os.mkdir('out')
     with open('out/staging', 'xb') as output:
         output.write(b'from guest')
     os.rename('out/staging', 'out/ready')
     print('ready', flush=True)
     assert sys.stdin.readline() == 'continue\n'
-    assert set(os.listdir('.')) == {'input', 'held', 'out'}
+    assert set(os.listdir('.')) == {'input', 'held', 'out', 'directory', 'moved'}
+    assert os.fstat(directory).st_ino == inode
+    assert os.listdir(directory) == ['old']
+    assert os.listdir('directory') == ['new']
+    os.fsync(directory)
+    os.close(directory)
     assert os.fstat(held.fileno()).st_size == len(b'updated by host')
     assert os.lseek(held.fileno(), 0, os.SEEK_END) == len(b'updated by host')
     assert append.write(b'+guest') == 6
@@ -164,6 +173,9 @@ os.rmdir('out')
         fs::write(data.join("input"), b"updated by host")?;
         fs::rename(data.join("input"), data.join("held"))?;
         fs::write(data.join("input"), b"replaced")?;
+        fs::rename(data.join("directory"), data.join("moved"))?;
+        fs::create_dir(data.join("directory"))?;
+        fs::write(data.join("directory/new"), b"")?;
         child
             .stdin
             .take()
@@ -182,6 +194,44 @@ os.rmdir('out')
     assert_eq!(fs::read(data.join("result"))?, b"from guest");
     assert!(!data.join("held").exists());
     assert!(!data.join("out").exists());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn shared_directories_resume_and_rewind_independent_streams() -> anyhow::Result<()> {
+    let data = tempfile::tempdir()?;
+    for i in 0..1025 {
+        fs::write(data.path().join(format!("entry-{i:04}.txt")), b"")?;
+    }
+    let script = r#"
+import os
+expected = {f'entry-{i:04}.txt' for i in range(1025)}
+fd = os.open('/data', os.O_DIRECTORY)
+with os.scandir(fd) as first, os.scandir('/data') as second:
+    names = [next(first).name for _ in range(300)]
+    other = [entry.name for entry in second]
+    names.extend(entry.name for entry in first)
+    for batch in (names, other):
+        assert len(batch) == len(expected) and set(batch) == expected
+with open('/data/new', 'xb'):
+    pass
+os.lseek(fd, 0, os.SEEK_SET)
+assert set(os.listdir(fd)) == expected | {'new'}
+os.close(fd)
+# A leaked handle would hit the per-export limit.
+for _ in range(1100):
+    os.close(os.open('/data', os.O_DIRECTORY))
+"#;
+    let output = runner()
+        .arg("--mount-rw")
+        .arg(format!("{}=/data", data.path().display()))
+        .arg(image()?)
+        .args(["--", "python3", "-S", "-c", script])
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert!(data.path().join("new").is_file());
     Ok(())
 }
 
@@ -236,20 +286,30 @@ libc = ctypes.CDLL(None, use_errno=True)
 info = open('/proc/self/mountinfo').read()
 mounts = open('/proc/mounts').read()
 assert 'host-only' not in info + mounts
-for path, flags, parent in [('/from host', 'ro', 1), ('/tmp/shared', 'rw', 2)]:
+for path, flags in [('/from host', 'ro'), ('/tmp/shared', 'rw')]:
     escaped = path.replace(' ', r'\040')
     device = os.stat(path).st_dev
     assert bool(os.statvfs(path).f_flag & os.ST_RDONLY) == (flags == 'ro')
-    assert f' {parent} {os.major(device)}:{os.minor(device)} / {escaped} {flags} - kakuji kakuji {flags}\n' in info
-    assert f'kakuji {escaped} kakuji {flags} 0 0\n' in mounts
+    row, = [s.split() for s in info.splitlines() if s.split()[4] == escaped]
+    assert row[2] == f'{os.major(device)}:{os.minor(device)}'
+    assert row[5].split(',')[0] == flags
+    assert row[row.index('-')+1:][:2] == ['virtiofs', 'shares']
+    row, = [s.split() for s in mounts.splitlines() if s.split()[1] == escaped]
+    assert row[2] == 'virtiofs' and row[3].split(',')[0] == flags
 
+# Linux permits guest bind mounts of and over shared directories. A
+# non-recursive bind of a parent must not copy its submounts.
 os.mkdir('/target')
-for src, dst in [(b'/from host', b'/target'), (b'/var', b'/tmp/shared'), (b'/tmp', b'/target')]:
-    assert libc.mount(src, dst, None, 4096, None) == -1
-    assert ctypes.get_errno() == errno.EOPNOTSUPP
-assert libc.mount(b'/var', b'/target', None, 4096, None) == 0
-assert os.path.samefile('/target/log', '/var/log')
+assert libc.mount(b'/from host', b'/target', None, 4096, None) == 0
+assert os.path.samefile('/from host', '/target')
+assert os.statvfs('/target').f_flag & os.ST_RDONLY
 assert libc.umount2(b'/target', 0) == 0
+assert libc.mount(b'/tmp', b'/target', None, 4096, None) == 0
+assert not os.path.samefile('/tmp/shared', '/target/shared')
+assert libc.umount2(b'/target', 0) == 0
+assert libc.mount(b'/var', b'/tmp/shared', None, 4096, None) == 0
+assert os.path.samefile('/tmp/shared/log', '/var/log')
+assert libc.umount2(b'/tmp/shared', 0) == 0
 assert info == open('/proc/self/mountinfo').read()
 "#;
     let output = runner()
@@ -294,11 +354,11 @@ with open('alias/two/source', 'r+b') as original:
     os.fchmod(original.fileno(), 0o640)
     os.fsync(original.fileno())
 os.utime('result', (1700000000, 1700000000))
-for path in ('/work/project', '/work/project/data'):
+for path, expected in [('/work/project', errno.ENOTEMPTY), ('/work/project/data', errno.EBUSY)]:
     try:
         os.rmdir(path)
     except OSError as e:
-        assert e.errno == errno.EBUSY, e
+        assert e.errno == expected, e
     else:
         raise AssertionError(path)
 "#;

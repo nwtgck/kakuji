@@ -59,12 +59,12 @@ enum Command {
     Prepare(PrepareArgs),
     #[command(name = crate::host::process::RUN_WORKER_COMMAND, hide = true)]
     RunWorker(WorkerArgs),
-    #[command(name = crate::host::process::PARALLEL_WORKER_COMMAND, hide = true)]
-    ParallelWorker,
     #[command(name = crate::host::process::PREPARE_WORKER_COMMAND, hide = true)]
     PrepareWorker {
         #[arg(long)]
         stored: bool,
+        #[arg(long, conflicts_with = "stored")]
+        stream: bool,
     },
 }
 
@@ -81,11 +81,6 @@ pub(crate) fn run_cli() -> CliResult<u8> {
         Command::Container(args) => container::dispatch(args),
         Command::Prepare(args) => prepare::prepare(args),
         Command::RunWorker(args) => run::worker(args),
-        Command::ParallelWorker => {
-            let stream = crate::host::process::receive_parallel_file()?;
-            crate::kernel::parallel_worker(stream)?;
-            Ok(0)
-        }
-        Command::PrepareWorker { stored } => prepare::worker(stored),
+        Command::PrepareWorker { stored, stream } => prepare::worker(stored, stream),
     }
 }

@@ -314,3 +314,41 @@ fn separate_http_requests_share_one_execution() -> anyhow::Result<()> {
     assert_eq!(command(&mut control)?, Command::Cancel { stream: 7 });
     Ok(())
 }
+
+#[test]
+fn rejected_command_returns_its_http_slot_before_adapter_teardown() -> anyhow::Result<()> {
+    let service = Service::new(None);
+    let (worker, peer) = UnixStream::pair()?;
+    let (client, file) = UnixStream::pair()?;
+    let mut conn = Connection::new(File::from(OwnedFd::from(file)), Arc::default())?;
+    let mut adapter = Adapter {
+        shared: service.shared.clone(),
+        peer,
+        number: 1,
+        cancel: Arc::default(),
+        buffer: vec![],
+        registered: false,
+    };
+    send(
+        &worker,
+        Message::Error {
+            id: Some(1),
+            code: -32001,
+            message: "Too many concurrent guest commands".into(),
+        },
+    )?;
+    adapter.forward(
+        &mut conn,
+        Message::Exec {
+            id: 1,
+            argv: vec![b"cat".to_vec()],
+            tty: None,
+        },
+        false,
+        Format::Json,
+    )?;
+    assert!(status(&mut BufReader::new(client))?.starts_with("HTTP/1.1 422 "));
+    assert!(service.shared.streams()?.is_empty());
+    drop(adapter);
+    Ok(())
+}

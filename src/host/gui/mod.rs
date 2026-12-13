@@ -46,9 +46,9 @@ impl GuiListener {
             HostError::Io(e).context(format!("Opening GUI listener on {}", address.0))
         })?;
         listener.set_nonblocking(true)?;
-        let (launcher, worker) =
-            GuiChannel::pair().map_err(|e| HostError::Io(e).context("Creating the GUI bridge"))?;
-        Ok((Self(listener), launcher, worker))
+        let (launcher, worker) = crate::framed::FramedChannel::pair()
+            .map_err(|e| HostError::Io(e).context("Creating the GUI bridge"))?;
+        Ok((Self(listener), GuiChannel(launcher), GuiChannel(worker)))
     }
 
     pub(super) fn serve(self, channel: GuiChannel) -> HostResult<GuiServer> {

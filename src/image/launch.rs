@@ -66,10 +66,8 @@ impl ImageConfig {
                 }),
             "Invalid argument or environment in the image configuration"
         );
-        let mut init_argv = vec![OsString::from("/init")];
-        init_argv.extend(argv);
         Ok(Launch {
-            argv: init_argv,
+            argv,
             env,
             working_dir,
             user,

@@ -1,5 +1,7 @@
 HTTP control
 
+This runtime supports up to 16 simultaneous additional commands per guest over direct sockets, HTTP or stdio. Available resources may allow fewer commands. Inspect reads guest Linux state on demand. Event subscriptions report unsupported Linux system calls, outbound network policy denials and selected guest CPU exceptions.
+
 Start with run --control http://127.0.0.1:8080 or http+unix:./dev.sock. A bare port uses direct TCP. The exec CLI uses direct endpoints. HTTP is local, unencrypted and unauthenticated. Anyone who can connect can run guest commands and access shared files.
 
 Send one HTTP/1.1 POST per connection. Use the listener address in Host or localhost for a Unix socket. No protocol upgrade or hello is needed. Use Content-Type application/json or application/cbor for a single parameter object without a JSON-RPC wrapper.
@@ -14,4 +16,4 @@ POST /inspect takes {} and returns one snapshot. POST /events/subscribe takes {}
 
 After sending the complete request, you may close the write side and keep reading the response. Closing the connection ends the subscription or execution once detected. An idle TCP connection can take time to detect. Use POST /exec/{stream}/cancel for prompt cancellation.
 
-Responses use the direct protocol messages with request ID 1. Use Accept application/x-ndjson (default) or application/cbor-seq for streams, application/json (default) or application/cbor for inspect. A rejected command returns 422 with one error. Unsupported request and response formats return 415 and 406 before execution.
+Responses use the direct protocol messages with request ID 1. Use Accept application/x-ndjson (default) or application/cbor-seq for streams, application/json (default) or application/cbor for inspect. A rejected command returns 422 with one error. Excess HTTP streams receive 429. Unsupported request and response formats return 415 and 406 before execution.

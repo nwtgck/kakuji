@@ -106,17 +106,17 @@ impl super::super::bridge::Snapshot {
         Field {
             name: "memory_limit",
             required: true,
-            description: "Guest memory budget in bytes, or null with kwemu.",
+            description: "Guest Linux MemTotal in bytes.",
         },
         Field {
             name: "memory_used",
             required: true,
-            description: "Bytes charged to the guest budget, or null with kwemu.",
+            description: "Guest Linux MemTotal minus MemAvailable in bytes.",
         },
         Field {
             name: "processes",
             required: true,
-            description: "Array of live guest processes. Each has pid (guest integer PID), name (comm) and state (one character).",
+            description: "Up to 512 guest processes. Each has pid (guest integer PID), name (comm, up to 64 bytes before UTF-8 conversion) and state (one character).",
         },
     ];
 }
@@ -196,7 +196,7 @@ methods! {
     Cancel, "cancel", "client", "Stop an additional execution and its descendants.";
     Exit, "exit", "server", "Report completion once both output streams have ended.";
     Failed, "failed", "server", "Report a failure after an execution was accepted.";
-    Inspect, "inspect", "client", "Read guest memory usage and list live processes.", Snapshot;
+    Inspect, "inspect", "client", "Read memory usage and processes from guest procfs. An oversized snapshot or a two-second timeout returns an error.", Snapshot;
     Subscribe, "events.subscribe", "client", "Create or replace this connection's subscription.", Subscription;
     Unsubscribe, "events.unsubscribe", "client", "Stop the subscription on this connection.", Subscription;
     Event, "events.record", "server", "Deliver one matching guest event.";

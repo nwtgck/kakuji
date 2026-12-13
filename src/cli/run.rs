@@ -7,9 +7,9 @@ use std::path::PathBuf;
 use clap::Args;
 
 use super::named_image::PullPolicy;
-use crate::guest::run_image;
 use crate::host::gui::GuiAddress;
 use crate::host::process;
+use crate::machine::run_image;
 use crate::network::{Forward, NetworkPolicy, NetworkRule};
 
 #[derive(Args)]
@@ -37,31 +37,20 @@ impl From<NetworkArgs> for NetworkPolicy {
 
 #[derive(Args)]
 struct CpuArgs {
-    /// Use kwemu for comparison with the default Rust interpreter.
-    #[cfg(kakuji_kwemu)]
-    #[arg(long, conflicts_with_all = ["memory", "host_cpus"])]
-    use_kwemu: bool,
-    /// Limit guest RAM (bytes, K, M, or G).
+    /// Limit guest RAM (64 MiB to 64 GiB in bytes, K, M, or G).
     #[arg(long, value_name = "SIZE", value_parser = parse_memory)]
     memory: Option<u64>,
-    /// Limit how many host processes can execute guest instructions at once. The guest CPU count stays the same.
+    // One execution thread satisfies any positive ceiling. It does not
+    // change the guest topology or require a worker pool.
+    /// Max host CPUs executing guest instructions at once. The runtime currently uses one.
     #[arg(long, value_name = "COUNT", default_value = "1")]
     host_cpus: NonZeroUsize,
 }
 
-impl From<CpuArgs> for process::Cpu {
-    fn from(args: CpuArgs) -> Self {
-        #[cfg(kakuji_kwemu)]
-        if args.use_kwemu {
-            return Self::Kwemu;
-        }
-        Self::Rust {
-            memory: args.memory,
-        }
-    }
-}
-
 #[derive(Args)]
+#[command(
+    after_help = "Use stdio: for a controller on stdin and stdout. The main command then uses stream 0 without a terminal."
+)]
 pub(super) struct RunArgs {
     /// Interpret SOURCE as a Docker Hub image name. Reuse images from pull and container pull.
     #[arg(long)]
@@ -82,13 +71,6 @@ pub(super) struct RunArgs {
     no_tty: bool,
     #[command(flatten)]
     cpu: CpuArgs,
-    /// Maximum number of guest processes, including init. Defaults to 24.
-    #[cfg_attr(
-        kakuji_kwemu,
-        doc = "With kwemu, the default is 8 unless a GUI is requested."
-    )]
-    #[arg(long, value_name = "COUNT", value_parser = clap::value_parser!(u8).range(2..=i64::from(process::MAX_PROCESS_LIMIT)))]
-    process_limit: Option<u8>,
     /// Accept guest commands at a Unix path, loopback PORT or IP:PORT, stdio:, http://IP:PORT or http+unix:PATH.
     /// Anyone who can connect can run commands and access shared files.
     #[arg(long, value_name = "ENDPOINT")]
@@ -96,7 +78,7 @@ pub(super) struct RunArgs {
     /// Serve the guest GUI over HTTP. Anyone who can connect can control it.
     #[arg(long, value_name = "PORT_OR_ADDRESS")]
     gui: Option<GuiAddress>,
-    /// Write guest compatibility and network denial events to a new JSON Lines file.
+    /// Log ENOSYS returns, selected CPU exceptions and network denials to a new JSON Lines file.
     #[arg(long, value_name = "PATH")]
     event_log: Option<PathBuf>,
     /// Write guest timing and syscall statistics to a new JSON Lines file.
@@ -132,18 +114,14 @@ pub(super) struct WorkerArgs {
     mounts: bool,
     #[command(flatten)]
     network: NetworkArgs,
-    #[arg(long, value_parser = clap::value_parser!(u8).range(2..=i64::from(process::MAX_PROCESS_LIMIT)))]
-    process_limit: u8,
     #[arg(last = true, num_args = 1..)]
     command: Vec<OsString>,
 }
 
 pub(super) fn run(args: RunArgs) -> CliResult<u8> {
+    // Claim both protocol descriptors before starting helpers, pulling an
+    // image or issuing diagnostics (including when stderr aliases stdout).
     let stdio = matches!(args.control, Some(crate::control::Endpoint::Stdio));
-    crate::diagnostic::ensure!(
-        !stdio || !args.tty,
-        "Use a separate control socket with --tty"
-    );
     let control = match args.control {
         Some(crate::control::Endpoint::Stdio) => Some(crate::control::Config::Stdio {
             output: super::output::reserve_stdout()?,
@@ -152,15 +130,16 @@ pub(super) fn run(args: RunArgs) -> CliResult<u8> {
         Some(endpoint) => Some(crate::control::Config::Socket(endpoint)),
         None => None,
     };
+    crate::diagnostic::ensure!(
+        !stdio || !args.tty,
+        "Use a separate control socket with --tty"
+    );
+    let network = NetworkPolicy::from(args.network);
+    let bindings = args.mounts.bindings()?;
     let env = crate::host::environment::GuestEnv::default().arguments(args.env)?;
-    let mounts = crate::host::mount::Sources::prepare(args.mounts.bindings()?)?;
+    let mounts = crate::host::mount::Sources::prepare(bindings)?;
     let executable = process::current_executable()?;
     let tty = !stdio && (args.tty || (!args.no_tty && process::stdio_shares_terminal()));
-    let host_cpus = args.cpu.host_cpus.get();
-    let cpu = process::Cpu::from(args.cpu);
-    let process_limit = args
-        .process_limit
-        .unwrap_or_else(|| cpu.default_process_limit(args.gui.is_some()));
     let path = if args.image {
         args.pull.resolve_name(&executable, &args.source)?
     } else {
@@ -176,13 +155,11 @@ pub(super) fn run(args: RunArgs) -> CliResult<u8> {
             tty,
             stdin: !stdio,
             control,
-            cpu,
-            host_cpus,
+            memory: args.cpu.memory,
             gui: args.gui,
             event_log: args.event_log,
             profile: args.profile,
-            network: args.network.into(),
-            process_limit,
+            network,
         },
     )
     .map_err(CliError::Host)
@@ -190,15 +167,12 @@ pub(super) fn run(args: RunArgs) -> CliResult<u8> {
 
 pub(super) fn worker(args: WorkerArgs) -> CliResult<u8> {
     let command = (!args.command.is_empty()).then_some(args.command);
-    let host_cpus = args.cpu.host_cpus.get();
     run_image(
         process::receive_worker_files(
-            args.cpu.into(),
-            host_cpus,
+            args.cpu.memory,
             args.gui,
             args.event_log,
             args.profile,
-            args.process_limit,
             args.network.into(),
             args.mounts,
             args.control,
@@ -206,7 +180,7 @@ pub(super) fn worker(args: WorkerArgs) -> CliResult<u8> {
         )?,
         command,
     )
-    .map_err(CliError::Kernel)
+    .map_err(CliError::Machine)
 }
 
 fn parse_memory(size: &str) -> Result<u64, &'static str> {
@@ -244,14 +218,11 @@ mod tests {
     }
 
     #[test]
-    fn rust_is_the_default_interpreter() -> anyhow::Result<()> {
+    fn run_defaults_to_one_host_cpu_and_automatic_memory() -> anyhow::Result<()> {
         for argv in [vec!["app.tar"], vec!["--image", "ubuntu"]] {
             let args = parse(&argv)?;
             assert_eq!(args.cpu.host_cpus.get(), 1);
-            assert!(matches!(
-                process::Cpu::from(args.cpu),
-                process::Cpu::Rust { memory: None }
-            ));
+            assert_eq!(args.cpu.memory, None);
         }
         for flag in ["--experimental-rust-cpu", "--cpu"] {
             let Err(error) = parse(&[flag, "app.tar"]) else {
@@ -263,7 +234,26 @@ mod tests {
     }
 
     #[test]
+    fn retired_process_limit_is_only_a_guest_argument() -> anyhow::Result<()> {
+        for command in ["run", process::RUN_WORKER_COMMAND] {
+            let Err(error) =
+                Cli::try_parse_from(["kakuji", command, "--process-limit", "4", "app.tar"])
+            else {
+                panic!("Unexpected --process-limit on {command}");
+            };
+            assert_eq!(error.kind(), ErrorKind::UnknownArgument);
+        }
+        let args = parse(&["app.tar", "echo", "--process-limit", "4"])?;
+        assert_eq!(args.command, ["echo", "--process-limit", "4"]);
+        let args = parse(&["--image", "ubuntu", "--", "--process-limit", "4"])?;
+        assert_eq!(args.command, ["--process-limit", "4"]);
+        Ok(())
+    }
+
+    #[test]
     fn host_cpus_is_a_positive_run_option() -> anyhow::Result<()> {
+        let cap = parse(&["--host-cpus=100", "app.tar"])?;
+        assert_eq!(cap.cpu.host_cpus.get(), 100);
         let args = parse(&["--host-cpus", "4", "--memory", "1G", "app.tar"])?;
         assert_eq!(args.cpu.host_cpus.get(), 4);
         assert_eq!(args.cpu.memory, Some(1 << 30));
@@ -297,8 +287,6 @@ mod tests {
         let cli = Cli::try_parse_from([
             "kakuji",
             process::RUN_WORKER_COMMAND,
-            "--process-limit",
-            "8",
             "--memory",
             "1073741824",
             "--host-cpus",
@@ -316,26 +304,8 @@ mod tests {
     }
 
     #[test]
-    fn kwemu_is_only_available_for_diagnostics_on_supported_builds() -> anyhow::Result<()> {
+    fn retired_kwemu_option_is_only_a_guest_argument() -> anyhow::Result<()> {
         let choice = parse(&["--use-kwemu", "app.tar"]);
-        #[cfg(kakuji_kwemu)]
-        {
-            assert!(matches!(
-                process::Cpu::from(choice?.cpu),
-                process::Cpu::Kwemu
-            ));
-            let Err(error) = parse(&["--use-kwemu", "--memory", "1G", "--image", "ubuntu"]) else {
-                panic!("kwemu does not implement guest memory limits");
-            };
-            assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
-            for value in ["1", "2"] {
-                let Err(error) = parse(&["--use-kwemu", "--host-cpus", value, "app.tar"]) else {
-                    panic!("kwemu does not support --host-cpus");
-                };
-                assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
-            }
-        }
-        #[cfg(not(kakuji_kwemu))]
         assert_eq!(
             choice.err().map(|e| e.kind()),
             Some(ErrorKind::UnknownArgument)

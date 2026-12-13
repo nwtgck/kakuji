@@ -15,7 +15,7 @@ fn messages_round_trip() -> anyhow::Result<()> {
         },
         Message::Subscribe {
             id: 2,
-            events: vec!["network.denied".into()],
+            events: vec!["syscall.unsupported".into()],
         },
         Message::Unsubscribe { id: 3 },
         Message::Subscription {

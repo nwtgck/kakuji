@@ -1,4 +1,4 @@
-pub(crate) use crate::diagnostic::{bail, ensure};
+pub(crate) use crate::diagnostic::ensure;
 
 pub(crate) type BuildResult<T> = Result<T, BuildError>;
 

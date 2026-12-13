@@ -5,17 +5,6 @@ use std::process::Command;
 
 use anyhow::Context as _;
 
-pub(crate) fn compile_ir(input: &Path, output: &Path, options: &[&str]) -> BuildResult<()> {
-    checked(
-        clang()
-            .args(["--target=aarch64-unknown-linux-gnu", "-x", "ir", "-c"])
-            .args(options)
-            .arg(input)
-            .arg("-o")
-            .arg(output),
-    )
-}
-
 pub(crate) fn compile_guest_init(repo: &Path, output: &Path) -> BuildResult<()> {
     let target = repo.join("target/guest-init");
     checked(
@@ -33,51 +22,10 @@ pub(crate) fn compile_guest_init(repo: &Path, output: &Path) -> BuildResult<()> 
     Ok(())
 }
 
-pub(crate) fn compile_cpu(
-    repo: &Path,
-    upstream: &Path,
-    prefix: &Path,
-    output: &Path,
-) -> BuildResult<()> {
-    let cpu = repo.join("cpu/kwemu");
-    let mut source = std::ffi::OsString::from("-Dupstream=");
-    source.push(upstream);
-    let cache = repo.join("target/kwemu-cache");
-    checked(
-        Command::new(env::var_os("ZIG").unwrap_or_else(|| "zig".into()))
-            .arg("build")
-            .arg("--build-file")
-            .arg(cpu.join("build.zig"))
-            .arg(source)
-            .arg("--prefix")
-            .arg(prefix)
-            .env("ZIG_GLOBAL_CACHE_DIR", cache.join("global"))
-            .env("ZIG_LOCAL_CACHE_DIR", cache.join("local")),
-    )?;
-    checked(
-        clang()
-            .args(["-std=c17", "-O2", "-Wall", "-Wextra", "-Werror", "-I"])
-            .arg(upstream.join("include"))
-            .arg(cpu.join("helper.c"))
-            .arg(repo.join("src/host/linux/sandbox.c"))
-            .arg(prefix.join("lib/libkwemu.a"))
-            .arg("-o")
-            .arg(output),
-    )
-}
-
 pub(crate) fn compile_worker_sandbox(repo: &Path, output: &Path) -> BuildResult<()> {
     checked(
         clang()
-            .args([
-                "-std=c17",
-                "-O2",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-DKAKUJI_WORKER",
-                "-c",
-            ])
+            .args(["-std=c17", "-O2", "-Wall", "-Wextra", "-Werror", "-c"])
             .arg(repo.join("src/host/linux/sandbox.c"))
             .arg("-o")
             .arg(output),
@@ -95,4 +43,107 @@ fn checked(command: &mut Command) -> BuildResult<()> {
         .map_err(BuildError::Anyhow)?;
     ensure!(status.success(), "{command:?} failed with {status}");
     Ok(())
+}
+
+// Use Git's tree even on hosts where the submodule checkout cannot
+// represent two names that differ only in case.
+pub(crate) fn linux_source(repo: &Path, work: &Path) -> BuildResult<std::path::PathBuf> {
+    let commit = Command::new("git")
+        .current_dir(repo)
+        .args(["rev-parse", "HEAD:kernel/linux"])
+        .output()?;
+    ensure!(commit.status.success(), "Cannot resolve the Linux gitlink");
+    let id = std::str::from_utf8(&commit.stdout)?.trim();
+    ensure!(
+        id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Invalid kernel revision"
+    );
+    // Older builds modified the extracted sources without changing the Git
+    // revision. Never reuse their source tree or its Kbuild output.
+    let identity = format!("archive-v2 {id}");
+    let stamp = work.join("source-id");
+    let source = work.join("linux");
+    if source.try_exists()? || work.join("out").try_exists()? {
+        ensure!(
+            source.is_dir() && !source.is_symlink() && !source.join(".git").try_exists()?,
+            "Expected a private Linux source tree. Choose a fresh build directory"
+        );
+        ensure!(
+            stamp.try_exists()? && std::fs::read_to_string(&stamp)?.trim() == identity,
+            "Incompatible Linux source tree. Choose a fresh build directory"
+        );
+        return Ok(source);
+    }
+    let temp = tempfile::tempdir_in(work)?;
+    let mut archive = Command::new("git")
+        .current_dir(repo.join("kernel/linux"))
+        .args(["archive", id])
+        .stdout(std::process::Stdio::piped())
+        .spawn()?;
+    let pipe = archive.stdout.take().expect("archive output was piped");
+    let unpacked = Command::new("tar")
+        .args(["-xf", "-", "-C"])
+        .arg(temp.path())
+        .stdin(pipe)
+        .status();
+    let result = archive.wait()?;
+    ensure!(
+        unpacked?.success() && result.success(),
+        "Extracting pinned Linux failed"
+    );
+    std::fs::write(stamp, identity)?;
+    std::fs::rename(temp.path(), &source)?;
+    Ok(source)
+}
+
+pub(crate) fn linux(source: &Path, build: &Path) -> BuildResult<()> {
+    for target in ["olddefconfig", "vmlinux", "arch/kakuji/observation.o"] {
+        checked(
+            Command::new("make")
+                .arg("-C")
+                .arg(source)
+                .args([
+                    "-s",
+                    "-j4",
+                    "ARCH=kakuji",
+                    "CC=clang",
+                    "CLANG_TARGET_FLAGS_kakuji=aarch64-linux-gnu",
+                ])
+                .arg(format!("O={}", build.display()))
+                .arg(target)
+                .env("KBUILD_BUILD_USER", "kakuji")
+                .env("KBUILD_BUILD_HOST", "kakuji")
+                .env("KBUILD_BUILD_TIMESTAMP", "2026-12-10")
+                .env("KBUILD_BUILD_VERSION", "1"),
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn translate(repo: &Path, kernel: &Path, dir: &Path) -> BuildResult<()> {
+    checked(
+        Command::new("objcopy")
+            .args(["-O", "binary"])
+            .arg(kernel.join("vmlinux"))
+            .arg(dir.join("linux.bin")),
+    )?;
+    checked(
+        Command::new(kernel.join("scripts/dtc/dtc"))
+            .args(["-I", "dts", "-O", "dtb", "-o"])
+            .arg(dir.join("board.dtb"))
+            .arg(repo.join("kernel/board.dts")),
+    )?;
+    let translator = dir.join("translate");
+    checked(
+        Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+            .args(["--edition=2024", "--cfg", "kakuji_probe", "-O"])
+            .arg(repo.join("tools/kernel-build/probes/machine/main.rs"))
+            .arg("-o")
+            .arg(&translator),
+    )?;
+    checked(
+        Command::new(translator)
+            .current_dir(dir)
+            .arg("--emit-kernel"),
+    )
 }

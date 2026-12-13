@@ -2,7 +2,8 @@ use crate::control::{ControlError, ControlResult};
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,9 @@ use super::endpoint::{AcceptError, Listener};
 use super::http;
 use super::session::Client;
 
-const MAX_CLIENTS: usize = 16;
+// One CLI client per command, plus room to inspect the guest and reject
+// an excess command without stalling its connection in the accept queue.
+const MAX_CLIENTS: usize = bridge::MAX_CHILDREN + 2;
 
 pub(crate) enum Config {
     Stdio { input: File, output: File },
@@ -24,6 +27,7 @@ pub(crate) enum Config {
 
 pub(crate) struct Setup {
     pub(crate) worker: Worker,
+    pub(crate) events: Worker,
     server: Server,
 }
 
@@ -39,16 +43,20 @@ impl Config {
             Self::Socket(endpoint) => (Some(Listener::bind(endpoint)?), Vec::new()),
         };
         let (link, worker) = bridge::pair()?;
+        let (observations, events) = bridge::pair()?;
         Ok(Setup {
             worker,
+            events,
             server: Server {
                 link,
+                observations: Some(observations),
                 listener,
                 http,
                 clients,
                 next_token: 1,
                 generation: 0,
                 filter: None,
+                network: None,
                 cancel: VecDeque::new(),
             },
         })
@@ -56,15 +64,22 @@ impl Config {
 }
 
 impl Setup {
+    pub(crate) fn network_subscription(&mut self) -> Weak<AtomicU64> {
+        Arc::downgrade(self.server.network.get_or_insert_with(Arc::default))
+    }
     pub(crate) fn stdio(&self) -> bool {
         self.server.listener.is_none()
     }
 
     pub(crate) fn start(self) -> ControlResult<Running> {
-        let Self { worker, server } = self;
+        let Self {
+            worker,
+            events,
+            server,
+        } = self;
         // The isolated worker already owns its descriptor. Leaving this
         // duplicate open would prevent the launcher from observing shutdown.
-        drop(worker);
+        drop((worker, events));
         let (tx, rx) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("kakuji-control".into())
@@ -89,12 +104,14 @@ impl Running {
 
 struct Server {
     link: Launcher,
+    observations: Option<Launcher>,
     listener: Option<Listener>,
     http: Option<http::Service>,
     clients: Vec<Client>,
     next_token: u64,
     generation: u64,
     filter: Option<u8>,
+    network: Option<Arc<AtomicU64>>,
     cancel: VecDeque<u64>,
 }
 
@@ -128,8 +145,13 @@ impl Server {
                     Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
                 }
             }
-            let mut fds = Vec::with_capacity(self.clients.len() * 2 + 2);
-            let accepting = self.clients.len() < MAX_CLIENTS && self.cancel.len() < 128;
+            let mut fds = Vec::with_capacity(self.clients.len() * 2 + 3);
+            let capacity = if self.http.is_some() {
+                http::MAX_CLIENTS
+            } else {
+                MAX_CLIENTS
+            };
+            let accepting = self.clients.len() < capacity && self.cancel.len() < 128;
             if let Some(listener) = &self.listener
                 && accepting
             {
@@ -137,6 +159,9 @@ impl Server {
             }
             if !awaiting {
                 fds.push(self.link.poll_fd());
+                if let Some(observations) = &self.observations {
+                    fds.push(observations.poll_fd());
+                }
             }
             let base = fds.len();
             for client in &self.clients {
@@ -173,7 +198,7 @@ impl Server {
                     tv_sec: 0,
                     tv_nsec: 0,
                 })
-            } else if awaiting {
+            } else if awaiting || self.clients.iter().any(Client::awaiting_observation) {
                 Some(Timespec {
                     tv_sec: 0,
                     tv_nsec: 100_000_000,
@@ -218,6 +243,9 @@ impl Server {
                 {
                     client.disconnected = true;
                     continue;
+                }
+                if client.awaiting_observation() {
+                    client.deliver(Client::expire_observations);
                 }
                 if !client.disconnected {
                     match client.process(&mut self.next_token) {
@@ -266,6 +294,11 @@ impl Server {
             if primary && self.clients[0].first {
                 continue;
             }
+            if self.pump_observations().is_err() {
+                // The worker may be shutting down. Still drain execution data.
+                self.observations = None;
+                self.network = None;
+            }
             // Drain even if a final write found the worker gone: data and
             // stream ends can still be in the opposite socket buffer.
             let done = match self.from_worker() {
@@ -312,32 +345,31 @@ impl Server {
         }
     }
 
-    fn from_worker(&mut self) -> io::Result<bool> {
-        let mut received = false;
+    fn pump_observations(&mut self) -> io::Result<()> {
+        let Some(link) = &mut self.observations else {
+            return Ok(());
+        };
+        if link.flush()?
+            && let Some(mask) = self.filter
+            && link.filter(self.generation, mask)?
+        {
+            // Publish the generation before a subscription can be confirmed.
+            // A delayed datagram keeps the generation in which it was denied.
+            if let Some(network) = &self.network {
+                let active =
+                    super::observe::bit("network.denied").is_some_and(|bit| mask & bit != 0);
+                network.store(if active { self.generation } else { 0 }, Ordering::Release);
+            }
+            self.filter = None;
+        }
         for _ in 0..64 {
-            let Some(notice) = self.link.try_recv()? else {
+            let Some(notice) = link.try_observation()? else {
                 break;
             };
-            received = true;
             match notice {
                 Notice::FilterApplied(generation) => {
                     for client in &mut self.clients {
                         client.deliver(|c| c.filter_applied(generation));
-                    }
-                }
-                Notice::Execution(event) => {
-                    let token = match &event {
-                        Event::Started { stream }
-                        | Event::Rejected { stream, .. }
-                        | Event::Data { stream, .. }
-                        | Event::Eof { stream, .. }
-                        | Event::Exit { stream, .. }
-                        | Event::Consumed { stream, .. }
-                        | Event::Snapshot { stream, .. } => *stream,
-                    };
-                    if let Some(client) = self.clients.iter_mut().find(|client| client.owns(token))
-                    {
-                        client.deliver(|c| c.event(token, event));
                     }
                 }
                 Notice::Record { generation, record } => {
@@ -358,6 +390,29 @@ impl Server {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn from_worker(&mut self) -> io::Result<bool> {
+        let mut received = false;
+        for _ in 0..64 {
+            let Some(event) = self.link.try_recv()? else {
+                break;
+            };
+            received = true;
+            let token = match &event {
+                Event::Started { stream }
+                | Event::Rejected { stream, .. }
+                | Event::Data { stream, .. }
+                | Event::Eof { stream, .. }
+                | Event::Exit { stream, .. }
+                | Event::Consumed { stream, .. }
+                | Event::Snapshot { stream, .. } => *stream,
+            };
+            if let Some(client) = self.clients.iter_mut().find(|client| client.owns(token)) {
+                client.deliver(|c| c.event(token, event));
+            }
+        }
         if received {
             self.prune();
         }
@@ -367,12 +422,6 @@ impl Server {
     fn to_worker(&mut self) -> io::Result<bool> {
         if !self.link.flush()? {
             return Ok(false);
-        }
-        if let Some(mask) = self.filter {
-            if !self.link.filter(self.generation, mask)? {
-                return Ok(false);
-            }
-            self.filter = None;
         }
         while let Some(&stream) = self.cancel.front() {
             if !self.link.try_send(&Command::Cancel { stream })? {

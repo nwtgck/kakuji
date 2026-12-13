@@ -2,7 +2,7 @@ use crate::control::ControlError;
 use crate::diagnostic::Trace;
 use crate::host::HostError;
 use crate::image::ImageError;
-use crate::kernel::KernelError;
+use crate::machine::MachineError;
 
 pub(crate) type CliResult<T> = Result<T, CliError>;
 
@@ -15,7 +15,7 @@ pub(crate) enum CliError {
     #[error(transparent)]
     Image(#[from] ImageError),
     #[error(transparent)]
-    Kernel(#[from] KernelError),
+    Machine(#[from] MachineError),
     #[error(transparent)]
     Range(#[from] std::num::TryFromIntError),
     #[error(transparent)]
@@ -33,7 +33,7 @@ impl CliError {
         match self {
             Self::Diagnostic(e) => Trace::from_diagnostic(e),
             Self::Anyhow(e) => Trace::from_anyhow(e),
-            Self::Kernel(e) => e.diagnostic_trace(),
+            Self::Machine(_) => None,
             Self::Host(e) => e.diagnostic_trace(),
             Self::Image(e) => e.diagnostic_trace(),
             Self::Control(e) => e.diagnostic_trace(),

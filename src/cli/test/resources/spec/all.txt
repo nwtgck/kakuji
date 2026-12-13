@@ -1,10 +1,12 @@
 Kakuji control
 
-Start a guest with kakuji run --control ENDPOINT IMAGE COMMAND. Use kakuji exec ENDPOINT -- COMMAND to start another process in that guest.
+This runtime supports up to 16 simultaneous additional commands per guest over direct sockets, HTTP or stdio. Available resources may allow fewer commands. Inspect reads guest Linux state on demand. Event subscriptions report unsupported Linux system calls, outbound network policy denials and selected guest CPU exceptions.
+
+Start a guest with kakuji run --control ENDPOINT IMAGE COMMAND. Use kakuji exec ENDPOINT -- COMMAND to start another process in that guest. The CLI requests a terminal when all three standard streams share one. Use --tty to force a terminal or --no-tty for separate pipes.
 
 For direct control use a Unix socket path, unix:PATH, a loopback IP and port, or tcp:IP:PORT. A port alone selects 127.0.0.1. Anyone able to connect can run guest commands and access shared files.
 
-With run --control stdio: the caller speaks the protocol on stdin and stdout. Stream 0 carries the main command. Send a JSON request or notification first to enable its output. Other endpoints keep the main command on the original terminal.
+With run --control stdio: the controller uses stdin and stdout. Stream 0 carries the main command without a terminal. Send a JSON request or notification first to enable output. Closing the input pipe ends input on all streams. Keep reading until exit. Socket endpoints keep the main command on its original streams.
 
 Start with one UTF-8 JSON-RPC 2.0 object per LF-terminated line. Batch arrays are unsupported.
 
@@ -14,13 +16,13 @@ Requests carry a nonnegative integer id. Keep it unique until the result or erro
 
 The command starts with the initial guest user, working directory and environment. Default TERM=xterm applies only to terminal commands. Explicit settings take precedence. Arguments use text strings. For non-UTF-8 arguments use a JSON object with a single base64 key or a CBOR byte string. Arguments must contain no NUL bytes. The program name must be nonempty.
 
-Wait for the exec result before sending input. Use data and eof for stdin. Send base64 with the standard alphabet and padding. The server can send output before stdin closes.
+Wait for the exec result before sending input. Use data and eof for stdin. Send base64 with the standard alphabet and padding. The server can send output before stdin closes. On a terminal, eof sends the configured EOF character in canonical mode. It sends no bytes in raw mode.
 
 Read stdout and stderr concurrently. Each preserves its own byte order. A terminal merges both into stdout. After both output EOFs expect exit. A failed notification ends the execution abnormally. A disconnect before completion leaves the result unknown.
 
 Omit params or send an empty object for inspect, events.subscribe (all events) and events.unsubscribe.
 
-Event subscriptions observe the whole guest, including additional commands, independently of --event-log. A successful subscribe or unsubscribe reply confirms that the guest has applied the change. Wait for the reply before triggering the action you want to observe. There is no replay. A slow subscriber can lose observations without affecting guest execution.
+Event subscriptions observe the whole guest, including additional commands, independently of --event-log. A successful subscribe or unsubscribe reply confirms that the guest has applied the change. Wait for the reply before triggering the action you want to observe. There is no replay. A slow subscriber can lose observations without affecting guest execution. cpu.exception reports entry into Linux from user space for undefined_instruction, breakpoint, pc_alignment or data_alignment. The record includes pid, tid, kind, pc and instruction (null if unavailable). For alignment faults it also gives address and access (execute, read or write). Linux decides how to handle the exception. A record does not imply an unhandled signal. With outbound TCP enabled, network.denied reports a DNS question or TCP destination rejected by policy. The record includes protocol, host, reason (policy) and the TCP port when applicable. Guest pid and tid are null because the relay cannot identify the task. Connection failures after authorization and guest routing errors are excluded.
 
 Closing a connection cancels its additional executions. The guest ends when its main command exits. The protocol and the prepared image format may change independently.
 
@@ -40,7 +42,7 @@ POST /inspect takes {} and returns one snapshot. POST /events/subscribe takes {}
 
 After sending the complete request, you may close the write side and keep reading the response. Closing the connection ends the subscription or execution once detected. An idle TCP connection can take time to detect. Use POST /exec/{stream}/cancel for prompt cancellation.
 
-Responses use the direct protocol messages with request ID 1. Use Accept application/x-ndjson (default) or application/cbor-seq for streams, application/json (default) or application/cbor for inspect. A rejected command returns 422 with one error. Unsupported request and response formats return 415 and 406 before execution.
+Responses use the direct protocol messages with request ID 1. Use Accept application/x-ndjson (default) or application/cbor-seq for streams, application/json (default) or application/cbor for inspect. A rejected command returns 422 with one error. Excess HTTP streams receive 429. Unsupported request and response formats return 415 and 406 before execution.
 
 Limits
   327680 bytes per message including any LF
@@ -51,13 +53,8 @@ Limits
 
 Event names
   syscall.unsupported
-  syscall.aborted
-  socket.unsupported_family
-  socket.unsupported_option
   network.denied
-  cpu.unsupported_instruction
-  cpu.memory_fault
-  cpu.breakpoint
+  cpu.exception
 
 Errors
   error.code  Signed integer error code.
@@ -145,10 +142,10 @@ failed (server notification)
     {"jsonrpc":"2.0","method":"failed","params":{"message":"Guest exited","stream":7}}
 
 inspect (client request)
-  Read guest memory usage and list live processes.
-  result.memory_limit  Guest memory budget in bytes, or null with kwemu.
-  result.memory_used  Bytes charged to the guest budget, or null with kwemu.
-  result.processes  Array of live guest processes. Each has pid (guest integer PID), name (comm) and state (one character).
+  Read memory usage and processes from guest procfs. An oversized snapshot or a two-second timeout returns an error.
+  result.memory_limit  Guest Linux MemTotal in bytes.
+  result.memory_used  Guest Linux MemTotal minus MemAvailable in bytes.
+  result.processes  Up to 512 guest processes. Each has pid (guest integer PID), name (comm, up to 64 bytes before UTF-8 conversion) and state (one character).
   Client
     {"id":1,"jsonrpc":"2.0","method":"inspect","params":{}}
   Server
@@ -159,7 +156,7 @@ events.subscribe (client request)
   params.events (optional)  Array of event names. An omitted or empty array selects every event.
   result.subscribed  Whether this connection has an active subscription.
   Client
-    {"id":1,"jsonrpc":"2.0","method":"events.subscribe","params":{"events":["network.denied"]}}
+    {"id":1,"jsonrpc":"2.0","method":"events.subscribe","params":{"events":["syscall.unsupported"]}}
   Server
     {"id":1,"jsonrpc":"2.0","result":{"subscribed":true}}
 

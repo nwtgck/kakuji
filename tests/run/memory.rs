@@ -146,7 +146,11 @@ def stat(directory):
     pid, tail = record.split(b' (', 1)
     name, tail = tail.rsplit(b') ', 1)
     state, *fields = tail.split()
-    assert len(fields) == 49 and state == b'R', record
+    # /proc/self/stat describes the thread group leader, which may be
+    # sleeping in join() while a worker reads it.
+    other_thread = directory == 'self' and threading.get_native_id() != os.getpid()
+    assert len(fields) == 49, record
+    assert state == b'R' or (other_thread and state == b'S'), record
     return [None, int(pid), name, state, *map(int, fields)]
 
 def statm():
@@ -474,28 +478,36 @@ def stamps():
     st = os.fstat(fd)
     return st.st_mtime_ns, st.st_ctime_ns
 
-for method in ('store', 'load-before-store', 'copy-to-user'):
+# tmpfs updates the timestamps on a shared write fault. A prior load may
+# already install a writable PTE, so cover both kinds of first access.
+for index, (prefault, readv) in enumerate(((False, False), (False, True),
+                                          (True, False), (True, True))):
+    previous = os.pread(fd, 1, 0)
+    new = bytes([65 + index])
     os.utime(fd, (1000000000, 1000000000))
     before = stamps()
     time.sleep(.03)
     with mmap.mmap(fd, mmap.PAGESIZE, flags=mmap.MAP_PRIVATE) as private:
         private[0] = 88
-    assert stamps() == before
+    assert stamps() == before and os.pread(fd, 1, 0) == previous
     with mmap.mmap(fd, mmap.PAGESIZE, flags=mmap.MAP_SHARED) as shared:
-        if method != 'store':
-            assert shared[0] == os.pread(fd, 1, 0)[0]
+        if prefault:
+            assert shared[:1] == previous
         assert stamps() == before
-        if method == 'copy-to-user':
+        if readv:
             r, w = os.pipe()
-            assert os.write(w, b'Y') == 1 and os.readv(r, [shared]) == 1
+            assert os.write(w, new) == 1 and os.readv(r, [shared]) == 1
             os.close(r)
             os.close(w)
         else:
-            shared[0] = 89
+            shared[0] = new[0]
         shared.flush()
-        assert os.pread(fd, 1, 0) == b'Y'
-        modified, changed = stamps()
-        assert modified > before[0] and changed > before[1], (method, stamps(), before)
+        assert os.pread(fd, 1, 0) == new
+        if prefault:
+            assert stamps() == before
+        else:
+            modified, changed = stamps()
+            assert modified > before[0] and changed > before[1], (readv, stamps(), before)
 os.close(fd)
 "#;
     let output = run(

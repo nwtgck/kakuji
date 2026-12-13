@@ -1,0 +1,99 @@
+mod aarch64;
+mod balloon;
+mod block;
+#[path = "cpu/decode.rs"]
+mod decode;
+mod emit;
+#[path = "cpu/float.rs"]
+mod float;
+mod interrupt;
+mod ram;
+#[path = "cpu/vector.rs"]
+mod vector;
+mod virtio;
+
+// Boot and instruction validation share one immutable image. A const slice
+// can embed another complete copy in each Rust code generation unit.
+#[cfg(kernel_translation)]
+static LINUX_IMAGE: &[u8] = include_bytes!(concat!(env!("KAKUJI_ARTIFACTS_DIR"), "/linux.bin"));
+
+#[derive(Default)]
+#[cfg_attr(test, derive(Clone, Debug, Eq, PartialEq))]
+struct Registers {
+    x: [u64; 31],
+    sp: u64,
+    pc: u64,
+    nzcv: u32,
+    fpcr: u32,
+    fpsr: u32,
+    tpidr_el0: u64,
+    simd: [[u64; 2]; 32],
+}
+
+impl Registers {
+    fn new(pc: u64, sp: u64) -> Self {
+        Self {
+            pc,
+            sp,
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Access {
+    Read,
+    Write,
+    Execute,
+}
+
+#[derive(Debug)]
+enum Stop {
+    Fault(u64, Access, u8),
+    #[cfg(kernel_translation)]
+    Untranslated(u32),
+    Physical(u64),
+    MisalignedPc(u64),
+    Breakpoint(u32),
+    Illegal(u32),
+    Syscall,
+    Register(u32),
+    Reset,
+    PowerOff,
+    #[cfg(kakuji_probe)]
+    Budget,
+    Device(u64),
+    Queue(virtio::QueueError),
+    #[cfg(not(kakuji_probe))]
+    Mapping(std::io::Error),
+    #[cfg(not(kakuji_probe))]
+    Loading(Box<MachineError>),
+    Serial(std::io::Error),
+}
+
+impl std::fmt::Display for Stop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Fault(va, access, status) => write!(f, "{access:?} fault {status} at {va:#x}"),
+            #[cfg(kernel_translation)]
+            Self::Untranslated(word) => write!(f, "untranslated kernel instruction {word:#x}"),
+            #[cfg(not(kakuji_probe))]
+            Self::Loading(error) => write!(f, "{error}"),
+            Self::Physical(addr) => write!(f, "bus fault at {addr:#x}"),
+            Self::MisalignedPc(addr) => write!(f, "misaligned {addr:#x}"),
+            #[cfg(not(kakuji_probe))]
+            Self::Mapping(e) => write!(f, "mapping guest memory: {e}"),
+            Self::Serial(e) => write!(f, "serial output failed: {e}"),
+            Self::Queue(error) => write!(f, "invalid virtqueue: {error:?}"),
+            Self::Device(addr) => write!(f, "unsupported device access at {addr:#x}"),
+            Self::Illegal(word) => write!(f, "unsupported instruction {word:#x}"),
+            Self::Breakpoint(word) => write!(f, "breakpoint {word:#x}"),
+            Self::Register(word) => write!(f, "unsupported register access {word:#x}"),
+            Self::Reset => f.write_str("Linux requested a system reset"),
+            Self::PowerOff => f.write_str("PowerOff"),
+            #[cfg(kakuji_probe)]
+            Self::Budget => f.write_str("Budget"),
+            Self::Syscall => f.write_str("unexpected supervisor call"),
+        }
+    }
+}

@@ -86,12 +86,16 @@ with mmap.mmap(-1, 4096, flags=mmap.MAP_SHARED) as buf:
         thread = threading.Thread(target=wait)
         thread.start()
         limit = time.monotonic() + 3
-        while futex(a, 4|flag, 0, 1, b) == 0:
+        while (moved := futex(a, 4|flag, 0, 1, b)) == 0:
             assert time.monotonic() < limit
             time.sleep(0.001)
-        for path in [f'/proc/{thread.native_id}/wchan', f'/proc/self/task/{thread.native_id}/wchan']:
-            with open(path) as state:
-                assert state.read().startswith('futex')
+        assert moved == 1 and not results
+        # Requeue moves the waiter, but the blocked syscall still has its
+        # original arguments. Reading them does not require CONFIG_KALLSYMS.
+        for task in [f'/proc/{thread.native_id}', f'/proc/self/task/{thread.native_id}']:
+            with open(task + '/syscall') as state:
+                args = state.read().split()
+            assert [int(v, 0) for v in args[:4]] == [98, a, flag, 0], args
         assert futex(a, 1|flag, 1, 0) == 0
         assert futex(b, 1|flag, 1, 0) == 1
         thread.join()
@@ -103,9 +107,10 @@ with mmap.mmap(-1, 4096, flags=mmap.MAP_SHARED) as buf:
         timeout = (c.c_long * 2)(5, 0)
         os._exit(0 if futex(a, 0, 0, c.byref(timeout)) == 0 else 1)
     limit = time.monotonic() + 3
-    while futex(a, 3, 0, 1, b) == 0:
+    while (moved := futex(a, 3, 0, 1, b)) == 0:
         assert time.monotonic() < limit
         time.sleep(0.001)
+    assert moved == 1
     assert futex(b, 129, 1, 0) == 0
     assert futex(b, 1, 1, 0) == 1
     assert os.waitpid(pid, 0) == (pid, 0)
@@ -261,7 +266,7 @@ assert tid.value == 0
 #[test]
 #[ignore = "requires a linux/arm64 Python image with robust pthread mutexes"]
 fn robust_list_access_tracks_peer_threads_and_dumpability_until_reaped() -> anyhow::Result<()> {
-    python(
+    super::run_unprivileged_python(
         r#"
 import ctypes as c, errno, os, threading
 libc = c.CDLL(None, use_errno=True)

@@ -137,3 +137,50 @@ fn prepare_errors_never_enter_the_binary_stream() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn rejected_image_leaves_tty_input_untouched() -> anyhow::Result<()> {
+    use std::io::{Seek as _, Write as _};
+
+    let dir = tempfile::tempdir()?;
+    let image = dir.path().join("image");
+    let mut tar = tar::Builder::new(File::create(&image)?);
+    for (path, data) in [
+        (
+            "manifest.json",
+            br#"[{"Config":"cfg","Layers":["missing"]}]"#.as_slice(),
+        ),
+        (
+            "cfg",
+            br#"{"architecture":"arm64","os":"linux","config":{"Cmd":["sh"]}}"#.as_slice(),
+        ),
+    ] {
+        let mut header = tar::Header::new_ustar();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        tar.append_data(&mut header, path, data)?;
+    }
+    let archive = tar.into_inner()?;
+    for large in [false, true] {
+        // Padding also exercises concurrent extraction on multicore hosts.
+        if large {
+            archive.set_len(8 << 20)?;
+        }
+        let mut input = tempfile::tempfile()?;
+        input.write_all(b"do not consume\n")?;
+        input.rewind()?;
+        let out = Command::new(KAKUJI_BIN)
+            .args(["run", "--tty"])
+            .arg(&image)
+            .stdin(input.try_clone()?)
+            .output()?;
+        assert_eq!(out.status.code(), Some(125), "{out:?}");
+        let diagnostic = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            diagnostic.contains("Missing image member missing"),
+            "{out:?}"
+        );
+        assert_eq!(input.stream_position()?, 0);
+    }
+    Ok(())
+}

@@ -266,8 +266,14 @@ for seconds in (0, 60, 0):
     remaining = signal.setitimer(signal.ITIMER_PROF, 0)[0]
     assert (remaining > 0) == bool(seconds)
     user, system = stats.pop()
-    assert user > 0 and system > 0
-    assert after.ru_stime - before.ru_stime + 0.000001 >= system
+    # Linux scales sampled user/system ticks against runtime independently
+    # for a thread and its group. Only their totals are comparable across
+    # scopes. getrusage truncates each component to microseconds.
+    assert user >= 0 and system >= 0 and user + system > 0
+    group_user = after.ru_utime - before.ru_utime
+    group_system = after.ru_stime - before.ru_stime
+    assert group_user >= 0 and group_system >= 0
+    assert group_user + group_system + 0.000004 >= user + system
     assert elapsed + 0.000002 >= user + system
 "#,
     )

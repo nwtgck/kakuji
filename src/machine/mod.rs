@@ -1,0 +1,157 @@
+//! One Linux instance, with private RAM, CPU, interrupts and devices.
+include!("cpu.rs");
+mod boot;
+mod console;
+mod shares;
+
+use crate::host::memory::MIN_GUEST_MEMORY;
+use crate::host::process::{OutputMode, WorkerFiles};
+use crate::image::disk::Disk;
+use crate::image::{self, Launch};
+use std::ffi::OsString;
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum MachineError {
+    #[error("Loading Linux image")]
+    Image(#[source] image::ImageError),
+    #[error("Inspecting guest standard input")]
+    Input(#[source] std::io::Error),
+    #[error("Building virtual root disk")]
+    Disk(#[source] std::io::Error),
+    #[error("The virtual board requires 64 MiB to 64 GiB of RAM")]
+    Memory,
+    #[error("Initializing guest RAM: {0}")]
+    InitialRam(String),
+    #[error("Invalid boot data: {0}")]
+    Boot(&'static str),
+    #[error(
+        "Linux machine stopped at PC {pc:#x} on {word:#010x}: {error}. Guest console: {status}"
+    )]
+    Stopped {
+        pc: u64,
+        word: u32,
+        error: String,
+        status: String,
+    },
+}
+
+pub(crate) fn run_image(
+    mut files: WorkerFiles,
+    command: Option<Vec<OsString>>,
+) -> Result<u8, MachineError> {
+    let mut diagnostics = aarch64::Diagnostics::new(
+        files.event_log.take(),
+        files.profile.take(),
+        files.tty,
+        files.observations.take(),
+        files.network_events.take(),
+    );
+    let result = launch_image(files, command, &mut diagnostics);
+    diagnostics.finish(result.as_ref().ok().copied());
+    result
+}
+
+fn validated(notice: Option<std::fs::File>) -> Result<(), MachineError> {
+    use std::io::Write as _;
+    if let Some(mut sender) = notice {
+        sender
+            .write_all(b"K")
+            .map_err(|_| MachineError::Boot("Failed to confirm the boot disk"))?;
+    }
+    Ok(())
+}
+
+enum BootDisk {
+    Ready(Disk),
+    Pending(image::Stream),
+}
+
+fn launch_image(
+    files: WorkerFiles,
+    command: Option<Vec<OsString>>,
+    diagnostics: &mut aarch64::Diagnostics,
+) -> Result<u8, MachineError> {
+    let memory = files.memory;
+    if !(MIN_GUEST_MEMORY..=64u64 << 30).contains(&memory) {
+        return Err(MachineError::Memory);
+    }
+    let (
+        Launch {
+            argv,
+            env,
+            working_dir,
+            user,
+        },
+        disk,
+    ) = if files.streaming {
+        let (launch, stream) =
+            image::Stream::start(files.image, files.spool, command).map_err(MachineError::Image)?;
+        (launch, BootDisk::Pending(stream))
+    } else {
+        let (launch, root) =
+            image::load(files.image, files.spool, command).map_err(MachineError::Image)?;
+        (
+            launch,
+            BootDisk::Ready(Disk::new(root).map_err(MachineError::Disk)?),
+        )
+    };
+    let control = files
+        .control
+        .as_ref()
+        .map(|_| crate::guest::control_settings(&env, &files.env, files.control_stdio));
+    let (port_stream, mappings) = files.ports.unzip();
+    let mut targets = Vec::new();
+    for mount in &files.mounts {
+        targets.push(4 | u8::from(mount.writable) | (u8::from(mount.directory) << 1));
+        targets.extend_from_slice(&mount.target);
+        targets.push(0);
+    }
+    let gui = files.gui.is_some();
+    let mut console = console::Console::new(
+        files.stdin,
+        files.stream_modes.readable_input,
+        files
+            .stream_modes
+            .output
+            .map(|m| m == OutputMode::Nonblocking),
+        files.tty,
+        [files.gui, files.control, port_stream],
+    );
+    let input = console.regular_input().map_err(MachineError::Input)?;
+    let streams = console.streams(
+        files.stream_modes.output.map(|m| m == OutputMode::ReadOnly),
+        files.control_stdio,
+    );
+    let launch = crate::guest::launch(argv, env, working_dir, user, files.env, streams);
+    let initrd = boot::initramfs(
+        &launch,
+        gui,
+        control,
+        mappings.as_deref().unwrap_or_default(),
+        &targets,
+        input.as_ref().map(shares::RegularInput::settings).as_ref(),
+    )?;
+    let board = boot::board(memory, initrd.len())?;
+    let mut machine = aarch64::Interpreter::with_ram(LINUX_IMAGE, &board, &initrd, memory as usize)
+        .map_err(|e| MachineError::InitialRam(e.to_string()))?;
+    drop((launch, initrd, board));
+    match disk {
+        BootDisk::Ready(disk) => {
+            machine.attach(block::Block::from_image(disk));
+            validated(files.validation)?;
+        }
+        BootDisk::Pending(stream) => machine.pending = Some((stream, files.validation)),
+    }
+    if !files.mounts.is_empty() || input.is_some() {
+        machine.shares = Some(Box::new(shares::Device::new(files.mounts, input)));
+    }
+    let result = machine.boot(console, diagnostics);
+    // Even an early CPU failure must not hide a bad image.
+    machine.attach_pending()?;
+    match result {
+        Err(Stop::Loading(error)) => Err(*error),
+        Ok(code) => Ok(code),
+        Err(Stop::Serial(error)) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(141),
+        Err(error) => Err(machine.failure(error)),
+    }
+}

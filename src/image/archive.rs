@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom, Take};
 
+use crate::image::sha256::Sha256;
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 
 use super::launch::ImageConfig;
 use super::rootfs::{ImageRootfs, Rootfs, guest_path};
@@ -111,7 +111,15 @@ impl Image {
         Ok(Self { archive, members })
     }
 
-    pub(super) fn extract(mut self, spool: File) -> ImageResult<(ImageConfig, ImageRootfs)> {
+    pub(super) fn extract(self, spool: File) -> ImageResult<(ImageConfig, ImageRootfs)> {
+        self.extract_with(spool, |_| Ok(()))
+    }
+
+    pub(super) fn extract_with(
+        mut self,
+        spool: File,
+        launch: impl FnOnce(&ImageConfig) -> ImageResult<()>,
+    ) -> ImageResult<(ImageConfig, ImageRootfs)> {
         let manifest: Vec<Manifest> = self.json("manifest.json")?;
         let [image] = manifest.as_slice() else {
             crate::diagnostic::bail!("Expected exactly one saved image in the tar");
@@ -125,6 +133,7 @@ impl Image {
             image.layers.len() <= MAX_LAYERS,
             "Image has too many layers"
         );
+        launch(&config.config)?;
         let mut rootfs = Rootfs::new(spool);
         for name in &image.layers {
             self.with_member(name, |body| rootfs.apply_layer(body))
@@ -177,7 +186,7 @@ impl Image {
         ensure!(reader.body.limit() == 0, "Truncated image member {name}");
         if let (Some(hash), Some(expected)) = (reader.hash, expected) {
             ensure!(
-                format!("{:x}", hash.finalize()) == expected,
+                hash.finish_hex() == expected,
                 "Image digest mismatch for {name}"
             );
         }

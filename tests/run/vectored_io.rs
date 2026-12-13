@@ -236,7 +236,16 @@ for append in (False, True):
     before = os.pread(fd, 8, 0)
     pos = os.lseek(fd, 0, os.SEEK_CUR)
     data = bytearray(8)
-    assert os.preadv(fd, [data], 0, os.RWF_NOWAIT) == len(before)
+    # The guest's tmpfs-backed regular files lack FMODE_NOWAIT. A rejected
+    # read must leave the destination and the shared file position intact.
+    try:
+        os.preadv(fd, [data], 0, os.RWF_NOWAIT)
+    except OSError as error:
+        assert error.errno == errno.EOPNOTSUPP, error
+    else:
+        raise AssertionError('unexpected RWF_NOWAIT support on the root mount')
+    assert not any(data) and os.lseek(alias, 0, os.SEEK_CUR) == pos
+    assert os.preadv(fd, [data], 0) == len(before)
     assert data[:len(before)] == before and os.lseek(alias, 0, os.SEEK_CUR) == pos
     for flags, code in ((os.RWF_APPEND | NOAPPEND, errno.EINVAL), (0x10000, errno.EOPNOTSUPP)):
         assert os.pwritev(fd, [b''], -1, flags) == 0
@@ -275,6 +284,10 @@ def fails(code, operation, *args):
 
 r, w = os.pipe()
 fails(errno.EAGAIN, os.preadv, r, [bytearray(1)], -1, os.RWF_NOWAIT)
+assert os.write(w, b'abc') == 3
+data = [bytearray(1), bytearray(2)]
+assert os.preadv(r, data, -1, os.RWF_NOWAIT) == 3
+assert b''.join(data) == b'abc'
 assert os.get_blocking(r)
 capacity = fcntl.fcntl(w, fcntl.F_GETPIPE_SZ)
 assert os.pwritev(w, [b'x' * capacity], -1, os.RWF_NOWAIT) == capacity

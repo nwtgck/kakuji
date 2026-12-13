@@ -111,8 +111,8 @@ pub(super) fn clear_for_child(command: &mut Command) {
 
 pub(super) fn set_worker_mode(command: &mut Command, tty: bool) {
     command.env(WORKER_MODE, if tty { "2" } else { "1" });
-    // Only the Rust worker needs these switches. Never copy host
-    // environment values into the guest or the diagnostic CPU helper.
+    // These switches are for the worker. Never copy host environment
+    // values into the guest.
     for name in ["RUST_BACKTRACE", "RUST_LIB_BACKTRACE"] {
         if let Some(value) = env::var_os(name) {
             let level = match value.to_str() {
@@ -131,11 +131,6 @@ pub(super) fn worker_mode() -> Option<bool> {
         Ok("2") => Some(true),
         _ => None,
     }
-}
-
-#[cfg(test)]
-pub(crate) fn test_image() -> Option<PathBuf> {
-    env::var_os("KAKUJI_TEST_IMAGE").map(PathBuf::from)
 }
 
 #[cfg(test)]

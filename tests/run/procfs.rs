@@ -167,13 +167,7 @@ assert os.getcwd() == '/'
 os.rmdir(base + '/new')
 os.rmdir(base)
 "#;
-    let result = run(
-        Path::new(&image()?),
-        &["--", "python3", "-S", "-c", script],
-        b"",
-    )?;
-    assert!(result.status.success(), "{result:?}");
-    Ok(())
+    super::run_unprivileged_python(script)
 }
 
 #[test]
@@ -306,26 +300,31 @@ with open('/proc/uptime') as up, open('/proc/stat') as stat, open('/proc/loadavg
     assert first['btime'][0] <= time.time()
     assert second['cpu'] == second['cpu0']
     info = ctypes.create_string_buffer(112)
-    assert ctypes.CDLL(None).sysinfo(info) == 0
-    original = int.from_bytes(info.raw[80:82], 'little')
+    libc = ctypes.CDLL(None)
     def counts():
         one, five, fifteen, tasks, last = sample(load).split()
         assert min(map(float, (one, five, fifteen))) >= 0
         running, total = map(int, tasks.split('/'))
+        # nr_running includes kernel workers that can wake between samples.
         assert 1 <= running <= total
-        return running, total, int(last)
-    running, total, last = counts()
-    assert total == original and last >= os.getpid()
+        assert libc.sysinfo(info) == 0
+        assert total == int.from_bytes(info.raw[80:82], 'little')
+        return total, int(last)
+    total, last = counts()
+    assert last >= os.getpid()
     pid = os.fork()
     if not pid:
         os.kill(os.getpid(), signal.SIGSTOP)
         os._exit(0)
     assert os.WIFSTOPPED(os.waitpid(pid, os.WUNTRACED)[1])
-    assert counts() == (running, total + 1, pid)
+    assert counts() == (total + 1, pid)
+    with open(f'/proc/{pid}/status') as status:
+        assert next(line for line in status if line.startswith('State:')).split()[1] == 'T'
     assert stats(stat)['processes'][0] > first['processes'][0]
     os.kill(pid, signal.SIGCONT)
     assert os.waitpid(pid, 0) == (pid, 0)
-    assert counts() == (running, total, pid)
+    assert counts() == (total, pid)
+    assert not os.path.exists(f'/proc/{pid}')
 "#;
     let output = run(
         Path::new(&image()?),
@@ -340,27 +339,43 @@ with open('/proc/uptime') as up, open('/proc/stat') as stat, open('/proc/loadavg
 #[test]
 #[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_proc_vmstat_counts_released_pages() -> anyhow::Result<()> {
-    if super::test_kwemu() {
-        return Ok(());
-    }
     let script = r#"
-import mmap, os
+import ctypes, errno, mmap, os
+libc = ctypes.CDLL(None, use_errno=True)
+
 def stats(f):
     f.seek(0)
     return {k: int(v) for k, v in map(str.split, f)}
+
 assert 'vmstat' in os.listdir('/proc')
 with open('/proc/vmstat') as f:
+    # Per-CPU free lists can absorb small frees without changing the
+    # zone counter immediately. Check the mapping itself as well.
+    pages = 2048
+    length = pages * mmap.PAGESIZE
+    residency = (ctypes.c_ubyte * pages)()
     before = stats(f)
-    pages = 128
-    with mmap.mmap(-1, mmap.PAGESIZE * pages, flags=mmap.MAP_ANONYMOUS | mmap.MAP_PRIVATE) as buf:
+    with mmap.mmap(-1, length, flags=mmap.MAP_ANONYMOUS | mmap.MAP_PRIVATE) as buf:
+        start = ctypes.c_void_p(ctypes.addressof(ctypes.c_char.from_buffer(buf)))
+        assert libc.mincore(start, length, residency) == 0 and not any(residency)
         for i in range(pages):
             buf[i * mmap.PAGESIZE] = 1
+        assert libc.mincore(start, length, residency) == 0 and all(v & 1 for v in residency)
         held = stats(f)
-        assert held['nr_free_pages'] <= before['nr_free_pages'] - pages
+        assert held['nr_free_pages'] < before['nr_free_pages']
+        assert held['nr_anon_pages'] > before['nr_anon_pages']
+    assert libc.mincore(start, length, residency) == -1 and ctypes.get_errno() == errno.ENOMEM
     after = stats(f)
     assert after['nr_free_pages'] > held['nr_free_pages']
-    assert after['pgfree'] >= held['pgfree'] + pages
-    assert after['pswpin'] == after['pswpout'] == 0
+    assert after['nr_anon_pages'] < held['nr_anon_pages']
+    # CONFIG_VM_EVENT_COUNTERS controls the entire group.
+    events = {'pgfault', 'pgmajfault', 'pgfree', 'pswpin', 'pswpout'}
+    if 'pgfault' in before:
+        assert all(events <= sample.keys() for sample in (before, held, after))
+        assert after['pgfree'] >= held['pgfree'] + pages
+        assert after['pswpin'] == after['pswpout'] == 0
+    else:
+        assert all(events.isdisjoint(sample) for sample in (before, held, after))
 "#;
     let output = run(
         Path::new(&image()?),
@@ -572,7 +587,7 @@ assert str(pid) not in os.listdir(fd)
 #[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_kernel_inventory_matches_uts_mounts_and_devices() -> anyhow::Result<()> {
     let script = r#"
-import os
+import os, stat
 def read(path):
     with open('/proc/' + path) as f:
         return f.read()
@@ -590,13 +605,23 @@ assert read('version').startswith(u.sysname+' version '+u.release+' ')
 assert read('version').endswith(u.version+'\n')
 assert read('swaps').split() == ['Filename','Type','Size','Used','Priority']
 filesystems = {row.split()[-1] for row in read('filesystems').splitlines()}
-mounted = {row.split()[2] for row in read('mounts').splitlines()}
-assert {'ramfs','proc','tmpfs','devpts'} <= mounted <= filesystems
+mounts = {row[1]: row[2] for row in map(str.split, read('mounts').splitlines())}
+assert mounts['/'] in filesystems and set(mounts.values()) <= filesystems
+assert mounts['/proc'] == 'proc' and mounts['/dev/pts'] == 'devpts'
+assert mounts['/dev/shm'] == 'tmpfs'
 chars, blocks = read('devices').split('Block devices:\n')
-assert chars.startswith('Character devices:\n') and not blocks.strip()
+assert chars.startswith('Character devices:\n')
 majors = {int(row.split()[0]) for row in chars.splitlines()[1:] if row.strip()}
 for name in ['null','tty','net/tun','pts/ptmx']:
     assert os.major(os.stat('/dev/'+name).st_rdev) in majors
+block_majors = {int(row.split()[0]) for row in blocks.splitlines() if row.strip()}
+for node in os.scandir('/dev'):
+    info = node.stat(follow_symlinks=False)
+    if stat.S_ISBLK(info.st_mode):
+        assert os.major(info.st_rdev) in block_majors, node.name
+if '/sys' in mounts:
+    for device in os.listdir('/sys/dev/block'):
+        assert int(device.split(':')[0]) in block_majors, device
 "#;
     let result = run(
         Path::new(&image()?),
@@ -621,7 +646,11 @@ def counts():
 
 initial = counts()
 assert set(initial) >= {b'TCP',b'TCPv6',b'UDP',b'UDPv6',b'NETLINK',b'UNIX-STREAM',b'UNIX'}
+# Linux counts sockets in use by the protocol after insertion in its
+# tables. Listen and bind on guest loopback before testing their lifetime.
 s = socket.socket()
+s.bind(('127.0.0.1', 0))
+s.listen(1)
 d = s.dup()
 assert counts()[b'TCP'] == initial[b'TCP'] + 1
 s.close()
@@ -632,6 +661,7 @@ pid = os.fork()
 if pid == 0:
     os.close(release)
     u = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+    u.bind(('::1', 0))
     os.write(w, b'a')
     os.read(done,1)
     os._exit(0)
@@ -671,11 +701,16 @@ assert 0 < size <= 16 * 1024 * 1024
 buf = c.create_string_buffer(size)
 assert syslog(3, None, 100) == -1 and c.get_errno() == errno.EINVAL
 length = syslog(3, buf, size)
-assert length > 3 and buf.raw[:3] == b'<5>'
-assert buf.raw[3:length] == open('/proc/version', 'rb').read()
-assert syslog(3, buf, length-1) == 0
+log = buf.raw[:length]
+version = open('/proc/version', 'rb').read()
+assert any(line.startswith(b'<') and line.partition(b'>')[0][1:].isdigit()
+           and line.endswith(version) for line in log.splitlines(keepends=True))
+# READ_ALL returns the newest complete records that fit in the buffer.
+assert syslog(3, buf, 1) == 0
+tail = syslog(3, buf, length - 1)
+assert tail >= 0 and buf.raw[:tail] == log.partition(b'\n')[2]
 assert syslog(4, c.c_void_p(1), size) == -1 and c.get_errno() == errno.EFAULT
-assert syslog(3, buf, size) == length
+assert syslog(3, buf, size) == length and buf.raw[:length] == log
 pid = os.fork()
 if pid == 0:
     os._exit(0 if syslog(4, buf, size) == length else 1)
@@ -834,14 +869,7 @@ os.write(send, b'y')
 assert os.waitpid(pid, 0) == (pid, 0)
 assert not os.path.exists(base + '/fd')
 "#;
-    let result = run(
-        Path::new(&image()?),
-        &["--", "python3", "-S", "-c", script],
-        b"",
-    )?;
-    assert!(result.status.success(), "{result:?}");
-    assert!(result.stderr.is_empty(), "{result:?}");
-    Ok(())
+    super::run_unprivileged_python(script)
 }
 
 #[test]
@@ -896,6 +924,15 @@ path = b'/tmp/maps-\xff\n' + str(os.getpid()).encode()
 fd = os.open(path, os.O_RDWR | os.O_EXCL | os.O_CREAT, 0o600)
 os.ftruncate(fd, 4 * page)
 stat = os.fstat(fd)
+# Linux reports the mount device in maps. On overlayfs a regular file
+# can have a different st_dev, even when its inode number is unchanged.
+with open(f'/proc/self/fdinfo/{fd}') as info:
+    mount_id = next(row.split()[1] for row in info if row.startswith('mnt_id:'))
+with open('/proc/self/mountinfo') as info:
+    mount = next(row for row in map(str.split, info) if row[0] == mount_id)
+device = tuple(map(int, mount[2].split(':')))
+if mount[mount.index('-') + 1] != 'overlay':
+    assert device == (os.major(stat.st_dev), os.minor(stat.st_dev))
 region = mmap.mmap(fd, 3 * page, flags=mmap.MAP_PRIVATE, offset=page)
 os.close(fd)
 start = ctypes.addressof(ctypes.c_char.from_buffer(region))
@@ -909,7 +946,7 @@ def rows(data):
         previous = right
         if start <= left < start + 3 * page:
             assert int(fields[4]) == stat.st_ino, line
-            assert tuple(int(n, 16) for n in fields[3].split(b':')) == (os.major(stat.st_dev), os.minor(stat.st_dev))
+            assert tuple(int(n, 16) for n in fields[3].split(b':')) == device, line
             result.append((left - start, right - start, fields[1], int(fields[2], 16), fields[5]))
     return result
 name = path.replace(b'\n', b'\\012')
@@ -989,8 +1026,10 @@ assert row['Pss'] == row['Private_Dirty'] == kb, row
 b.close()
 c.close()
 
-# A large reservation must not be faulted in by the report itself.
-with mmap.mmap(-1, 1 << 32, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS) as sparse:
+# Reserve address space without charging 4 GiB against the guest's commit
+# limit. Reading smaps must not fault in pages from the reservation.
+flags = mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS | 0x4000  # MAP_NORESERVE on arm64
+with mmap.mmap(-1, 1 << 32, flags=flags) as sparse:
     base = ctypes.addressof(ctypes.c_char.from_buffer(sparse))
     row = report()[base]
     assert row['Size'] == 1 << 22 and row['Rss'] == 0, row
@@ -1061,11 +1100,5 @@ with open(base + 'maps', 'rb', buffering=0) as f:
 os.close(release)
 assert os.waitpid(child, 0) == (child, 0)
 "#;
-    let result = run(
-        Path::new(&image()?),
-        &["--", "python3", "-S", "-c", script],
-        b"",
-    )?;
-    assert!(result.status.success(), "{result:?}");
-    Ok(())
+    super::run_unprivileged_python(script)
 }

@@ -1,48 +1,323 @@
 #![forbid(unsafe_code)]
 
-use std::env;
-use std::fs::OpenOptions;
-use std::io::{self, Write};
-use std::os::unix::process::ExitStatusExt;
+//! PID 1 in the guest initramfs. Mount and execute entirely inside Linux.
+//! The application never has to provide a shell or an init program.
+use rustix::mount::{MountFlags as Flags, mount};
+use rustix::system::{RebootCommand, reboot};
+use rustix::time::{ClockId, Timespec, clock_settime};
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{self, Command, ExitCode};
+use std::time::Duration;
 
-fn run_guest() -> io::Result<u8> {
-    let mut args = env::args_os().skip(1);
-    let program = args
-        .next()
-        .ok_or_else(|| io::Error::other("Missing guest command"))?;
-    let mut control = OpenOptions::new().write(true).open("/dev/hvc1")?;
+// Both endpoints use the same framing and packet validation.
+#[path = "../../../src/host/gui/bridge.rs"]
+mod bridge;
+mod control;
+#[path = "../../../src/control/bridge/decode.rs"]
+mod decode;
+mod display;
+#[path = "../../../src/framed.rs"]
+mod framed;
+mod outbound;
+mod ports;
+#[path = "../../../src/control/bridge/protocol.rs"]
+mod protocol;
+#[path = "../../../src/host/egress/relay.rs"]
+mod relay;
+mod shares;
+#[path = "../../../src/guest/streams.rs"]
+mod stream_modes;
+mod streams;
+#[path = "../../../src/host/tcp.rs"]
+mod tcp;
 
-    let status = match Command::new(program).args(args).status() {
-        Ok(status) => status
-            .code()
-            .or_else(|| status.signal().map(|signal| 128 + signal)),
-        Err(error) => {
-            eprintln!("Could not start the guest program: {error}");
-            Some(127)
+fn device(name: &str, read: bool, write: bool) -> io::Result<File> {
+    for _ in 0..100 {
+        match OpenOptions::new().read(read).write(write).open(name) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                std::thread::sleep(Duration::from_millis(5))
+            }
+            result => return result,
         }
-    };
-    let code = status
-        .and_then(|status| u8::try_from(status).ok())
-        .ok_or_else(|| io::Error::other("Invalid guest exit status"))?;
-    writeln!(control, "{code}")?;
-    Ok(code)
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("Missing guest device {name}"),
+    ))
 }
 
-fn main() -> ExitCode {
-    let code = match run_guest() {
-        Ok(code) => code,
+fn prepare(status: &mut File, input: Option<&File>) -> io::Result<u8> {
+    // Seed CLOCK_REALTIME once, before creating the writable filesystem.
+    // Linux maintains both clocks independently from here on.
+    let mut bytes = [0; 8];
+    status.write_all(b"rtc")?;
+    status.read_exact(&mut bytes)?;
+    let now = Duration::from_nanos(u64::from_le_bytes(bytes));
+    let time = Timespec::try_from(now).map_err(|_| io::ErrorKind::InvalidData)?;
+    clock_settime(ClockId::Realtime, time)?;
+    rustix::system::sethostname(b"kakuji")?;
+    loopback::bring_up()?;
+    for dir in ["/lower", "/changes", "/merged"] {
+        fs::create_dir(dir)?;
+    }
+    mount("/dev/vda", "/lower", "erofs", Flags::RDONLY, None)?;
+    mount("tmpfs", "/changes", "tmpfs", Flags::empty(), None)?;
+    fs::create_dir("/changes/upper")?;
+    fs::create_dir("/changes/work")?;
+    // Preserve hard links when copying image files up to tmpfs. Without a
+    // common device and inode identity, copying a file onto another name
+    // for itself can silently truncate both names. Directory redirects let
+    // Linux rename image directories without copying entire trees.
+    mount(
+        "overlay",
+        "/merged",
+        "overlay",
+        Flags::empty(),
+        c"lowerdir=/lower,upperdir=/changes/upper,workdir=/changes/work,index=on,redirect_dir=on",
+    )?;
+    let display = if std::path::Path::new("/gui").try_exists()? {
+        let stream = device("/dev/vport0p4", true, true)?;
+        rustix::fs::fcntl_setfl(&stream, rustix::fs::OFlags::NONBLOCK)?;
+        Some(stream)
+    } else {
+        None
+    };
+    let ports = if std::path::Path::new("/ports").try_exists()? {
+        let stream = device("/dev/vport0p6", true, true)?;
+        rustix::fs::fcntl_setfl(&stream, rustix::fs::OFlags::NONBLOCK)?;
+        Some((ports::configure(&fs::read("/ports")?)?, stream))
+    } else {
+        None
+    };
+    let mut app = streams::launch(input)?;
+    if let Some((relay, stream)) = ports {
+        std::thread::Builder::new()
+            .name("ports".into())
+            .spawn(move || {
+                if let Err(error) = relay.serve(stream.into()) {
+                    eprintln!("kakuji: Guest port relay disconnected: {error}");
+                }
+            })?;
+    }
+    if let Some(stream) = display {
+        // Only PID 1 owns the serial endpoint. It disappears at poweroff.
+        std::thread::Builder::new()
+            .name("display".into())
+            .spawn(move || {
+                if let Err(error) = display::serve(stream.into()) {
+                    eprintln!("kakuji: Guest display disconnected: {error}");
+                }
+            })?;
+    }
+    let status = streams::wait(&mut app)?;
+    Ok(status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)) as u8)
+}
+
+fn run_init() -> io::Result<()> {
+    let input = streams::regular_input();
+    mount("devtmpfs", "/dev", "devtmpfs", Flags::empty(), None)?;
+    let mut done = device("/dev/vport0p3", true, true)?;
+    let err = device("/dev/vport0p2", false, true)?;
+    rustix::stdio::dup2_stderr(&err)?;
+    let (status, input) = match input {
+        Ok(file) => (prepare(&mut done, file.as_ref()), file),
+        Err(error) => (Err(error), None),
+    };
+    let status = match status {
+        Ok(status) => status,
         Err(error) => {
-            eprintln!("Guest init failed: {error}");
+            eprintln!("kakuji: Could not prepare guest: {error}");
             125
         }
     };
-
-    // Linux expects PID 1 to remain alive until the host shuts down the guest.
-    if process::id() == 1 {
-        loop {
-            std::thread::park();
-        }
+    if let Some(mut file) = input {
+        let mut message = [status; 9];
+        message[1..].copy_from_slice(&file.stream_position()?.to_le_bytes());
+        done.write_all(&message)
+    } else {
+        done.write_all(&[status])
     }
-    ExitCode::from(code)
+}
+
+fn enter_root() -> io::Result<()> {
+    std::env::set_current_dir("/merged")?;
+    std::os::unix::fs::chroot(".")?;
+    for (name, path) in [("devtmpfs", "/dev"), ("proc", "/proc"), ("sysfs", "/sys")] {
+        fs::create_dir_all(path)?;
+        mount(name, path, name, Flags::empty(), None)?;
+    }
+    // devtmpfs supplies the devices, but userspace provides the per-process
+    // links used by shells for redirection and process substitution.
+    for (path, target) in [
+        ("/dev/fd", "/proc/self/fd"),
+        ("/dev/stdin", "/proc/self/fd/0"),
+        ("/dev/stdout", "/proc/self/fd/1"),
+        ("/dev/stderr", "/proc/self/fd/2"),
+    ] {
+        std::os::unix::fs::symlink(target, path)?;
+    }
+    fs::create_dir_all("/dev/pts")?;
+    mount(
+        "devpts",
+        "/dev/pts",
+        "devpts",
+        Flags::empty(),
+        c"mode=0620,ptmxmode=0666",
+    )?;
+    fs::create_dir_all("/dev/shm")?;
+    mount(
+        "tmpfs",
+        "/dev/shm",
+        "tmpfs",
+        Flags::NOSUID | Flags::NODEV,
+        c"mode=1777",
+    )?;
+    fs::create_dir_all("/dev/mqueue")?;
+    mount(
+        "mqueue",
+        "/dev/mqueue",
+        "mqueue",
+        Flags::NOSUID | Flags::NODEV | Flags::NOEXEC,
+        None,
+    )?;
+    Ok(())
+}
+
+fn launch() -> io::Result<u8> {
+    let data = fs::read("/launch")?;
+    let mut fields = data.split(|b| *b == 0);
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Invalid launch configuration");
+    let tty = fields.next().ok_or_else(invalid)? == stream_modes::TTY;
+    let dir = fields.next().ok_or_else(invalid)?;
+    let user = fields.next().ok_or_else(invalid)?;
+    let count = std::str::from_utf8(fields.next().ok_or_else(invalid)?)
+        .ok()
+        .and_then(|n| n.parse::<usize>().ok())
+        .ok_or_else(invalid)?;
+    let argv: Vec<_> = fields.by_ref().take(count).map(OsStr::from_bytes).collect();
+    if count == 0 || argv.len() != count {
+        return Err(invalid());
+    }
+    rustix::process::setsid()?;
+    if tty {
+        // Opening the terminal as session leader attaches the controlling TTY.
+        let console = device("/dev/hvc0", true, true)?;
+        rustix::stdio::dup2_stdin(&console)?;
+        rustix::stdio::dup2_stdout(&console)?;
+        rustix::stdio::dup2_stderr(&console)?;
+    }
+    // Open the port before entering the image. File descriptors created by
+    // OpenOptions are close-on-exec, so children never inherit the transport.
+    let control = match fs::read("/control") {
+        Ok(settings) => {
+            let file = device("/dev/vport0p5", true, true)?;
+            rustix::fs::fcntl_setfl(&file, rustix::fs::OFlags::NONBLOCK)?;
+            let (stdio, default_term) = match settings.as_slice() {
+                b"" => (false, false),
+                b"default-term" => (false, true),
+                b"stdio" => (true, false),
+                b"stdio-default-term" => (true, true),
+                _ => return Err(invalid()),
+            };
+            Some((file, stdio, default_term))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let shares = match fs::read("/shares") {
+        Ok(data) => data,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    let outbound = std::path::Path::new("/resolver").try_exists()?;
+    enter_root()?;
+    if outbound {
+        outbound::install_resolver()?;
+    }
+    // Anchor later inspection in the kernel's own procfs before mounting
+    // shares. Only inspect requests read from it, under the guest identity.
+    let control = control
+        .map(|(port, stdio, default_term)| {
+            File::open("/proc").map(|proc| (port, stdio, default_term, proc))
+        })
+        .transpose()?;
+    // Resolve accounts from the image even when a share covers /etc/passwd.
+    let account = identity::resolve(user)?;
+    shares::install(&shares)?;
+    let home = account.apply()?;
+    std::env::set_current_dir(OsStr::from_bytes(dir))?;
+    let mut command = Command::new(argv[0]);
+    command.args(&argv[1..]).env_clear();
+    for entry in fields {
+        if entry.is_empty() {
+            continue;
+        }
+        if entry == b"HOME" {
+            command.env("HOME", OsStr::from_bytes(&home));
+            continue;
+        }
+        let separator = entry.iter().position(|b| *b == b'=').ok_or_else(invalid)?;
+        let name = &entry[..separator];
+        let value = &entry[separator + 1..];
+        command.env(OsStr::from_bytes(name), OsStr::from_bytes(value));
+    }
+    let error = match control {
+        Some((port, true, default_term, proc)) => {
+            return Ok(control::serve_stdio(port, &mut command, default_term, proc));
+        }
+        Some((port, false, default_term, proc)) => match command.spawn() {
+            Ok(mut app) => {
+                if let Err(error) = control::serve(port, &command, default_term, &mut app, proc) {
+                    eprintln!("kakuji: Guest control disconnected: {error}");
+                }
+                let status = app.wait()?;
+                return Ok(status
+                    .code()
+                    .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
+                    as u8);
+            }
+            Err(error) => error,
+        },
+        None => command.exec(),
+    };
+    eprintln!("kakuji: Could not execute {:?}: {error}", argv[0]);
+    Ok(if error.kind() == io::ErrorKind::NotFound {
+        127
+    } else {
+        126
+    })
+}
+
+mod identity;
+mod loopback;
+
+fn main() -> ExitCode {
+    if process::id() != 1 {
+        let mut argv = std::env::args_os().skip(1);
+        let action = argv.next();
+        if action.as_deref() == Some(OsStr::new(control::terminal::HELPER)) {
+            return control::terminal::enter(argv);
+        }
+        if action.as_deref() != Some(OsStr::new("launch")) {
+            return ExitCode::from(125);
+        }
+        return match launch() {
+            Ok(code) => ExitCode::from(code),
+            Err(e) => {
+                eprintln!("kakuji: Could not launch guest: {e}");
+                ExitCode::from(125)
+            }
+        };
+    }
+    if let Err(e) = run_init() {
+        eprintln!("kakuji: Could not initialize guest: {e}");
+    }
+    let _ = reboot(RebootCommand::PowerOff);
+    ExitCode::from(125)
 }

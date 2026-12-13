@@ -101,7 +101,7 @@ pub(super) fn run(args: RunArgs) -> CliResult<u8> {
         !args.tty || !args.interactive || io::stdin().is_terminal(),
         "The input device is not a TTY"
     );
-    let bindings = args
+    let bindings: Vec<_> = args
         .volume
         .into_iter()
         .map(super::super::mount::volume)
@@ -114,8 +114,6 @@ pub(super) fn run(args: RunArgs) -> CliResult<u8> {
         PullPolicy::Never => Fetch::LocalOnly,
     };
     let path = fetch.resolve(&executable, &image)?;
-    let cpu = process::Cpu::Rust { memory: None };
-    let process_limit = cpu.default_process_limit(false);
     process::run_worker(
         &executable,
         &path,
@@ -125,8 +123,7 @@ pub(super) fn run(args: RunArgs) -> CliResult<u8> {
             mounts,
             tty: args.tty,
             stdin: args.interactive,
-            cpu,
-            host_cpus: 1,
+            memory: None,
             gui: None,
             control: None,
             event_log: None,
@@ -135,7 +132,6 @@ pub(super) fn run(args: RunArgs) -> CliResult<u8> {
                 forwards: args.publish,
                 ..NetworkPolicy::default()
             },
-            process_limit,
         },
     )
     .map_err(crate::cli::CliError::Host)

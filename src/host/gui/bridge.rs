@@ -2,13 +2,13 @@ use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
 
-use crate::host::channel::FramedChannel;
+use crate::framed::FramedChannel;
 
 pub(crate) const MAX_PAYLOAD: usize = 8192;
 const HEADER: usize = 5;
 pub(crate) const PACKET_CAPACITY: usize = HEADER + MAX_PAYLOAD;
 
-// The launcher and its worker are the same executable. This protocol may
+// The launcher and the guest init are shipped together. This protocol may
 // change incompatibly between Kakuji versions.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Packet<'a> {
@@ -18,14 +18,9 @@ pub(crate) enum Packet<'a> {
     Close(u32),
 }
 
-pub(crate) struct GuiChannel(FramedChannel<PACKET_CAPACITY>);
+pub(crate) struct GuiChannel(pub(super) FramedChannel<PACKET_CAPACITY>);
 
 impl GuiChannel {
-    pub(super) fn pair() -> io::Result<(Self, Self)> {
-        let (launcher, worker) = FramedChannel::pair()?;
-        Ok((Self(launcher), Self(worker)))
-    }
-
     pub(crate) fn has_pending(&self) -> bool {
         self.0.has_pending()
     }

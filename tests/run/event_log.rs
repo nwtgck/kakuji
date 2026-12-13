@@ -22,7 +22,11 @@ fn records(path: &Path) -> anyhow::Result<Vec<Value>> {
         assert!(elapsed >= previous);
         previous = elapsed;
         for field in ["pid", "tid"] {
-            assert!(event[field].as_u64().is_some_and(|id| id > 0));
+            if event["event"] == "network.denied" {
+                assert_eq!(event.get(field), Some(&Value::Null));
+            } else {
+                assert!(event[field].as_u64().is_some_and(|id| id > 0));
+            }
         }
         events.push(event);
     }
@@ -112,8 +116,10 @@ sys.exit(17)
 fn distinguishes_policy_denials_from_refused_loopback_connections() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("events.jsonl");
+    let service = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let port = service.local_addr()?.port();
     let script = r#"
-import errno, socket
+import errno, socket, sys
 try:
     socket.getaddrinfo('denied.test', None, socket.AF_INET, socket.SOCK_STREAM)
 except socket.gaierror:
@@ -121,22 +127,25 @@ except socket.gaierror:
 else:
     raise AssertionError('unexpected DNS answer')
 with socket.socket() as client:
-    assert client.connect_ex(('allowed.test', 80)) == errno.EACCES
+    assert client.connect_ex(('allowed.test', 80)) == errno.ECONNREFUSED
+with socket.socket() as client:
+    assert client.connect_ex(('198.18.0.254', 80)) == errno.ECONNREFUSED
 with socket.socket() as client:
     assert client.connect_ex(('127.0.0.1', 80)) == errno.ECONNREFUSED
-with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
-    try:
-        client.sendto(b'private marker', ('127.0.0.2', 8080))
-    except PermissionError:
-        pass
-    else:
-        raise AssertionError('unexpected UDP route')
+with socket.create_connection(('localhost',int(sys.argv[1])), timeout=5) as client:
+    client.sendall(b'private marker')
 "#;
     let output = runner()
-        .args(["--allow-net", "allowed.test:443", "--event-log"])
+        .args([
+            "--allow-net",
+            "allowed.test:443",
+            "--allow-net",
+            &format!("localhost:{port}"),
+            "--event-log",
+        ])
         .arg(&path)
         .arg(image()?)
-        .args(["--", "python3", "-S", "-c", script])
+        .args(["--", "python3", "-S", "-c", script, &port.to_string()])
         .output()?;
     assert!(output.status.success(), "{output:?}");
     let events = records(&path)?;
@@ -152,11 +161,14 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         && e["host"] == "allowed.test"
         && e["port"] == 80
         && e["reason"] == "policy"));
-    assert!(denied.iter().any(|e| e["protocol"] == "udp"
-        && e["host"] == "127.0.0.2"
-        && e["port"] == 8080
-        && e["reason"] == "unsupported_route"));
-    assert!(!denied.iter().any(|e| e["host"] == "127.0.0.1"));
+    assert!(denied.iter().any(|e| e["protocol"] == "tcp"
+        && e["host"] == "198.18.0.254"
+        && e["port"] == 80
+        && e["reason"] == "policy"));
+    assert!(denied.iter().all(|e| matches!(
+        e["host"].as_str(),
+        Some("denied.test" | "allowed.test" | "198.18.0.254")
+    )));
     Ok(())
 }
 
@@ -180,10 +192,14 @@ ctypes.CFUNCTYPE(None)(ctypes.addressof(ctypes.c_char.from_buffer(page)))()
         .output()?;
     assert_eq!(output.status.code(), Some(128 + 4), "{output:?}");
     let events = records(&path)?;
-    let last = events.last().context("Missing CPU event")?;
-    assert_eq!(last["event"], "cpu.unsupported_instruction");
+    let last = events
+        .iter()
+        .rev()
+        .find(|e| e["event"] == "cpu.exception")
+        .context("Missing CPU event")?;
+    assert_eq!(last["kind"], "undefined_instruction");
     assert_eq!(last["instruction"], "0x00000000");
-    assert_eq!(last["action"], "terminate");
+    assert!(last.get("action").is_none());
     assert!(last["pc"].as_str().is_some_and(|pc| pc.starts_with("0x")));
     assert!(output.stderr.is_empty(), "{output:?}");
     Ok(())
@@ -192,8 +208,7 @@ ctypes.CFUNCTYPE(None)(ctypes.addressof(ctypes.c_char.from_buffer(page)))()
 #[test]
 #[ignore = "requires a linux/arm64 Python image tar with glibc"]
 fn cpu_faults_reach_the_faulting_thread_or_terminate_its_process() -> anyhow::Result<()> {
-    let directory = tempfile::tempdir()?;
-    let path = directory.path().join("events.jsonl");
+    // Signal delivery and recovery must work without any observation enabled.
     let script = r#"
 import ctypes as c, mmap, os, signal, struct
 libc = c.CDLL(None, use_errno=True)
@@ -216,7 +231,7 @@ def handler(number, info, context):
         fault = c.c_uint64.from_address(context + 176)
         saved = c.c_uint64.from_address(context + 176 + 8 + 32*8)
         called.append((number, *struct.unpack_from('i4xQ', record, 8), fault.value, saved.value))
-        saved.value += 4
+        saved.value = (saved.value & ~3) + 4
     except BaseException:
         os._exit(91)
 
@@ -252,6 +267,24 @@ call(None)
 number, cause, address, _, saved = called.pop()
 assert (number, cause, address, saved) == (signal.SIGTRAP, 1, pc, pc)
 
+# Recover from a misaligned branch target by returning to the aligned ret.
+c.CFUNCTYPE(None)(pc + 1)()
+number, cause, address, _, saved = called.pop()
+assert (number, cause, address, saved) == (signal.SIGBUS, 1, pc + 1, pc + 1)
+
+# Ordinary scalar loads may be unaligned. Ordered and exclusive
+# instructions must deliver a data alignment fault without a partial store.
+assert libc.mprotect(addr, mmap.PAGESIZE, 3) == 0
+code[:4] = struct.pack('<I', 0xf9400001) # ldr x1, [x0]
+call(addr + 1)
+assert not called
+for op in (0xc8dffc01, 0xc89ffc01, 0xc85f7c01): # ldar, stlr, ldxr
+    code[:4] = struct.pack('<I', op)
+    call(addr + 1)
+    number, cause, address, _, saved = called.pop()
+    assert (number, cause, address, saved) == (signal.SIGBUS, 1, addr + 1, pc)
+    assert buf[:16] == bytes(16)
+
 # A synchronous fault with no usable handler terminates only its process.
 for sig, insn in [(signal.SIGILL, 0), (signal.SIGSEGV, 0xf9400000), (signal.SIGTRAP, 0xd4200000)]:
     code[:4] = struct.pack('<I', insn)
@@ -273,6 +306,38 @@ if not child:
     c.CFUNCTYPE(None)(pc + 1)()
     os._exit(78)
 assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == -signal.SIGBUS
+print("parent survived")
+"#;
+    let output = runner()
+        .arg(image()?)
+        .args(["--", "python3", "-S", "-c", script])
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"parent survived\n");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn cpu_exception_records_identify_the_child_without_guessing_signal_actions() -> anyhow::Result<()>
+{
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("events.jsonl");
+    let script = r#"
+import ctypes as c, mmap, os, signal, struct
+code = mmap.mmap(-1, mmap.PAGESIZE, flags=mmap.MAP_PRIVATE|mmap.MAP_ANONYMOUS, prot=7)
+pc = c.addressof(c.c_char.from_buffer(code))
+print(hex(pc), hex(pc+1))
+for word in (0xd4200000, 0xc8dffc01, 0xc89ffc01, None):
+    pid = os.fork()
+    if not pid:
+        code[:8] = struct.pack('<II', word or 0, 0xd65f03c0)
+        c.CFUNCTYPE(None,c.c_void_p)(pc+int(word is None))(pc+1)
+        os._exit(79)
+    print(pid)
+    expected = signal.SIGTRAP if word == 0xd4200000 else signal.SIGBUS
+    assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == -expected
 "#;
     let output = runner()
         .arg("--event-log")
@@ -282,33 +347,76 @@ assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == -signal.SIGBUS
         .output()?;
     assert!(output.status.success(), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
-    let faults = records(&path)?
-        .into_iter()
-        .filter(|e| e["event"].as_str().is_some_and(|s| s.starts_with("cpu.")))
-        .collect::<Vec<_>>();
-    assert_eq!(faults.len(), 15, "{faults:?}");
-    assert_eq!(faults[0]["event"], "cpu.unsupported_instruction");
-    assert_eq!(faults[1]["event"], "cpu.memory_fault");
-    assert_eq!(faults[1]["code"], "SEGV_MAPERR");
-    assert_eq!(faults[1]["address"], "0x8");
-    assert_eq!(faults[1]["access"], "read");
-    assert_eq!(faults[2]["code"], "SEGV_ACCERR");
-    assert_eq!(faults[3]["code"], "BUS_ADRERR");
-    assert_eq!(faults[3]["access"], "read");
-    assert_eq!(faults[4]["event"], "cpu.breakpoint");
-    assert_eq!(faults[4]["instruction"], "0xd4200000");
-    assert_eq!(faults[4]["pc"], faults[0]["pc"]);
-    assert_eq!(faults[14]["code"], "BUS_ADRALN");
-    assert_eq!(faults[14]["access"], "execute");
-    assert!(
-        faults[..5]
+    let text = std::str::from_utf8(&output.stdout)?;
+    let mut fields = text.split_whitespace();
+    let pc = fields.next().context("Missing code address")?;
+    let address = fields.next().context("Missing unaligned address")?;
+    let events = records(&path)?;
+    for (kind, access, instruction) in [
+        ("breakpoint", None, Some("0xd4200000")),
+        ("data_alignment", Some("read"), Some("0xc8dffc01")),
+        ("data_alignment", Some("write"), Some("0xc89ffc01")),
+        ("pc_alignment", Some("execute"), None),
+    ] {
+        let pid = fields.next().context("Missing child PID")?.parse::<u64>()?;
+        let mut matching = events
             .iter()
-            .all(|e| e["action"] == "handler" && e["pid"] == faults[0]["pid"])
-    );
-    assert!(
-        faults[5..]
-            .iter()
-            .all(|e| e["action"] == "terminate" && e["pid"] != faults[0]["pid"])
-    );
+            .filter(|e| e["event"] == "cpu.exception" && e["pid"] == pid);
+        let fault = matching.next().context("Missing exception")?;
+        assert!(matching.next().is_none());
+        assert_eq!(fault["tid"], pid);
+        assert_eq!(fault["kind"], kind);
+        assert_eq!(
+            fault["pc"],
+            if kind == "pc_alignment" { address } else { pc }
+        );
+        assert_eq!(fault["instruction"].as_str(), instruction);
+        assert_eq!(fault["access"].as_str(), access);
+        assert_eq!(fault["address"].as_str(), access.map(|_| address));
+        assert!(fault.get("action").is_none());
+    }
+    assert!(fields.next().is_none());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn classifies_returns_by_linux_process_and_thread() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("events.jsonl");
+    let script = r#"
+import ctypes, errno, os, threading
+libc = ctypes.CDLL(None, use_errno=True)
+def probe():
+    print(os.getpid(), threading.get_native_id(), flush=True)
+    assert libc.syscall(10000) == -1 and ctypes.get_errno() == errno.ENOSYS
+probe()
+t = threading.Thread(target=probe)
+t.start()
+t.join()
+if os.fork() == 0:
+    probe()
+    os._exit(0)
+assert os.wait()[1] == 0
+"#;
+    let output = runner()
+        .arg("--event-log")
+        .arg(&path)
+        .arg(image()?)
+        .args(["--", "python3", "-S", "-c", script])
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty());
+    let pairs = String::from_utf8(output.stdout)?;
+    let events = records(&path)?;
+    let mut observed = Vec::new();
+    for e in events.iter().filter(|e| e["number"] == 10000) {
+        assert_eq!(e["event"], "syscall.unsupported");
+        assert_eq!(e["errno"], "ENOSYS");
+        assert!(e["name"].is_null());
+        observed.push(format!("{} {}", e["pid"], e["tid"]));
+    }
+    assert_eq!(observed.len(), 3);
+    assert_eq!(observed, pairs.lines().collect::<Vec<_>>());
     Ok(())
 }

@@ -9,6 +9,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::{Duration, Instant};
 
 use super::bridge::{self, Command, Event, WINDOW};
 use super::observe;
@@ -33,6 +34,7 @@ struct Execution {
     eof: bool,
     end_sent: bool,
     terminal: bool,
+    output_closed: [bool; 2],
 }
 
 struct Frame {
@@ -54,7 +56,7 @@ pub(super) struct Client {
     pub filter: u8,
     pub generation: u64,
     pub changed: bool,
-    subscription_request: Option<u64>,
+    subscription_request: Option<(u64, Instant)>,
     http_cancel: Option<Arc<AtomicBool>>,
     format: Format,
     next: u64,
@@ -63,7 +65,7 @@ pub(super) struct Client {
     queued: usize,
     records: usize,
     lost: u64,
-    requests: BTreeMap<u64, u64>,
+    requests: BTreeMap<u64, (u64, Instant)>,
     sessions: BTreeMap<u64, Execution>,
 }
 
@@ -313,7 +315,7 @@ impl Client {
         | Message::Unsubscribe { id }
         | Message::Hello { id, .. } = &message
             && (self.sessions.values().any(|s| s.request == Some(*id))
-                || self.requests.values().any(|i| i == id))
+                || self.requests.values().any(|(i, _)| i == id))
         {
             return self.error(Some(*id), -32600, "Request ID still in use");
         }
@@ -363,7 +365,7 @@ impl Client {
                     );
                     self.pending.push_back(Command::Exec { stream, argv, tty });
                 } else {
-                    self.requests.insert(stream, id);
+                    self.requests.insert(stream, (id, Instant::now()));
                     self.pending.push_back(Command::Inspect { stream });
                 }
                 *next_token = next;
@@ -378,12 +380,12 @@ impl Client {
                 }
                 self.filter = filter;
                 self.changed = true;
-                self.subscription_request = Some(id);
+                self.subscription_request = Some((id, Instant::now()));
             }
             Message::Unsubscribe { id } => {
                 self.filter = 0;
                 self.changed = true;
-                self.subscription_request = Some(id);
+                self.subscription_request = Some((id, Instant::now()));
             }
             Message::Data {
                 stream,
@@ -434,13 +436,42 @@ impl Client {
         Ok(())
     }
 
+    pub fn awaiting_observation(&self) -> bool {
+        !self.requests.is_empty() || self.subscription_request.is_some()
+    }
+
+    pub fn expire_observations(&mut self) -> ControlResult<()> {
+        let timeout = Duration::from_secs(2);
+        if let Some((id, started)) = self.subscription_request
+            && started.elapsed() >= timeout
+        {
+            self.subscription_request = None;
+            self.filter = 0;
+            self.changed = true;
+            self.error(Some(id), -32002, "Guest subscription timed out")?;
+        }
+        // Stream tokens are monotonic. Remove the oldest first, and ignore
+        // late replies through the same ownership check as disconnected clients.
+        while let Some((&token, &(id, started))) = self.requests.first_key_value() {
+            if started.elapsed() < timeout {
+                break;
+            }
+            self.requests.remove(&token);
+            self.pending.retain(
+                |command| !matches!(command, Command::Inspect { stream } if *stream == token),
+            );
+            self.error(Some(id), -32002, "Guest inspection timed out")?;
+        }
+        Ok(())
+    }
+
     pub fn event(&mut self, token: u64, event: Event) -> ControlResult<()> {
-        if let Event::Snapshot { snapshot, .. } = event {
-            let id = self
-                .requests
-                .remove(&token)
-                .or_invariant("Unexpected inspection result")?;
-            return self.queue(Message::Snapshot { id, snapshot });
+        if let Some((id, _)) = self.requests.remove(&token) {
+            return match event {
+                Event::Snapshot { snapshot, .. } => self.queue(Message::Snapshot { id, snapshot }),
+                Event::Rejected { message, .. } => self.error(Some(id), -32001, &message),
+                _ => self.error(Some(id), -32001, "Unexpected guest inspection reply"),
+            };
         }
         let session = self
             .sessions
@@ -474,10 +505,22 @@ impl Client {
                     .credit = Some((token, len));
                 Ok(())
             }
-            Event::Eof { stderr, .. } => self.queue(Message::Eof {
-                stream,
-                fd: fd(stderr),
-            }),
+            Event::Eof { stderr, .. } => {
+                session.output_closed[usize::from(stderr)] = true;
+                self.queue(Message::Eof {
+                    stream,
+                    fd: fd(stderr),
+                })?;
+                if token == 0 {
+                    // Zero-byte credit acknowledges a primary EOF once the
+                    // controller's pipe has accepted it and all preceding data.
+                    self.output
+                        .back_mut()
+                        .or_invariant("Missing EOF frame")?
+                        .credit = Some((0, 0));
+                }
+                Ok(())
+            }
             Event::Exit { code, signal, .. } => {
                 self.sessions.remove(&token);
                 self.queue(Message::Exit {
@@ -491,14 +534,14 @@ impl Client {
                 session.input -= bytes as usize;
                 Ok(())
             }
-            Event::Snapshot { .. } => unreachable!(),
+            Event::Snapshot { .. } => self.error(None, -32001, "Unexpected guest inspection reply"),
         }
     }
 
     pub fn filter_applied(&mut self, generation: u64) -> ControlResult<()> {
         // The launcher can combine several clients' changes into one filter.
         if generation >= self.generation
-            && let Some(id) = self.subscription_request.take()
+            && let Some((id, _)) = self.subscription_request.take()
         {
             self.queue(Message::Subscription {
                 id,
@@ -542,12 +585,23 @@ impl Client {
     }
 
     pub fn finish(&mut self, code: u8) -> ControlResult<()> {
-        if let Some(id) = self.subscription_request.take() {
+        if let Some((id, _)) = self.subscription_request.take() {
             self.error(Some(id), -32002, "Guest exited before subscription change")?;
         }
         for (key, session) in std::mem::take(&mut self.sessions) {
             if let Some(id) = session.request {
                 self.error(Some(id), -32002, "Guest exited before execution started")?;
+            } else if key == 0 && !self.first && !self.closing {
+                // Boot or exec can fail before the guest attaches its pipes.
+                for (closed, fd) in session
+                    .output_closed
+                    .into_iter()
+                    .zip([Fd::Stdout, Fd::Stderr])
+                {
+                    if !closed {
+                        self.queue(Message::Eof { stream: 0, fd })?;
+                    }
+                }
             } else if key != 0 {
                 self.queue(Message::Failed {
                     stream: session.number,
@@ -555,7 +609,7 @@ impl Client {
                 })?;
             }
         }
-        for id in std::mem::take(&mut self.requests).into_values() {
+        for (id, _) in std::mem::take(&mut self.requests).into_values() {
             self.error(Some(id), -32002, "Guest exited")?;
         }
         if self.primary && !self.first && !self.closing {

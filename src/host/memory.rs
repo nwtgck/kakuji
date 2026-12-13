@@ -1,5 +1,6 @@
 const GIB: u64 = 1024 * 1024 * 1024;
-const PAGE_SIZE: u64 = crate::guest::shared_memory::PAGE_SIZE as u64;
+const PAGE_SIZE: u64 = 4096;
+pub(crate) const MIN_GUEST_MEMORY: u64 = 64 << 20;
 const FALLBACK_GUEST_MEMORY: u64 = GIB;
 
 pub(super) fn default_guest_memory() -> u64 {
@@ -8,8 +9,8 @@ pub(super) fn default_guest_memory() -> u64 {
 
 fn guest_limit(host_bytes: Option<u64>) -> u64 {
     // Leave room for the host and for other guests. The limit reserves no pages.
-    let bytes = host_bytes.map_or(FALLBACK_GUEST_MEMORY, |bytes| (bytes / 4).min(4 * GIB));
-    (bytes / PAGE_SIZE).max(1) * PAGE_SIZE
+    let bytes = host_bytes.map_or(FALLBACK_GUEST_MEMORY, |bytes| bytes / 4);
+    (bytes / PAGE_SIZE * PAGE_SIZE).clamp(MIN_GUEST_MEMORY, 4 * GIB)
 }
 
 #[cfg(target_os = "linux")]
@@ -79,6 +80,20 @@ fn host_memory() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_respects_the_board_minimum_on_small_hosts() {
+        let threshold = 256 << 20;
+        let minimum = 64 << 20;
+        assert_eq!(guest_limit(Some(192 << 20)), minimum);
+        assert_eq!(guest_limit(Some(threshold - 1)), minimum);
+        assert_eq!(guest_limit(Some(threshold)), minimum);
+        assert_eq!(guest_limit(Some(threshold + 4 * PAGE_SIZE - 1)), minimum);
+        assert_eq!(
+            guest_limit(Some(threshold + 4 * PAGE_SIZE)),
+            minimum + PAGE_SIZE
+        );
+    }
 
     #[test]
     fn default_uses_a_quarter_of_host_memory_up_to_four_gib() {

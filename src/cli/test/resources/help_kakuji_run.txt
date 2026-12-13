@@ -17,20 +17,16 @@ Options:
           Force a guest pseudoterminal
       --no-tty
           Keep guest streams separate even when all three use the same terminal
-      --use-kwemu
-          Use kwemu for comparison with the default Rust interpreter
       --memory <SIZE>
-          Limit guest RAM (bytes, K, M, or G)
+          Limit guest RAM (64 MiB to 64 GiB in bytes, K, M, or G)
       --host-cpus <COUNT>
-          Limit how many host processes can execute guest instructions at once. The guest CPU count stays the same [default: 1]
-      --process-limit <COUNT>
-          Maximum number of guest processes, including init. Defaults to 24. With kwemu, the default is 8 unless a GUI is requested
+          Max host CPUs executing guest instructions at once. The runtime currently uses one [default: 1]
       --control <ENDPOINT>
           Accept guest commands at a Unix path, loopback PORT or IP:PORT, stdio:, http://IP:PORT or http+unix:PATH. Anyone who can connect can run commands and access shared files
       --gui <PORT_OR_ADDRESS>
           Serve the guest GUI over HTTP. Anyone who can connect can control it
       --event-log <PATH>
-          Write guest compatibility and network denial events to a new JSON Lines file
+          Log ENOSYS returns, selected CPU exceptions and network denials to a new JSON Lines file
       --profile <PATH>
           Write guest timing and syscall statistics to a new JSON Lines file
       --allow-net <DESTINATION>
@@ -45,3 +41,5 @@ Options:
           Share a host path with the guest and allow changes to the host
   -h, --help
           Print help
+
+Use stdio: for a controller on stdin and stdout. The main command then uses stream 0 without a terminal.

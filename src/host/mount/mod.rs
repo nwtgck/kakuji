@@ -26,8 +26,9 @@ pub(crate) struct Binding {
 const INODE_MASK: u64 = (1 << 56) - 1;
 const MAX_PATH: usize = 4096;
 const MAX_REPLY: usize = 8 << 20;
+const DIRECTORY_BATCH: usize = 256;
 const LOOKUP: u8 = 1;
-const LIST: u8 = 2;
+const OPEN_DIR: u8 = 2;
 const OPEN: u8 = 3;
 const CREATE: u8 = 4;
 const MKDIR: u8 = 5;
@@ -40,9 +41,13 @@ const SYMLINK: u8 = 11;
 const CHMOD: u8 = 12;
 const TIMES: u8 = 13;
 const SYNC: u8 = 14;
+const STATFS: u8 = 15;
+const READ_DIR: u8 = 16;
+const CLOSE_DIR: u8 = 17;
+const SYNC_DIR: u8 = 18;
+const STAT_DIR: u8 = 19;
 const READ: u64 = 1;
 const WRITE: u64 = 2;
-const TRUNC: u64 = 4;
 const EIO: i32 = 5;
 const EROFS: i32 = 30;
 
@@ -117,9 +122,12 @@ impl From<WireMetadata> for Metadata {
 }
 
 impl Mount {
-    // Launcher indices are u8. Keep low guest mount IDs for built-in filesystems.
-    pub(crate) fn mount_id(&self) -> u64 {
-        256 + u64::from(self.index)
+    pub(crate) fn statfs(self: &Rc<Self>) -> Result<[u64; 8], i32> {
+        let root = Entry {
+            mount: self.clone(),
+            path: Vec::new(),
+        };
+        serde_json::from_slice(&root.request(STATFS, 0, &[])?).map_err(|_| EIO)
     }
 
     pub(crate) fn inode(&self, local: u64) -> u64 {
@@ -151,16 +159,6 @@ impl Entry {
         reply()
     }
 
-    pub(crate) fn guest_path(&self) -> Vec<u8> {
-        let mut path = vec![b'/'];
-        path.extend(&self.mount.target);
-        if !self.path.is_empty() {
-            path.push(b'/');
-            path.extend(&self.path);
-        }
-        path
-    }
-
     pub(crate) fn metadata(&self) -> Result<Metadata, i32> {
         let bytes = self.request(LOOKUP, 0, &[])?;
         serde_json::from_slice::<WireMetadata>(&bytes)
@@ -168,21 +166,24 @@ impl Entry {
             .map_err(|_| EIO)
     }
 
-    pub(crate) fn list(&self, inode: u64) -> Result<Vec<Child>, i32> {
-        serde_json::from_slice(&self.request(LIST, inode & INODE_MASK, &[])?).map_err(|_| EIO)
+    pub(crate) fn open_dir(&self, inode: u64) -> Result<Directory, i32> {
+        let bytes = self.request(OPEN_DIR, inode & INODE_MASK, &[])?;
+        Ok(Directory {
+            entry: Self {
+                mount: self.mount.clone(),
+                path: Vec::new(),
+            },
+            id: u64::from_le_bytes(bytes.try_into().map_err(|_| EIO)?),
+            first: 0,
+            children: Vec::new(),
+        })
     }
 
-    pub(crate) fn open(
-        &self,
-        read: bool,
-        write: bool,
-        truncate: bool,
-        create: Option<u16>,
-    ) -> Result<Opened, i32> {
-        if (write || truncate || create.is_some()) && !self.mount.writable {
+    pub(crate) fn open(&self, read: bool, write: bool, create: Option<u16>) -> Result<Opened, i32> {
+        if (write || create.is_some()) && !self.mount.writable {
             return Err(EROFS);
         }
-        let flags = u64::from(read) * READ | u64::from(write) * WRITE | u64::from(truncate) * TRUNC;
+        let flags = u64::from(read) * READ | u64::from(write) * WRITE;
         let op = if create.is_some() { CREATE } else { OPEN };
         let bytes = self.request(op, flags | u64::from(create.unwrap_or_default()) << 16, &[])?;
         let id = u64::from_le_bytes(bytes.try_into().map_err(|_| EIO)?);
@@ -209,13 +210,6 @@ impl Entry {
         self.attributes(file, TIMES, &serde_json::to_vec(&values).map_err(|_| EIO)?)
     }
 
-    pub(crate) fn sync(&self, file: Option<&Opened>) -> Result<(), i32> {
-        if !self.mount.writable {
-            return Ok(());
-        }
-        self.attributes(file, SYNC, &[])
-    }
-
     fn attributes(&self, file: Option<&Opened>, op: u8, data: &[u8]) -> Result<(), i32> {
         self.request(op, file.map_or(0, |file| file.id), data)
             .map(drop)
@@ -236,6 +230,55 @@ impl Entry {
             return Err(18);
         }
         self.request(RENAME, 0, &to.path).map(drop)
+    }
+}
+
+// Keep at most one batch per stream. A FUSE response can end partway
+// through the batch, and the guest may seek back to a previous cookie.
+pub(crate) struct Directory {
+    entry: Entry,
+    id: u64,
+    first: u64,
+    children: Vec<Child>,
+}
+
+impl Directory {
+    pub(crate) fn metadata(&self) -> Result<Metadata, i32> {
+        let bytes = self.entry.request(STAT_DIR, self.id, &[])?;
+        serde_json::from_slice::<WireMetadata>(&bytes)
+            .map(Into::into)
+            .map_err(|_| EIO)
+    }
+
+    pub(crate) fn entries(&mut self, offset: u64) -> Result<&[Child], i32> {
+        if offset != 0 && offset >= self.first {
+            let index = offset - self.first;
+            if index < self.children.len() as u64 {
+                return Ok(&self.children[index as usize..]);
+            }
+        }
+        let bytes = self
+            .entry
+            .request(READ_DIR, self.id, &offset.to_le_bytes())?;
+        self.children = serde_json::from_slice(&bytes).map_err(|_| EIO)?;
+        for (_, ino, _) in &mut self.children {
+            *ino = self.entry.mount.inode(*ino);
+        }
+        self.first = offset;
+        Ok(&self.children)
+    }
+
+    pub(crate) fn sync(&self) -> Result<(), i32> {
+        if self.entry.mount.writable {
+            self.entry.request(SYNC_DIR, self.id, &[])?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        let _ = self.entry.request(CLOSE_DIR, self.id, &[]);
     }
 }
 
@@ -262,10 +305,11 @@ impl Opened {
         // Return the first count so the guest advances its file position.
         self.file.write_at(data, offset).map_err(server::errno)
     }
-    pub(crate) fn size(&self) -> Result<u64, i32> {
-        let metadata =
-            rustix::fs::fstat(&self.file).map_err(|error| server::errno(error.into()))?;
-        u64::try_from(metadata.st_size).map_err(|_| 75) // EOVERFLOW
+    pub(crate) fn sync(&self) -> Result<(), i32> {
+        if self.id != 0 {
+            self.entry.request(SYNC, self.id, &[])?;
+        }
+        Ok(())
     }
     pub(crate) fn metadata(&self) -> Result<Metadata, i32> {
         server::file_metadata(&self.file)

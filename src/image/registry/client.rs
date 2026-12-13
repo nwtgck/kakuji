@@ -5,9 +5,9 @@ use std::io::{self, Read, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::image::sha256::Sha256;
 use anyhow::Context as _;
 use serde::Deserialize;
-use sha2::{Digest as _, Sha256};
 use ureq::Agent;
 use ureq::config::RedirectAuthHeaders;
 use ureq::tls::TlsConfig;
@@ -217,7 +217,7 @@ impl Repository<'_> {
                 "Image manifest size does not match its descriptor"
             );
         }
-        let digest = format!("sha256:{:x}", Sha256::digest(&raw));
+        let digest = format!("sha256:{}", Sha256::hex(&raw));
         if selector.starts_with("sha256:") {
             ensure!(digest == selector, "Image manifest digest mismatch");
         }
@@ -374,7 +374,7 @@ impl<R: Read> VerifiedBody<R> {
             blob.digest
         );
         ensure!(
-            format!("sha256:{:x}", self.hash.finalize()) == blob.digest,
+            format!("sha256:{}", self.hash.finish_hex()) == blob.digest,
             "Image blob digest mismatch: {}",
             blob.digest
         );
@@ -397,12 +397,12 @@ mod tests {
     #[test]
     fn downloaded_blobs_must_match_size_and_digest() -> anyhow::Result<()> {
         let data = b"layer";
-        let digest = format!("sha256:{:x}", Sha256::digest(data));
+        let digest = format!("sha256:{}", Sha256::hex(data));
         for (size, expected, valid) in [
             (5, digest.clone(), true),
             (4, digest.clone(), false),
             (6, digest.clone(), false),
-            (5, format!("sha256:{:x}", Sha256::digest(b"other")), false),
+            (5, format!("sha256:{}", Sha256::hex(b"other")), false),
         ] {
             let blob = Blob {
                 digest: expected,

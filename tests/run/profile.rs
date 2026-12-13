@@ -113,12 +113,11 @@ fn can_read_a_live_profile_while_the_terminal_waits_for_input() -> anyhow::Resul
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    child
-        .stdin
-        .take()
-        .context("Missing stdin")?
-        .write_all(b"private marker\n")?;
+    // Keep the PTY relay from sending an additional EOF before guest exit.
+    let mut input_pipe = child.stdin.take().context("Missing stdin")?;
+    input_pipe.write_all(b"private marker\n")?;
     let output = child.wait_with_output()?;
+    drop(input_pipe);
     assert_eq!(output.status.code(), Some(17), "{output:?}");
     assert!(output.stdout.ends_with(b"done\r\n"));
     let records = rows(&path)?;
@@ -155,13 +154,21 @@ fn can_read_a_live_profile_while_the_terminal_waits_for_input() -> anyhow::Resul
         total += last[field].as_u64().context("Missing duration")?;
     }
     assert!(last["elapsed_us"].as_u64().unwrap() - total < 5);
-    assert!(
-        last["syscalls"]
-            .as_array()
-            .unwrap()
+    // A blocked read is handled inside Linux. There is no host retry loop.
+    let read_count = |row: &Value| {
+        row["syscalls"]
+            .as_array()?
             .iter()
-            .any(|s| s["name"] == "read" && s["retries"].as_u64() > Some(0))
-    );
+            .find(|s| s["name"] == "read" && s["number"] == 63)?["calls"]
+            .as_u64()
+    };
+    assert!(read_count(&sample).context("Missing read while blocked")? > 0);
+    assert!(read_count(last) >= read_count(&sample));
+    let user = last["user_us"].as_u64().context("Missing user time")?;
+    let kernel = last["kernel_us"].as_u64().context("Missing kernel time")?;
+    assert!(user > 0 && kernel > 0);
+    let execution = last["cpu_us"].as_u64().unwrap() + last["syscall_us"].as_u64().unwrap();
+    assert!(execution.abs_diff(user + kernel) <= 1);
     Ok(())
 }
 
@@ -196,19 +203,17 @@ print('private marker')
     assert_eq!(output.stdout, b"private marker\n");
     assert!(output.stderr.is_empty());
     let records = rows(&events)?;
-    let operations: Vec<_> = records.iter().filter(|r| r["name"] == "prctl").collect();
-    assert!(
-        operations
-            .iter()
-            .any(|r| r["operation"] == 0x7fffffff && r["errno"] == "EINVAL")
-    );
-    assert!(
-        operations
-            .iter()
-            .any(|r| r["operation"] == 0x53564d41 && r["errno"] == "EINVAL")
-    );
-    assert!(!operations.iter().any(|r| r["operation"] == 4));
-    assert!(records.iter().all(|r| r["event"] == "syscall.unsupported"));
+    // EINVAL alone cannot distinguish an unknown operation from bad
+    // arguments to an operation Linux implements.
+    assert!(records.iter().all(|r| r["event"] == "cpu.exception"
+        || (r["event"] == "syscall.unsupported" && r["errno"] == "ENOSYS")));
+    assert!(!records.iter().any(|r| r["name"] == "prctl"));
+    let unknown: Vec<_> = records
+        .iter()
+        .filter_map(|r| r["number"].as_u64())
+        .filter(|nr| *nr >= 10000)
+        .collect();
+    assert_eq!(unknown, (10000..10100).collect::<Vec<_>>());
     let records = rows(&profile)?;
     let last = records.last().context("Missing final record")?;
     assert_eq!(last["exit_code"], 0);
@@ -223,7 +228,7 @@ print('private marker')
 
 #[test]
 #[ignore = "requires a linux/arm64 Python image tar"]
-fn host_cpus_parallelizes_private_work_and_preserves_shared_updates() -> anyhow::Result<()> {
+fn host_cpu_limits_preserve_guest_topology_and_forked_memory() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let script = r#"
 import ctypes as c, mmap, os, struct
@@ -255,7 +260,8 @@ for i, pid in enumerate(children):
 assert counter.value == 21
 print(*struct.unpack_from('<3Q', shared))
 "#;
-    for count in [1, 2, 4] {
+    // A higher ceiling neither reserves CPUs nor guarantees parallel work.
+    for count in [1, 2, 4, 100] {
         let path = directory.path().join(format!("cpu-{count}.jsonl"));
         let output = std::process::Command::new(super::KAKUJI_BIN)
             .args(["run", "--host-cpus", &count.to_string(), "--profile"])
@@ -263,20 +269,19 @@ print(*struct.unpack_from('<3Q', shared))
             .arg(image()?)
             .args(["--", "python3", "-S", "-c", script])
             .output()?;
-        assert!(output.status.success(), "{count} workers: {output:?}");
+        assert!(output.status.success(), "--host-cpus {count}: {output:?}");
         assert!(output.stderr.is_empty(), "{output:?}");
         assert_eq!(output.stdout, b"130000 130001 130002\n");
         let records = rows(&path)?;
         let last = records.last().context("Missing final record")?;
-        let attempts = last["parallel_attempts"]
-            .as_u64()
-            .context("Missing attempts")?;
-        let commits = last["parallel_commits"]
-            .as_u64()
-            .context("Missing commits")?;
-        assert_eq!(commits > 0, count > 1);
-        assert!(commits <= attempts);
-        assert_eq!(attempts > 0, count > 1);
+        assert_eq!(last["event"], "profile.finish");
+        assert_eq!(last["exit_code"], 0);
+        assert!(
+            last["instructions"]
+                .as_u64()
+                .context("Missing instruction count")?
+                > 0
+        );
     }
     Ok(())
 }

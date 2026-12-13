@@ -231,7 +231,14 @@ def busy(fd):
         return
     raise AssertionError('flock lost its owner')
 
-with tempfile.TemporaryDirectory() as directory:
+def released(other, watch):
+    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    assert lock(other, GET, W)[0] == U
+    assert struct.unpack('iIII', os.read(watch, 256))[1] == 8
+    assert not select.select([watch], [], [], 0)[0]
+    fcntl.flock(other, fcntl.LOCK_UN)
+
+def check(directory, maps_original):
     path = directory + '/file'
     for flags in (mmap.MAP_SHARED, mmap.MAP_PRIVATE):
         fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
@@ -245,18 +252,28 @@ with tempfile.TemporaryDirectory() as directory:
         fcntl.flock(fd, fcntl.LOCK_EX)
         lock(fd, SET, W, 0, 1)
         lock(fd, fcntl.F_SETLK, W, 1, 1)
+        alias = os.dup(fd)
         busy(other)
+        assert lock(other, GET, W, 0, 1)[0] == W
         assert lock(other, GET, W, 1, 1)[0] == W
         os.close(fd)
+        # POSIX locks are released even though the duplicate remains open.
         assert lock(other, GET, W, 1, 1)[0] == U
+        busy(other)
+        assert lock(other, GET, W, 0, 1)[0] == W
+        assert not select.select([watch], [], [], 0)[0]
+        os.close(alias)
+        if not maps_original:
+            released(other, watch)
         for offset in (0, 4096):
-            busy(other)
-            assert lock(other, GET, W, 0, 1)[0] == W
+            if maps_original:
+                busy(other)
+                assert lock(other, GET, W, 0, 1)[0] == W
             assert not select.select([watch], [], [], 0)[0]
             assert libc.munmap(ctypes.c_void_p(ptr + offset), 4096) == 0
-        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        assert lock(other, GET, W)[0] == U
-        assert struct.unpack('iIII', os.read(watch, 256))[1] == 8
+        if maps_original:
+            released(other, watch)
+        assert not select.select([watch], [], [], 0)[0]
         os.close(watch)
         os.close(other)
     for name in (directory, '/etc'):
@@ -275,6 +292,13 @@ with tempfile.TemporaryDirectory() as directory:
     else:
         raise AssertionError('flock accepted O_PATH')
     os.close(fd)
+
+# tmpfs maps the open file itself. OverlayFS maps its backing file,
+# so the last descriptor can release the overlay locks before munmap.
+with tempfile.TemporaryDirectory(dir='/dev/shm') as directory:
+    check(directory, maps_original=True)
+with tempfile.TemporaryDirectory(dir='/tmp') as directory:
+    check(directory, maps_original=False)
 print('mappings-ok')
 "#;
     let script = [LOCKS, script].concat();
@@ -343,7 +367,16 @@ fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
 same = os.dup(fd)
 other = os.open(path, os.O_RDWR)
 st = os.fstat(fd)
-key = '%02x:%02x:%d' % (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino)
+# Linux reports the superblock device in /proc/locks. OverlayFS may
+# return the backing layer's device instead when statting a file.
+with open(f'/proc/self/fdinfo/{fd}') as info:
+    mount_id = next(row.split()[1] for row in info if row.startswith('mnt_id:'))
+with open('/proc/self/mountinfo') as info:
+    mount = next(row for row in map(str.split, info) if row[0] == mount_id)
+major, minor = map(int, mount[2].split(':'))
+if mount[mount.index('-') + 1] != 'overlay':
+    assert (major, minor) == (os.major(st.st_dev), os.minor(st.st_dev))
+key = '%02x:%02x:%d' % (major, minor, st.st_ino)
 pid = str(os.getpid())
 def rows(stream):
     stream.seek(0)

@@ -196,10 +196,6 @@ impl Rootfs {
     }
 
     pub(super) fn finish(mut self) -> ImageResult<ImageRootfs> {
-        ensure!(
-            !self.entries.contains_key(b"init".as_slice()),
-            "Image already contains /init"
-        );
         let mut missing = BTreeSet::new();
         if let Some(root) = self.entries.get(b".".as_slice()) {
             ensure!(
@@ -230,10 +226,7 @@ impl Rootfs {
                 parent = parent_and_name(parent).0;
             }
         }
-        ensure!(
-            !missing.contains(b"init".as_slice()),
-            "Image already contains /init"
-        );
+
         for path in missing {
             let inode = self.inode()?;
             self.entries.insert(

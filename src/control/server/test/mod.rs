@@ -28,6 +28,7 @@ fn bad_stream_transition_only_cancels_the_affected_connection() -> anyhow::Resul
     let Setup {
         mut server,
         mut worker,
+        ..
     } = Config::Socket(Endpoint::Tcp((std::net::Ipv4Addr::LOCALHOST, 0).into())).bind()?;
     let mut peers = Vec::new();
     for _ in 0..2 {
@@ -77,15 +78,18 @@ fn subscription_replies_wait_for_the_guest_filter() -> anyhow::Result<()> {
     peer.set_read_timeout(Some(Duration::from_secs(2)))?;
     let mut replies = BufReader::new(peer.try_clone()?);
     let input = File::from(OwnedFd::from(socket));
-    let Setup {
-        mut server,
-        mut worker,
-    } = Config::Stdio {
+    let mut setup = Config::Stdio {
         output: input.try_clone()?,
         input,
     }
     .bind()?;
 
+    let network = setup.network_subscription();
+    let Setup {
+        mut server, events, ..
+    } = setup;
+    use std::os::fd::AsFd as _;
+    let mut channel = bridge::EventChannel::new(File::from(events.as_fd().try_clone_to_owned()?));
     for (id, method, enabled) in [
         (1, "events.subscribe", true),
         (2, "events.unsubscribe", false),
@@ -94,15 +98,18 @@ fn subscription_replies_wait_for_the_guest_filter() -> anyhow::Result<()> {
         server.clients[0].read()?;
         server.clients[0].process(&mut server.next_token)?;
         server.prune();
-        server.to_worker()?;
+        server.pump_observations()?;
         // The launcher has sent the change, but the worker has not run yet.
-        assert_ne!(worker.observer().enabled(), enabled);
+        assert_ne!(channel.observer.enabled(), enabled);
         assert!(!server.clients[0].writable());
 
-        assert!(worker.try_recv()?.is_none());
-        assert_eq!(worker.observer().enabled(), enabled);
-        assert!(worker.flush()?);
-        server.from_worker()?;
+        channel.service()?;
+        assert_eq!(channel.observer.enabled(), enabled);
+        assert_eq!(
+            network.upgrade().unwrap().load(Ordering::Acquire) != 0,
+            enabled
+        );
+        server.pump_observations()?;
         assert!(server.clients[0].writable());
         server.clients[0].write()?;
         let mut line = String::new();

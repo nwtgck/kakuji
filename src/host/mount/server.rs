@@ -11,7 +11,6 @@ use super::*;
 
 const MAX_HANDLES: usize = 1024;
 const MAX_MOUNTS: usize = 64;
-const MAX_CHILDREN: usize = 65536;
 
 struct Source {
     root: File,
@@ -101,6 +100,7 @@ pub(in crate::host) fn serve(mut socket: UnixStream, sources: Sources) -> HostRe
                 sources,
                 next: 1,
                 open: BTreeMap::new(),
+                directories: BTreeMap::new(),
             };
             if send(&mut socket, &data).is_ok() {
                 let _ = server.run(&mut socket);
@@ -151,6 +151,7 @@ struct Server {
     next: u64,
     // Keep operations on an open file tied to its inode across renames.
     open: BTreeMap<u64, (u8, File)>,
+    directories: BTreeMap<u64, (u8, Listing)>,
 }
 
 impl Server {
@@ -191,26 +192,74 @@ impl Server {
         extra: &[u8],
     ) -> io::Result<(Vec<u8>, Option<File>)> {
         let source = self.sources.0.get(usize::from(index)).ok_or(Errno::INVAL)?;
-        if !source.writable && !matches!(op, LOOKUP | LIST | OPEN) {
+        if !source.writable
+            && !matches!(
+                op,
+                LOOKUP | OPEN_DIR | READ_DIR | CLOSE_DIR | STAT_DIR | OPEN | STATFS
+            )
+        {
             return Err(Errno::ROFS.into());
         }
+        if (op == OPEN_DIR || (source.writable && matches!(op, OPEN | CREATE)))
+            && self.open.len() + self.directories.len() >= MAX_HANDLES
+        {
+            return Err(Errno::MFILE.into());
+        }
         let data = match op {
+            STATFS => {
+                let s = fs::fstatvfs(&source.root)?;
+                serde_json::to_vec(&[
+                    s.f_blocks,
+                    s.f_bfree,
+                    s.f_bavail,
+                    s.f_files,
+                    s.f_ffree,
+                    s.f_bsize,
+                    s.f_namemax,
+                    s.f_frsize,
+                ])?
+            }
             LOOKUP => serde_json::to_vec(&source.lookup(path)?)?,
-            LIST => serde_json::to_vec(&source.list(path, param)?)?,
+            OPEN_DIR => {
+                let dir = source.open_dir(path, param)?;
+                let id = self.next;
+                self.next = id.checked_add(1).ok_or(Errno::MFILE)?;
+                self.directories.insert(id, (index, dir));
+                id.to_le_bytes().to_vec()
+            }
+            READ_DIR | CLOSE_DIR | SYNC_DIR | STAT_DIR => {
+                let (_, listing) = self
+                    .directories
+                    .get_mut(&param)
+                    .filter(|(owner, _)| *owner == index)
+                    .ok_or(Errno::BADF)?;
+                match op {
+                    READ_DIR => {
+                        let offset =
+                            u64::from_le_bytes(extra.try_into().map_err(|_| Errno::INVAL)?);
+                        serde_json::to_vec(&listing.read(offset)?)?
+                    }
+                    STAT_DIR => serde_json::to_vec(&metadata(listing.dir.stat()?, None)?)?,
+                    SYNC_DIR => {
+                        fs::fsync(listing.dir.fd()?)?;
+                        Vec::new()
+                    }
+                    CLOSE_DIR => {
+                        self.directories.remove(&param);
+                        Vec::new()
+                    }
+                    _ => return Err(Errno::INVAL.into()),
+                }
+            }
             OPEN | CREATE => {
                 let write = param & WRITE != 0;
-                let truncate = param & TRUNC != 0;
-                if (write || truncate) && !source.writable {
+                if write && !source.writable {
                     return Err(Errno::ROFS.into());
-                }
-                if source.writable && self.open.len() >= MAX_HANDLES {
-                    return Err(Errno::MFILE.into());
                 }
                 let file = source.open(
                     path,
                     param & READ != 0,
                     write,
-                    truncate,
                     (op == CREATE).then_some((param >> 16) as u16),
                 )?;
                 let mut id = 0;
@@ -386,14 +435,7 @@ impl Source {
         Ok(file)
     }
 
-    fn open(
-        &self,
-        path: &[u8],
-        read: bool,
-        write: bool,
-        truncate: bool,
-        create: Option<u16>,
-    ) -> io::Result<File> {
+    fn open(&self, path: &[u8], read: bool, write: bool, create: Option<u16>) -> io::Result<File> {
         let file = if path.is_empty() {
             if self.directory {
                 return Err(Errno::ISDIR.into());
@@ -405,7 +447,7 @@ impl Source {
         } else {
             let (dir, name) = self.parent(path)?;
             let mut flags = OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY;
-            flags |= match (read, write || truncate) {
+            flags |= match (read, write) {
                 (true, true) => OFlags::RDWR,
                 (false, true) => OFlags::WRONLY,
                 _ => OFlags::RDONLY,
@@ -427,44 +469,70 @@ impl Source {
         if !file.metadata()?.is_file() {
             return Err(Errno::ACCESS.into());
         }
-        if truncate {
-            file.set_len(0)?
-        }
         Ok(file)
     }
 
-    fn list(&self, path: &[u8], expected: u64) -> io::Result<Vec<Child>> {
-        let dir = if path.is_empty() {
-            self.root.try_clone()?
+    fn open_dir(&self, path: &[u8], expected: u64) -> io::Result<Listing> {
+        // A dup of the root descriptor would share its directory offset.
+        let (parent, name) = if path.is_empty() {
+            (self.root.try_clone()?, b".".as_slice())
         } else {
-            let (parent, name) = self.parent(path)?;
-            File::from(fs::openat(
-                &parent,
-                name,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-                Mode::empty(),
-            )?)
+            self.parent(path)?
         };
+        let dir = fs::openat(
+            &parent,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )?;
         // A host rename may have replaced the original directory. Verify the
         // descriptor we are about to enumerate instead of checking the path.
         if fs::fstat(&dir)?.st_ino as u64 & INODE_MASK != expected {
             return Err(Errno::NOENT.into());
         }
+        Ok(Listing {
+            dir: Dir::new(dir)?,
+            position: 0,
+            furthest: 0,
+        })
+    }
+}
+
+struct Listing {
+    dir: Dir,
+    position: u64,
+    furthest: u64,
+}
+
+impl Listing {
+    fn read(&mut self, offset: u64) -> io::Result<Vec<Child>> {
+        // Expose logical cookies on both Linux and macOS. Only an explicit
+        // seek needs to rescan. Never scan to an unissued guest offset.
+        if offset > self.furthest {
+            return Err(Errno::INVAL.into());
+        }
+        if offset == 0 || offset < self.position {
+            self.dir.rewind();
+            self.position = 0;
+        }
         let mut result = Vec::new();
-        let mut size = 0usize;
-        for item in Dir::read_from(&dir)? {
+        for item in &mut self.dir {
             let item = item?;
             let name = item.file_name().to_bytes();
             if matches!(name, b"." | b"..") {
                 continue;
             }
-            size += name.len() + 32;
-            if result.len() >= MAX_CHILDREN || size > MAX_REPLY / 4 {
-                return Err(Errno::OVERFLOW.into());
+            self.position += 1;
+            if self.position <= offset {
+                continue;
             }
             let mode = item.file_type().as_raw_mode() as u16;
             result.push((name.to_vec(), item.ino() as u64, mode));
+            if result.len() == DIRECTORY_BATCH {
+                break;
+            }
         }
+        self.furthest = self.furthest.max(self.position);
         Ok(result)
     }
 }

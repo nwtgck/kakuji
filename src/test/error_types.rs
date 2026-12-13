@@ -85,17 +85,6 @@ impl Check {
         }
     }
 
-    fn kernel_conversion(&mut self, ty: &Type) {
-        // A blanket conversion here would make an ordinary failure fatal
-        // at any kernel call site that uses the question mark operator.
-        let allowed = matches!(ty, Type::Path(t) if t.path.segments.last()
-            .is_some_and(|s| s.ident == "DiagnosticError" || s.ident == "KernelMemoryError"));
-        if !allowed {
-            self.lines
-                .insert(syn::spanned::Spanned::span(ty).start().line);
-        }
-    }
-
     fn items(&mut self, items: &[Item]) {
         let modules = self.modules.clone();
         let types = self.types.clone();
@@ -131,11 +120,9 @@ impl<'ast> Visit<'ast> for Check {
         }
         let name = match item {
             Item::Enum(e) => Some(&e.ident),
-            // These two leaf structs describe failures of the translated
-            // kernel itself. Turning either into an enum revokes the exception.
-            Item::Struct(s) if s.ident == "DiagnosticError" || s.ident == "KernelMemoryError" => {
-                None
-            }
+            // Only this diagnostic leaf may be wrapped implicitly.
+            // Turning it into an enum revokes the exception.
+            Item::Struct(s) if s.ident == "DiagnosticError" => None,
             Item::Struct(s) => Some(&s.ident),
             _ => None,
         };
@@ -162,10 +149,13 @@ impl<'ast> Visit<'ast> for Check {
     }
 
     fn visit_item_enum(&mut self, item: &'ast syn::ItemEnum) {
-        if item.ident == "KernelError" {
+        // Returning a machine error stops the entire guest. Require an
+        // explicit decision even for errors from external libraries.
+        if item.ident == "MachineError" {
             for field in item.variants.iter().flat_map(|v| v.fields.iter()) {
                 if field.attrs.iter().any(|a| a.path().is_ident("from")) {
-                    self.kernel_conversion(&field.ty);
+                    self.lines
+                        .insert(syn::spanned::Spanned::span(&field.ty).start().line);
                 }
             }
         }
@@ -184,9 +174,10 @@ impl<'ast> Visit<'ast> for Check {
                     .path
                     .segments
                     .last()
-                    .is_some_and(|s| s.ident == "KernelError")
+                    .is_some_and(|s| s.ident == "MachineError")
             {
-                self.kernel_conversion(ty);
+                self.lines
+                    .insert(syn::spanned::Spanned::span(ty).start().line);
             }
             self.conversion(ty);
         }
@@ -295,17 +286,7 @@ fn implementation_returns_typed_errors() -> anyhow::Result<()> {
         scan(Path::new(path), &mut report)?;
     }
     let generated = Path::new(crate::artifacts::DIRECTORY);
-    for name in [
-        "boot",
-        "memblock",
-        "initramfs",
-        "elf",
-        "exec",
-        "init-process",
-        "syscalls",
-    ] {
-        scan(&generated.join(format!("{name}.rs")), &mut report)?;
-    }
+    scan(&generated.join("kernel.rs"), &mut report)?;
     let found = report.violations();
     assert!(
         found.is_empty(),
@@ -373,15 +354,15 @@ impl From<WriteError> for Outer {}
 }
 
 #[test]
-fn kernel_rejects_blanket_conversions_from_external_errors() -> anyhow::Result<()> {
-    let source = r#"enum KernelError {
-    Memory(#[from] crate::guest::memory::KernelMemoryError),
+fn machine_failures_require_explicit_conversions() -> anyhow::Result<()> {
+    let source = r#"enum MachineError {
+    Device(#[from] crate::device::DeviceError),
     Diagnostic(#[from] crate::diagnostic::DiagnosticError),
     Io(#[from] std::io::Error),
     Explicit(#[source] std::io::Error),
 }
-impl From<std::num::TryFromIntError> for crate::kernel::KernelError {}
+impl From<std::num::TryFromIntError> for crate::machine::MachineError {}
 "#;
-    assert_eq!(check_source(source)?.lines, BTreeSet::from([4, 7]));
+    assert_eq!(check_source(source)?.lines, BTreeSet::from([2, 3, 4, 7]));
     Ok(())
 }

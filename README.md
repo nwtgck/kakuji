@@ -16,9 +16,17 @@ Kakuji means "each individually" in Japanese. Its first part, *kaku*, also sound
 
 ## Usage
 
-Kakuji runs a `linux/arm64` image on Linux AArch64 and macOS on Apple silicon. Each guest can create, modify, move, and delete files in its own view of the image. Changes are private to the guest and disappear when it exits. The original image stays unchanged. TCP is available on `127.0.0.1` within each guest.
+Each `kakuji run` starts a fresh Linux guest from a `linux/arm64` image. Changes inside the guest disappear when it exits. The original image stays unchanged. Use a [writable host share](#share-host-files) to keep files between runs.
 
-The image export below uses [Docker API 1.48 or later](https://docs.docker.com/reference/cli/docker/image/save/#save-a-specific-platform---platform).
+Kakuji has been tested on Linux ARM64. See [Build](#build) for setup instructions.
+
+Try Python without installing Docker. Kakuji downloads the image from Docker Hub on first use, and Python prints `42`.
+
+```sh
+kakuji run --image python:3.14-slim python3 -c 'print(6 * 7)'
+```
+
+For offline use, save the image as `app.tar` and pass its path to Kakuji. The export command requires [Docker API 1.48 or later](https://docs.docker.com/reference/cli/docker/image/save/#save-a-specific-platform---platform).
 
 ```sh
 docker pull --platform linux/arm64 python:3.14-slim
@@ -29,18 +37,13 @@ kakuji run ./app.tar python3
 kakuji run ./app.tar -- ls -la
 ```
 
-Both `kakuji run` and `kakuji container run` use the Rust AArch64 interpreter by default. Guest instruction support is incomplete. To compare behavior on Linux AArch64, builds with the `kwemu` feature provide `kakuji run --use-kwemu ./app.tar`. This diagnostic option requires the `kakuji-cpu` helper and cannot be combined with `--memory` or `--host-cpus`.
+Programs in the same guest can reach each other on `127.0.0.1`. [Outbound connections](#outbound-network-access) require explicit permission. Some ARM64 instructions and devices are still unsupported.
 
-By default the Rust interpreter gives each guest a quarter of the host's RAM, capped at 4 GiB. On Linux this accounts for visible cgroup v2 memory limits. If the host limit cannot be determined, the default is 1 GiB. Use `kakuji run --memory 4G ./app.tar` to set a specific guest-wide limit. Page memory is allocated on demand. The guest reports the limit through `/proc/meminfo` and `sysinfo()`.
+By default each guest gets a quarter of the host's RAM, with a minimum of 64 MiB and a maximum of 4 GiB. On Linux this accounts for visible cgroup v2 memory limits. If the host limit cannot be determined, the default is 1 GiB. Use `kakuji run --memory 1G ./app.tar bash` to choose a size from 64 MiB to 64 GiB in multiples of 4 KiB. Linux reserves part of that memory for itself. Kakuji allocates host memory on demand and can return free pages while the guest is running.
 
-Each guest has one virtual CPU, CPU 0. Linux CPU counts, affinity and topology files report that CPU.
+Each guest has one virtual CPU. `--host-cpus` sets an upper limit on the host CPUs that can execute guest instructions at once. The default is 1. Raising the limit does not yet enable parallel execution. Host I/O threads are outside this limit.
 
-Use `kakuji run --host-cpus 4 ./app.tar -- make -j4` to let up to four host processes execute guest instructions at once. The default is 1. Extra workers start on demand and handle independent stretches of computation in separate guest processes. Threads in the same guest process still take turns on one virtual CPU. System calls, shared memory operations and page faults run in the main worker. Workloads with frequent transitions can see little benefit or run more slowly. This option leaves the guest CPU count unchanged and does not limit host threads used for I/O.
-
-The Rust interpreter allows up to 24 guest processes by default, including init. It initializes process slots on demand. Use `kakuji run --process-limit 8 ./app.tar` to set a lower limit. The diagnostic `kwemu` backend starts one helper per slot and defaults to 8 slots, or 24 with `--gui`.
-
-Prepare an image once to skip layer decompression on subsequent runs. Use the
-same version of Kakuji to prepare and run the image.
+To skip layer decompression on subsequent runs, choose one of the three ways below to prepare the image. Use the same version of Kakuji to prepare and run it.
 
 ```sh
 kakuji prepare ./app.tar -o ./app.kakuji
@@ -75,7 +78,7 @@ printf 'hello\n' | kakuji exec ./dev.sock -- wc -c
 kakuji exec ./dev.sock -- python3
 ```
 
-Each additional command starts with the guest's initial user, working directory and environment. A later `cd` or `export` in the first shell applies only to that shell and its children. The usual terminal detection, `--tty` and `--no-tty` work with `exec`. Closing the connection stops the additional execution and its descendants. Exiting the original command ends the guest.
+Each additional command starts with the guest's initial user, working directory and environment. A later `cd` or `export` in the first shell applies only to that shell and its children. The usual terminal detection, `--tty` and `--no-tty` work with `exec`. You can run up to 16 additional commands at once in each guest. Disconnecting signals the process groups started through that connection. Exiting the original command ends the guest.
 
 You can also use a loopback port such as `--control 8080` and `kakuji exec 8080 -- ls`. Anyone who can connect can execute guest commands and access files shared with the guest. TCP and HTTP control endpoints have no authentication or encryption. Use them only if you trust other users and processes on the host.
 
@@ -139,6 +142,8 @@ The short form `./data=/data` means `host:./data=guest:/data`. Guest destination
 
 Kakuji opens shared files on demand. Symlinks inside a share resolve in the guest namespace. Share only paths you intend to expose to the guest. Host shares do not support special files, hard link creation, changes of ownership, or shared memory mappings.
 
+Share the containing directory if your editor replaces files when saving. A single-file mount stays attached to the original file. Use polling to detect host edits in the guest. Shared files appear to belong to guest root, so a non-root user may be unable to reopen a file they created with private permissions.
+
 ### Mount a directory inside the guest
 
 You can run `mount --bind` as root inside the guest without elevated privileges on the host. Both paths refer to the same guest directory until you unmount it. This example prints `hello` and leaves the host filesystem unchanged.
@@ -153,7 +158,7 @@ kakuji run ./app.tar -- sh -ec '
 '
 ```
 
-Guest bind mounts cannot overlap a host share. Recursive and stacked bind mounts are unsupported.
+The guest also supports FUSE. A filesystem server can use `/dev/fuse` inside the guest without installing FUSE on the host.
 
 ### Create a virtual network interface inside a guest
 
@@ -168,7 +173,7 @@ kakuji run --image alpine:3 -- sh -ec '
 '
 ```
 
-Guest programs can exchange IPv4 UDP datagrams through TUN and Ethernet frames carrying ARP and IPv4 UDP through TAP. Use Linux interface ioctls to configure a link. Netlink supports listing guest links and addresses with `ip link show` and `ip addr show`. Changing links through Netlink, TCP and IPv6 over these interfaces, and bridging to a host network are unsupported.
+Creating a TUN or TAP interface does not connect the guest to the host network.
 
 ### Guest event log
 
@@ -178,18 +183,13 @@ Use `--event-log PATH` to diagnose a guest without mixing diagnostics into its o
 kakuji run --event-log ./events.jsonl --allow-net example.com:443 ./app.tar bash
 ```
 
-Each line includes the elapsed microseconds since guest initialization (`elapsed_us`), the guest `pid` and `tid`, and one of these events.
+Each record includes the elapsed time in microseconds (`elapsed_us`) and one of these events.
 
-- `syscall.unsupported` records an `ENOSYS` result with the AArch64 syscall number and its name when known. For an unsupported `prctl` operation, it records `EINVAL` and the requested `operation`. Invalid arguments to a supported operation do not trigger this event. Programs sometimes probe a feature and successfully fall back.
-- `syscall.aborted` records the guest program counter, syscall number and name when an internal error interrupts syscall handling and ends the guest run. The guest receives no errno. See stderr for the diagnostic.
-- `socket.unsupported_family` records `EAFNOSUPPORT` when `socket` requests an unsupported address family. It includes the numeric family, socket type with flags, and protocol.
-- `socket.unsupported_option` records `ENOPROTOOPT` for `getsockopt` or `setsockopt`, including the socket protocol, numeric socket level and option number. The option value is never logged.
-- `network.denied` records the protocol, destination, port when applicable, and reason. The built-in resolver can report a denied name. If networking is disabled and the guest cannot reach its own DNS server, the destination may be that server's IP address.
-- `cpu.unsupported_instruction` records the guest program counter and instruction word in hexadecimal when the CPU reports an illegal instruction. The word may itself be invalid.
-- `cpu.memory_fault` records the guest program counter, address, access type and signal code when a guest memory access causes `SIGSEGV` or `SIGBUS`. Normal demand paging produces no event.
-- `cpu.breakpoint` records the guest program counter and instruction word when an AArch64 `BRK` instruction triggers `SIGTRAP`.
+- `syscall.unsupported` records an `ENOSYS` result with the AArch64 syscall number and its name when known. Programs sometimes probe a feature and successfully fall back.
+- `cpu.exception` records an undefined instruction, breakpoint or alignment fault. Linux decides how to handle the exception. The program may continue running.
+- `network.denied` records a DNS lookup or TCP connection rejected by an outbound permission rule. A connection that fails after authorization does not produce this event.
 
-For CPU events, `action` is `handler` when Kakuji transfers control to the guest signal handler or `terminate` when the fault ends that process. A program can handle a fault and continue. An unhandled illegal instruction or invalid memory access in the main command normally gives exit status 132 or 139, respectively.
+The guest process and thread IDs (`pid` and `tid`) are available for syscall and CPU events. Both are `null` for network denials.
 
 The log can contain guest addresses, hostnames and IP addresses. Kakuji omits command text, environment variables and packet contents. Repeated events produce separate lines. A write failure stops logging and produces a warning while the guest continues.
 
@@ -201,13 +201,11 @@ The log can contain guest addresses, hostnames and IP addresses. Kakuji omits co
 kakuji run --profile ./profile.jsonl --event-log ./events.jsonl ./app.tar bash
 ```
 
-- `profile.start` and `profile.ready` mark the start of image loading and the point when the guest is ready to execute. The latter splits setup into `image_us` and `boot_us`.
+- `profile.start` marks the start of setup. `profile.ready` marks the point just before the guest kernel begins executing.
 - `profile.sample` gives cumulative totals roughly once a second while the guest runs, including while it waits for input. `profile.finish` adds the guest exit code, or `null` if the worker encountered an error.
-- `stdio.input` marks a successful guest read from standard input or the terminal. `stdio.output` marks the first guest write to standard output, standard error or the terminal, and the first such write after input. `since_input_us` measures time since the latest read. No stream contents are recorded. Host terminal echo is excluded. A guest line editor or background job can produce the first write before a command finishes.
+- `stdio.input` marks delivery of input to the guest console. `stdio.output` marks the first output and the first output after input. Terminal echo or a background job can produce output before the command finishes.
 
-All durations are wall time in microseconds. `setup_us` covers image loading and initialization. `cpu_us` covers the guest interpreter and page faults. It includes `page_fault_us`, the time spent resolving the `page_faults` reported by the guest CPU. `instructions` counts retired guest instructions across processes and threads. With multiple CPU workers, `cpu_us` counts overlapping execution once. `parallel_attempts` counts the individual instruction slices tried in parallel, and `parallel_commits` counts those completed without a retry. Discarded attempts add time but no retired instructions. `syscall_us` covers syscall handling, `idle_us` measures scheduler waits, and `other_us` includes scheduling, process setup and diagnostic overhead.
-
-Each syscall row counts new calls and retries separately. Its `time_us` includes the work of retries and excludes time spent asleep in the scheduler. Out-of-table syscall numbers share a single row with a null number. Profiling adds measurement overhead and is off by default.
+Times are in microseconds. For a breakdown of elapsed time, add `setup_us`, `cpu_us`, `syscall_us`, `idle_us` and `other_us`. Use `user_us` and `kernel_us` to compare time spent running applications and Linux. Those counters overlap the breakdown. Profiling adds overhead and is off by default.
 
 ### Outbound network access
 
@@ -218,7 +216,7 @@ kakuji run --allow-net example.com:443 --allow-net '*.example.org:443' ./app.tar
 kakuji run --allow-net 192.168.1.10 --allow-net 192.168.2.0/24:8080 ./app.tar
 ```
 
-Hostname rules use the guest DNS resolver and apply to the name and port used when connecting. A wildcard matches subdomains. The broker relays the TCP stream, so the rule applies at connection time. The built-in DNS resolver supports IPv4 name lookups. Use an explicit port forward to reach a host UDP endpoint.
+A wildcard matches subdomains at any depth and excludes the domain itself. Kakuji resolves permitted names on the host when connecting. Allowing a name such as `localhost` can give the guest access to host services. Rules apply to the TCP destination and port. Use an explicit port forward to reach a host UDP endpoint.
 
 ### Port forwarding
 
@@ -234,6 +232,8 @@ kakuji run --port 5353=53/udp --port guest:5053=host:53/udp ./app.tar
 
 With no endpoint prefixes the source is on the host and the destination is in the guest. A bare host port uses `127.0.0.1`. Specify `0.0.0.0` on the host to publish on all IPv4 interfaces. For a guest-to-host rule, connect to the specified port on `127.0.0.1` inside the guest. The rule grants access to that one host destination. Other outbound connections still follow the network policy.
 
+The relay connects to guest services at `127.0.0.1`. Bind the service to that address or `0.0.0.0`. The relay does not preserve the original client address.
+
 ### Browser GUI
 
 Export the wland desktop image and open the URL printed by Kakuji.
@@ -247,9 +247,7 @@ kakuji run --gui 8080 ./wland.tar -- l3afpad
 A bare port binds to `127.0.0.1`. An explicit address such as
 `--gui 0.0.0.0:8080` or `--gui '[::1]:8080'` selects a host interface.
 Anyone who can reach the HTTP listener can view and control the guest.
-Kakuji serves its embedded viewer and connects it to the wland session relay
-on guest port 8080. The [asset notice](assets/gui/NOTICE) identifies the
-embedded npm package, its licenses, and its corresponding sources.
+Kakuji serves the embedded viewer over plain HTTP without authentication. The [asset notice](assets/gui/NOTICE) identifies the embedded npm package, its licenses and the corresponding sources.
 
 ### Use a named image
 
@@ -299,9 +297,9 @@ On Linux, named images are stored under `$XDG_DATA_HOME/kakuji/`, with `~/.local
 
 ## Build
 
-The submodules pin Linux and the optional unkernel sources. The build was tested with Rust 1.100.1, Clang 18.1.3, and standard Kbuild host tools including Make, Flex, Bison, and M4. Only the kwemu diagnostic helper requires Zig (tested with 0.16.0).
+Build the guest kernel on Linux ARM64. You need Git, tar, Rust and Cargo, Clang, GNU binutils, Make, Flex, Bison, M4 and the usual Linux kernel build prerequisites. The build was tested with Rust 1.100.1 and Clang 18.1.3.
 
-Kbuild produces the LLVM IR and object files. The artifact builder translates the Linux code Kakuji uses into Rust and builds the helper binaries. Cargo reuses those artifacts when compiling and running Kakuji. By default, Cargo places the executable under `target/<host-target>/release` and uses a build cache for the absolute checkout path.
+Run the commands below from the repository root. Use a case-sensitive filesystem for the kernel build directory. The artifact output directory must not already exist.
 
 Install the locked GUI assets once before building. Kakuji embeds the browser
 modules and WebAssembly, so Node.js and npm are build dependencies only.
@@ -312,63 +310,40 @@ npm ci --prefix assets/gui --ignore-scripts
 
 ```sh
 git submodule update --init --depth 1 kernel/linux
-linux_src="$PWD/kernel/linux"
-kernel_out="$PWD/target/linux"
-mkdir -p "$kernel_out"
-cp kernel/config/arm64.config "$kernel_out/.config"
-export KBUILD_BUILD_USER=kakuji KBUILD_BUILD_HOST=kakuji
-export KBUILD_BUILD_VERSION=1 KBUILD_BUILD_TIMESTAMP=2026-12-10
-
-linux_make() { make -C "$linux_src" O="$kernel_out" ARCH=arm64 CC=clang "$@"; }
-linux_make olddefconfig
-linux_make -j4 init/version.o
-linux_make -j4 \
-  init/main.ll init/version.ll init/init_task.o init/initramfs.ll lib/string.ll mm/memblock.ll \
-  arch/arm64/kernel/syscall.ll arch/arm64/kernel/sys.ll mm/mmap.ll mm/util.ll mm/vma.ll mm/mprotect.ll mm/mremap.ll mm/msync.ll \
-  kernel/fork.ll kernel/futex/syscalls.ll kernel/sys_ni.ll kernel/sys.ll kernel/sched/build_policy.ll drivers/char/random.ll lib/iov_iter.ll \
-  kernel/time/posix-timers.ll kernel/time/time.ll fs/d_path.ll fs/stat.ll fs/statfs.ll fs/open.ll fs/utimes.ll fs/read_write.ll fs/splice.ll \
-  fs/readdir.ll fs/select.ll kernel/signal.ll kernel/exit.ll fs/exec.ll fs/binfmt_elf.ll \
-  fs/binfmt_script.ll
-
-cargo run --locked --manifest-path tools/kernel-build/Cargo.toml -- "$kernel_out"
-cargo run --release -- run ./app.tar
+build_dir=$(mktemp -d)
+export KAKUJI_ARTIFACTS_DIR="$PWD/target/kakuji-artifacts"
+cargo run --release --locked --manifest-path tools/kernel-build/Cargo.toml -- "$build_dir" "$KAKUJI_ARTIFACTS_DIR"
+cargo build --release --locked
+export PATH="$PWD/target/aarch64-unknown-linux-gnu/release:$PATH"
+kakuji --version
 ```
 
-The build tool writes to `target/kakuji-artifacts` by default. To choose a fresh directory, pass `"$kernel_out" - "$artifact_dir"` and set `KAKUJI_ARTIFACTS_DIR` to that directory when building Kakuji.
+The [build tool](tools/kernel-build/) translates the pinned [Linux kernel](kernel/linux) to Safe Rust. Kakuji embeds the translated kernel, so you can run images without a compiler.
 
-### Compare with kwemu on Linux AArch64
-
-New features and regression tests target the Rust interpreter. Keep kwemu for diagnosing differences in guest behavior. To build the optional helper, pass the unkernel source directory as the second argument to the artifact builder.
-
-```sh
-git submodule update --init --depth 1 cpu/kwemu/upstream
-export KAKUJI_ARTIFACTS_DIR="$PWD/target/kakuji-artifacts-kwemu"
-cargo run --locked --manifest-path tools/kernel-build/Cargo.toml -- "$kernel_out" "$PWD/cpu/kwemu/upstream" "$KAKUJI_ARTIFACTS_DIR"
-cargo run --release -- run --use-kwemu ./app.tar
-```
-
-Only `run --use-kwemu` needs `kakuji-cpu`. It looks beside the `kakuji` binary first, then in the artifact directory. Build with `--no-default-features` to omit kwemu support.
+Cargo looks in `target/kakuji-artifacts` by default. If you regenerate the artifacts, choose a fresh output directory and set `KAKUJI_ARTIFACTS_DIR` to that path when building the CLI. You can reuse `$build_dir` for incremental builds with the same kernel revision.
 
 ### Build on Apple Silicon
 
-Generate the Linux guest artifacts with the Linux build above. Use that artifact directory on the Mac, either through a shared checkout or by copying it. Run the following from the Kakuji checkout on the Mac.
+The macOS build is unverified. Generate the guest artifacts on Linux ARM64 first. Use that artifact directory on the Mac, either through a shared checkout or by copying it. Run the following from the Kakuji checkout on the Mac.
 
 ```sh
 npm ci --prefix assets/gui --ignore-scripts
 export KAKUJI_ARTIFACTS_DIR="$PWD/target/kakuji-artifacts"
-cargo build --release --locked --no-default-features
+cargo build --release --locked
 ./target/aarch64-apple-darwin/release/kakuji run ./app.tar -- python3 -c 'print(42)'
 ./target/aarch64-apple-darwin/release/kakuji run --tty ./app.tar -- sh
 ```
 
-The Apple Silicon build uses the Rust CPU. It reads the Linux guest data from the artifact directory. The Linux worker sandbox object and CPU helper are optional inputs for this build. The guest uses the same Kakuji memory and syscall boundaries as on Linux.
-
 ## Tests
 
-After building the artifacts, run `cargo test --release --locked`. To also run the tests that execute Python, export `app.tar` from the public `python:3.14-slim` image as shown under Usage and run:
+After building the artifacts, run `cargo test --release --locked`. To check shell pipelines and background jobs, export `app.tar` from the public `python:3.14-slim` image as shown under [Usage](#usage).
 
 ```sh
-KAKUJI_TEST_IMAGE="$PWD/app.tar" cargo test --release --locked --test run -- --ignored
+KAKUJI_TEST_IMAGE="$PWD/app.tar" cargo test --release --locked --test run -- --ignored shell_runs_concurrent_pipeline_stages_and_waits_for_their_status bash_can_wait_for_a_background_job_across_input_lines
 ```
 
-With the optional helper and the `kwemu` feature on Linux AArch64, run `cargo test --release --locked --lib rust_engine_matches_kwemu -- --ignored` to compare CPU state. Set `KAKUJI_TEST_KWEMU=1` to repeat the interpreter-independent CLI tests with `--use-kwemu`. Tests of the default memory budget and explicit memory limits always use the Rust interpreter.
+On Linux, the following tests measure host memory use with one and four idle Bash guests and check that a running guest returns memory after releasing 64 MiB. They include the launcher and all its child processes.
+
+```sh
+KAKUJI_TEST_IMAGE="$PWD/app.tar" cargo test --release --locked --test run -- --ignored --nocapture --test-threads=1 host_memory::
+```

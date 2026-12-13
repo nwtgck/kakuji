@@ -1,6 +1,8 @@
 Kakuji control
 
-Control a running guest over a Unix socket, loopback TCP or stdio. Send one JSON-RPC 2.0 object per line. Use hello to select CBOR. HTTP requires an explicit HTTP endpoint.
+This runtime supports up to 16 simultaneous additional commands per guest over direct sockets, HTTP or stdio. Available resources may allow fewer commands. Inspect reads guest Linux state on demand. Event subscriptions report unsupported Linux system calls, outbound network policy denials and selected guest CPU exceptions.
+
+Control a running guest over a Unix socket, loopback TCP or dedicated stdin and stdout pipes. Send one JSON-RPC 2.0 object per line. Use hello to select CBOR. HTTP requires an explicit HTTP endpoint.
 
 Methods
   hello               Select a format in the first JSON request.
@@ -11,7 +13,7 @@ Methods
   cancel              Stop an additional execution and its descendants.
   exit                Report completion once both output streams have ended.
   failed              Report a failure after an execution was accepted.
-  inspect             Read guest memory usage and list live processes.
+  inspect             Read memory usage and processes from guest procfs. An oversized snapshot or a two-second timeout returns an error.
   events.subscribe    Create or replace this connection's subscription.
   events.unsubscribe  Stop the subscription on this connection.
   events.record       Deliver one matching guest event.

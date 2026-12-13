@@ -1,0 +1,113 @@
+use super::*;
+use crate::host::egress::guest_ports;
+use crate::host::egress::relay::{Gateway as _, OUTBOUND};
+
+fn gateway(rules: &[&str]) -> Result<Gateway, &'static str> {
+    let rules = rules
+        .iter()
+        .map(|rule| rule.parse())
+        .collect::<Result<_, _>>()?;
+    let policy = NetworkPolicy {
+        rules,
+        ..NetworkPolicy::default()
+    };
+    assert_eq!(guest_ports(policy.clone()), &[OUTBOUND, 0, 0]);
+    Ok(Gateway::new(policy))
+}
+
+fn query(name: &str, kind: u16) -> Vec<u8> {
+    let mut bytes = vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in name.split('.') {
+        bytes.push(label.len() as u8);
+        bytes.extend(label.as_bytes());
+    }
+    bytes.push(0);
+    bytes.extend(kind.to_be_bytes());
+    bytes.extend(1u16.to_be_bytes());
+    bytes
+}
+
+#[test]
+fn aliases_never_authorize_direct_ip_or_other_ports() -> Result<(), &'static str> {
+    let mut gw = gateway(&["*.example.test:443", "198.18.0.0/15"])?;
+    let alias = Ipv4Addr::new(198, 18, 0, 3);
+    let peer = SocketAddrV4::new(alias, 443);
+    assert!(gw.authorize(peer).is_none());
+    for name in ["example.test", "notexample.test", "a.example.test.invalid"] {
+        let denied = gw.resolve(&query(name, 1)).ok_or("DNS response")?;
+        assert_eq!(denied[3] & 15, 5);
+        assert_eq!(denied[7], 0);
+    }
+    assert_eq!(
+        gw.resolve(&query("one.example.test", 28)).ok_or("AAAA")?[7],
+        0
+    );
+    let response = gw.resolve(&query("ONE.Example.test", 1)).ok_or("A")?;
+    assert_eq!(response[7], 1);
+    assert!(response.ends_with(&alias.octets()));
+    assert_eq!(
+        gw.authorize(peer),
+        Some(Destination::Name("one.example.test", 443))
+    );
+    assert!(gw.authorize(SocketAddrV4::new(alias, 80)).is_none());
+    assert!(
+        gw.authorize(SocketAddrV4::new(Ipv4Addr::new(198, 18, 0, 4), 443))
+            .is_none()
+    );
+    assert!(
+        gw.authorize(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 33), 443))
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn host_checks_the_entire_address_and_port_for_each_request() -> Result<(), &'static str> {
+    let gw = gateway(&["192.0.2.5:80", "203.0.113.4/30:8080"])?;
+    for (ip, port, expected) in [
+        ("192.0.2.5", 80, true),
+        ("192.0.2.5", 81, false),
+        ("192.0.2.4", 80, false),
+        ("203.0.113.3", 8080, false),
+        ("203.0.113.4", 8080, true),
+        ("203.0.113.7", 8080, true),
+        ("203.0.113.8", 8080, false),
+        ("203.0.113.5", 8081, false),
+    ] {
+        let peer = SocketAddrV4::new(ip.parse().expect("test IP"), port);
+        assert_eq!(
+            gw.authorize(peer),
+            expected.then_some(Destination::Ip(peer))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn even_allow_all_rejects_unknown_aliases_and_local_literal_addresses() {
+    let mut gw = Gateway::new(NetworkPolicy {
+        all: true,
+        ..NetworkPolicy::default()
+    });
+    for ip in [
+        "127.0.0.1",
+        "127.0.0.2",
+        "127.255.255.255",
+        "198.18.0.1",
+        "198.19.255.255",
+        "0.0.0.0",
+        "255.255.255.255",
+        "224.0.0.1",
+    ] {
+        let peer = SocketAddrV4::new(ip.parse().expect("test IP"), 80);
+        assert!(gw.authorize(peer).is_none());
+    }
+    assert!(gw.resolve(&query("0x7f.0.0.1", 1)).is_none());
+    assert!(gw.resolve(&query("127.0.0.1", 1)).is_none());
+    assert!(gw.resolve(&[0; 12]).is_none());
+    let valid = query("localhost", 1);
+    for end in 0..valid.len() {
+        assert!(gw.resolve(&valid[..end]).is_none());
+    }
+    assert!(gw.aliases.is_empty());
+}

@@ -7,8 +7,8 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::image::sha256::Sha256;
 use anyhow::Context as _;
-use sha2::{Digest as _, Sha256};
 
 pub(crate) use reference::ImageReference;
 
@@ -26,8 +26,8 @@ impl ImageStore {
     }
 
     pub(crate) fn path(&self, reference: &ImageReference) -> PathBuf {
-        let key = Sha256::digest(reference.to_string().as_bytes());
-        self.directory.join(format!("{key:x}.kakuji"))
+        let key = Sha256::hex(reference.to_string().as_bytes());
+        self.directory.join(format!("{key}.kakuji"))
     }
 
     pub(crate) fn pull(

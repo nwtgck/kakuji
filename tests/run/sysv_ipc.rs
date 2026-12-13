@@ -19,6 +19,54 @@ fn check(script: &str) -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires a linux/arm64 Python image tar"]
+fn ipc_namespace_isolates_shared_memory_keys_and_posix_queue_names() -> anyhow::Result<()> {
+    check(
+        r#"
+import ctypes as c, errno, os
+libc = c.CDLL(None, use_errno=True)
+name = b'/queue'
+key = 12345
+IPC_CREAT, IPC_EXCL, IPC_RMID = 0o1000, 0o2000, 0
+
+def create(payload):
+    segment = libc.shmget(key, 4096, IPC_CREAT | IPC_EXCL | 0o600)
+    assert segment >= 0, c.get_errno()
+    queue = libc.mq_open(name, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NONBLOCK,
+                         0o600, None)
+    assert queue >= 0, c.get_errno()
+    assert libc.mq_send(queue, payload, len(payload), 0) == 0, c.get_errno()
+    return segment, queue
+
+def receive_and_remove(segment, queue, payload):
+    assert libc.shmget(key, 0, 0) == segment
+    data = c.create_string_buffer(8192)
+    assert libc.mq_receive(queue, data, len(data), None) == len(payload), c.get_errno()
+    assert data.value == payload
+    assert libc.mq_close(queue) == 0 and libc.mq_unlink(name) == 0
+    assert libc.shmctl(segment, IPC_RMID, None) == 0
+
+segment, queue = create(b'parent')
+with open('/dev/mqueue/queue', 'rb') as status:
+    assert status.read().startswith(b'QSIZE:')
+child = os.fork()
+if child == 0:
+    assert libc.mq_close(queue) == 0
+    assert libc.shmget(key, 0, 0) == segment
+    os.unshare(os.CLONE_NEWIPC)
+    assert libc.shmget(key, 0, 0) == -1 and c.get_errno() == errno.ENOENT
+    assert libc.mq_open(name, os.O_RDONLY) == -1 and c.get_errno() == errno.ENOENT
+    receive_and_remove(*create(b'child'), b'child')
+    os._exit(0)
+assert os.waitpid(child, 0) == (child, 0)
+receive_and_remove(segment, queue, b'parent')
+assert not os.path.exists('/dev/mqueue/queue')
+print("ok")
+"#,
+    )
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
 fn sysv_semaphore_batches_undo_and_timeout() -> anyhow::Result<()> {
     check(
         r#"
@@ -124,7 +172,7 @@ raise AssertionError('an idle IPC operation returned')
 
 #[test]
 #[ignore = "requires a linux/arm64 Python image tar"]
-fn failed_proc_rewind_keeps_the_snapshot_and_shared_offset() -> anyhow::Result<()> {
+fn ipc_limits_and_invalid_proc_seeks_preserve_the_shared_offset() -> anyhow::Result<()> {
     check(
         r#"
 import ctypes as c, errno, os
@@ -135,29 +183,24 @@ other = os.dup(fd)
 header = os.pread(fd, 24, 0)
 assert len(header) == 24 and header[:12] != header[12:]
 assert os.read(fd, 12) == header[:12]
-sets = []
+# Set a small limit inside this guest. Linux exposes /proc/sysvipc/sem
+# through seq_file, so exhausting semaphore sets still permits reads.
+with open('/proc/sys/kernel/sem', 'w') as limits:
+    limits.write('4 4 4 1\n')
+ident = libc.semget(0, 4, 0o600)
+assert ident >= 0, c.get_errno()
 try:
-    # Fill the guest IPC budget in progressively smaller increments.
-    for count in (32000, 200, 1):
-        for _ in range(256):
-            ident = libc.semget(0, count, 0o600)
-            if ident < 0:
-                assert c.get_errno() == errno.ENOMEM
-                break
-            sets.append(ident)
-        else:
-            raise AssertionError("guest IPC budget not reached")
-    for operation in (lambda: os.open(path, os.O_RDONLY),
-                      lambda: os.lseek(other, 0, os.SEEK_SET)):
-        try:
-            operation()
-            raise AssertionError("unexpected snapshot allocation")
-        except OSError as e:
-            assert e.errno == errno.ENOMEM
+    assert libc.semget(0, 1, 0o600) == -1 and c.get_errno() == errno.ENOSPC
+    with open(path) as f:
+        assert len(f.readlines()) == 2
+    try:
+        os.lseek(other, -1, os.SEEK_SET)
+        raise AssertionError("negative offset accepted")
+    except OSError as e:
+        assert e.errno == errno.EINVAL
     assert os.read(fd, 12) == header[12:]
 finally:
-    for ident in sets:
-        assert libc.semctl(ident, 0, 0) == 0
+    assert libc.semctl(ident, 0, 0) == 0
 assert os.lseek(other, 0, os.SEEK_SET) == 0
 assert os.read(fd, 24) == header
 os.close(other)

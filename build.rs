@@ -4,20 +4,21 @@ use std::env;
 use std::io;
 use std::path::PathBuf;
 
-const ARTIFACT_FORMAT: &str = "linux-aarch64-v31";
+const ARTIFACT_FORMAT: &str = "linux-aarch64-machine-v20";
 const ARTIFACTS_DIR_ENV: &str = "KAKUJI_ARTIFACTS_DIR";
 
 fn main() -> io::Result<()> {
     println!("cargo:rerun-if-env-changed={ARTIFACTS_DIR_ENV}");
-    println!("cargo:rustc-check-cfg=cfg(kakuji_kwemu)");
     let target_os = env::var("CARGO_CFG_TARGET_OS").map_err(io::Error::other)?;
-    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").map_err(io::Error::other)?;
-    let kwemu = target_os == "linux"
-        && target_arch == "aarch64"
-        && env::var_os("CARGO_FEATURE_KWEMU").is_some();
-    if kwemu {
-        println!("cargo:rustc-cfg=kakuji_kwemu");
+    for setting in [
+        "kernel_translation",
+        "kakuji_probe",
+        "no_page_cache",
+        "no_decode_cache",
+    ] {
+        println!("cargo:rustc-check-cfg=cfg({setting})");
     }
+    println!("cargo:rustc-cfg=kernel_translation");
     let root = PathBuf::from(
         env::var_os("CARGO_MANIFEST_DIR")
             .ok_or_else(|| io::Error::other("Missing package directory"))?,
@@ -65,16 +66,12 @@ fn main() -> io::Result<()> {
         artifact_dir.display()
     );
     for file in [
-        "boot.rs",
-        "memblock.rs",
-        "initramfs.rs",
-        "elf.rs",
-        "syscalls.rs",
-        "exec.rs",
-        "init-process.rs",
-        "memblock.o",
-        "init_task.o",
-        "version.o",
+        "kernel.rs",
+        "observation.rs",
+        "linux.bin",
+        "sites.bin",
+        "operands.bin",
+        "board.dtb",
         "guest-init",
     ] {
         require_artifact(&artifact_dir, file)?;

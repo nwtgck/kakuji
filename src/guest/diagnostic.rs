@@ -26,7 +26,7 @@ impl JsonLines {
         }
     }
 
-    pub(super) fn events(
+    pub(crate) fn events(
         file: Option<File>,
         observer: Option<std::rc::Rc<crate::control::observe::Observer>>,
         start: Instant,
@@ -45,12 +45,24 @@ impl JsonLines {
             || self.observer.as_ref().is_some_and(|sink| sink.enabled())
     }
 
+    pub(crate) fn enabled_for(&self, event: &str) -> bool {
+        (self.file.is_some() && !self.failed.get())
+            || self
+                .observer
+                .as_ref()
+                .is_some_and(|sink| sink.enabled_for(event))
+    }
+
     pub(crate) fn record(&self, record: impl Serialize) {
+        self.record_at(record, None);
+    }
+
+    pub(crate) fn record_at(&self, record: impl Serialize, generation: Option<u64>) {
         if !self.enabled() {
             return;
         }
         // A full log volume must not change the guest's syscall results.
-        if let Err(error) = self.write(record) {
+        if let Err(error) = self.write(record, generation) {
             self.failed.set(true);
             let _ = writeln!(
                 std::io::stderr(),
@@ -60,10 +72,10 @@ impl JsonLines {
         }
     }
 
-    fn write(&self, record: impl Serialize) -> std::io::Result<()> {
+    fn write(&self, record: impl Serialize, generation: Option<u64>) -> std::io::Result<()> {
         let mut line = serde_json::to_vec(&record)?;
         if let Some(observer) = &self.observer {
-            observer.record(&line);
+            observer.record(&line, generation);
         }
         if let Some(mut file) = self.file.as_ref()
             && !self.failed.get()

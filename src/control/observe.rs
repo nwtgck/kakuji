@@ -32,6 +32,14 @@ impl Observer {
         self.confirming.set(true);
     }
 
+    pub(crate) fn disconnect(&self) {
+        self.filter.set(0);
+        self.confirming.set(false);
+        self.pending.borrow_mut().clear();
+        self.bytes.set(0);
+        self.dropped.set(0);
+    }
+
     pub(super) fn confirming(&self) -> bool {
         self.confirming.get()
     }
@@ -40,8 +48,13 @@ impl Observer {
         self.filter.get() != 0
     }
 
-    pub(crate) fn record(&self, bytes: &[u8]) {
-        if !self.enabled() {
+    pub(crate) fn enabled_for(&self, name: &str) -> bool {
+        self.enabled() && bit(name).is_some_and(|mask| self.filter.get() & mask != 0)
+    }
+
+    pub(crate) fn record(&self, bytes: &[u8], generation: Option<u64>) {
+        let generation = generation.unwrap_or_else(|| self.generation.get());
+        if generation == 0 || !self.enabled() {
             return;
         }
         // Match the aggregate subscription before using any queue space.
@@ -64,7 +77,7 @@ impl Observer {
             self.dropped.set(self.dropped.get().saturating_add(1));
             return;
         }
-        pending.push_back((self.generation.get(), bytes.to_vec()));
+        pending.push_back((generation, bytes.to_vec()));
         self.bytes.set(total);
     }
 

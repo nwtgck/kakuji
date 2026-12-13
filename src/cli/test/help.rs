@@ -19,10 +19,7 @@ fn kakuji() {
 
 #[test]
 fn kakuji_run() {
-    #[cfg(kakuji_kwemu)]
     let expected = include_str!("resources/help_kakuji_run.txt");
-    #[cfg(not(kakuji_kwemu))]
-    let expected = include_str!("resources/help_kakuji_run_without_kwemu.txt");
     assert_eq!(help(&["kakuji", "run", "--help"]), expected);
     assert_eq!(help(&["kakuji", "run", "-h"]), expected);
 }
