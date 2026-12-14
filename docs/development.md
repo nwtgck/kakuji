@@ -8,7 +8,7 @@ Build the guest kernel on Linux ARM64. You need tar, Rust and Cargo, Clang, GNU 
 
 Run the commands below from the repository root. Use a case-sensitive filesystem for the kernel build directory. The artifact output directory must not already exist.
 
-For a Git checkout, fetch the kernel and the locked GUI assets once. Skip this step if you extracted `kakuji-source.tar.gz` on a case-sensitive filesystem. It includes Linux, the GUI assets and vendored Rust dependencies.
+For a Git checkout, fetch the kernel and the locked GUI assets once. Skip this step if you extracted `kakuji-source-with-linux.tar.gz` on a case-sensitive filesystem. It includes Linux, the GUI assets and vendored Rust dependencies.
 
 ```bash
 git submodule update --init --depth 1 kernel/linux
@@ -33,7 +33,7 @@ On Linux, Kakuji applies Landlock and seccomp to its workers independently when 
 
 Cargo looks in `target/kakuji-artifacts` by default. If you regenerate the artifacts, choose a fresh output directory and set `KAKUJI_ARTIFACTS_DIR` to that path when building the CLI. You can reuse `$build_dir` for incremental builds with the same kernel revision.
 
-When building from `kakuji-source.tar.gz`, choose a fresh `build_dir` after editing `kernel/linux/`. The build tool caches a copy of the Linux sources by the revision in `REVISIONS`. In a Git checkout it always reads the Linux commit pinned by the repository.
+When building from `kakuji-source-with-linux.tar.gz`, choose a fresh `build_dir` after editing `kernel/linux/`. The build tool caches a copy of the Linux sources by the revision in `REVISIONS`. In a Git checkout it always reads the Linux commit pinned by the repository.
 
 ### Use the guest artifacts on Linux x86-64
 

@@ -25,9 +25,10 @@ Licenses and source
     license texts for Linux, musl, Rust, third-party crates and wland.
     REVISIONS identifies the Kakuji and Linux sources used for this build.
 
-    Download kakuji-source.tar.gz from the same release or Actions run for
-    the matching source, including Linux and the build instructions in
-    docs/development.md. Keep the license notices with any copies you share.
+    Download kakuji-source-with-linux.tar.gz from the same release or
+    Actions run. It includes the Kakuji and Linux sources, dependencies
+    and build instructions in docs/development.md. Keep the license
+    notices with any copies you share.
 
     https://github.com/nwtgck/kakuji/releases
     https://github.com/nwtgck/kakuji/actions/workflows/build.yml

@@ -304,4 +304,4 @@ TCP and HTTP control endpoints and the GUI have no authentication or encryption.
 
 Kakuji's original code is available under the [MIT License](LICENSE). The embedded Linux kernel and [kernel overlay](kernel/overlay/arch/kakuji) are subject to [GPLv2](https://docs.kernel.org/process/license-rules.html). Other components retain their own licenses, including [musl](LICENSES/musl-COPYRIGHT) and the [viewer](assets/gui/NOTICE).
 
-Each ZIP includes `LICENSE`, third-party notices in `LICENSES/` and the source revisions in `REVISIONS`. Download `kakuji-source.tar.gz` from the same release or Actions run for the matching source, including the pinned Linux tree and build scripts. GitHub's automatic source downloads omit the Linux submodule.
+Each ZIP includes `LICENSE`, third-party notices in `LICENSES/` and the source revisions in `REVISIONS`. Download `kakuji-source-with-linux.tar.gz` from the same release or Actions run for the matching source, including the pinned Linux tree and build scripts. GitHub's automatic source downloads omit the Linux submodule.
