@@ -630,7 +630,7 @@ fn ready(reader: &mut (impl io::Read + AsFd)) -> io::Result<()> {
         b'K' => Ok(()),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "Invalid sandbox readiness response",
+            "Invalid worker readiness response",
         )),
     }
 }
@@ -651,7 +651,7 @@ fn readiness_byte(reader: &mut (impl io::Read + AsFd), timeout: Duration) -> io:
             Err(Errno::INTR) | Ok(0) => {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "Timed out waiting for sandbox readiness",
+                    "Timed out waiting for worker readiness",
                 ));
             }
             Err(error) => return Err(error.into()),

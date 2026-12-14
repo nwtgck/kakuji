@@ -321,6 +321,8 @@ kakuji --version
 
 The [build tool](tools/kernel-build/) translates the pinned [Linux kernel](kernel/linux) to Safe Rust. Kakuji embeds the translated kernel, so you can run images without a compiler.
 
+On Linux, Kakuji applies Landlock and seccomp to its workers independently when available. Neither is required to run a guest.
+
 Cargo looks in `target/kakuji-artifacts` by default. If you regenerate the artifacts, choose a fresh output directory and set `KAKUJI_ARTIFACTS_DIR` to that path when building the CLI. You can reuse `$build_dir` for incremental builds with the same kernel revision.
 
 ### Build on Apple Silicon

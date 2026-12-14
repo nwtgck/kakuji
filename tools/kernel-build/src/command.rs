@@ -22,14 +22,31 @@ pub(crate) fn compile_guest_init(repo: &Path, output: &Path) -> BuildResult<()> 
     Ok(())
 }
 
+fn worker_compiler() -> Command {
+    let mut command = clang();
+    command.args(["-std=c17", "-O2", "-Wall", "-Wextra", "-Werror"]);
+    command
+}
+
 pub(crate) fn compile_worker_sandbox(repo: &Path, output: &Path) -> BuildResult<()> {
     checked(
-        clang()
-            .args(["-std=c17", "-O2", "-Wall", "-Wextra", "-Werror", "-c"])
+        worker_compiler()
+            .arg("-c")
             .arg(repo.join("src/host/linux/sandbox.c"))
             .arg("-o")
             .arg(output),
     )
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn worker_hardening_is_optional_and_independent() -> anyhow::Result<()> {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src/host/linux/test/sandbox.c");
+    let directory = tempfile::tempdir()?;
+    let binary = directory.path().join("sandbox-test");
+    checked(worker_compiler().arg(source).arg("-o").arg(&binary))?;
+    checked(Command::new(binary).env_clear())?;
+    Ok(())
 }
 
 fn clang() -> Command {

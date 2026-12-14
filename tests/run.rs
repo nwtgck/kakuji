@@ -531,10 +531,11 @@ os.close(writer)
 version = (ctypes.c_uint * 2)(0, os.getpid())
 assert libc.syscall(90, version, None) == 0 and version[0] == 0x20080522
 caps = (ctypes.c_uint * 6)(1, 1, 1, 1, 1, 1)
-assert libc.syscall(90, version, caps) == 0 and not any(caps)
-assert libc.syscall(91, version, caps) == 0
-caps[1] = 1
-assert libc.syscall(91, version, caps) == -1 and ctypes.get_errno() == errno.EPERM
+assert libc.syscall(90, version, caps) == 0
+# Guest root can have capabilities in its own Linux instance.
+status = dict(line.split(':', 1) for line in open('/proc/self/status') if line.startswith('Cap'))
+for i, name in enumerate(('CapEff', 'CapPrm', 'CapInh')):
+    assert (caps[i] | (caps[i + 3] << 32)) == int(status[name], 16)
 null = os.open('/dev/null', os.O_RDWR)
 assert stat.S_ISCHR(os.fstat(null).st_mode)
 assert os.fstat(null).st_rdev == os.makedev(1, 3)
@@ -589,6 +590,11 @@ with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
     # RFC 5737 reserves this subnet for documentation.
     sock.setblocking(False)
     assert sock.connect_ex(("198.51.100.1", 12345)) == errno.ENETUNREACH
+# Test isolation with the original guest credentials before dropping capabilities.
+assert libc.syscall(91, version, (ctypes.c_uint * 6)()) == 0
+assert libc.syscall(90, version, caps) == 0 and not any(caps)
+caps[1] = 1
+assert libc.syscall(91, version, caps) == -1 and ctypes.get_errno() == errno.EPERM
 sys.stdout.buffer.write(b"x" * 1081344)
 sys.stderr.write("guest stderr\n")
 raise SystemExit(7)

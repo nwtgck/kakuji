@@ -97,11 +97,7 @@ static const struct sock_filter terminal_ioctls[] = {
     BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
 };
 
-/* Kakuji isolates guests through its virtual CPU, RAM and device interfaces.
- * Landlock and seccomp provide additional Linux host hardening.
- * Host hardening is intended to be optional across platforms. This Linux
- * implementation stops startup if either facility fails to install. */
-static int restrict_process(bool tty)
+static int prepare_worker(void)
 {
     const char *parent = getenv("KAKUJI_PARENT_PID");
     char *end = NULL;
@@ -116,13 +112,37 @@ static int restrict_process(bool tty)
         errno = ESRCH;
         return -1;
     }
-    if (syscall(SYS_close_range, 3U, UINT_MAX, 0U) != 0 ||
-        prctl(PR_SET_NO_NEW_PRIVS, 1UL, 0UL, 0UL, 0UL) != 0)
+    if (syscall(SYS_close_range, 3U, UINT_MAX, 0U) != 0)
         return -1;
+    return prctl(PR_SET_NO_NEW_PRIVS, 1UL, 0UL, 0UL, 0UL);
+}
 
-    long abi = syscall(SYS_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
-    if (abi < 1)
+/* Kakuji isolates guests through its virtual CPU, RAM and device interfaces.
+ * Landlock and seccomp add independent protections where the host allows them.
+ * Allocation failures and unexpected errors must still fail startup. */
+static int hardening_failure(int error)
+{
+    switch (error) {
+    case ENOSYS:
+    case EOPNOTSUPP:
+    case EACCES:
+    case EPERM:
+        return 0;
+    default:
+        errno = error;
         return -1;
+    }
+}
+
+static int try_landlock(void)
+{
+    long abi = syscall(SYS_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
+    if (abi < 0)
+        return hardening_failure(errno);
+    if (abi == 0) {
+        errno = EPROTO;
+        return -1;
+    }
     uint64_t access = LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_WRITE_FILE |
         LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR |
         LANDLOCK_ACCESS_FS_REMOVE_DIR | LANDLOCK_ACCESS_FS_REMOVE_FILE |
@@ -136,14 +156,19 @@ static int restrict_process(bool tty)
         access |= LANDLOCK_ACCESS_FS_TRUNCATE;
     int ruleset = (int)syscall(SYS_landlock_create_ruleset, &access, sizeof(access), 0);
     if (ruleset < 0)
-        return -1;
+        return hardening_failure(errno);
     long restricted = syscall(SYS_landlock_restrict_self, ruleset, 0);
     int saved_errno = errno;
-    close(ruleset);
-    if (restricted != 0) {
-        errno = saved_errno;
+    if (close(ruleset) != 0)
         return -1;
-    }
+    /* A parent sandbox may already have used all Landlock layers. */
+    if (restricted == 0 || saved_errno == E2BIG)
+        return 0;
+    return hardening_failure(saved_errno);
+}
+
+static int try_seccomp(bool tty)
+{
     size_t count = sizeof(filter) / sizeof(filter[0]);
     struct sock_filter terminal_filter[
         sizeof(filter) / sizeof(filter[0]) + sizeof(terminal_ioctls) / sizeof(terminal_ioctls[0])];
@@ -161,7 +186,25 @@ static int restrict_process(bool tty)
         .len = (unsigned short)count,
         .filter = rules,
     };
-    return (int)syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &program);
+    if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &program) == 0)
+        return 0;
+    if (errno != EINVAL)
+        return hardening_failure(errno);
+
+    /* Without CONFIG_SECCOMP_FILTER Linux rejects this mode with EINVAL
+     * before reading the program. EFAULT means it understood the mode and
+     * rejected our original filter, so preserve the installation error. */
+    if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, NULL) < 0 && errno == EINVAL)
+        return 0;
+    errno = EINVAL;
+    return -1;
+}
+
+static int restrict_process(bool tty)
+{
+    if (prepare_worker() != 0 || try_landlock() != 0)
+        return -1;
+    return try_seccomp(tty);
 }
 
 /* Linked into the Rust executable. The dynamic loader has opened its system
