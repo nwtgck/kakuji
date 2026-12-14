@@ -8,7 +8,7 @@ Arguments:
 
 Options:
       --image
-          Interpret SOURCE as a Docker Hub image name. Reuse images from pull and container pull
+          Interpret SOURCE as an image name. The registry defaults to Docker Hub. Reuse images from pull and container pull
       --pull <PULL>
           Control when to pull a named image. Requires --image [default: missing] [possible values: missing, always, never]
   -e, --env <NAME[=VALUE]>

@@ -3,7 +3,7 @@ Run a command from a named image
 Usage: kakuji container run [OPTIONS] <IMAGE> [COMMAND]...
 
 Arguments:
-  <IMAGE>       Image name with an optional tag or digest
+  <IMAGE>       Image name with an optional registry, tag or digest
   [COMMAND]...  Replace the image's Cmd
 
 Options:

@@ -33,7 +33,7 @@ const USAGE: &str = "kakuji container run [OPTIONS] <IMAGE> [COMMAND]...";
 {usage-heading} {usage}
 
 Arguments:
-  <IMAGE>       Image name with an optional tag or digest
+  <IMAGE>       Image name with an optional registry, tag or digest
   [COMMAND]...  Replace the image's Cmd
 
 Options:

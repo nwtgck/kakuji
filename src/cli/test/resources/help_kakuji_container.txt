@@ -3,7 +3,7 @@ Pull and run named container images
 Usage: kakuji container <COMMAND>
 
 Commands:
-  pull  Download a public Docker Hub image
+  pull  Download a public image from a registry
   run   Run a command from a named image
 
 Options:

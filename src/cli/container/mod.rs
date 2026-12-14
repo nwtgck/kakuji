@@ -13,7 +13,7 @@ pub(super) struct ContainerArgs {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Download a public Docker Hub image.
+    /// Download a public image from a registry.
     Pull(pull::PullArgs),
     /// Run a command from a named image.
     Run(run::RunArgs),
@@ -68,6 +68,23 @@ mod tests {
             assert_eq!(image.to_string(), "docker.io/library/alpine:3");
             assert_eq!(command, ["ls", "-l"]);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn container_commands_accept_a_registry_with_a_port() -> anyhow::Result<()> {
+        let name = "localhost:5000/alpine";
+        Cli::try_parse_from(["kakuji", "container", "pull", name])?;
+        let cli = Cli::try_parse_from(["kakuji", "cont", "run", name, "echo", "-n"])?;
+        let TopCommand::Container(args) = cli.command else {
+            panic!("Expected container");
+        };
+        let Command::Run(args) = args.command else {
+            panic!("Expected container run");
+        };
+        let (image, command) = run::split_command(&args.image_and_command)?;
+        assert_eq!(image.to_string(), "localhost:5000/alpine:latest");
+        assert_eq!(command, ["echo", "-n"]);
         Ok(())
     }
 

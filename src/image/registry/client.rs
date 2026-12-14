@@ -8,12 +8,14 @@ use std::time::Duration;
 use crate::image::sha256::Sha256;
 use anyhow::Context as _;
 use serde::Deserialize;
-use ureq::Agent;
 use ureq::config::RedirectAuthHeaders;
+use ureq::http::StatusCode;
 use ureq::tls::TlsConfig;
+use ureq::{Agent, ResponseExt};
 
 use super::super::archive::{Config, MAX_ARCHIVE_BYTES, MAX_JSON_BYTES, MAX_LAYERS, Manifest};
-use super::reference::{ImageReference, digest_hex};
+use super::challenge::Bearer;
+use super::reference::{DOCKER_HUB, ImageReference, digest_hex};
 
 const MANIFEST_TYPES: &str = concat!(
     "application/vnd.oci.image.index.v1+json, ",
@@ -22,10 +24,9 @@ const MANIFEST_TYPES: &str = concat!(
     "application/vnd.docker.distribution.manifest.v2+json"
 );
 
-pub(super) struct Registry<'a> {
+pub(super) struct Registry {
     agent: Agent,
-    endpoint: &'a str,
-    token_endpoint: Option<&'a str>,
+    endpoint: String,
 }
 
 #[derive(Deserialize)]
@@ -77,9 +78,9 @@ impl Blob {
     }
 }
 
-impl Registry<'_> {
+impl Registry {
     #[allow(deprecated, reason = "Use ring to keep the TLS build small")]
-    pub(super) fn docker_hub() -> Registry<'static> {
+    pub(super) fn new(reference: &ImageReference) -> Self {
         let tls = TlsConfig::builder()
             .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
             .build();
@@ -91,10 +92,13 @@ impl Registry<'_> {
             .tls_config(tls)
             .build()
             .new_agent();
-        Registry {
+        let host = match reference.registry.as_str() {
+            DOCKER_HUB => "registry-1.docker.io",
+            host => host,
+        };
+        Self {
             agent,
-            endpoint: "https://registry-1.docker.io",
-            token_endpoint: Some("https://auth.docker.io/token"),
+            endpoint: format!("https://{host}"),
         }
     }
 
@@ -104,11 +108,10 @@ impl Registry<'_> {
         output: impl Write,
         progress: &mut dyn Write,
     ) -> ImageResult<String> {
-        let token = self.anonymous_token(&reference.repository)?;
-        let repository = Repository {
+        let mut repository = Repository {
             registry: self,
             name: &reference.repository,
-            authorization: token.map(|token| format!("Bearer {token}")),
+            authorization: None,
         };
         let (content, digest) = repository.manifest(&reference.selector, None)?;
         let content = match content {
@@ -141,34 +144,34 @@ impl Registry<'_> {
         Ok(digest)
     }
 
-    fn anonymous_token(&self, repository: &str) -> ImageResult<Option<String>> {
-        let Some(endpoint) = self.token_endpoint else {
-            return Ok(None);
-        };
-        let token = self
-            .agent
-            .get(endpoint)
-            .query("service", "registry.docker.io")
+    fn anonymous_token(&self, challenge: Bearer, repository: &str) -> ImageResult<String> {
+        let mut request = self.agent.get(challenge.realm);
+        if let Some(service) = challenge.service {
+            request = request.query("service", service);
+        }
+        // Ask only for pull access to the requested repository, regardless of
+        // any additional scopes advertised in the challenge.
+        let token = request
             .query("scope", format!("repository:{repository}:pull"))
             .call()
-            .context("Requesting an anonymous Docker Hub token")
+            .context("Requesting an anonymous registry token")
             .map_err(ImageError::Anyhow)?;
         let token: Token = serde_json::from_slice(&read_json(token.into_body().into_reader())?)
-            .context("Reading the anonymous Docker Hub token")
+            .context("Reading the anonymous registry token")
             .map_err(ImageError::Anyhow)?;
-        let token = token
+        token
             .token
+            .filter(|value| !value.is_empty())
             .or(token.access_token)
             .filter(|value| !value.is_empty())
-            .context("Docker Hub returned an empty token")
-            .map_err(ImageError::Anyhow)?;
-        Ok(Some(token))
+            .context("The registry returned an empty token")
+            .map_err(ImageError::Anyhow)
     }
 }
 
 #[cfg(test)]
-impl<'a> Registry<'a> {
-    pub(super) fn local_test(endpoint: &'a str) -> Self {
+impl Registry {
+    pub(super) fn local_test(endpoint: &str) -> Self {
         let agent = Agent::config_builder()
             .proxy(None)
             .timeout_global(Some(Duration::from_secs(15)))
@@ -176,37 +179,56 @@ impl<'a> Registry<'a> {
             .new_agent();
         Self {
             agent,
-            endpoint,
-            token_endpoint: None,
+            endpoint: endpoint.to_owned(),
         }
     }
 }
 
 struct Repository<'a> {
-    registry: &'a Registry<'a>,
+    registry: &'a Registry,
     name: &'a str,
     authorization: Option<String>,
 }
 
 impl Repository<'_> {
-    fn get(&self, kind: &str, name: &str) -> ImageResult<ureq::Body> {
+    fn get(&mut self, kind: &str, name: &str) -> ImageResult<ureq::Body> {
         let url = format!("{}/v2/{}/{kind}/{name}", self.registry.endpoint, self.name);
-        let mut request = self.registry.agent.get(&url);
-        if kind == "manifests" {
-            request = request.header("Accept", MANIFEST_TYPES);
+        let send = |authorization: Option<&str>| {
+            let mut request = self.registry.agent.get(&url);
+            if kind == "manifests" {
+                request = request.header("Accept", MANIFEST_TYPES);
+            }
+            if let Some(authorization) = authorization {
+                request = request.header("Authorization", authorization);
+            }
+            request
+                .config()
+                .http_status_as_error(false)
+                .build()
+                .call()
+                .with_context(|| format!("Fetching {url}"))
+                .map_err(ImageError::Anyhow)
+        };
+        let mut response = send(self.authorization.as_deref())?;
+        // Some registries serve public content directly. Others challenge
+        // anonymous clients. Retry once, and never act on a redirect's challenge.
+        if response.status() == StatusCode::UNAUTHORIZED && response.get_uri() == url.as_str() {
+            let challenge = Bearer::from_headers(response.headers())?;
+            drop(response);
+            let token = self.registry.anonymous_token(challenge, self.name)?;
+            self.authorization = Some(format!("Bearer {token}"));
+            response = send(self.authorization.as_deref())?;
         }
-        if let Some(authorization) = &self.authorization {
-            request = request.header("Authorization", authorization);
-        }
-        Ok(request
-            .call()
-            .context("Fetching image from the registry")
-            .map_err(ImageError::Anyhow)?
-            .into_body())
+        let status = response.status();
+        ensure!(
+            status.is_success(),
+            "Fetching {url} failed with HTTP {status}"
+        );
+        Ok(response.into_body())
     }
 
     fn manifest(
-        &self,
+        &mut self,
         selector: &str,
         size: Option<u64>,
     ) -> ImageResult<(ManifestContent, String)> {
@@ -232,7 +254,7 @@ impl Repository<'_> {
     }
 
     fn write_archive(
-        &self,
+        &mut self,
         config: &Blob,
         layers: &[Blob],
         output: impl Write,
@@ -314,7 +336,7 @@ impl Repository<'_> {
         Ok(())
     }
 
-    fn blob(&self, blob: &Blob) -> ImageResult<VerifiedBody<impl Read>> {
+    fn blob(&mut self, blob: &Blob) -> ImageResult<VerifiedBody<ureq::BodyReader<'static>>> {
         digest_hex(&blob.digest)?;
         let body = self
             .get("blobs", &blob.digest)?
@@ -385,6 +407,99 @@ impl<R: Read> VerifiedBody<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    #[test]
+    fn registry_endpoints_use_https_and_route_short_names_to_hub() -> anyhow::Result<()> {
+        for (name, endpoint) in [
+            ("alpine", "https://registry-1.docker.io"),
+            (
+                "mcr.microsoft.com/devcontainers/base:trixie",
+                "https://mcr.microsoft.com",
+            ),
+            ("registry.test:5000/org/app", "https://registry.test:5000"),
+            ("[::1]:5000/app:2", "https://[::1]:5000"),
+        ] {
+            let registry = Registry::new(&name.parse()?);
+            assert_eq!(registry.endpoint, endpoint);
+            assert!(registry.agent.config().https_only());
+            assert!(matches!(
+                registry.agent.config().redirect_auth_headers(),
+                RedirectAuthHeaders::Never
+            ));
+        }
+        Ok(())
+    }
+
+    fn reply(listener: &TcpListener, status_and_headers: &str, body: &str) -> io::Result<String> {
+        let (mut stream, _) = listener.accept()?;
+        stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let mut reader = BufReader::new(&stream);
+        let mut request = String::new();
+        while !request.ends_with("\r\n\r\n") {
+            if reader.read_line(&mut request)? == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+        }
+        write!(
+            stream,
+            "HTTP/1.1 {status_and_headers}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )?;
+        Ok(request)
+    }
+
+    #[test]
+    fn anonymous_token_is_requested_on_challenge_and_reused_only_at_the_registry()
+    -> anyhow::Result<()> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        let registry = Registry::local_test(&endpoint);
+        let server = std::thread::spawn(move || -> io::Result<_> {
+            let challenge = format!(
+                "401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"{endpoint}/token\",service=\"mirror\",scope=\"repository:org/app:pull,push\""
+            );
+            let redirect = format!("307 Temporary Redirect\r\nLocation: {endpoint}/storage");
+            Ok([
+                reply(&listener, &challenge, "")?,
+                reply(&listener, "200 OK", r#"{"access_token":"public"}"#)?,
+                reply(&listener, "200 OK", "manifest")?,
+                reply(&listener, &redirect, "")?,
+                reply(&listener, "200 OK", "layer")?,
+            ])
+        });
+        let mut repository = Repository {
+            registry: &registry,
+            name: "org/app",
+            authorization: None,
+        };
+        assert_eq!(
+            repository.get("manifests", "v1")?.read_to_string()?,
+            "manifest"
+        );
+        assert_eq!(repository.get("blobs", "blob")?.read_to_string()?, "layer");
+        let [first, token, retry, blob, redirected] = server.join().unwrap()?;
+        assert!(first.starts_with("GET /v2/org/app/manifests/v1 "));
+        assert!(
+            token.starts_with("GET /token?service=mirror&scope=repository%3Aorg%2Fapp%3Apull "),
+            "{token}"
+        );
+        assert_eq!(first.lines().next(), retry.lines().next());
+        assert!(blob.starts_with("GET /v2/org/app/blobs/blob "));
+        assert!(redirected.starts_with("GET /storage "));
+        for request in [first, token, redirected] {
+            assert!(!request.to_ascii_lowercase().contains("authorization:"));
+        }
+        for request in [retry, blob] {
+            assert!(
+                request
+                    .lines()
+                    .any(|line| line.eq_ignore_ascii_case("Authorization: Bearer public"))
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn registry_tokens_may_include_both_fields() -> anyhow::Result<()> {

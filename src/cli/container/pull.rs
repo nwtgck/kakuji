@@ -10,7 +10,7 @@ use super::Platform;
 
 #[derive(Args)]
 pub(super) struct PullArgs {
-    /// Image name with an optional tag or digest.
+    /// Image name with an optional registry, tag or digest.
     #[arg(value_name = "IMAGE")]
     image: ImageReference,
     /// Select the platform when the registry offers multiple variants.

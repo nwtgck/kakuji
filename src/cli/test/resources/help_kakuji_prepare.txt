@@ -6,7 +6,7 @@ Arguments:
   [SOURCE]  Local Docker tar or an image name with --image. Omit or use '-' to read a tar from stdin
 
 Options:
-      --image          Interpret SOURCE as a Docker Hub image name
+      --image          Interpret SOURCE as an image name. The registry defaults to Docker Hub
       --pull <PULL>    Control when to pull a named image. Requires --image [default: missing] [possible values: missing, always, never]
   -o, --output <FILE>  Write to this file. The default is standard output
   -h, --help           Print help

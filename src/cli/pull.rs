@@ -8,7 +8,7 @@ use crate::image::registry::ImageReference;
 
 #[derive(Args)]
 pub(super) struct PullArgs {
-    /// Public Docker Hub image name with an optional tag or digest.
+    /// Public image name with an optional registry, tag or digest.
     #[arg(long, value_name = "NAME")]
     image: ImageReference,
 }
@@ -27,11 +27,16 @@ mod tests {
 
     #[test]
     fn pull_takes_an_explicit_image_name() -> anyhow::Result<()> {
-        let cli = Cli::try_parse_from(["kakuji", "pull", "--image", "ubuntu"])?;
-        let Command::Pull(args) = cli.command else {
-            panic!("Expected pull");
-        };
-        assert_eq!(args.image.to_string(), "docker.io/library/ubuntu:latest");
+        for (name, canonical) in [
+            ("ubuntu", "docker.io/library/ubuntu:latest"),
+            ("GHCR.IO/org/image", "ghcr.io/org/image:latest"),
+        ] {
+            let cli = Cli::try_parse_from(["kakuji", "pull", "--image", name])?;
+            let Command::Pull(args) = cli.command else {
+                panic!("Expected pull");
+            };
+            assert_eq!(args.image.to_string(), canonical);
+        }
         for args in [
             vec!["pull"],
             vec!["pull", "ubuntu"],

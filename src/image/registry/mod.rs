@@ -1,5 +1,6 @@
 use crate::diagnostic::ensure;
 use crate::image::{ImageError, ImageResult};
+mod challenge;
 mod client;
 mod reference;
 
@@ -39,7 +40,7 @@ impl ImageStore {
         self.pull_from(
             executable,
             reference,
-            &client::Registry::docker_hub(),
+            &client::Registry::new(reference),
             progress,
         )
     }
@@ -48,7 +49,7 @@ impl ImageStore {
         &self,
         executable: &Path,
         reference: &ImageReference,
-        registry: &client::Registry<'_>,
+        registry: &client::Registry,
         progress: &mut dyn Write,
     ) -> ImageResult<String> {
         fs::create_dir_all(&self.directory)
@@ -280,6 +281,40 @@ mod tests {
             output.status.success(),
             "{}",
             String::from_utf8_lossy(&output.stderr)
+        );
+
+        // A second registry can publish the same repository and tag. It must
+        // have its own store entry, shared across both CLI surfaces.
+        let other = "mirror.example:5000/library/alpine:3";
+        let mirror = other.parse()?;
+        let output = run(&["run", "--image", "--pull=never", other], Stdio::null())?;
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Image is not stored locally"));
+        let mut progress = Vec::new();
+        store.pull_from(&executable, &mirror, &registry, &mut progress)?;
+        assert!(String::from_utf8(progress)?.starts_with(&format!("Pulling {other}\n")));
+        assert_eq!(fs::read_dir(&directory)?.count(), 2);
+        fs::remove_file(store.path(&reference))?;
+        for command in [
+            ["cont", "run", "--pull=never", other, "echo", "mirror"],
+            ["run", "--image", "--pull=never", other, "echo", "mirror"],
+        ] {
+            let output = run(&command, Stdio::null())?;
+            ensure!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(output.stdout, b"mirror\n");
+        }
+        let output = run(
+            &["prepare", "--image", "--pull=never", other],
+            Stdio::null(),
+        )?;
+        assert!(output.status.success());
+        ensure!(
+            output.stdout == fs::read(store.path(&mirror))?,
+            "Exported the wrong registry image"
         );
         Ok(())
     }

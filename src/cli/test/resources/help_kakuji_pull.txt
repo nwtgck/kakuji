@@ -3,5 +3,5 @@ Download and prepare a named image without starting a guest
 Usage: kakuji pull --image <NAME>
 
 Options:
-      --image <NAME>  Public Docker Hub image name with an optional tag or digest
+      --image <NAME>  Public image name with an optional registry, tag or digest
   -h, --help          Print help

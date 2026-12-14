@@ -1,9 +1,9 @@
-Download a public Docker Hub image
+Download a public image from a registry
 
 Usage: kakuji container pull [OPTIONS] <IMAGE>
 
 Arguments:
-  <IMAGE>  Image name with an optional tag or digest
+  <IMAGE>  Image name with an optional registry, tag or digest
 
 Options:
       --platform <PLATFORM>  Select the platform when the registry offers multiple variants [default: linux/arm64] [possible values: linux/arm64]

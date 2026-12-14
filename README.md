@@ -251,10 +251,11 @@ Kakuji serves the embedded viewer over plain HTTP without authentication. The [a
 
 ### Use a named image
 
-Use `--image` to select a public `linux/arm64` image from Docker Hub by name, tag, or digest. An omitted tag defaults to `latest`. Without `--image`, both `run` and `prepare` treat filenames as local paths.
+Use `--image` to select a public `linux/arm64` image by name, tag, or digest. Kakuji pulls anonymously over HTTPS. Include the registry host in the image name or omit it to use Docker Hub. An omitted tag defaults to `latest`. Without `--image`, both `run` and `prepare` treat filenames as local paths.
 
 ```sh
 kakuji run --image ubuntu
+kakuji run --image mcr.microsoft.com/devcontainers/base:trixie bash
 kakuji pull --image ubuntu:24.04
 kakuji run --image --pull never --memory 4G ubuntu:24.04 -- ls -la
 kakuji prepare --image ubuntu:24.04 > ubuntu.kakuji

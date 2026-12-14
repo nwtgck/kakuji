@@ -10,7 +10,7 @@ use crate::host::process::{self, PrepareOutput, PrepareSource};
 
 #[derive(Args)]
 pub(super) struct PrepareArgs {
-    /// Interpret SOURCE as a Docker Hub image name.
+    /// Interpret SOURCE as an image name. The registry defaults to Docker Hub.
     #[arg(long, requires = "source")]
     image: bool,
     /// Control when to pull a named image. Requires --image.
@@ -76,6 +76,22 @@ mod tests {
 
     use super::super::{Cli, Command};
     use super::*;
+
+    #[test]
+    fn registry_paths_are_local_unless_image_is_set() -> anyhow::Result<()> {
+        let source = "mcr.microsoft.com/devcontainers/base:trixie";
+        for (argv, named) in [
+            (vec!["kakuji", "prepare", source], false),
+            (vec!["kakuji", "prepare", "--image", source], true),
+        ] {
+            let Command::Prepare(args) = Cli::try_parse_from(argv)?.command else {
+                panic!("Expected prepare");
+            };
+            assert_eq!(args.image, named);
+            assert_eq!(args.source, Some(PathBuf::from(source)));
+        }
+        Ok(())
+    }
 
     #[test]
     fn prepare_selects_a_named_image_explicitly() -> anyhow::Result<()> {

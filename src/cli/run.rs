@@ -52,7 +52,7 @@ struct CpuArgs {
     after_help = "Use stdio: for a controller on stdin and stdout. The main command then uses stream 0 without a terminal."
 )]
 pub(super) struct RunArgs {
-    /// Interpret SOURCE as a Docker Hub image name. Reuse images from pull and container pull.
+    /// Interpret SOURCE as an image name. The registry defaults to Docker Hub. Reuse images from pull and container pull.
     #[arg(long)]
     image: bool,
     /// Control when to pull a named image. Requires --image.
@@ -325,12 +325,23 @@ mod tests {
 
     #[test]
     fn image_is_an_explicit_source_mode() -> anyhow::Result<()> {
-        for name in ["ubuntu", "ubuntu:latest", "./ubuntu:latest", "images/app"] {
+        let registry_image = "mcr.microsoft.com/devcontainers/base:trixie";
+        for name in [
+            "ubuntu",
+            "ubuntu:latest",
+            "./ubuntu:latest",
+            "images/app",
+            registry_image,
+        ] {
             let args = parse(&[name, "--tty"])?;
             assert!(!args.image);
             assert_eq!(args.source, name);
             assert!(args.tty);
         }
+        let args = parse(&["--image", registry_image, "bash", "-l"])?;
+        assert!(args.image);
+        assert_eq!(args.source, registry_image);
+        assert_eq!(args.command, ["bash", "-l"]);
         let args = parse(&["--image", "--memory", "4G", "ubuntu", "ls", "-la"])?;
         assert!(args.image);
         assert_eq!(args.source, "ubuntu");
