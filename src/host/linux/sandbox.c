@@ -1,4 +1,5 @@
-#define _GNU_SOURCE
+/* Use the portable strtol symbol when building for musl with glibc headers. */
+#define _DEFAULT_SOURCE 1
 #include <errno.h>
 #include <limits.h>
 #include <linux/audit.h>
@@ -16,9 +17,18 @@
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <asm/ioctls.h>
 #include <asm/termbits.h>
 #include <linux/falloc.h>
-#include <sys/ioctl.h>
+
+/* The worker uses the host syscall ABI, even when the guest is arm64. */
+#if defined(__aarch64__) && defined(__AARCH64EL__) && defined(__LP64__)
+#define WORKER_ARCH AUDIT_ARCH_AARCH64
+#elif defined(__x86_64__) && defined(__LP64__)
+#define WORKER_ARCH AUDIT_ARCH_X86_64
+#else
+#error "Unsupported Linux worker ABI"
+#endif
 
 #define ALLOW(nr) \
     BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_##nr, 0, 1), \
@@ -34,7 +44,7 @@
 /* The worker operates on explicitly supplied FDs and non-executable memory. */
 static struct sock_filter filter[] = {
     BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
-    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_AARCH64, 1, 0),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, WORKER_ARCH, 1, 0),
     BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
     BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
     ALLOW(read),
@@ -52,6 +62,10 @@ static struct sock_filter filter[] = {
     ALLOW(lseek),
     ALLOW(getrandom),
     ALLOW(clock_gettime),
+#ifdef SYS_poll
+    /* Rust checks the standard descriptors via libc poll() at startup. */
+    ALLOW(poll),
+#endif
     ALLOW(ppoll),
     ALLOW(brk),
     ALLOW_NONEXEC(mmap),

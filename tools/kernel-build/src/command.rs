@@ -6,51 +6,37 @@ use std::process::Command;
 use anyhow::Context as _;
 
 pub(crate) fn compile_guest_init(repo: &Path, output: &Path) -> BuildResult<()> {
+    // PID 1 ships inside every host executable and runs before the image
+    // supplies a userspace. Use the same self-contained musl target on all hosts.
+    const INIT_TARGET: &str = "aarch64-unknown-linux-musl";
     let target = repo.join("target/guest-init");
     checked(
         Command::new(env!("CARGO"))
             .args(["rustc", "--release", "--locked", "--manifest-path"])
             .arg(repo.join("guest/init/Cargo.toml"))
-            .args(["--target", "aarch64-unknown-linux-gnu", "--"])
-            .args(["-C", "target-feature=+crt-static", "-C", "strip=symbols"])
+            .args(["--target", INIT_TARGET, "--"])
+            .args(["-C", "linker=rust-lld", "-C", "strip=symbols"])
             .env("CARGO_TARGET_DIR", &target),
     )?;
-    std::fs::copy(
-        target.join("aarch64-unknown-linux-gnu/release/kakuji-init"),
-        output,
-    )?;
+    std::fs::copy(target.join(INIT_TARGET).join("release/kakuji-init"), output)?;
     Ok(())
 }
 
-fn worker_compiler() -> Command {
-    let mut command = clang();
-    command.args(["-std=c17", "-O2", "-Wall", "-Wextra", "-Werror"]);
-    command
-}
-
-pub(crate) fn compile_worker_sandbox(repo: &Path, output: &Path) -> BuildResult<()> {
-    checked(
-        worker_compiler()
-            .arg("-c")
-            .arg(repo.join("src/host/linux/sandbox.c"))
-            .arg("-o")
-            .arg(output),
-    )
-}
-
-#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[cfg(all(test, target_os = "linux"))]
 #[test]
 fn worker_hardening_is_optional_and_independent() -> anyhow::Result<()> {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src/host/linux/test/sandbox.c");
     let directory = tempfile::tempdir()?;
     let binary = directory.path().join("sandbox-test");
-    checked(worker_compiler().arg(source).arg("-o").arg(&binary))?;
+    checked(
+        Command::new(env::var_os("CLANG").unwrap_or_else(|| "clang".into()))
+            .args(["-std=c17", "-O2", "-Wall", "-Wextra", "-Werror"])
+            .arg(source)
+            .arg("-o")
+            .arg(&binary),
+    )?;
     checked(Command::new(binary).env_clear())?;
     Ok(())
-}
-
-fn clang() -> Command {
-    Command::new(env::var_os("CLANG").unwrap_or_else(|| "clang".into()))
 }
 
 fn checked(command: &mut Command) -> BuildResult<()> {
@@ -62,22 +48,36 @@ fn checked(command: &mut Command) -> BuildResult<()> {
     Ok(())
 }
 
-// Use Git's tree even on hosts where the submodule checkout cannot
-// represent two names that differ only in case.
 pub(crate) fn linux_source(repo: &Path, work: &Path) -> BuildResult<std::path::PathBuf> {
-    let commit = Command::new("git")
-        .current_dir(repo)
-        .args(["rev-parse", "HEAD:kernel/linux"])
-        .output()?;
-    ensure!(commit.status.success(), "Cannot resolve the Linux gitlink");
-    let id = std::str::from_utf8(&commit.stdout)?.trim();
+    // Git preserves names that differ only by case. The release archive
+    // already contains that tree and records its revision without Git.
+    let checkout = repo.join(".git").try_exists()?;
+    let id = if checkout {
+        let commit = Command::new("git")
+            .current_dir(repo)
+            .args(["rev-parse", "HEAD:kernel/linux"])
+            .output()?;
+        ensure!(commit.status.success(), "Cannot resolve the Linux gitlink");
+        std::str::from_utf8(&commit.stdout)?.trim().to_owned()
+    } else {
+        std::fs::read_to_string(repo.join("REVISIONS"))?
+            .lines()
+            .find_map(|line| line.strip_prefix("Linux "))
+            .unwrap_or_default()
+            .to_owned()
+    };
     ensure!(
         id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit()),
         "Invalid kernel revision"
     );
     // Older builds modified the extracted sources without changing the Git
     // revision. Never reuse their source tree or its Kbuild output.
-    let identity = format!("archive-v2 {id}");
+    let origin = if checkout {
+        "archive-v2"
+    } else {
+        "source-package"
+    };
+    let identity = format!("{origin} {id}");
     let stamp = work.join("source-id");
     let source = work.join("linux");
     if source.try_exists()? || work.join("out").try_exists()? {
@@ -92,9 +92,17 @@ pub(crate) fn linux_source(repo: &Path, work: &Path) -> BuildResult<std::path::P
         return Ok(source);
     }
     let temp = tempfile::tempdir_in(work)?;
-    let mut archive = Command::new("git")
+    let mut pack = if checkout {
+        let mut git = Command::new("git");
+        git.args(["archive", &id]);
+        git
+    } else {
+        let mut tar = Command::new("tar");
+        tar.args(["-cf", "-", "."]);
+        tar
+    };
+    let mut archive = pack
         .current_dir(repo.join("kernel/linux"))
-        .args(["archive", id])
         .stdout(std::process::Stdio::piped())
         .spawn()?;
     let pipe = archive.stdout.take().expect("archive output was piped");
@@ -111,6 +119,28 @@ pub(crate) fn linux_source(repo: &Path, work: &Path) -> BuildResult<std::path::P
     std::fs::write(stamp, identity)?;
     std::fs::rename(temp.path(), &source)?;
     Ok(source)
+}
+
+#[test]
+fn source_package_needs_no_git_metadata() -> anyhow::Result<()> {
+    let package = tempfile::tempdir()?;
+    let repo = package.path();
+    let tree = repo.join("kernel/linux");
+    std::fs::create_dir_all(&tree)?;
+    std::fs::write(tree.join("Makefile"), "original")?;
+    let work = tempfile::tempdir()?;
+    let revisions = repo.join("REVISIONS");
+    std::fs::write(&revisions, "Linux invalid\n")?;
+    assert!(linux_source(repo, work.path()).is_err());
+    std::fs::write(&revisions, format!("Linux {}\n", "1".repeat(40)))?;
+    let copy = linux_source(repo, work.path())?;
+    assert_eq!(std::fs::read_to_string(copy.join("Makefile"))?, "original");
+    std::fs::write(copy.join("Makefile"), "configured")?;
+    assert_eq!(std::fs::read_to_string(tree.join("Makefile"))?, "original");
+    assert_eq!(linux_source(repo, work.path())?, copy);
+    std::fs::write(&revisions, format!("Linux {}\n", "2".repeat(40)))?;
+    assert!(linux_source(repo, work.path()).is_err());
+    Ok(())
 }
 
 pub(crate) fn linux(source: &Path, build: &Path) -> BuildResult<()> {

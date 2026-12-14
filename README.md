@@ -10,343 +10,298 @@
 > [!NOTE]
 > Most of this codebase was written by AI, with less human review than usual but enough for the author to feel comfortable with its security and privacy.
 
-Kakuji aims to make Linux software easy to run and distribute across operating systems. Its approach is to run a Rust translation of the Linux kernel, with a separate kernel instance for each environment. Starting an environment should be as easy as launching a local command, without requiring elevated privileges.
+Linux in an unprivileged process. Full root privileges inside, ordinary user privileges outside. Boots to a shell in under a second, powered by a Linux kernel translated into safe Rust.
 
-Kakuji means "each individually" in Japanese. Its first part, *kaku*, also sounds like the Japanese word for "core" or "nucleus".
+```bash
+kakuji run ./app.tar                 # Run a Docker image archive entirely offline
+kakuji run ./app.kakuji              # Run a prepared image for faster startup
+kakuji run --image python:3.14-slim  # Run an image from Docker Hub or another registry
 
-## Usage
+# Read the guest kernel's boot log
+kakuji run --image alpine:3 dmesg
 
-Each `kakuji run` starts a fresh Linux guest from a `linux/arm64` image. Changes inside the guest disappear when it exits. The original image stays unchanged. Use a [writable host share](#share-host-files) to keep files between runs.
+# Mount a temporary filesystem
+kakuji run --image alpine:3 mount -t tmpfs tmpfs /mnt
 
-Kakuji has been tested on Linux ARM64. See [Build](#build) for setup instructions.
+# Create new namespaces and see ps running as PID 1
+kakuji run --image alpine:3 unshare -muinp --fork --mount-proc ps aux
 
-Try Python without installing Docker. Kakuji downloads the image from Docker Hub on first use, and Python prints `42`.
-
-```sh
-kakuji run --image python:3.14-slim python3 -c 'print(6 * 7)'
+# Create a virtual network interface
+kakuji run --image alpine:3 tunctl -t tap0
 ```
 
-For offline use, save the image as `app.tar` and pass its path to Kakuji. The export command requires [Docker API 1.48 or later](https://docs.docker.com/reference/cli/docker/image/save/#save-a-specific-platform---platform).
+[`kakuji run --help`](src/cli/test/resources/help_kakuji_run.txt)
 
-```sh
-docker pull --platform linux/arm64 python:3.14-slim
-docker save --platform linux/arm64 -o app.tar python:3.14-slim
+You can run all four Alpine examples as an ordinary user on the host, with no special permission flags. In Docker, by contrast, similar operations often require [relaxing the default security restrictions](https://docs.docker.com/engine/containers/run/#runtime-privilege-and-linux-capabilities) with `--cap-add`, `--device` or, in some cases, `--privileged`.
 
-kakuji run ./app.tar
-kakuji run ./app.tar python3
-kakuji run ./app.tar -- ls -la
+Kakuji means "each individually" in Japanese. The name also plays on *kaku* ("core") because each environment has its own Linux kernel.
+
+## Philosophy
+
+### Portable by design
+
+Linux environments should be as easy to distribute as files.
+
+- One executable includes the Linux kernel, init program and browser GUI.
+- A Docker image archive or a prepared `.kakuji` file is enough to run offline.
+- A registry is optional. You can pull an image once and take it with you.
+
+### Unprivileged by design
+
+You can give a program root privileges in its own Linux environment while keeping the host's existing restrictions in place.
+
+- Independent filesystems, processes and network stacks.
+- Software virtualization without KVM or other hardware virtualization support.
+- Guest-local [mounts and FUSE](docs/usage.md#mount-a-directory-inside-the-guest), [TUN/TAP](docs/usage.md#create-a-virtual-network-interface-inside-a-guest) and namespaces.
+- Explicit access to host files and external networks.
+
+### Linux environments as processes
+
+No daemon is required. Each guest lives only as long as its main command runs.
+
+```bash
+printf 'print(6 * 7)\n' | kakuji run --image python:3.14-slim python3
 ```
 
-Programs in the same guest can reach each other on `127.0.0.1`. [Outbound connections](#outbound-network-access) require explicit permission. Some ARM64 instructions and devices are still unsupported.
+This prints `42`. Run the same command without the pipe in a terminal to get a Python prompt.
 
-By default each guest gets a quarter of the host's RAM, with a minimum of 64 MiB and a maximum of 4 GiB. On Linux this accounts for visible cgroup v2 memory limits. If the host limit cannot be determined, the default is 1 GiB. Use `kakuji run --memory 1G ./app.tar bash` to choose a size from 64 MiB to 64 GiB in multiples of 4 KiB. Linux reserves part of that memory for itself. Kakuji allocates host memory on demand and can return free pages while the guest is running.
+- [Standard streams, exit status and automatic terminal detection](docs/usage.md#commands-and-terminals).
+- [Environment variables](docs/usage.md#guest-environment-variables) you choose to pass in.
+- [Memory allocated on demand](docs/usage.md#memory-and-cpus) and returned to the host as Linux frees pages.
+- A fresh filesystem on every run. The source image stays unchanged.
 
-Each guest has one virtual CPU. `--host-cpus` sets an upper limit on the host CPUs that can execute guest instructions at once. The default is 1. Raising the limit does not yet enable parallel execution. Host I/O threads are outside this limit.
+For shells and small scripts, try `--memory 1g` if the default guest RAM limit is higher than 1 GiB. A lower limit can reduce host memory use even when the guest is idle, especially if you run several guests at once.
 
-To skip layer decompression on subsequent runs, choose one of the three ways below to prepare the image. Use the same version of Kakuji to prepare and run it.
-
-```sh
-kakuji prepare ./app.tar -o ./app.kakuji
-kakuji prepare ./app.tar > ./app.kakuji
-docker save --platform linux/arm64 python:3.14-slim | kakuji prepare > ./app.kakuji
-kakuji run ./app.kakuji
+```bash
+kakuji run --memory 1g --image python:3.14-slim bash
 ```
 
-The image's default command runs when only the image path is given. Extra arguments replace the image's `Cmd` and are appended to its `Entrypoint` when one is configured.
+## Host access
 
-When all three standard streams use the same terminal, Kakuji opens a guest pseudoterminal. If the image does not set `TERM`, Kakuji supplies `TERM=xterm` for the pseudoterminal. Use the host shell to pipe input into a guest or redirect standard output and standard error independently.
+### Files
 
-```sh
-printf 'print("Hello from Kakuji")\n' | kakuji run ./app.tar python3 > output.txt
-kakuji run ./app.tar bash
+Give the guest read-only access to input files and a writable directory for results. Changes to writable shares affect the host immediately and persist after the guest exits.
+
+```bash
+mkdir -p data results
+echo hello > data/message
+kakuji run --mount ./data=/data --mount-rw ./results=/out --image alpine:3 cp /data/message /out/copy
+cat results/copy
 ```
 
-`--tty` forces a pseudoterminal and combines the guest's standard output and standard error. `--no-tty` keeps the streams separate. In an interactive shell, Ctrl+C and Ctrl+Z are sent to the foreground guest job.
+[Sharing files and directories](docs/usage.md#share-host-files)
 
-### Run another command in a guest
+### Network
 
-Start a guest with a control socket in a private directory. Keep the shell open.
+Outbound connections are denied by default. Each guest has its own loopback interface. Allow outbound TCP to selected destinations or forward individual TCP or UDP ports.
 
-```sh
-kakuji run --control ./dev.sock ./app.tar bash
+```bash
+# Allow one destination
+kakuji run --allow-net example.com:443 --image alpine:3 sh
+
+# Serve a guest directory at http://127.0.0.1:8080 on the host
+kakuji run --port 8080=8000 --image python:3.14-slim python3 -m http.server 8000 --directory /tmp
+
+# Let the guest reach a database on the host
+kakuji run --port guest:5432=host:5432 --image alpine:3 sh
 ```
 
-From another terminal in that directory, use the same guest and its files.
+[Outbound permissions](docs/usage.md#outbound-network-access) · [Port forwarding](docs/usage.md#port-forwarding)
 
-```sh
-printf 'hello\n' | kakuji exec ./dev.sock -- wc -c
+## Control
+
+You can inspect a running guest from the host without installing any tools in the image.
+
+Keep a shell open in one terminal.
+
+```bash
+kakuji run --control ./dev.sock --image python:3.14-slim bash
+```
+
+From a second terminal in the same directory, run more commands in that guest.
+
+```bash
 kakuji exec ./dev.sock -- python3
+printf 'hello\n' | kakuji exec ./dev.sock -- wc -c
 ```
 
-Each additional command starts with the guest's initial user, working directory and environment. A later `cd` or `export` in the first shell applies only to that shell and its children. The usual terminal detection, `--tty` and `--no-tty` work with `exec`. You can run up to 16 additional commands at once in each guest. Disconnecting signals the process groups started through that connection. Exiting the original command ends the guest.
+### What you can control
 
-You can also use a loopback port such as `--control 8080` and `kakuji exec 8080 -- ls`. Anyone who can connect can execute guest commands and access files shared with the guest. TCP and HTTP control endpoints have no authentication or encryption. Use them only if you trust other users and processes on the host.
+A single connection can carry multiple commands and live events.
 
-For HTTP clients, select `--control http://127.0.0.1:8080` or `--control http+unix:./dev.sock` explicitly. The GUI listener is independent.
+- `exec` starts another command in the same guest with its own input and output streams.
+- `inspect` lists processes and reports memory usage even if the image has no `ps` or `free`.
+- `events.subscribe` lets you see when a program tries to reach a blocked destination or calls an unsupported syscall.
 
-#### Control a guest over standard input and output
+### How to connect
 
-When a program or an AI agent launches Kakuji as a subprocess, use `--control stdio:` with dedicated pipes. The parent can start additional commands, inspect guest processes and subscribe to events without opening a control port or creating a socket file. Keep the pipe handles private to the controller.
+A program or AI agent can launch Kakuji as a subprocess and [control the guest through its pipes](docs/usage.md#control-a-guest-over-standard-input-and-output). With `stdio:`, there's no listening port or socket file. This works even in a sandbox that blocks listening sockets.
 
-Kakuji reserves stdin and stdout for the protocol. The main command uses stream 0. This example sends a line to `cat` and closes its input.
+<details>
+<summary>Try the same <code>wc -c</code> example over standard input and output</summary>
 
-```sh
-kakuji run --control stdio: ./app.tar -- cat <<'EOF'
+This example uses a local copy of Alpine. Run `kakuji pull --image alpine:3` once where downloads are allowed, or replace `--image --pull never alpine:3` with `./alpine.tar`.
+
+Send `hello` and a newline to the main command (stream 0), then close its input.
+
+```bash
+kakuji run --control stdio: --image --pull never alpine:3 wc -c <<'EOF'
 {"jsonrpc":"2.0","method":"data","params":{"stream":0,"fd":"stdin","data":"hello\n"}}
 {"jsonrpc":"2.0","method":"eof","params":{"stream":0,"fd":"stdin"}}
 EOF
 ```
 
-The first message enables output. The controller reads JSON lines containing guest output, end-of-stream notifications and the exit status. Kakuji writes its own diagnostics to stderr.
+Kakuji replies with one JSON object per line on stdout. The first message carries the byte count. Keep reading until the `exit` message.
 
-#### Explore the protocol
+```json
+{"jsonrpc":"2.0","method":"data","params":{"stream":0,"fd":"stdout","data":"6\n"}}
+```
 
-Explore the protocol offline with the same Kakuji binary. Add `--json` to any of these commands for machine-readable output. The protocol and prepared image format can change independently.
+</details>
 
-```sh
+| `kakuji run` option | Connection |
+| --- | --- |
+| `--control stdio:` | Standard input and output |
+| `--control ./dev.sock` | Unix domain socket |
+| `--control 8080` | TCP on `127.0.0.1` |
+| `--control http://127.0.0.1:8080` | [HTTP](src/cli/test/resources/spec/http.txt) over TCP |
+| `--control http+unix:./dev.sock` | [HTTP](src/cli/test/resources/spec/http.txt) over a Unix domain socket |
+
+Keep endpoints private. Anyone who can connect can run commands in the guest and access its shared resources.
+
+### Explore the protocol offline
+
+Control uses JSON-RPC 2.0 with newline-delimited JSON or CBOR sequences. The specification is built into Kakuji.
+
+```bash
 kakuji control spec
 kakuji control spec exec
-kakuji control spec inspect
+kakuji control spec inspect --json
 kakuji control spec events subscribe
-kakuji control spec http
-kakuji control spec --all
 ```
 
-You can also [browse the protocol by topic](src/cli/test/resources/spec/) or [read the full specification](src/cli/test/resources/spec/all.txt) on GitHub. The CLI tests compare these files with the output of `kakuji control spec`.
+[Control examples](docs/usage.md#run-another-command-in-a-guest) · [All operations](src/cli/test/resources/spec/overview.txt) · [Full specification](src/cli/test/resources/spec/all.txt)
 
-### Guest environment variables
+## Images
 
-```sh
-kakuji run -e MODE=dev --env LABEL= --env LANG ./app.tar python3
-kakuji container run --env-file ./app.env -e MODE=dev python:3.14-slim
+### Run offline
+
+Export an ARM64 image once on a machine with Docker. You can then copy `python.tar` to a machine with Kakuji and run it offline.
+
+```bash
+docker pull --platform linux/arm64 python:3.14-slim
+docker save --platform linux/arm64 -o python.tar python:3.14-slim
+
+kakuji run ./python.tar
+kakuji run ./python.tar bash
+kakuji run ./python.tar -- ls -la
 ```
 
-Kakuji supplies missing `HOME`, `HOSTNAME` and `PATH` values and sets `TERM=xterm` for a terminal if the image omits it. The default `HOME` comes from the guest account in `/etc/passwd` and falls back to `/`.
+### Prepare once, run repeatedly
 
-Both commands accept repeated `-e` or `--env` options. Use `NAME=value` to set a variable, `NAME=` for an empty value, or `NAME` to inherit the host value. If the host has no such variable, a bare name removes it from the guest. The last option for each name wins.
+A prepared image skips layer decompression at startup. Use the same Kakuji version to prepare and run it.
 
-Only `container run` accepts Docker-style `--env-file` options. Files are read in order before explicit options. Each line contains `NAME=value` or a host variable name. Missing host names, blank lines and lines starting with `#` are skipped. Quotes and dollar signs in values are literal.
-
-### Share host files
-
-Use `--mount` to share an existing host file or directory as read-only. Use `--mount-rw` to let the guest change it. Writes and deletions affect the host immediately and persist after the guest exits. Repeat either option to share more paths.
-
-```sh
-mkdir -p data results
-kakuji run --mount ./data=/data ./app.tar -- ls -la /data
-kakuji run --mount host:./data=guest:/data --mount-rw ./results=/out ./app.tar -- sh -c 'ls /data > /out/files'
-kakuji cont run -v ./data:/data:ro -v ./results:/out alpine:3 sh -c 'ls /data > /out/files'
+```bash
+kakuji prepare ./python.tar > python.kakuji
+kakuji run ./python.kakuji python3
 ```
 
-The short form `./data=/data` means `host:./data=guest:/data`. Guest destinations must be absolute and must not overlap. Kakuji creates missing parent directories in the guest. The reverse direction (`guest:/data=host:./data`) is reserved and returns an error. Docker-style `container run -v` and `--volume` default to read-write and accept `:ro` and `:rw` for bind mounts.
+<details>
+<summary>Example timings on Linux ARM64</summary>
 
-Kakuji opens shared files on demand. Symlinks inside a share resolve in the guest namespace. Share only paths you intend to expose to the guest. Host shares do not support special files, hard link creation, changes of ownership, or shared memory mappings.
+These timings come from a release build running in a Linux ARM64 VM on Apple Silicon with a local `python:3.14-slim` image. Each command boots a fresh Linux kernel, runs the program and shuts down the guest. The `real` line shows the elapsed time.
 
-Share the containing directory if your editor replaces files when saving. A single-file mount stays attached to the original file. Use polling to detect host edits in the guest. Shared files appear to belong to guest root, so a non-root user may be unable to reopen a file they created with private permissions.
+```console
+$ time kakuji run ./python.kakuji /bin/true
 
-### Mount a directory inside the guest
+real    0m0.314s
+user    0m0.236s
+sys     0m0.043s
 
-You can run `mount --bind` as root inside the guest without elevated privileges on the host. Both paths refer to the same guest directory until you unmount it. This example prints `hello` and leaves the host filesystem unchanged.
+$ time kakuji run ./python.kakuji python3 -c 'print(6 * 7)'
+42
 
-```sh
-kakuji run ./app.tar -- sh -ec '
-  mkdir /data /view
-  mount --bind /data /view
-  echo hello > /data/message
-  cat /view/message
-  umount /view
-'
+real    0m0.812s
+user    0m0.735s
+sys     0m0.030s
+
+$ time kakuji run ./python.tar python3 -c 'print(6 * 7)'
+42
+
+real    0m1.141s
+user    0m0.918s
+sys     0m0.167s
 ```
 
-The guest also supports FUSE. A filesystem server can use `/dev/fuse` inside the guest without installing FUSE on the host.
+</details>
 
-### Create a virtual network interface inside a guest
+### Use a registry
 
-Kakuji provides `/dev/net/tun` in each guest. Guest root can create TUN and TAP interfaces without root privileges on the host or access to a host TUN/TAP device. For example, use Alpine's BusyBox tools to create a TAP interface, assign it an address, inspect it and remove it. The interface and its routes belong to this guest alone.
+With `--image`, Kakuji downloads a missing image from Docker Hub or another public registry. Pulling an image does not give the guest network access.
 
-```sh
-kakuji run --image alpine:3 -- sh -ec '
-  tunctl -t tap0
-  ifconfig tap0 192.0.2.1 netmask 255.255.255.0 up
-  ip addr show
-  tunctl -d tap0
-'
-```
-
-Creating a TUN or TAP interface does not connect the guest to the host network.
-
-### Guest event log
-
-Use `--event-log PATH` to diagnose a guest without mixing diagnostics into its output. Kakuji creates a new file on the host with owner-only permissions. Choose a fresh path for each run. You can read the JSON Lines file while the guest is running.
-
-```sh
-kakuji run --event-log ./events.jsonl --allow-net example.com:443 ./app.tar bash
-```
-
-Each record includes the elapsed time in microseconds (`elapsed_us`) and one of these events.
-
-- `syscall.unsupported` records an `ENOSYS` result with the AArch64 syscall number and its name when known. Programs sometimes probe a feature and successfully fall back.
-- `cpu.exception` records an undefined instruction, breakpoint or alignment fault. Linux decides how to handle the exception. The program may continue running.
-- `network.denied` records a DNS lookup or TCP connection rejected by an outbound permission rule. A connection that fails after authorization does not produce this event.
-
-The guest process and thread IDs (`pid` and `tid`) are available for syscall and CPU events. Both are `null` for network denials.
-
-The log can contain guest addresses, hostnames and IP addresses. Kakuji omits command text, environment variables and packet contents. Repeated events produce separate lines. A write failure stops logging and produces a warning while the guest continues.
-
-### Guest profiling
-
-`--profile PATH` writes timing data to a new owner-only JSON Lines file. To view updates during an interactive session, run `tail -f ./profile.jsonl` in another terminal. You can also use `--event-log` with a separate path. Both files use the same monotonic clock, starting in the worker before image loading. Image downloads and launcher startup are outside the measurement.
-
-```sh
-kakuji run --profile ./profile.jsonl --event-log ./events.jsonl ./app.tar bash
-```
-
-- `profile.start` marks the start of setup. `profile.ready` marks the point just before the guest kernel begins executing.
-- `profile.sample` gives cumulative totals roughly once a second while the guest runs, including while it waits for input. `profile.finish` adds the guest exit code, or `null` if the worker encountered an error.
-- `stdio.input` marks delivery of input to the guest console. `stdio.output` marks the first output and the first output after input. Terminal echo or a background job can produce output before the command finishes.
-
-Times are in microseconds. For a breakdown of elapsed time, add `setup_us`, `cpu_us`, `syscall_us`, `idle_us` and `other_us`. Use `user_us` and `kernel_us` to compare time spent running applications and Linux. Those counters overlap the breakdown. Profiling adds overhead and is off by default.
-
-### Outbound network access
-
-Outbound connections are denied by default. Guest loopback at `127.0.0.1` stays inside the guest unless a port is explicitly forwarded to the host. Use `--allow-net` to permit outbound TCP by IPv4 address, IPv4 CIDR, hostname, or hostname wildcard. Each rule can end with a destination port. Multiple rules are combined, and `--allow-net-all` allows all supported outbound TCP destinations.
-
-```sh
-kakuji run --allow-net example.com:443 --allow-net '*.example.org:443' ./app.tar
-kakuji run --allow-net 192.168.1.10 --allow-net 192.168.2.0/24:8080 ./app.tar
-```
-
-A wildcard matches subdomains at any depth and excludes the domain itself. Kakuji resolves permitted names on the host when connecting. Allowing a name such as `localhost` can give the guest access to host services. Rules apply to the TCP destination and port. Use an explicit port forward to reach a host UDP endpoint.
-
-### Port forwarding
-
-`--port SOURCE=DESTINATION` forwards TCP by default. Add `/udp` to the destination for UDP. The option can be repeated.
-
-```sh
-kakuji run --port 8080=80 ./app.tar
-kakuji run --port host:0.0.0.0:8080=guest:80 ./app.tar
-kakuji run --port guest:5432=host:5432 ./app.tar
-kakuji run --port guest:8080=host:192.168.1.10:80 ./app.tar
-kakuji run --port 5353=53/udp --port guest:5053=host:53/udp ./app.tar
-```
-
-With no endpoint prefixes the source is on the host and the destination is in the guest. A bare host port uses `127.0.0.1`. Specify `0.0.0.0` on the host to publish on all IPv4 interfaces. For a guest-to-host rule, connect to the specified port on `127.0.0.1` inside the guest. The rule grants access to that one host destination. Other outbound connections still follow the network policy.
-
-The relay connects to guest services at `127.0.0.1`. Bind the service to that address or `0.0.0.0`. The relay does not preserve the original client address.
-
-### Browser GUI
-
-Export the wland desktop image and open the URL printed by Kakuji.
-
-```sh
-docker pull --platform linux/arm64 ghcr.io/pithings/wland:0.1.0-261124-100fbf2
-docker save --platform linux/arm64 -o wland.tar ghcr.io/pithings/wland:0.1.0-261124-100fbf2
-kakuji run --gui 8080 ./wland.tar -- l3afpad
-```
-
-A bare port binds to `127.0.0.1`. An explicit address such as
-`--gui 0.0.0.0:8080` or `--gui '[::1]:8080'` selects a host interface.
-Anyone who can reach the HTTP listener can view and control the guest.
-Kakuji serves the embedded viewer over plain HTTP without authentication. The [asset notice](assets/gui/NOTICE) identifies the embedded npm package, its licenses and the corresponding sources.
-
-### Use a named image
-
-Use `--image` to select a public `linux/arm64` image by name, tag, or digest. Kakuji pulls anonymously over HTTPS. Include the registry host in the image name or omit it to use Docker Hub. An omitted tag defaults to `latest`. Without `--image`, both `run` and `prepare` treat filenames as local paths.
-
-```sh
-kakuji run --image ubuntu
+```bash
 kakuji run --image mcr.microsoft.com/devcontainers/base:trixie bash
 kakuji pull --image ubuntu:24.04
-kakuji run --image --pull never --memory 4G ubuntu:24.04 -- ls -la
+kakuji run --image --pull never ubuntu:24.04 bash
 kakuji prepare --image ubuntu:24.04 > ubuntu.kakuji
-kakuji prepare --image ubuntu:24.04 -o ubuntu.kakuji
-kakuji run ./ubuntu.kakuji -- ls -la
 ```
 
-`pull --image` downloads and prepares the image without running guest code. It prints the resolved name to standard output. `prepare --image` writes the prepared image itself to standard output or to the file specified by `-o`. Both commands send progress to standard error.
+[Local archives](docs/usage.md#local-images) · [Preparing from a pipe](docs/usage.md#prepared-images) · [Registries and pull policies](docs/usage.md#use-a-named-image)
 
-`run --image`, `prepare --image`, and `container run` share the same image store and pull policies.
+### Version compatibility
 
-| Policy | Behavior |
-| --- | --- |
-| `--pull missing` (default) | Download the image only when it is absent. |
-| `--pull never` | Use the stored image or fail if it is absent. |
-| `--pull always` | Refresh the stored image before using it. |
+Until the CLI and Kakuji's local image format stabilize, updates may introduce breaking changes to either. If a previously pulled image no longer loads, run `kakuji pull --image <name>` again. To recreate a prepared `.kakuji` file, run `kakuji prepare` again on the original `.tar`. Archives created by `docker save` use Docker's format, so you can keep running them directly.
 
-Pulling an image uses the host network. Guest network access still requires explicit permission. Each run starts a fresh guest.
+### Docker-style commands
 
-Use `container` or its alias `cont` for Docker-style options. Images pulled through either interface are available to both.
+`kakuji run` is the native interface. Its options evolve around Kakuji's own way of running Linux.
 
-```sh
-kakuji container pull --platform linux/arm64 alpine:3
-kakuji cont run --pull=never alpine:3 ls -la
-kakuji cont run -it alpine:3 sh
+`kakuji container` (alias `kakuji cont`) follows Docker's CLI conventions as it adds support for more commands and options. Both Kakuji interfaces share the same runtime and image store.
+
+```bash
+kakuji run --image python:3.14-slim bash
+docker run -it python:3.14-slim bash
+kakuji cont run -it python:3.14-slim bash
 ```
 
-With `container run`, `-i` attaches standard input and `-t` allocates a pseudoterminal. A pull prepares the image for direct file-range reads on subsequent runs.
+[Docker-style options](docs/usage.md#docker-style-commands)
 
-Use `-p` or `--publish` with Docker's single-port syntax. A missing host IP publishes on all IPv4 interfaces. A missing host port selects an available port and prints it to standard error.
+## GUI
 
-```sh
-kakuji cont run -p 127.0.0.1:8080:80 example
-kakuji cont run -p 5353:53/udp example
+Run a graphical Linux application with [wland](https://github.com/pithings/wland) and open the URL printed by Kakuji in your browser.
+
+```bash
+kakuji run --gui 8080 --image ghcr.io/pithings/wland:0.1.0-261124-100fbf2 -- l3afpad
 ```
 
-Pull progress goes to standard error. With `container pull -q`, standard output contains only the resolved image name.
+The viewer listens on `127.0.0.1` by default. [Run the GUI from a local archive](docs/usage.md#browser-gui).
 
-On Linux, named images are stored under `$XDG_DATA_HOME/kakuji/`, with `~/.local/share/kakuji/` as the default. The same directory holds all persistent Kakuji data so it can be backed up or removed together.
+## Observability
 
-## Build
+Diagnose a program without mixing diagnostics into its output.
 
-Build the guest kernel on Linux ARM64. You need Git, tar, Rust and Cargo, Clang, GNU binutils, Make, Flex, Bison, M4 and the usual Linux kernel build prerequisites. The build was tested with Rust 1.100.1 and Clang 18.1.3.
+- [`--event-log events.jsonl`](docs/usage.md#guest-event-log) records unsupported syscalls, selected CPU exceptions and denied connections.
+- [`--profile profile.jsonl`](docs/usage.md#guest-profiling) shows time spent in setup, Linux, userspace and idle waits.
+- [Control events](src/cli/test/resources/spec/events/overview.txt) let a client subscribe while a guest is running.
 
-Run the commands below from the repository root. Use a case-sensitive filesystem for the kernel build directory. The artifact output directory must not already exist.
+## How it works
 
-Install the locked GUI assets once before building. Kakuji embeds the browser
-modules and WebAssembly, so Node.js and npm are build dependencies only.
+Kakuji [translates Linux to safe Rust](tools/kernel-build/) at build time. A [software CPU](src/machine/) executes ARM64 instructions without generating machine code at runtime. Linux itself handles system calls, scheduling, virtual memory, filesystems and networking.
 
-```sh
-npm ci --prefix assets/gui --ignore-scripts
-```
+Kakuji allocates memory on demand and can return free pages to the host while the guest runs. Each guest has one virtual CPU. Some ARM64 instructions and devices are still unsupported.
 
-```sh
-git submodule update --init --depth 1 kernel/linux
-build_dir=$(mktemp -d)
-export KAKUJI_ARTIFACTS_DIR="$PWD/target/kakuji-artifacts"
-cargo run --release --locked --manifest-path tools/kernel-build/Cargo.toml -- "$build_dir" "$KAKUJI_ARTIFACTS_DIR"
-cargo build --release --locked
-export PATH="$PWD/target/aarch64-unknown-linux-gnu/release:$PATH"
-kakuji --version
-```
+## Security
 
-The [build tool](tools/kernel-build/) translates the pinned [Linux kernel](kernel/linux) to Safe Rust. Kakuji embeds the translated kernel, so you can run images without a compiler.
+Kakuji is under active development. Its isolation has not been independently audited. On Linux, Kakuji uses Landlock and seccomp as additional protections when available.
 
-On Linux, Kakuji applies Landlock and seccomp to its workers independently when available. Neither is required to run a guest.
+TCP and HTTP control endpoints and the GUI have no authentication or encryption. Anyone who can connect can control the guest. Share only the files and services you intend to expose.
 
-Cargo looks in `target/kakuji-artifacts` by default. If you regenerate the artifacts, choose a fresh output directory and set `KAKUJI_ARTIFACTS_DIR` to that path when building the CLI. You can reuse `$build_dir` for incremental builds with the same kernel revision.
+## Development
 
-### Build on Apple Silicon
+[Build from source](docs/development.md#build) · [Run tests](docs/development.md#tests) · [CLI guide](docs/usage.md)
 
-The macOS build is unverified. Generate the guest artifacts on Linux ARM64 first. Use that artifact directory on the Mac, either through a shared checkout or by copying it. Run the following from the Kakuji checkout on the Mac.
+## Licenses
 
-```sh
-npm ci --prefix assets/gui --ignore-scripts
-export KAKUJI_ARTIFACTS_DIR="$PWD/target/kakuji-artifacts"
-cargo build --release --locked
-./target/aarch64-apple-darwin/release/kakuji run ./app.tar -- python3 -c 'print(42)'
-./target/aarch64-apple-darwin/release/kakuji run --tty ./app.tar -- sh
-```
+Kakuji's original code is available under the [MIT License](LICENSE). The embedded Linux kernel and [kernel overlay](kernel/overlay/arch/kakuji) are subject to [GPLv2](https://docs.kernel.org/process/license-rules.html). Other components retain their own licenses, including [musl](LICENSES/musl-COPYRIGHT) and the [viewer](assets/gui/NOTICE).
 
-## Tests
-
-After building the artifacts, run `cargo test --release --locked`. To check shell pipelines and background jobs, export `app.tar` from the public `python:3.14-slim` image as shown under [Usage](#usage).
-
-```sh
-KAKUJI_TEST_IMAGE="$PWD/app.tar" cargo test --release --locked --test run -- --ignored shell_runs_concurrent_pipeline_stages_and_waits_for_their_status bash_can_wait_for_a_background_job_across_input_lines
-```
-
-On Linux, the following tests measure host memory use with one and four idle Bash guests and check that a running guest returns memory after releasing 64 MiB. They include the launcher and all its child processes.
-
-```sh
-KAKUJI_TEST_IMAGE="$PWD/app.tar" cargo test --release --locked --test run -- --ignored --nocapture --test-threads=1 host_memory::
-```
+Each ZIP includes `LICENSE`, third-party notices in `LICENSES/` and the source revisions in `REVISIONS`. Download `kakuji-source.tar.gz` from the same release or Actions run for the matching source, including the pinned Linux tree and build scripts. GitHub's automatic source downloads omit the Linux submodule.
