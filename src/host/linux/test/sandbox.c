@@ -1,5 +1,6 @@
 /* Simulate host capabilities only in this test executable. */
-#define _GNU_SOURCE
+#define _DEFAULT_SOURCE 1
+#undef NDEBUG
 #include <assert.h>
 #include <sys/prctl.h>
 #include <unistd.h>

@@ -57,8 +57,24 @@ fn main() -> io::Result<()> {
         )));
     }
     if target_os == "linux" {
-        let sandbox = require_artifact(&artifact_dir, "worker-sandbox.o")?;
-        println!("cargo:rustc-link-arg-bin=kakuji={}", sandbox.display());
+        // The worker uses the host ABI. Only the guest artifacts are shared
+        // across targets. Link the object directly so its constructor runs.
+        let source = "src/host/linux/sandbox.c";
+        println!("cargo:rerun-if-changed={source}");
+        let objects = cc::Build::new()
+            .file(source)
+            .std("c17")
+            .try_compile_intermediates()
+            .map_err(io::Error::other)?;
+        for object in objects {
+            println!("cargo:rustc-link-arg-bin=kakuji={}", object.display());
+        }
+        // rustc puts explicit object arguments after its system libraries.
+        // Link glibc again for references introduced by the worker, including
+        // the stack protector guard provided by the AArch64 dynamic loader.
+        if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
+            println!("cargo:rustc-link-arg-bin=kakuji=-lc");
+        }
     }
 
     println!(

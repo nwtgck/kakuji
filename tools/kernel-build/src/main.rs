@@ -135,7 +135,6 @@ fn main() -> BuildResult<()> {
         fs::rename(scratch.path().join(name), artifacts.join(name))?;
     }
     command::compile_guest_init(&repo, &artifacts.join("guest-init"))?;
-    command::compile_worker_sandbox(&repo, &artifacts.join("worker-sandbox.o"))?;
     fs::write(artifacts.join("format"), "linux-aarch64-machine-v20\n")?;
     fs::rename(&artifacts, &output)?;
     println!("{}", output.display());
