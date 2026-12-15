@@ -95,7 +95,7 @@ fn prepare(status: &mut File, input: Option<&File>) -> io::Result<u8> {
     } else {
         None
     };
-    let mut app = streams::launch(input)?;
+    let app = streams::launch(input)?;
     if let Some((relay, stream)) = ports {
         std::thread::Builder::new()
             .name("ports".into())
@@ -115,7 +115,7 @@ fn prepare(status: &mut File, input: Option<&File>) -> io::Result<u8> {
                 }
             })?;
     }
-    let status = streams::wait(&mut app)?;
+    let status = streams::wait(app)?;
     Ok(status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)) as u8)

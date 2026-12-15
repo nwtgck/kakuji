@@ -13,9 +13,11 @@ exec (client request)
     {"id":1,"jsonrpc":"2.0","result":{"stream":7}}
   Client
     {"jsonrpc":"2.0","method":"data","params":{"data":"hello\n","fd":"stdin","stream":7}}
+    {"jsonrpc":"2.0","method":"data","params":{"data":"AP8=","encoding":"base64","fd":"stdin","stream":7}}
     {"jsonrpc":"2.0","method":"eof","params":{"fd":"stdin","stream":7}}
   Server
     {"jsonrpc":"2.0","method":"data","params":{"data":"hello\n","fd":"stdout","stream":7}}
+    {"jsonrpc":"2.0","method":"data","params":{"data":"AP8=","encoding":"base64","fd":"stdout","stream":7}}
     {"jsonrpc":"2.0","method":"eof","params":{"fd":"stdout","stream":7}}
     {"jsonrpc":"2.0","method":"eof","params":{"fd":"stderr","stream":7}}
     {"jsonrpc":"2.0","method":"exit","params":{"code":0,"stream":7}}
@@ -24,7 +26,9 @@ This runtime supports up to 16 simultaneous additional commands per guest over d
 
 The command starts with the initial guest user, working directory and environment. Optional cwd and env apply only to this command. Each env entry adds or replaces a guest variable. No host variables are inherited. Default TERM=xterm applies only to terminal commands. Explicit settings take precedence. Arguments use text strings. For non-UTF-8 arguments use a JSON object with a single base64 key or a CBOR byte string. Arguments must contain no NUL bytes. The program name must be nonempty.
 
-Wait for result.stream before sending input. Use data and eof for stdin. Send base64 with the standard alphabet and padding. The server can send output before stdin closes. On a terminal, eof sends the configured EOF character in canonical mode. It sends no bytes in raw mode.
+In a JSON data notification, "data":"AP8=" with "encoding":"base64" sends the bytes 00 ff. Without encoding it sends the literal text AP8=. Use standard padded Base64 and decode each chunk independently. The base64 object used for exec arguments, paths and handle writes is invalid here. Malformed data notifications can be silently discarded. In CBOR use a byte string and omit encoding.
+
+For exec and path-based fs.write, wait for result.stream and use that number in each stdin notification. Send data, then eof when finished. Notifications omit id and receive no reply. The server can send output before stdin closes. On a terminal, eof sends the configured EOF character in canonical mode. It sends no bytes in raw mode.
 
 Read stdout and stderr concurrently. Each preserves its own byte order. A terminal merges both into stdout. After both output EOFs expect exit for a command or fs.done for a file operation. A failed notification ends the execution abnormally. A disconnect before completion leaves the result unknown.
 

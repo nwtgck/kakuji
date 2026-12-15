@@ -18,7 +18,7 @@ On direct connections fs.open keeps a Linux file open in the guest, using one co
 
 Use guest Linux PIDs from process.list or inspect. PIDs can be reused. The guest user must have permission for each operation. Check result.errno for the guest Linux error number or 0 on success.
 
-New files start with mode 0600. After result.stream send data on stdin, then eof, and wait for fs.done before using the file. Cancellation or an error can leave a partial file.
+The two fs.write examples are alternatives. Each writes the bytes 00 ff. With path, wait for result.stream, send data on stdin, then send eof. Wait for fs.done and check params.errno. If the server discards a malformed data notification, fs.done can still report errno 0 for an empty or incomplete file. Read the file back to verify its contents. New files start with mode 0600. Cancellation or an error can leave a partial file. With a handle from fs.open, include data in the fs.write request itself and check result.errno and result.count. A short write requires another request for the remaining bytes.
 
 For direct control use a Unix socket path, unix:PATH, a loopback IP and port, or tcp:IP:PORT. A port alone selects 127.0.0.1. Anyone able to connect can run guest commands and access shared files.
 
@@ -34,7 +34,9 @@ Requests carry a nonnegative integer id. Keep it unique until the result or erro
 
 The command starts with the initial guest user, working directory and environment. Optional cwd and env apply only to this command. Each env entry adds or replaces a guest variable. No host variables are inherited. Default TERM=xterm applies only to terminal commands. Explicit settings take precedence. Arguments use text strings. For non-UTF-8 arguments use a JSON object with a single base64 key or a CBOR byte string. Arguments must contain no NUL bytes. The program name must be nonempty.
 
-Wait for result.stream before sending input. Use data and eof for stdin. Send base64 with the standard alphabet and padding. The server can send output before stdin closes. On a terminal, eof sends the configured EOF character in canonical mode. It sends no bytes in raw mode.
+In a JSON data notification, "data":"AP8=" with "encoding":"base64" sends the bytes 00 ff. Without encoding it sends the literal text AP8=. Use standard padded Base64 and decode each chunk independently. The base64 object used for exec arguments, paths and handle writes is invalid here. Malformed data notifications can be silently discarded. In CBOR use a byte string and omit encoding.
+
+For exec and path-based fs.write, wait for result.stream and use that number in each stdin notification. Send data, then eof when finished. Notifications omit id and receive no reply. The server can send output before stdin closes. On a terminal, eof sends the configured EOF character in canonical mode. It sends no bytes in raw mode.
 
 Read stdout and stderr concurrently. Each preserves its own byte order. A terminal merges both into stdout. After both output EOFs expect exit for a command or fs.done for a file operation. A failed notification ends the execution abnormally. A disconnect before completion leaves the result unknown.
 
@@ -107,9 +109,11 @@ exec (client request)
     {"id":1,"jsonrpc":"2.0","result":{"stream":7}}
   Client
     {"jsonrpc":"2.0","method":"data","params":{"data":"hello\n","fd":"stdin","stream":7}}
+    {"jsonrpc":"2.0","method":"data","params":{"data":"AP8=","encoding":"base64","fd":"stdin","stream":7}}
     {"jsonrpc":"2.0","method":"eof","params":{"fd":"stdin","stream":7}}
   Server
     {"jsonrpc":"2.0","method":"data","params":{"data":"hello\n","fd":"stdout","stream":7}}
+    {"jsonrpc":"2.0","method":"data","params":{"data":"AP8=","encoding":"base64","fd":"stdout","stream":7}}
     {"jsonrpc":"2.0","method":"eof","params":{"fd":"stdout","stream":7}}
     {"jsonrpc":"2.0","method":"eof","params":{"fd":"stderr","stream":7}}
     {"jsonrpc":"2.0","method":"exit","params":{"code":0,"stream":7}}
@@ -118,10 +122,11 @@ data (client or server notification)
   Send a chunk of input or output.
   params.stream  Stream number on this connection.
   params.fd  stdin from the client, stdout or stderr from the server.
-  params.data  JSON string or CBOR byte string. Each chunk is independently decodable.
-  params.encoding (optional)  JSON only. Use base64 for binary data. Omit for UTF-8 text.
+  params.data  Always a string in JSON. Use a byte string in CBOR.
+  params.encoding (optional)  For binary data in JSON, set "encoding":"base64" alongside "data". Omit for UTF-8 text and CBOR.
   Client
     {"jsonrpc":"2.0","method":"data","params":{"data":"hello\n","fd":"stdin","stream":7}}
+    {"jsonrpc":"2.0","method":"data","params":{"data":"AP8=","encoding":"base64","fd":"stdin","stream":7}}
   Server
     {"jsonrpc":"2.0","method":"data","params":{"data":"AP8=","encoding":"base64","fd":"stdout","stream":7}}
 
@@ -172,7 +177,7 @@ fs.read (client request)
   params.count (optional)  Maximum bytes to read from a handle, up to 16384. Defaults to 16384.
   result.stream (optional)  Output stream for a path.
   result.errno (optional)  Zero on success, otherwise the guest Linux errno.
-  result.data (optional)  Bytes returned for a successful handle read, encoded like an exec argument. Empty at EOF.
+  result.data (optional)  With handle only. In JSON expect text or an object such as {"base64":"AP8="}. Empty at EOF.
   Client
     {"id":1,"jsonrpc":"2.0","method":"fs.read","params":{"path":"/proc/version"}}
   Server
@@ -186,8 +191,8 @@ fs.write (client request)
   Supply path to create or truncate and write stdin, or handle and data for one bounded write.
   params.path (optional)  Guest path, absolute or relative to the initial working directory. Use 1 to 4095 bytes without NUL, encoded like an exec argument.
   params.handle (optional)  File handle returned by fs.open on this connection.
-  params.data (optional)  For a handle, up to 16384 bytes encoded like an exec argument.
-  result.stream (optional)  Input stream for a path.
+  params.data (optional)  With handle only, up to 16384 bytes. In JSON use text or an object such as {"base64":"AP8="}. In CBOR use bytes.
+  result.stream (optional)  With path only. Send data notifications to this stream, then eof.
   result.errno (optional)  Zero on success, otherwise the guest Linux errno.
   result.count (optional)  Bytes written for a successful handle write. This can be a short write.
   Client
@@ -195,16 +200,16 @@ fs.write (client request)
   Server
     {"id":1,"jsonrpc":"2.0","result":{"stream":7}}
   Client
-    {"jsonrpc":"2.0","method":"data","params":{"data":"hello\n","fd":"stdin","stream":7}}
+    {"jsonrpc":"2.0","method":"data","params":{"data":"AP8=","encoding":"base64","fd":"stdin","stream":7}}
     {"jsonrpc":"2.0","method":"eof","params":{"fd":"stdin","stream":7}}
   Server
     {"jsonrpc":"2.0","method":"eof","params":{"fd":"stdout","stream":7}}
     {"jsonrpc":"2.0","method":"eof","params":{"fd":"stderr","stream":7}}
     {"jsonrpc":"2.0","method":"fs.done","params":{"errno":0,"stream":7}}
   Client
-    {"id":2,"jsonrpc":"2.0","method":"fs.write","params":{"data":"hello","handle":3}}
+    {"id":2,"jsonrpc":"2.0","method":"fs.write","params":{"data":{"base64":"AP8="},"handle":3}}
   Server
-    {"id":2,"jsonrpc":"2.0","result":{"count":5,"errno":0}}
+    {"id":2,"jsonrpc":"2.0","result":{"count":2,"errno":0}}
 
 fs.stat (client request)
   Stream one JSON line of Linux metadata to stdout. Mode includes the file type.

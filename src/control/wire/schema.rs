@@ -109,9 +109,9 @@ record!(Fault {
 record!(Data {
     stream: u64 => STREAM,
     fd: Fd => FD,
-    data: Value => "JSON string or CBOR byte string. Each chunk is independently decodable.",
+    data: Value => "Always a string in JSON. Use a byte string in CBOR.",
 } optional {
-    encoding: String => "JSON only. Use base64 for binary data. Omit for UTF-8 text.",
+    encoding: String => r#"For binary data in JSON, set "encoding":"base64" alongside "data". Omit for UTF-8 text and CBOR."#,
 });
 record!(Eof {
     stream: u64 => STREAM,
@@ -149,15 +149,15 @@ record!(ReadFile {} optional {
 record!(WriteFile {} optional {
     path: Value => PATH,
     handle: u64 => HANDLE,
-    data: Value => "For a handle, up to 16384 bytes encoded like an exec argument.",
+    data: Value => r#"With handle only, up to 16384 bytes. In JSON use text or an object such as {"base64":"AP8="}. In CBOR use bytes."#,
 });
 record!(ReadResult {} optional {
     stream: u64 => "Output stream for a path.",
     errno: u8 => ERRNO,
-    data: Value => "Bytes returned for a successful handle read, encoded like an exec argument. Empty at EOF.",
+    data: Value => r#"With handle only. In JSON expect text or an object such as {"base64":"AP8="}. Empty at EOF."#,
 });
 record!(WriteResult {} optional {
-    stream: u64 => "Input stream for a path.",
+    stream: u64 => "With path only. Send data notifications to this stream, then eof.",
     errno: u8 => ERRNO,
     count: u32 => "Bytes written for a successful handle write. This can be a short write.",
 });

@@ -257,9 +257,105 @@ The guest also supports FUSE. A filesystem server can use `/dev/fuse` inside the
 
 As root inside the guest, run `mount -o loop disk.img /mnt` to mount an ext4 or Btrfs filesystem from a guest file. The loop devices belong to the guest. No host privileges are required. Use an image with the appropriate filesystem tools to create disks or take Btrfs snapshots.
 
+## Simulate a disk failure
+
+Use an image with `dmsetup`, `util-linux` and `coreutils`. Create a virtual disk, tell the guest's device mapper to fail all I/O, then restore the original mapping. Flushing the buffer cache makes the next read go to the device.
+
+```bash
+kakuji run ./linux.tar -- sh -e <<'EOF'
+truncate -s 1M /disk.img
+disk=$(losetup --find --show /disk.img)
+dmsetup create demo --table "0 2048 linear $disk 0"
+dmsetup mknodes demo
+test -b /dev/mapper/demo
+echo hello > /dev/mapper/demo
+head -c 6 /dev/mapper/demo
+blockdev --flushbufs /dev/mapper/demo
+
+dmsetup reload demo --table '0 2048 error'
+dmsetup resume demo
+if head -c 6 /dev/mapper/demo; then exit 1; fi
+
+dmsetup reload demo --table "0 2048 linear $disk 0"
+dmsetup resume demo
+head -c 6 /dev/mapper/demo
+EOF
+```
+
+The first and last reads print `hello`. The middle read reports `Input/output error`. Both the disk and the mapping disappear when the guest exits.
+
 ## Use namespaces and cgroups
 
 With util-linux installed, run `unshare --user --map-root-user id -u` as a regular guest user. It prints `0` inside the new user namespace. Guest root can also create cgroup v2 groups under `/sys/fs/cgroup` to limit CPU time, memory or process counts within the guest.
+
+Give a child process 8 MiB and have it request a 32 MiB buffer.
+
+```bash
+kakuji run --image alpine:3 -- sh -e <<'EOF'
+cd /sys/fs/cgroup
+echo +memory > cgroup.subtree_control
+mkdir demo
+echo 8M > demo/memory.max
+sh -c 'echo 0 > demo/cgroup.procs; exec dd if=/dev/zero of=/dev/null bs=32M count=1' || echo "Child exited with status $?"
+grep '^oom_kill ' demo/memory.events
+echo "Parent shell is still running"
+EOF
+```
+
+The guest kernel kills the child. The parent stays outside the cgroup and prints `oom_kill 1` from its event counters.
+
+You can also give one process a different view of the system's uptime. In this example, the middle reading is one day ahead. The wall clock stays the same.
+
+```bash
+kakuji run --image python:3.14-slim -- sh -e <<'EOF'
+cat /proc/uptime
+unshare --time --fork --boottime 86400 --monotonic 86400 cat /proc/uptime
+cat /proc/uptime
+EOF
+```
+
+## Start a service with systemd
+
+Use a Debian image with systemd and util-linux installed. A new PID namespace lets systemd run as PID 1 while Kakuji's init process continues to supervise the guest. This service prints the name of PID 1 and its own cgroup, then asks systemd to exit.
+
+```bash
+kakuji run ./linux.tar -- sh -e <<'EOF'
+cat >/etc/systemd/system/demo.service <<'UNIT'
+[Unit]
+DefaultDependencies=no
+SuccessAction=exit
+FailureAction=exit
+
+[Service]
+Type=oneshot
+ExecStart=/bin/cat /proc/1/comm /proc/self/cgroup
+StandardOutput=file:/tmp/result
+UNIT
+container=kakuji unshare --pid --fork --mount-proc --uts /lib/systemd/systemd --unit=demo.service
+cat /tmp/result
+EOF
+```
+
+Expect `systemd` and `0::/system.slice/demo.service`.
+
+## Run a container with runc
+
+Use an image with runc, a statically linked BusyBox and standard shell tools. Run as root inside the guest. The example creates an OCI bundle in a temporary directory and sends a command to the inner shell over a pipe.
+
+```bash
+kakuji run ./linux.tar -- sh -e <<'EOF'
+cd "$(mktemp -d)"
+mkdir -p rootfs/bin
+cp "$(command -v busybox)" rootfs/bin/
+ln -s busybox rootfs/bin/sh
+runc spec
+sed -i 's/"terminal": true/"terminal": false/' config.json
+printf '%s\n' 'echo "PID $$"; /bin/busybox hostname; /bin/busybox ps' | runc run demo
+runc list
+EOF
+```
+
+The shell runs as PID 1 inside the container. After it exits, `runc list` shows no running containers.
 
 ## Create a virtual network interface inside a guest
 

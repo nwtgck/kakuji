@@ -4,10 +4,11 @@ use super::{device, stream_modes as mode};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::{OFlags, fcntl_setfl};
 use rustix::io::{Errno, ioctl_fionread};
-use rustix::process::{Pid, PidfdFlags, pidfd_open};
+use rustix::process::{Pid, PidfdFlags, WaitOptions, pidfd_open};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsFd;
+use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 
@@ -81,11 +82,29 @@ pub(super) fn launch(input: Option<&File>) -> io::Result<Child> {
     launch.spawn()
 }
 
-pub(super) fn wait(app: &mut Child) -> io::Result<ExitStatus> {
-    if app.stdin.is_none() && app.stdout.is_none() && app.stderr.is_none() {
-        return app.wait();
+// PID 1 directly starts only the launcher. It must also wait for orphaned
+// descendants, but only the launcher's status determines the guest result.
+// Control commands have their own parent and waiter in the launcher.
+fn reap_until_exit(launcher: Pid) -> io::Result<ExitStatus> {
+    loop {
+        match rustix::process::wait(WaitOptions::empty()) {
+            Ok(Some((pid, status))) => {
+                if pid == launcher && (status.exited() || status.signaled()) {
+                    return Ok(ExitStatus::from_raw(status.as_raw()));
+                }
+            }
+            Ok(None) | Err(Errno::INTR) => continue,
+            Err(error) => return Err(error.into()),
+        }
     }
-    let exit = pidfd_open(Pid::from_child(app), PidfdFlags::empty())?;
+}
+
+pub(super) fn wait(mut app: Child) -> io::Result<ExitStatus> {
+    let launcher = Pid::from_child(&app);
+    if app.stdin.is_none() && app.stdout.is_none() && app.stderr.is_none() {
+        return reap_until_exit(launcher);
+    }
+    let exit = pidfd_open(launcher, PidfdFlags::empty())?;
     // A guest can exit without consuming stdin or waiting for EOF.
     if let Some(mut input) = app.stdin.take() {
         let mut source = device("/dev/vport0p0", true, false)?;
@@ -94,8 +113,8 @@ pub(super) fn wait(app: &mut Child) -> io::Result<ExitStatus> {
         })?;
     }
 
-    // Keep stderr flowing when stdout is full and vice versa. Local
-    // endpoints have no pipe for PID 1 to drain.
+    // Either pipe can block independently. Keep the waiter available even
+    // if a descendant keeps both pipes open without writing to them.
     thread::scope(|scope| {
         let errors = if let Some(pipe) = app.stderr.take() {
             let stderr = File::from(rustix::io::dup(rustix::stdio::stderr())?);
@@ -107,16 +126,23 @@ pub(super) fn wait(app: &mut Child) -> io::Result<ExitStatus> {
         } else {
             None
         };
-        if let Some(pipe) = app.stdout.take() {
+        let output = if let Some(pipe) = app.stdout.take() {
             let stdout = device("/dev/vport0p1", false, true)?;
-            forward(pipe, stdout, &exit)?;
-        }
-        if let Some(errors) = errors {
-            errors
+            Some(
+                thread::Builder::new()
+                    .name("stdout".into())
+                    .spawn_scoped(scope, || forward(pipe, stdout, &exit))?,
+            )
+        } else {
+            None
+        };
+        let status = reap_until_exit(launcher);
+        for relay in [output, errors].into_iter().flatten() {
+            relay
                 .join()
-                .map_err(|_| io::Error::other("Guest stderr relay panicked"))??;
+                .map_err(|_| io::Error::other("Guest output relay panicked"))??;
         }
-        app.wait()
+        status
     })
 }
 

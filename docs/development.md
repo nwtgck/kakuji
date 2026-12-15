@@ -38,6 +38,46 @@ Cargo looks in `target/kakuji-artifacts` by default. If you regenerate the artif
 
 When building from `kakuji-source-with-linux.tar.gz`, choose a fresh `build_dir` after editing `kernel/linux/`. The build tool caches a copy of the Linux sources by the revision in `REVISIONS`. In a Git checkout it always reads the Linux commit pinned by the repository.
 
+### Guest kernel modules
+
+The Linux ARM64 build above also produces two loadable modules. To try the [network interface example](../README.md#load-a-kernel-module-to-create-a-network-interface), copy the driver next to your image archive.
+
+```bash
+cp "$build_dir/out/drivers/net/dummy.ko" ./dummy.ko
+```
+
+The exFAT driver is at `$build_dir/out/fs/exfat/exfat.ko`. Both files stay outside the Kakuji executable. Use modules built for the exact guest kernel and configuration. Matching the version printed by `uname -r` alone is insufficient.
+
+To build an external module, keep the kernel build directory, including `out/Module.symvers`. From the directory containing your module's `Kbuild` file, run the following command on Linux ARM64.
+
+```bash
+make -C "$build_dir/out" ARCH=kakuji CC=clang CLANG_TARGET_FLAGS_kakuji=aarch64-linux-gnu M="$PWD" modules
+```
+
+Pass the resulting `.ko` to the guest with a read-only `--mount`. Run `insmod` and `rmmod` inside the guest. Each guest has its own set of loaded modules. Automatic module loading is disabled by default.
+
+### Trace guest kernel events
+
+For ftrace events and bpftrace, build the guest kernel with `--tracing`. Tracepoints and kernel symbols increase boot time and memory use, so the default build leaves them out. Use a fresh output directory. You can reuse the Linux ARM64 build directory from above.
+
+```bash
+export KAKUJI_ARTIFACTS_DIR="$PWD/target/kakuji-artifacts-tracing"
+cargo run --release --locked --manifest-path tools/kernel-build/Cargo.toml -- --tracing "$build_dir" "$KAKUJI_ARTIFACTS_DIR"
+cargo build --release --locked
+```
+
+Use a guest image with bpftrace, Linux userspace headers and `/bin/true`. This example counts executions of the command launched by bpftrace. It prints `@execs: 1`.
+
+```bash
+kakuji run ./linux.tar -- sh -e <<'EOF'
+mount -t tracefs tracefs /sys/kernel/tracing
+bpftrace -q -c /bin/true -e 'tracepoint:sched:sched_process_exec /pid == cpid/ { @execs = count(); }'
+umount /sys/kernel/tracing
+EOF
+```
+
+This build supports tracepoints such as system calls and scheduler events. It leaves function tracing and kprobes disabled.
+
 ### Use the guest artifacts on Linux x86-64
 
 Copy the artifact directory from a Linux ARM64 build of the same revision to `target/kakuji-artifacts` on the x86-64 host. In a Git checkout, fetch the provider and GUI assets as shown below. Build the CLI with a C compiler and Linux headers for the host.
@@ -93,4 +133,10 @@ On Linux, the following tests measure host memory use with one and four idle Bas
 
 ```bash
 KAKUJI_TEST_IMAGE="$PWD/app.tar" cargo test --release --locked --test run -- --ignored --nocapture --test-threads=1 host_memory::
+```
+
+To check that Linux keeps a filesystem module loaded while it is in use, supply a Linux ARM64 image with BusyBox and a formatted exFAT volume at `/exfat.img`. The test works on a copy of the volume and checks that data survives unloading and reloading the driver.
+
+```bash
+KAKUJI_TEST_IMAGE="$PWD/alpine-exfat.tar" KAKUJI_TEST_EXFAT_MODULE="$build_dir/out/fs/exfat/exfat.ko" cargo test --release --locked --test run -- --ignored image_filesystems::exfat_module
 ```

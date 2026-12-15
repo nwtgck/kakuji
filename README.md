@@ -28,9 +28,86 @@ kakuji run --image alpine:3 unshare -muinp --fork --mount-proc ps aux
 
 # Create a virtual network interface
 kakuji run --image alpine:3 tunctl -t tap0
+
+# Bring up a WireGuard interface in the guest kernel
+kakuji run --image alpine:3 -- sh -ec 'ip link add wg0 type wireguard; ip link set wg0 up; ip link show wg0'
 ```
 
-Create a 1 TiB virtual disk and take a read-only Btrfs snapshot. This example assumes `./linux.tar` includes `btrfs-progs`, `util-linux` and standard shell tools, with root as the default guest user.
+Run Kakuji as a regular user on the host. Each example below runs as root in a fresh guest. For `./linux.tar`, use a `linux/arm64` Docker image archive with the listed tools and root as the default user.
+
+<details>
+<summary><h3>Run unprivileged — WireGuard, virtual Wi-Fi, TAP, and netem</h3></summary>
+
+#### Connect two network namespaces over WireGuard
+
+Use an image with `iproute2`, `wireguard-tools` and `ping`. Both ends of the tunnel live in the guest. WireGuard carries the ping over the guest's loopback interface, so you can try it offline.
+
+```bash
+kakuji run ./linux.tar -- sh -e <<'EOF'
+ip netns add peer
+for dev in wg0 wg1; do
+  ip link add "$dev" type wireguard
+  wg genkey | wg set "$dev" private-key /dev/stdin
+done
+wg set wg1 listen-port 51820 peer "$(wg show wg0 public-key)" allowed-ips 192.0.2.1/32
+wg set wg0 peer "$(wg show wg1 public-key)" allowed-ips 192.0.2.2/32 endpoint 127.0.0.1:51820
+
+ip link set wg1 netns peer
+ip addr add 192.0.2.1/24 dev wg0
+ip -n peer addr add 192.0.2.2/24 dev wg1
+ip link set wg0 up
+ip -n peer link set wg1 up
+ping -c 1 192.0.2.2
+ip netns exec peer ping -c 1 192.0.2.1
+wg show wg0
+EOF
+```
+
+Both pings should receive a reply. Look for the latest handshake and the transfer counters in the output of `wg show`.
+
+#### Connect a client to a virtual Wi-Fi access point
+
+Use an image with `hostapd`, `iw`, `iproute2`, `iputils-ping` and `coreutils`. Linux simulates two radios inside the guest. Put the client in its own network namespace so the ping travels over the simulated link. The host's Wi-Fi stays untouched.
+
+```bash
+kakuji run ./linux.tar -- sh -e <<'EOF'
+ip netns add client
+iw phy phy1 set netns name client
+printf '%s\n' interface=wlan0 ssid=Kakuji hw_mode=g channel=1 > /tmp/ap.conf
+hostapd -B /tmp/ap.conf
+ip addr add 192.0.2.1/24 dev wlan0
+ip -n client link set wlan1 up
+ip -n client addr add 192.0.2.2/24 dev wlan1
+ip netns exec client timeout 10 iw dev wlan1 connect -w Kakuji 2412
+ip netns exec client iw dev wlan1 link
+ip netns exec client ping -n -c 1 -W 5 192.0.2.1
+EOF
+```
+
+#### Add 200 ms of latency to a round trip on localhost
+
+Use an image with `tc` and `ping`. The guest kernel delays both the request and the reply by 100 ms. Only the middle ping sees the extra delay.
+
+```bash
+kakuji run ./linux.tar -- sh -e <<'EOF'
+ping -c 1 127.0.0.1
+tc qdisc add dev lo root netem delay 100ms
+ping -c 1 127.0.0.1
+tc qdisc del dev lo root
+ping -c 1 127.0.0.1
+EOF
+```
+
+You can also [assign an address to a TAP interface](docs/usage.md#create-a-virtual-network-interface-inside-a-guest) without giving the guest access to the host's network.
+
+</details>
+
+<details>
+<summary><h3>Run unprivileged — Btrfs, LVM, LUKS, Device Mapper, and FUSE</h3></summary>
+
+#### Take a Btrfs snapshot on a 1 TiB virtual disk using only a few MiB
+
+Use an image with `btrfs-progs`, `util-linux` and standard shell tools.
 
 ```bash
 kakuji run ./linux.tar -- sh -e <<'EOF'
@@ -51,9 +128,180 @@ EOF
 
 The live file reads `after` and the snapshot still reads `before`. The disk image is sparse, so `du` shows only a few MiB in use. It disappears when the guest exits.
 
+#### Double an LVM volume without unmounting ext4
+
+Use an image with `lvm2`, `e2fsprogs`, `util-linux` and `coreutils`. Add a second virtual disk to the volume group, then grow the volume and its filesystem. Since the guest runs the shell directly, let LVM create the device nodes without waiting for udev.
+
+```bash
+kakuji run ./linux.tar -- sh -e <<'EOF'
+truncate -s 128M /a.img /b.img
+vgcreate demo "$(losetup --find --show /a.img)"
+lvcreate --config 'activation { udev_rules=0 }' -n data -l 100%FREE demo
+mkfs.ext4 -q /dev/demo/data
+mount /dev/demo/data /mnt
+echo hello > /mnt/file
+df -h /mnt
+
+vgextend demo "$(losetup --find --show /b.img)"
+lvextend -l +100%FREE /dev/demo/data
+resize2fs /dev/demo/data
+df -h /mnt
+cat /mnt/file
+EOF
+```
+
+The second `df` shows the extra space. The filesystem stays mounted and the file still reads `hello`.
+
+#### Encrypt a virtual disk with LUKS and open it again
+
+Use an image with `cryptsetup`, `e2fsprogs`, `util-linux` and `coreutils`. This demo uses a random key and a small memory budget for key derivation. Both the key and the disk disappear when the guest exits.
+
+```bash
+kakuji run ./linux.tar -- sh -e <<'EOF'
+cd "$(mktemp -d)"
+truncate -s 64M disk.img
+head -c 64 /dev/urandom > key
+cryptsetup luksFormat --batch-mode --type luks2 --key-file key \
+  --pbkdf-memory 16384 --pbkdf-force-iterations 4 disk.img
+cryptsetup open --key-file key disk.img vault
+cryptsetup status vault
+mkfs.ext4 -q /dev/mapper/vault
+mount /dev/mapper/vault /mnt
+echo hello > /mnt/message
+umount /mnt
+cryptsetup close vault
+
+cryptsetup open --key-file key disk.img vault
+mount /dev/mapper/vault /mnt
+cat /mnt/message
+umount /mnt
+cryptsetup close vault
+EOF
+```
+
+The status shows a LUKS2 mapping. After reopening the disk, `cat` prints `hello`.
+
+#### Mount a FUSE filesystem without installing FUSE on the host
+
+Use an image with `fuse-overlayfs` and `fuse3`. The guest mounts a writable overlay on top of the original files.
+
+```bash
+kakuji run ./linux.tar -- sh -e <<'EOF'
+mkdir /lower /upper /work
+echo original > /lower/file
+fuse-overlayfs -o lowerdir=/lower,upperdir=/upper,workdir=/work /mnt
+cat /mnt/file
+echo edited > /mnt/file
+grep -H . /lower/file /mnt/file /upper/file
+fusermount3 -u /mnt
+EOF
+```
+
+The edit appears in `/mnt` and `/upper`. The file in `/lower` still reads `original`.
+
+Use [Device Mapper to simulate a disk failure](docs/usage.md#simulate-a-disk-failure) and restore access to the data.
+
+</details>
+
+<details>
+<summary><h3>Run unprivileged — Kernel modules, eBPF, namespaces, and cgroups</h3></summary>
+
+#### Load a kernel module to create a network interface
+
+Use an image with `insmod`, `rmmod` and `ip`, such as Alpine. Take [`dummy.ko` from the same build as the guest kernel](docs/development.md#guest-kernel-modules). The interface appears in the guest and disappears when you unload the module.
+
+```bash
+kakuji run --mount ./dummy.ko=/dummy.ko ./linux.tar -- sh -e <<'EOF'
+insmod /dummy.ko
+ip link show dummy0
+rmmod dummy
+test ! -e /sys/class/net/dummy0
+EOF
+```
+
+#### Read and write an eBPF map in the guest kernel
+
+Use an image with `bpftool`. The last command prints the value 42 as `2a 00 00 00` in hexadecimal.
+
+```bash
+kakuji run ./linux.tar -- sh -e <<'EOF'
+bpftool map create /sys/fs/bpf/demo type array key 4 value 4 entries 1 name demo
+bpftool map update name demo key 0 0 0 0 value 42 0 0 0
+bpftool map dump name demo
+EOF
+```
+
+#### Give a child process 8 MiB of memory
+
+The child asks for 32 MiB, so the guest kernel kills it. The parent shell stays outside the cgroup and prints `oom_kill 1`.
+
+```bash
+kakuji run --image alpine:3 -- sh -e <<'EOF'
+cd /sys/fs/cgroup
+echo +memory > cgroup.subtree_control
+mkdir demo
+echo 8M > demo/memory.max
+sh -c 'echo 0 > demo/cgroup.procs; exec dd if=/dev/zero of=/dev/null bs=32M count=1' || echo "Child exited with status $?"
+grep '^oom_kill ' demo/memory.events
+echo "Parent shell is still running"
+EOF
+```
+
+Try [giving one process a different system uptime](docs/usage.md#use-namespaces-and-cgroups) with a time namespace.
+
+</details>
+
+<details>
+<summary><h3>Run unprivileged — systemd and runc</h3></summary>
+
+#### Start a service with systemd as PID 1
+
+Use a Debian image with systemd and util-linux installed. A new PID namespace lets systemd run as PID 1 while Kakuji's init process continues to supervise the guest. This service prints the name of PID 1 and its own cgroup, then asks systemd to exit.
+
+```bash
+kakuji run ./linux.tar -- sh -e <<'EOF'
+cat >/etc/systemd/system/demo.service <<'UNIT'
+[Unit]
+DefaultDependencies=no
+SuccessAction=exit
+FailureAction=exit
+
+[Service]
+Type=oneshot
+ExecStart=/bin/cat /proc/1/comm /proc/self/cgroup
+StandardOutput=file:/tmp/result
+UNIT
+container=kakuji unshare --pid --fork --mount-proc --uts /lib/systemd/systemd --unit=demo.service
+cat /tmp/result
+EOF
+```
+
+Expect `systemd` and `0::/system.slice/demo.service`.
+
+#### Run a container inside the guest with runc
+
+Use an image with `runc`, a statically linked BusyBox and standard shell tools. This example creates an OCI bundle in a temporary directory and sends commands to the container's shell over a pipe.
+
+```bash
+kakuji run ./linux.tar -- sh -e <<'EOF'
+cd "$(mktemp -d)"
+mkdir -p rootfs/bin
+cp "$(command -v busybox)" rootfs/bin/
+ln -s busybox rootfs/bin/sh
+runc spec
+sed -i 's/"terminal": true/"terminal": false/' config.json
+printf '%s\n' 'echo "PID $$"; /bin/busybox hostname; /bin/busybox ps' | runc run demo
+runc list
+EOF
+```
+
+The shell runs as PID 1 inside the container. After it exits, `runc list` shows no running containers.
+
+</details>
+
 [`kakuji run --help`](src/cli/test/resources/help_kakuji_run.txt)
 
-You can run these examples as an ordinary user on the host, with no special permission flags. In Docker, by contrast, similar operations often require [relaxing the default security restrictions](https://docs.docker.com/engine/containers/run/#runtime-privilege-and-linux-capabilities) with `--cap-add`, `--device` or, in some cases, `--privileged`.
+In Docker, similar operations often require [relaxing the default security restrictions](https://docs.docker.com/engine/containers/run/#runtime-privilege-and-linux-capabilities) with `--cap-add`, `--device` or, in some cases, `--privileged`.
 
 Kakuji means "each individually" in Japanese. The name also plays on *kaku* ("core") because each environment has its own Linux kernel.
 
@@ -88,10 +336,15 @@ This prints `42`. Run the same command without the pipe in a terminal to get a P
 
 - [Standard streams, exit status and automatic terminal detection](docs/usage.md#commands-and-terminals).
 - [Environment variables](docs/usage.md#guest-environment-variables) you choose to pass in.
-- [Memory allocated on demand](docs/usage.md#memory-and-cpus) and returned to the host as Linux frees pages.
 - A fresh filesystem on every run. The source image stays unchanged.
 
-For shells and small scripts, try `--memory 1g` if the default guest RAM limit is higher than 1 GiB. A lower limit can reduce host memory use even when the guest is idle, especially if you run several guests at once.
+### Memory on demand
+
+Setting [`--memory 4G`](docs/usage.md#memory-and-cpus) doesn't allocate 4 GiB of host memory up front. Kakuji allocates memory as needed and uses `virtio-balloon` free page reporting to return unused memory to the host while the guest is still running.
+
+This makes it practical to run multiple independent Linux environments side by side.
+
+For shells and small scripts, try `--memory 1g` if the default guest RAM limit is higher than 1 GiB. A lower limit can reduce host memory use even when the guest is idle.
 
 ```bash
 kakuji run --memory 1g --image python:3.14-slim bash
@@ -226,6 +479,8 @@ Keep endpoints private. Anyone who can connect can run commands in the guest and
 ### Explore the protocol offline
 
 Control uses JSON-RPC 2.0 with newline-delimited JSON or CBOR sequences. The specification is built into Kakuji.
+
+For LLMs and AI agents, we recommend starting with `kakuji control spec --json`. Then look up one operation at a time, such as `kakuji control spec fs write --json`, to get its parameters, results and message examples.
 
 ```bash
 kakuji control spec

@@ -2,6 +2,40 @@ use super::{Path, image, run};
 
 #[test]
 #[ignore = "requires a linux/arm64 Python image tar"]
+fn init_reaps_orphans_while_the_primary_process_keeps_its_pipes_open() -> anyhow::Result<()> {
+    let script = r#"
+import os, time
+reader, writer = os.pipe()
+parent = os.fork()
+if parent == 0:
+    os.close(reader)
+    for _ in range(3):
+        if os.fork() == 0:
+            deadline = time.monotonic() + 3
+            while os.getppid() != 1:
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            os.write(writer, f'{os.getpid()}\n'.encode())
+            os._exit(79)
+    os._exit(42)
+os.close(writer)
+assert os.waitpid(parent, 0) == (parent, 42 << 8)
+with os.fdopen(reader) as pipe:
+    children = [int(line) for line in pipe]
+assert len(children) == 3
+deadline = time.monotonic() + 3
+while any(os.path.exists(f'/proc/{pid}') for pid in children):
+    assert time.monotonic() < deadline, children
+    time.sleep(0.01)
+os._exit(23)
+"#;
+    let output = run(Path::new(&image()?), &["python3", "-S", "-c", script], b"")?;
+    assert_eq!(output.status.code(), Some(23), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
 fn temporary_poll_masks_wake_for_pending_signals_and_restore() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, errno, os, select, signal

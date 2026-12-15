@@ -1,0 +1,12 @@
+--- a/arch/arm64/Kconfig
++++ b/arch/arm64/Kconfig
+@@ -208,7 +208,8 @@ config ARM64
+ 	select HAVE_GCC_PLUGINS
+ 	select HAVE_HARDLOCKUP_DETECTOR_PERF if PERF_EVENTS && \
+ 		HW_PERF_EVENTS && HAVE_PERF_EVENTS_NMI
+-	select HAVE_HW_BREAKPOINT if PERF_EVENTS
++	# Modified by Kakuji on 2026-12-15. The virtual CPU supports software
++	# perf events but has no hardware breakpoint or watchpoint registers.
+ 	select HAVE_IOREMAP_PROT
+ 	select HAVE_IRQ_TIME_ACCOUNTING
+ 	select HAVE_LIVEPATCH

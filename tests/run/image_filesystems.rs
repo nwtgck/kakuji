@@ -1,4 +1,4 @@
-use super::{image, runner};
+use super::{exfat_module, image, runner};
 
 // Only the guest shell sees the disk image, loop device and mount point.
 const SCRIPT: &str = r#"
@@ -17,9 +17,25 @@ case "$fs" in
         truncate -s 128M "$disk"
         mkfs.btrfs -q -f "$@" "$disk"
         ;;
+    exfat)
+        # A preformatted volume lets us run the test with BusyBox alone.
+        cp /exfat.img "$disk"
+        ;;
 esac
 
+check_exfat_unloaded() {
+    test ! -d /sys/module/exfat
+    test "$(grep -c '^exfat ' /proc/modules)" = 0
+    test "$(grep -cw exfat /proc/filesystems)" = 0
+}
+
 attach() {
+    if test "$fs" = exfat; then
+        check_exfat_unloaded
+        insmod /exfat.ko
+        grep -q '^exfat .* Live ' /proc/modules
+        grep -qw exfat /proc/filesystems
+    fi
     mount -t "$fs" -o loop "$disk" "$mnt"
     device=$(awk -v path="$mnt" -v fs="$fs" '$2 == path && $3 == fs {print $1}' /proc/self/mounts)
     case "$device" in
@@ -29,6 +45,13 @@ attach() {
     test -b "$device"
     backing=/sys/class/block/${device##*/}/loop/backing_file
     test -n "$(cat "$backing")"
+    if test "$fs" = exfat; then
+        if rmmod exfat; then
+            echo "Unloaded exfat while mounted" >&2
+            exit 1
+        fi
+        test "$(awk '$1 == "exfat" {print $3}' /proc/modules)" -gt 0
+    fi
 }
 
 detach() {
@@ -44,6 +67,10 @@ detach() {
         retries=$((retries - 1))
         sleep 0.1
     done
+    if test "$fs" = exfat; then
+        rmmod exfat
+        check_exfat_unloaded
+    fi
 }
 
 attach
@@ -80,7 +107,13 @@ echo "$fs remounted and released"
 "#;
 
 fn check_filesystem(fs: &str, mkfs_args: &[&str]) -> anyhow::Result<()> {
-    let output = runner()
+    let mut command = runner();
+    if fs == "exfat" {
+        let mut module = exfat_module()?;
+        module.push("=/exfat.ko");
+        command.arg("--mount").arg(module);
+    }
+    let output = command
         .args(["--memory", "1G"])
         .arg(image()?)
         .args(["--", "sh", "-euc", SCRIPT, "filesystem", fs])
@@ -100,6 +133,70 @@ fn check_filesystem(fs: &str, mkfs_args: &[&str]) -> anyhow::Result<()> {
 #[ignore = "requires a linux/arm64 image with util-linux, coreutils, awk and e2fsprogs"]
 fn ext4_persists_files_across_loop_mounts() -> anyhow::Result<()> {
     check_filesystem("ext4", &[])
+}
+
+#[test]
+#[ignore = "requires KAKUJI_TEST_EXFAT_MODULE and a linux/arm64 image with BusyBox and a formatted /exfat.img"]
+fn exfat_module_cannot_unload_while_mounted_and_can_reload() -> anyhow::Result<()> {
+    check_filesystem("exfat", &[])
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 image with util-linux, coreutils, lvm2 and e2fsprogs"]
+fn lvm_grows_a_mounted_ext4_filesystem_across_two_loop_devices() -> anyhow::Result<()> {
+    let script = r#"
+dir=$(mktemp -d /tmp/lvm.XXXXXX)
+mkdir "$dir/mnt"
+# Have LVM create the device nodes itself. The guest runs no udev daemon.
+export LVM_SYSTEM_DIR="$dir"
+echo 'activation { udev_rules=0 }' > "$dir/lvm.conf"
+truncate -s 128M "$dir/a.img" "$dir/b.img"
+first=$(losetup --find --show "$dir/a.img")
+second=$(losetup --find --show "$dir/b.img")
+vgcreate demo "$first"
+lvcreate -n data -l 100%FREE demo
+lv=/dev/demo/data
+mkfs.ext4 -q "$lv"
+mount "$lv" "$dir/mnt"
+echo persisted > "$dir/mnt/marker"
+before=$(stat -f -c %b "$dir/mnt")
+
+# With all extents allocated, a failed extension must preserve the live volume.
+if lvextend -L +4M "$lv"; then
+    echo "Unexpected free extents" >&2
+    exit 1
+fi
+test "$(cat "$dir/mnt/marker")" = persisted
+vgextend demo "$second"
+lvextend -l +100%FREE "$lv"
+resize2fs "$lv"
+after=$(stat -f -c %b "$dir/mnt")
+test "$after" -gt "$before"
+test "$(cat "$dir/mnt/marker")" = persisted
+umount "$dir/mnt"
+
+vgchange -an demo
+test ! -b "$lv"
+vgchange -ay demo
+mount "$lv" "$dir/mnt"
+test "$(stat -f -c %b "$dir/mnt")" = "$after"
+test "$(cat "$dir/mnt/marker")" = persisted
+umount "$dir/mnt"
+vgchange -an demo
+losetup -d "$first" "$second"
+echo "LVM extended and remounted"
+"#;
+    let output = runner()
+        .args(["--memory", "1G"])
+        .arg(image()?)
+        .args(["--", "sh", "-euc", script])
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        output.stdout.ends_with(b"LVM extended and remounted\n"),
+        "{output:?}"
+    );
+    Ok(())
 }
 
 #[test]

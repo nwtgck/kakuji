@@ -26,7 +26,7 @@ const PROCESSES: &str = "Use guest Linux PIDs from process.list or inspect. PIDs
 const SOCKETS: &str = "Use stdio, TCP or a Unix control connection for guest sockets. Keep it open. Wait for result.stream and result.local before use. Each connect, listen or bind uses one guest command slot until closed. A listener can have up to 16 accepted streams. Port 0 requests a guest-assigned port. A Unix socket path remains after close. The guest's network permissions apply. Forward only to destinations chosen by the controller.";
 const CONNECTIONS: &str = "On a connected or accepted stream send data with fd stdin, receive data with fd stdout. End writes with eof on stdin and keep receiving until eof on stdout. A socket.closed notification ends the stream. socket.close closes both directions. Closing a listener ends its accepted streams. A failed notification indicates an interrupted operation.";
 const DATAGRAMS: &str = "Use socket.bind for UDP or Unix datagrams. Send one socket.datagram notification per packet and read the same notifications for incoming packets. The peer is the destination on send and the source on receive. Use up to 65535 bytes subject to guest Linux limits. In JSON send text or an object with a base64 key. Receive a base64 object. In CBOR use bytes.";
-const WRITE: &str = "New files start with mode 0600. After result.stream send data on stdin, then eof, and wait for fs.done before using the file. Cancellation or an error can leave a partial file.";
+const WRITE: &str = "The two fs.write examples are alternatives. Each writes the bytes 00 ff. With path, wait for result.stream, send data on stdin, then send eof. Wait for fs.done and check params.errno. If the server discards a malformed data notification, fs.done can still report errno 0 for an empty or incomplete file. Read the file back to verify its contents. New files start with mode 0600. Cancellation or an error can leave a partial file. With a handle from fs.open, include data in the fs.write request itself and check result.errno and result.count. A short write requires another request for the remaining bytes.";
 const ENDPOINTS: &str = "For direct control use a Unix socket path, unix:PATH, a loopback IP and port, or tcp:IP:PORT. A port alone selects 127.0.0.1. Anyone able to connect can run guest commands and access shared files.";
 const STDIO: &str = "With run --control stdio: the controller uses stdin and stdout. Send a JSON request or notification first to enable output. When a main command is present, stream 0 carries its data without a terminal. Closing the input pipe ends input on all streams. Read until exit for a main command or EOF for an idle guest. Socket endpoints keep the main command on its original streams.";
 const FRAMING: &str = "Start with one UTF-8 JSON-RPC 2.0 object per LF-terminated line. Batch arrays are unsupported.";
@@ -34,7 +34,8 @@ const HELLO: &str = "The optional hello must be first. Wait for its JSON reply b
 const CBOR: &str = "Use CBOR maps with text keys. Control accepts definite and indefinite lengths for maps, arrays, UTF-8 text and byte strings. Each text chunk must be valid UTF-8. Other values are booleans, null, integers from -2^63 to 2^64-1 and finite floats, subject to each field's type. Only the optional outer tag 55799 is supported. Limit each item to 16 nested containers (including indefinite strings) and 16384 values (including keys, containers and tags, excluding string chunks). Invalid encoding or exceeding these limits ends the direct connection.";
 const IDS: &str = "Requests carry a nonnegative integer id. Keep it unique until the result or error arrives. Notifications omit id and expect no reply. Stream numbers belong to one connection. Multiple executions can overlap.";
 const ARGUMENTS: &str = "The command starts with the initial guest user, working directory and environment. Optional cwd and env apply only to this command. Each env entry adds or replaces a guest variable. No host variables are inherited. Default TERM=xterm applies only to terminal commands. Explicit settings take precedence. Arguments use text strings. For non-UTF-8 arguments use a JSON object with a single base64 key or a CBOR byte string. Arguments must contain no NUL bytes. The program name must be nonempty.";
-const INPUT: &str = "Wait for result.stream before sending input. Use data and eof for stdin. Send base64 with the standard alphabet and padding. The server can send output before stdin closes. On a terminal, eof sends the configured EOF character in canonical mode. It sends no bytes in raw mode.";
+const STREAM_DATA: &str = r#"In a JSON data notification, "data":"AP8=" with "encoding":"base64" sends the bytes 00 ff. Without encoding it sends the literal text AP8=. Use standard padded Base64 and decode each chunk independently. The base64 object used for exec arguments, paths and handle writes is invalid here. Malformed data notifications can be silently discarded. In CBOR use a byte string and omit encoding."#;
+const INPUT: &str = "For exec and path-based fs.write, wait for result.stream and use that number in each stdin notification. Send data, then eof when finished. Notifications omit id and receive no reply. The server can send output before stdin closes. On a terminal, eof sends the configured EOF character in canonical mode. It sends no bytes in raw mode.";
 const OUTPUT: &str = "Read stdout and stderr concurrently. Each preserves its own byte order. A terminal merges both into stdout. After both output EOFs expect exit for a command or fs.done for a file operation. A failed notification ends the execution abnormally. A disconnect before completion leaves the result unknown.";
 const EMPTY_PARAMS: &str = "Omit params or send an empty object for machine.shutdown, inspect, fs.sync, process.list, events.subscribe (all events) and events.unsubscribe.";
 const EVENTS: &str = "Event subscriptions observe the whole guest, including additional commands, independently of --event-log. A successful subscribe or unsubscribe reply confirms that the guest has applied the change. Wait for the reply before triggering the action you want to observe. There is no replay. A slow subscriber can lose observations without affecting guest execution. cpu.exception reports entry into Linux from user space for undefined_instruction, breakpoint, pc_alignment or data_alignment. The record includes pid, tid, kind, pc and instruction (null if unavailable). For alignment faults it also gives address and access (execute, read or write). Linux decides how to handle the exception. A record does not imply an unhandled signal. With outbound TCP enabled, network.denied reports a DNS question or TCP destination rejected by policy. The record includes protocol, host, reason (policy) and the TCP port when applicable. Guest pid and tid are null because the relay cannot identify the task. Connection failures after authorization and guest routing errors are excluded.";
@@ -68,6 +69,7 @@ const RULES: &[&str] = &[
     CBOR,
     IDS,
     ARGUMENTS,
+    STREAM_DATA,
     INPUT,
     OUTPUT,
     EMPTY_PARAMS,
@@ -127,6 +129,12 @@ impl Method {
     fn entry(self) -> ControlResult<Entry> {
         let id = 1;
         let stream = 7;
+        let binary = [0x00, 0xff];
+        let data = |fd, bytes: &[u8]| Message::Data {
+            stream,
+            fd,
+            bytes: bytes.to_vec(),
+        };
         let path = |action| {
             vec![
                 Message::File {
@@ -245,11 +253,7 @@ impl Method {
                     action: FileAction::Write,
                 },
                 Message::Started { id, stream },
-                Message::Data {
-                    stream,
-                    fd: Fd::Stdin,
-                    bytes: b"hello\n".to_vec(),
-                },
+                data(Fd::Stdin, &binary),
                 Message::Eof {
                     stream,
                     fd: Fd::Stdin,
@@ -265,11 +269,11 @@ impl Method {
                 Message::FileDone { stream, errno: 0 },
                 Message::Resource {
                     id: 2,
-                    op: handle(HandleOp::Write(b"hello".to_vec())),
+                    op: handle(HandleOp::Write(binary.to_vec())),
                 },
                 Message::Outcome {
                     id: 2,
-                    value: Outcome::Written(5),
+                    value: Outcome::Written(binary.len() as u32),
                 },
             ],
             Self::Chmod => vec![
@@ -352,20 +356,14 @@ impl Method {
                     tty: None,
                 },
                 Message::Started { id, stream },
-                Message::Data {
-                    stream,
-                    fd: Fd::Stdin,
-                    bytes: b"hello\n".to_vec(),
-                },
+                data(Fd::Stdin, b"hello\n"),
+                data(Fd::Stdin, &binary),
                 Message::Eof {
                     stream,
                     fd: Fd::Stdin,
                 },
-                Message::Data {
-                    stream,
-                    fd: Fd::Stdout,
-                    bytes: b"hello\n".to_vec(),
-                },
+                data(Fd::Stdout, b"hello\n"),
+                data(Fd::Stdout, &binary),
                 Message::Eof {
                     stream,
                     fd: Fd::Stdout,
@@ -381,16 +379,9 @@ impl Method {
                 },
             ],
             Self::Data => vec![
-                Message::Data {
-                    stream,
-                    fd: Fd::Stdin,
-                    bytes: b"hello\n".to_vec(),
-                },
-                Message::Data {
-                    stream,
-                    fd: Fd::Stdout,
-                    bytes: vec![0, 255],
-                },
+                data(Fd::Stdin, b"hello\n"),
+                data(Fd::Stdin, &binary),
+                data(Fd::Stdout, &binary),
             ],
             Self::Eof => vec![
                 Message::Eof {
@@ -511,6 +502,12 @@ fn overview(topic: Option<&str>, json: bool) -> ControlResult<String> {
     } else {
         "Kakuji control\n"
     });
+    if topic.is_none() {
+        writeln!(
+            text,
+            "\nFor LLMs and AI agents, use kakuji control spec --json to list operations. Run kakuji control spec fs write --json for an example with parameters, results and messages."
+        )?;
+    }
     writeln!(text, "\n{}\n\n{summary}\n", runtime())?;
     if events {
         writeln!(text, "Event names")?;
@@ -542,12 +539,12 @@ impl Method {
     fn rules(self) -> &'static [&'static str] {
         match self {
             Self::SocketBind | Self::SocketDatagram => &[SOCKETS, DATAGRAMS],
-            Self::SocketConnect
-            | Self::SocketListen
-            | Self::SocketAccepted
-            | Self::SocketShutdown
-            | Self::SocketClose
-            | Self::SocketClosed => &[SOCKETS, CONNECTIONS],
+            Self::SocketConnect | Self::SocketListen | Self::SocketAccepted => {
+                &[SOCKETS, CONNECTIONS, STREAM_DATA]
+            }
+            Self::SocketShutdown | Self::SocketClose | Self::SocketClosed => {
+                &[SOCKETS, CONNECTIONS]
+            }
             Self::Hello => &[FRAMING, HELLO, CBOR, IDS],
             Self::Stat
             | Self::List
@@ -562,8 +559,8 @@ impl Method {
             | Self::Truncate
             | Self::Chmod
             | Self::FileDone => &[FILES],
-            Self::ReadFile => &[FILES, HANDLES],
-            Self::WriteFile => &[FILES, WRITE, INPUT, HANDLES],
+            Self::ReadFile => &[FILES, STREAM_DATA, HANDLES],
+            Self::WriteFile => &[WRITE, STREAM_DATA, FILES, HANDLES],
             Self::OpenFile | Self::Close | Self::Seek | Self::Fsync => &[HANDLES],
             Self::Sync => &[EMPTY_PARAMS],
             Self::ProcessList | Self::ProcessInspect | Self::ProcessSignal => &[PROCESSES],
@@ -571,8 +568,9 @@ impl Method {
             Self::Inspect => &[FRAMING, EMPTY_PARAMS],
             Self::Subscribe | Self::Unsubscribe => &[FRAMING, EMPTY_PARAMS, EVENTS],
             Self::Event | Self::Dropped => &[EVENTS],
-            Self::Exec => &[ARGUMENTS, INPUT, OUTPUT, CLOSE],
-            Self::Data | Self::Eof => &[INPUT, OUTPUT],
+            Self::Exec => &[ARGUMENTS, STREAM_DATA, INPUT, OUTPUT, CLOSE],
+            Self::Data => &[STREAM_DATA, INPUT, OUTPUT],
+            Self::Eof => &[INPUT, OUTPUT],
             Self::Resize | Self::Exit | Self::Failed | Self::Cancel => &[OUTPUT, CLOSE],
         }
     }

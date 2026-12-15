@@ -26,8 +26,16 @@ mod fd_links;
 mod fd_tables;
 #[path = "run/futex.rs"]
 mod futex;
+#[path = "run/guest_network.rs"]
+mod guest_network;
 #[path = "run/guest_pty.rs"]
 mod guest_pty;
+#[path = "run/guest_runc.rs"]
+mod guest_runc;
+#[path = "run/guest_systemd.rs"]
+mod guest_systemd;
+#[path = "run/guest_tracing.rs"]
+mod guest_tracing;
 #[cfg(target_os = "linux")]
 #[path = "run/host_memory.rs"]
 mod host_memory;
@@ -131,6 +139,11 @@ fn image() -> anyhow::Result<OsString> {
     std::env::var_os("KAKUJI_TEST_IMAGE").context(
         "Set KAKUJI_TEST_IMAGE to a linux/arm64 image with the tools required by this test",
     )
+}
+
+fn exfat_module() -> anyhow::Result<OsString> {
+    std::env::var_os("KAKUJI_TEST_EXFAT_MODULE")
+        .context("Set KAKUJI_TEST_EXFAT_MODULE to exfat.ko built for the guest kernel")
 }
 
 #[test]

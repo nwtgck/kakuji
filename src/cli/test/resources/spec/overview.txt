@@ -1,5 +1,7 @@
 Kakuji control
 
+For LLMs and AI agents, use kakuji control spec --json to list operations. Run kakuji control spec fs write --json for an example with parameters, results and messages.
+
 This runtime supports up to 16 simultaneous additional commands per guest over direct sockets, HTTP or stdio. Available resources may allow fewer commands. Inspect reads guest Linux state on demand. Event subscriptions report unsupported Linux system calls, outbound network policy denials and selected guest CPU exceptions.
 
 Use kakuji run --control stdio: --idle to start Linux without an image or main command. Control a guest over a Unix socket, loopback TCP or dedicated stdin and stdout pipes. Send one JSON-RPC 2.0 object per line. Use hello to select CBOR. HTTP requires an explicit HTTP endpoint.

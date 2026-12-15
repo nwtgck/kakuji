@@ -162,6 +162,8 @@ fn source_package_patches_only_its_own_build_tree_once() -> anyhow::Result<()> {
     std::fs::write(&input, "original\n")?;
     let notice = repo.join("kernel/linux/NOTICE");
     std::fs::write(&notice, "original\n")?;
+    let config = repo.join("kernel/linux/Kconfig");
+    std::fs::write(&config, "hardware\n")?;
     std::fs::create_dir_all(repo.join("kernel/patches"))?;
     std::fs::write(
         repo.join("kernel/patches/share-watch.patch"),
@@ -170,6 +172,10 @@ fn source_package_patches_only_its_own_build_tree_once() -> anyhow::Result<()> {
     std::fs::write(
         repo.join("kernel/patches/share-watch-notices.patch"),
         "--- a/NOTICE\n+++ b/NOTICE\n@@ -1 +1 @@\n-original\n+updated\n",
+    )?;
+    std::fs::write(
+        repo.join("kernel/patches/software-perf.patch"),
+        "--- a/Kconfig\n+++ b/Kconfig\n@@ -1 +1 @@\n-hardware\n+software\n",
     )?;
 
     let work = tempfile::tempdir()?;
@@ -181,27 +187,33 @@ fn source_package_patches_only_its_own_build_tree_once() -> anyhow::Result<()> {
     for _ in 0..2 {
         let copy = linux_source(repo, work.path())?;
         assert_eq!(copy, source);
-        apply_share_watch(repo, &copy)?;
+        apply_kernel_patches(repo, &copy)?;
         assert_eq!(std::fs::read_to_string(copy.join("Makefile"))?, "patched\n");
+        assert_eq!(std::fs::read_to_string(copy.join("Kconfig"))?, "software\n");
         assert_eq!(std::fs::read_to_string(copy.join("NOTICE"))?, "updated\n");
     }
     // Reuse a build tree that predates the separate notice patch.
     std::fs::copy(&notice, source.join("NOTICE"))?;
-    apply_share_watch(repo, &source)?;
+    apply_kernel_patches(repo, &source)?;
     assert_eq!(std::fs::read_to_string(source.join("NOTICE"))?, "updated\n");
     assert_eq!(
         std::fs::read_to_string(stamp)?,
         format!("source-package-v2 {id}")
     );
     assert_eq!(std::fs::read_to_string(input)?, "original\n");
+    assert_eq!(std::fs::read_to_string(config)?, "hardware\n");
     assert_eq!(std::fs::read_to_string(notice)?, "original\n");
     Ok(())
 }
 
-pub(crate) fn apply_share_watch(repo: &Path, source: &Path) -> BuildResult<()> {
+pub(crate) fn apply_kernel_patches(repo: &Path, source: &Path) -> BuildResult<()> {
     // Keep the notices separate so existing build trees still match the original patch.
     let patches = repo.join("kernel/patches");
-    for name in ["share-watch.patch", "share-watch-notices.patch"] {
+    for name in [
+        "share-watch.patch",
+        "share-watch-notices.patch",
+        "software-perf.patch",
+    ] {
         apply_patch_once(source, &patches.join(name))?;
     }
     Ok(())
@@ -225,7 +237,13 @@ fn apply_patch_once(source: &Path, patch: &Path) -> BuildResult<()> {
 }
 
 pub(crate) fn linux(source: &Path, build: &Path) -> BuildResult<()> {
-    for target in ["olddefconfig", "vmlinux", "arch/kakuji/observation.o"] {
+    // Build modules alongside vmlinux for matching symbol information. Leave
+    // the .ko files and Module.symvers in the build tree, outside the CLI.
+    for targets in [
+        &["olddefconfig"][..],
+        &["vmlinux", "modules"],
+        &["arch/kakuji/observation.o"],
+    ] {
         checked(
             Command::new("make")
                 .arg("-C")
@@ -238,7 +256,7 @@ pub(crate) fn linux(source: &Path, build: &Path) -> BuildResult<()> {
                     "CLANG_TARGET_FLAGS_kakuji=aarch64-linux-gnu",
                 ])
                 .arg(format!("O={}", build.display()))
-                .arg(target)
+                .args(targets)
                 .env("KBUILD_BUILD_USER", "kakuji")
                 .env("KBUILD_BUILD_HOST", "kakuji")
                 .env("KBUILD_BUILD_TIMESTAMP", "2026-12-10")

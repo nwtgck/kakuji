@@ -5,7 +5,7 @@ fs.read (client request)
   params.count (optional)  Maximum bytes to read from a handle, up to 16384. Defaults to 16384.
   result.stream (optional)  Output stream for a path.
   result.errno (optional)  Zero on success, otherwise the guest Linux errno.
-  result.data (optional)  Bytes returned for a successful handle read, encoded like an exec argument. Empty at EOF.
+  result.data (optional)  With handle only. In JSON expect text or an object such as {"base64":"AP8="}. Empty at EOF.
   Client
     {"id":1,"jsonrpc":"2.0","method":"fs.read","params":{"path":"/proc/version"}}
   Server
@@ -18,6 +18,8 @@ fs.read (client request)
 This runtime supports up to 16 simultaneous additional commands per guest over direct sockets, HTTP or stdio. Available resources may allow fewer commands. Inspect reads guest Linux state on demand. Event subscriptions report unsupported Linux system calls, outbound network policy denials and selected guest CPU exceptions.
 
 Paths resolve under the original guest user and working directory. Path operations return result.stream except fs.open. Read data on stdout and stderr until both EOFs, then check fs.done for errno 0 or a guest Linux error. A failed notification ends an interrupted operation. Use cancel to stop an operation. File operations share the concurrent execution limit.
+
+In a JSON data notification, "data":"AP8=" with "encoding":"base64" sends the bytes 00 ff. Without encoding it sends the literal text AP8=. Use standard padded Base64 and decode each chunk independently. The base64 object used for exec arguments, paths and handle writes is invalid here. Malformed data notifications can be silently discarded. In CBOR use a byte string and omit encoding.
 
 On direct connections fs.open keeps a Linux file open in the guest, using one command slot. Wait for errno 0 and use the returned handle on the same connection. Use fs.read with handle and count or fs.write with handle and data. These return one result with errno instead of a stream. They share the current file offset. Send one operation at a time per handle. Closing a busy handle interrupts that request. Disconnecting closes all handles.
 

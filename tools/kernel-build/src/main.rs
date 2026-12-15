@@ -10,9 +10,12 @@ mod sections;
 use diagnostic::Required as _;
 use error::{BuildResult, ensure};
 use object::Object;
+use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::Path;
+
+const REPO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
 fn configure(repo: &Path, source: &Path) -> BuildResult<()> {
     let arch = source.join("arch/kakuji");
@@ -34,7 +37,7 @@ fn configure(repo: &Path, source: &Path) -> BuildResult<()> {
             fs::write(dest, input)?;
         }
     }
-    command::apply_share_watch(repo, source)?;
+    command::apply_kernel_patches(repo, source)?;
     // Keep the pinned arm64 tree intact. A nested overlay may replace an
     // individual header without maintaining a fork of the other headers.
     for name in ["", "include", "include/asm"] {
@@ -70,21 +73,48 @@ fn sections(build: &Path, output: &Path, artifacts: &Path) -> BuildResult<()> {
     sections::write(&elf, output)
 }
 
+fn inputs(args: &[OsString]) -> BuildResult<(&Path, &Path, bool)> {
+    let (tracing, dirs) = match args {
+        [flag, dirs @ ..] if flag == "--tracing" => (true, dirs),
+        dirs => (false, dirs),
+    };
+    ensure!(
+        dirs.len() == 2 && !dirs.iter().any(|p| p.as_encoded_bytes().starts_with(b"--")),
+        "Usage: kakuji-kernel-build [--tracing] <build directory> <new artifact directory>"
+    );
+    Ok((Path::new(&dirs[0]), Path::new(&dirs[1]), tracing))
+}
+
+fn configure_build(repo: &Path, work: &Path, tracing: bool) -> std::io::Result<()> {
+    let dir = repo.join("kernel/config");
+    let mode = if tracing {
+        "tracing.config"
+    } else {
+        "no-tracing.config"
+    };
+    let mut config = fs::read(dir.join("kakuji.config"))?;
+    config.push(b'\n');
+    config.extend(fs::read(dir.join(mode))?);
+    // Include the selected fragment in the stamp when reusing a build tree.
+    let stamp = work.join("input.config");
+    let output = work.join("out/.config");
+    if !output.exists() || fs::read(&stamp).ok().as_ref() != Some(&config) {
+        fs::write(output, &config)?;
+        fs::write(stamp, config)?;
+    }
+    Ok(())
+}
+
 fn main() -> BuildResult<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    ensure!(
-        args.len() == 2,
-        "Usage: kakuji-kernel-build <build directory> <new artifact directory>"
-    );
+    let (work, output, tracing) = inputs(&args)?;
     ensure!(
         cfg!(all(target_os = "linux", target_arch = "aarch64")),
         "The kernel build tool requires Linux AArch64"
     );
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()?;
-    let work = std::path::absolute(&args[0])?;
-    let output = std::path::absolute(&args[1])?;
+    let repo = Path::new(REPO).canonicalize()?;
+    let work = std::path::absolute(work)?;
+    let output = std::path::absolute(output)?;
     ensure!(
         !output.try_exists()?,
         "Artifact directory already exists: {}",
@@ -105,12 +135,7 @@ fn main() -> BuildResult<()> {
     configure(&repo, &source)?;
     let kernel = work.join("out");
     fs::create_dir_all(&kernel)?;
-    let config = fs::read(repo.join("kernel/config/kakuji.config"))?;
-    let stamp = work.join("input.config");
-    if !kernel.join(".config").exists() || fs::read(&stamp).ok().as_ref() != Some(&config) {
-        fs::write(kernel.join(".config"), &config)?;
-        fs::write(&stamp, config)?;
-    }
+    configure_build(&repo, &work, tracing)?;
     command::linux(&source, &kernel)?;
     sections(&kernel, &scratch.path().join("sections.txt"), &artifacts)?;
     command::translate(&repo, &kernel, scratch.path())?;
@@ -127,5 +152,40 @@ fn main() -> BuildResult<()> {
     fs::write(artifacts.join("format"), "linux-aarch64-machine-v31\n")?;
     fs::rename(&artifacts, &output)?;
     println!("{}", output.display());
+    Ok(())
+}
+
+#[test]
+fn tracing_is_an_explicit_build_option() -> anyhow::Result<()> {
+    let work = Path::new("build");
+    let output = Path::new("artifacts");
+    let args = ["build", "artifacts"].map(OsString::from);
+    assert_eq!(inputs(&args)?, (work, output, false));
+    let args = ["--tracing", "build", "artifacts"].map(OsString::from);
+    assert_eq!(inputs(&args)?, (work, output, true));
+    assert!(inputs(&args[..2]).is_err());
+    assert!(inputs(&["--unknown".into(), "build".into()]).is_err());
+    Ok(())
+}
+
+#[test]
+fn reused_builds_switch_between_guest_kernel_configurations() -> anyhow::Result<()> {
+    let repo = Path::new(REPO);
+    let build = tempfile::tempdir()?;
+    let work = build.path();
+    fs::create_dir(work.join("out"))?;
+    let output = work.join("out/.config");
+    configure_build(repo, work, false)?;
+    let normal = fs::read_to_string(&output)?;
+    assert!(normal.contains("# CONFIG_FTRACE is not set"));
+    fs::write(&output, "Kbuild output")?;
+    configure_build(repo, work, false)?;
+    assert_eq!(fs::read_to_string(&output)?, "Kbuild output");
+    configure_build(repo, work, true)?;
+    let tracing = fs::read_to_string(&output)?;
+    assert!(tracing.contains("CONFIG_FTRACE_SYSCALLS=y"));
+    assert!(!tracing.contains("# CONFIG_FTRACE is not set"));
+    configure_build(repo, work, false)?;
+    assert_eq!(fs::read_to_string(output)?, normal);
     Ok(())
 }
