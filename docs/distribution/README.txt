@@ -32,9 +32,9 @@ Licenses and source
     their notices and LICENSES/wland/NOTICE for the viewer's source.
 
     For the corresponding source, download kakuji-source-with-linux.tar.gz
-    from the same release or Actions run. REVISIONS identifies the Kakuji
-    and Linux revisions in both archives. Build instructions are in
-    docs/development.md in the source archive.
+    from the same release or Actions run. Both archives include REVISIONS
+    with the Kakuji, Linux and Graviola commits. Build instructions are
+    in docs/development.md in the source archive.
 
     https://github.com/nwtgck/kakuji/releases
     https://github.com/nwtgck/kakuji/actions/workflows/build.yml

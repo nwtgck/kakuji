@@ -66,14 +66,17 @@ jobs:
               cargo run --manifest-path tools/check-licenses/Cargo.toml --frozen -- --strict
               test ! -s tools/check-licenses/pending.txt
 
-              # GitHub's generated source archive omits the Linux submodule.
+              # GitHub's generated source archive omits both submodules.
               dir=/scratch/source/kakuji
-              mkdir -p "$dir"
+              mkdir -p "$dir/kernel/linux" "$dir/third-party/graviola"
               git archive HEAD | tar -xf - -C "$dir"
               linux=$(git rev-parse HEAD:kernel/linux)
-              mkdir -p "$dir/kernel/linux"
+              graviola=$(git rev-parse HEAD:third-party/graviola)
               git -C kernel/linux archive "$linux" | tar -xf - -C "$dir/kernel/linux"
-              printf 'Kakuji %s\nLinux %s\n' "$GITHUB_SHA" "$linux" > "$dir/REVISIONS"
+              # Only the provider comes from Git. Cargo vendors the cryptography library below.
+              git -C third-party/graviola archive "$graviola" -- LICENSE rustls-graviola/{Cargo.toml,README.md,src} |
+                tar -xf - -C "$dir/third-party/graviola"
+              printf 'Kakuji %s\nLinux %s\nGraviola %s\n' "$GITHUB_SHA" "$linux" "$graviola" > "$dir/REVISIONS"
               cp -a assets/gui/node_modules "$dir/assets/gui/"
               cd "$dir"
               cargo vendor --frozen --versioned-dirs --sync guest/init/Cargo.toml \
@@ -81,7 +84,7 @@ jobs:
                 vendor > vendor-config.toml
               cat vendor-config.toml >> .cargo/config.toml
               # The unmodified Graviola source includes an Apache-only x86-64 file.
-              test -s vendor/sha2-0.10.9/LICENSE-APACHE
+              test -s third-party/graviola/LICENSE
               rust_docs="$(rustc --print sysroot)/share/doc/rust"
               cp -R "$rust_docs/licenses" LICENSES/rust
               cp "$rust_docs/COPYRIGHT-library.html" LICENSES/rust/
@@ -99,7 +102,8 @@ jobs:
               # The Graviola crates put their license choices in their READMEs.
               # LICENSES/graviola-ISC.txt carries the matching copyright notices.
               cp --parents -t "$notices" vendor/graviola-0.4.6/README.md
-              cp --parents -t "$notices/LICENSES" third-party/rustls-graviola/{Cargo.toml,README.md,KAKUJI.md}
+              cp --parents -t "$notices/LICENSES" third-party/rustls-graviola/{Cargo.toml,KAKUJI.md} \
+                third-party/graviola/LICENSE third-party/graviola/rustls-graviola/{Cargo.toml,README.md}
               mv "$notices/vendor" "$notices/LICENSES/crates"
               # CDLA-Permissive-2.0 section 2.1 requires the agreement with
               # the certificate data. Check the source and binary notices.
@@ -259,6 +263,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Fetch the TLS provider without the Linux source tree
+        run: git submodule update --init --depth 1 -- third-party/graviola
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: guest
@@ -286,7 +292,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools linux-libc-dev zip unzip
+          sudo apt-get install -y --no-install-recommends git musl-tools linux-libc-dev zip unzip
           docker pull ubuntu:24.04
       - name: Identify the host build environment
         if: github.event_name == 'push' && github.ref_type == 'branch'
@@ -331,6 +337,7 @@ jobs:
             -e "CFLAGS_$triple=-idirafter /usr/include/$(gcc -dumpmachine) -idirafter /usr/include" \
             ubuntu:24.04 bash -eu -s <<'OFFLINE'
 
+              git --version
               if [[ "$TARGET" == x86_64-unknown-linux-musl ]]; then
                 # Inspect the actual link, including symbols stripped from the ZIP.
                 # The scalar x86-64 Keccak routine has file-specific terms.
@@ -367,6 +374,7 @@ jobs:
               (allow file-write* (subpath (param "SCRATCH")) (literal "/dev/null"))
             ' /bin/bash -eu -s <<'OFFLINE'
 
+              git --version
               cargo build --release --frozen --target "$TARGET" --bin kakuji
 
           OFFLINE

@@ -8,11 +8,11 @@ Build the guest kernel on Linux ARM64. You need Git, tar, Rust and Cargo, Clang,
 
 Run the commands below from the repository root. Use a case-sensitive filesystem for the kernel build directory. The artifact output directory must not already exist.
 
-For a Git checkout, sync the Linux submodule URL and fetch the pinned stable kernel and locked GUI assets. Skip this step if you extracted `kakuji-source-with-linux.tar.gz` on a case-sensitive filesystem. It includes Linux, the GUI assets and vendored Rust dependencies.
+For a Git checkout, fetch the pinned stable kernel, the Graviola source and the locked GUI assets. Skip this step if you extracted `kakuji-source-with-linux.tar.gz` on a case-sensitive filesystem. The archive includes these sources and the vendored Rust dependencies.
 
 ```bash
-git submodule sync -- kernel/linux
-git submodule update --init --depth 1 kernel/linux
+git submodule sync -- kernel/linux third-party/graviola
+git submodule update --init --depth 1 -- kernel/linux third-party/graviola
 npm ci --prefix assets/gui --ignore-scripts
 ```
 
@@ -30,6 +30,8 @@ kakuji --version
 
 The [build tool](../tools/kernel-build/) uses `git apply` to apply the [kernel patches](../kernel/patches/) to a private copy of the pinned [Linux kernel](../kernel/linux), then translates it to Safe Rust. This also works with the source archive outside a Git checkout. The guest artifacts can be reused across hosts. Cargo compiles the Linux worker for the target CPU when it builds the CLI.
 
+On every host, Cargo uses Git to apply the [TLS provider patch](../third-party/rustls-graviola/KAKUJI.md) in its build directory. The Graviola checkout stays unchanged. Its nested submodules are unnecessary.
+
 On Linux, Kakuji applies Landlock and seccomp to its workers independently when available. Neither is required to run a guest.
 
 Cargo looks in `target/kakuji-artifacts` by default. If you regenerate the artifacts, choose a fresh output directory and set `KAKUJI_ARTIFACTS_DIR` to that path when building the CLI. You can reuse `$build_dir` for incremental builds with the same kernel revision.
@@ -38,9 +40,11 @@ When building from `kakuji-source-with-linux.tar.gz`, choose a fresh `build_dir`
 
 ### Use the guest artifacts on Linux x86-64
 
-Copy the artifact directory from a Linux ARM64 build of the same revision to `target/kakuji-artifacts` on the x86-64 host. Install the GUI assets as above if needed. Build the CLI with a C compiler and Linux headers for the host.
+Copy the artifact directory from a Linux ARM64 build of the same revision to `target/kakuji-artifacts` on the x86-64 host. In a Git checkout, fetch the provider and GUI assets as shown below. Build the CLI with a C compiler and Linux headers for the host.
 
 ```bash
+git submodule update --init --depth 1 -- third-party/graviola
+npm ci --prefix assets/gui --ignore-scripts
 cargo build --release --locked
 ./target/x86_64-unknown-linux-gnu/release/kakuji --version
 ```
@@ -52,6 +56,7 @@ The [distribution workflow](../.github/workflows/build.yml) shows how to build t
 Generate the guest artifacts on Linux ARM64 first. Use that artifact directory on the Mac, either through a shared checkout or by copying it. Run the following from the Kakuji checkout on the Mac.
 
 ```bash
+git submodule update --init --depth 1 -- third-party/graviola
 npm ci --prefix assets/gui --ignore-scripts
 export KAKUJI_ARTIFACTS_DIR="$PWD/target/kakuji-artifacts"
 cargo build --release --locked
