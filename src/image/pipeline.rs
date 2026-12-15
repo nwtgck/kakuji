@@ -7,7 +7,7 @@
 
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Seek as _, Write};
 use std::os::unix::fs::FileExt as _;
 
 use super::{
@@ -37,9 +37,18 @@ const MAX_CONFIG: usize = MAX_JSON_BYTES as usize + 1024;
 const ERROR: u32 = u32::MAX;
 const MAX_ERROR: usize = 4096;
 
-pub(crate) fn stream_image(image: File, spool: File, mut channel: File) -> ImageResult<()> {
+pub(crate) fn stream_image(image: File, spool: File, channel: File) -> ImageResult<()> {
+    stream_with_ahead(image, spool, channel, None)
+}
+
+pub(crate) fn stream_with_ahead(
+    image: File,
+    spool: File,
+    mut channel: File,
+    ahead: Option<[File; 2]>,
+) -> ImageResult<()> {
     let extracted = Image::open(image).and_then(|archive| {
-        archive.extract_with(spool, |config| {
+        archive.extract_with(spool, ahead, |config| {
             let data = serde_json::to_vec(config)?;
             ensure!(data.len() <= MAX_CONFIG, "Image configuration is too large");
             channel.write_all(&u32::try_from(data.len())?.to_le_bytes())?;
@@ -119,7 +128,10 @@ impl Stream {
     pub(crate) fn finish(mut self) -> ImageResult<ImageRootfs> {
         let count = length(&mut self.input)?;
         let mut entries = prepared::read_entries(&mut self.input, count)?;
-        prepared::validate_entries(&mut entries, 0, super::regular_file_size(&self.spool)?)?;
+        // A sequential retry can leave a tail until the launcher receives
+        // our acknowledgement. Never expose that tail to the guest.
+        let size = super::regular_file_size(&self.spool)?.min(self.spool.stream_position()?);
+        prepared::validate_entries(&mut entries, 0, size)?;
         Ok(ImageRootfs {
             entries,
             files: self.spool,
@@ -130,7 +142,6 @@ impl Stream {
 #[cfg(test)]
 mod test {
     use super::*;
-    use std::io::Seek as _;
 
     fn missing_layer() -> anyhow::Result<(File, File)> {
         let mut archive = tar::Builder::new(tempfile::tempfile()?);
@@ -192,7 +203,7 @@ mod test {
             modified: rustix::fs::Timespec::default(),
             content,
         };
-        for capacity in [0, 2, 3] {
+        for (capacity, end) in [(0, 0), (2, 3), (3, 2), (3, 3), (9, 2)] {
             let mut channel = tempfile::tempfile()?;
             let config = br#"{"Cmd":["sh"]}"#;
             channel.write_all(&(config.len() as u32).to_le_bytes())?;
@@ -210,10 +221,11 @@ mod test {
                 .into(),
             )?;
             channel.rewind()?;
-            let spool = tempfile::tempfile()?;
+            let mut spool = tempfile::tempfile()?;
             spool.set_len(capacity)?;
+            spool.seek(std::io::SeekFrom::Start(end))?;
             let (_, stream) = Stream::start(channel, spool, None)?;
-            assert_eq!(stream.finish().is_ok(), capacity == 3);
+            assert_eq!(stream.finish().is_ok(), capacity.min(end) == 3);
         }
         Ok(())
     }

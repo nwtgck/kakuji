@@ -70,25 +70,33 @@ pub(crate) fn linux_source(repo: &Path, work: &Path) -> BuildResult<std::path::P
         id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit()),
         "Invalid kernel revision"
     );
-    // Older builds modified the extracted sources without changing the Git
-    // revision. Never reuse their source tree or its Kbuild output.
-    let origin = if checkout {
-        "archive-v2"
+    // Keep the two source origins distinct, even at the same Linux revision.
+    // Older tools must not reuse a tree with the shared-file notification patch.
+    let (origin, unpatched) = if checkout {
+        ("archive-v3", "archive-v2")
     } else {
-        "source-package"
+        ("source-package-v2", "source-package")
     };
     let identity = format!("{origin} {id}");
     let stamp = work.join("source-id");
     let source = work.join("linux");
     if source.try_exists()? || work.join("out").try_exists()? {
         ensure!(
-            source.is_dir() && !source.is_symlink() && !source.join(".git").try_exists()?,
+            source.is_dir()
+                && !source.is_symlink()
+                && !source.join(".git").try_exists()?
+                && stamp.is_file(),
             "Expected a private Linux source tree. Choose a fresh build directory"
         );
-        ensure!(
-            stamp.try_exists()? && std::fs::read_to_string(&stamp)?.trim() == identity,
-            "Incompatible Linux source tree. Choose a fresh build directory"
-        );
+        let previous = std::fs::read_to_string(&stamp)?;
+        if previous.trim() == format!("{unpatched} {id}") {
+            std::fs::write(stamp, identity)?;
+        } else {
+            ensure!(
+                previous.trim() == identity,
+                "Incompatible Linux source tree. Choose a fresh build directory"
+            );
+        }
         return Ok(source);
     }
     let temp = tempfile::tempdir_in(work)?;
@@ -140,6 +148,63 @@ fn source_package_needs_no_git_metadata() -> anyhow::Result<()> {
     assert_eq!(linux_source(repo, work.path())?, copy);
     std::fs::write(&revisions, format!("Linux {}\n", "2".repeat(40)))?;
     assert!(linux_source(repo, work.path()).is_err());
+    Ok(())
+}
+
+#[test]
+fn source_package_patches_only_its_own_build_tree_once() -> anyhow::Result<()> {
+    let package = tempfile::tempdir()?;
+    let repo = package.path();
+    let id = "1".repeat(40);
+    std::fs::write(repo.join("REVISIONS"), format!("Linux {id}\n"))?;
+    std::fs::create_dir_all(repo.join("kernel/linux"))?;
+    let input = repo.join("kernel/linux/Makefile");
+    std::fs::write(&input, "original\n")?;
+    std::fs::create_dir_all(repo.join("kernel/patches"))?;
+    std::fs::write(
+        repo.join("kernel/patches/share-watch.patch"),
+        "--- a/Makefile\n+++ b/Makefile\n@@ -1 +1 @@\n-original\n+patched\n",
+    )?;
+
+    let work = tempfile::tempdir()?;
+    let source = linux_source(repo, work.path())?;
+    let stamp = work.path().join("source-id");
+    std::fs::write(&stamp, format!("archive-v2 {id}"))?;
+    assert!(linux_source(repo, work.path()).is_err());
+    std::fs::write(&stamp, format!("source-package {id}"))?;
+    for _ in 0..2 {
+        let copy = linux_source(repo, work.path())?;
+        assert_eq!(copy, source);
+        apply_share_watch(repo, &copy)?;
+        assert_eq!(std::fs::read_to_string(copy.join("Makefile"))?, "patched\n");
+    }
+    assert_eq!(
+        std::fs::read_to_string(stamp)?,
+        format!("source-package-v2 {id}")
+    );
+    assert_eq!(std::fs::read_to_string(input)?, "original\n");
+    Ok(())
+}
+
+// Patch only the private kernel archive. Do not inherit a surrounding Git
+// worktree when the build directory lies under the Kakuji checkout.
+pub(crate) fn apply_share_watch(repo: &Path, source: &Path) -> BuildResult<()> {
+    let patch = repo.join("kernel/patches/share-watch.patch");
+    let mut apply = Command::new("git");
+    apply
+        .current_dir(source)
+        .env("GIT_CEILING_DIRECTORIES", source.parent().unwrap_or(source))
+        .args(["apply", "--whitespace=error"]);
+    let mut reverse = Command::new("git");
+    let applied = reverse
+        .current_dir(source)
+        .env("GIT_CEILING_DIRECTORIES", source.parent().unwrap_or(source))
+        .args(["apply", "--check", "--reverse"])
+        .arg(&patch)
+        .output()?;
+    if !applied.status.success() {
+        checked(apply.arg(patch))?;
+    }
     Ok(())
 }
 

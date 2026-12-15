@@ -2,7 +2,7 @@ use crate::diagnostic::ensure;
 use crate::image::{ImageError, ImageResult};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{self, BufRead as _, BufReader, BufWriter, Read};
+use std::io::{self, BufRead as _, BufReader, BufWriter, Read, Seek as _, SeekFrom};
 
 use anyhow::Context as _;
 use flate2::bufread::MultiGzDecoder;
@@ -14,6 +14,9 @@ pub(super) const SYMLINK: u16 = 0o120000;
 pub(super) const TYPE_MASK: u16 = 0o170000;
 pub(super) const MAX_PATH: usize = 4096;
 pub(super) const MAX_ENTRIES: usize = 100_000;
+// Keep speculative storage within the existing content limit.
+pub(super) const AHEAD_BYTES: u64 = 160 << 20;
+const MAX_STAGED_PADDING: u64 = 8 << 20;
 const MAX_LAYER_BYTES: u64 = 1024 * 1024 * 1024;
 pub(super) const MAX_CONTENT_BYTES: u64 = 2 * MAX_LAYER_BYTES;
 const IO_BUFFER_SIZE: usize = 128 * 1024;
@@ -48,6 +51,7 @@ pub(super) struct Rootfs {
     entries: BTreeMap<Vec<u8>, ImageNode>,
     spool: BufWriter<File>,
     written: u64,
+    retry_unstaged: bool,
     next_inode: u32,
 }
 
@@ -57,6 +61,7 @@ impl Rootfs {
             entries: BTreeMap::new(),
             spool: BufWriter::with_capacity(IO_BUFFER_SIZE, spool),
             written: 0,
+            retry_unstaged: false,
             next_inode: 1,
         }
     }
@@ -64,15 +69,35 @@ impl Rootfs {
     pub(super) fn apply_layer(&mut self, source: impl Read) -> ImageResult<()> {
         let mut input = BufReader::with_capacity(IO_BUFFER_SIZE, source);
         if input.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
-            self.apply_tar(MultiGzDecoder::new(input))
+            self.apply_tar(MultiGzDecoder::new(input), None)
         } else {
-            self.apply_tar(input)
+            self.apply_tar(input, None)
         }
     }
 
-    fn apply_tar(&mut self, source: impl Read) -> ImageResult<()> {
+    pub(super) fn needs_retry(&self) -> bool {
+        self.retry_unstaged
+    }
+
+    pub(super) fn reserve_prefix(&mut self, bytes: u64) -> ImageResult<()> {
+        ensure!(bytes <= AHEAD_BYTES, "Invalid staged layer reservation");
+        self.spool.seek(SeekFrom::Start(bytes))?;
+        self.written = bytes;
+        Ok(())
+    }
+
+    pub(super) fn restart(self) -> ImageResult<Self> {
+        // The inflater must have finished before discarding this layout.
+        // Do not flush buffers from the abandoned attempt over the retry.
+        let (mut file, _) = self.spool.into_parts();
+        file.rewind()?;
+        Ok(Self::new(file))
+    }
+
+    pub(super) fn apply_tar(&mut self, source: impl Read, staged: Option<u64>) -> ImageResult<()> {
         let mut archive = tar::Archive::new(source.take(MAX_LAYER_BYTES + 1));
         let mut updates = BTreeMap::new();
+        let mut payload = 0_u64;
         for (index, entry) in archive.entries()?.enumerate() {
             ensure!(index < MAX_ENTRIES, "Layer has too many entries");
             let mut entry = entry?;
@@ -117,7 +142,21 @@ impl Rootfs {
                 (SYMLINK, Content::Symlink(target.into_owned()))
             } else if kind.is_file() {
                 let len = entry.size();
-                let content = self.spool_file(&mut entry, len)?;
+                let content = if let Some(bytes) = staged {
+                    let offset = entry.raw_file_position();
+                    ensure!(
+                        offset.checked_add(len).is_some_and(|n| n <= bytes),
+                        "Truncated layer file"
+                    );
+                    // Only regular, contiguous tar entries reach this branch.
+                    payload = payload
+                        .checked_add(len)
+                        .context("Layer size overflow")
+                        .map_err(ImageError::Anyhow)?;
+                    Content::File { offset, len }
+                } else {
+                    self.spool_file(&mut entry, len)?
+                };
                 (REGULAR, content)
             } else {
                 crate::diagnostic::bail!(
@@ -140,6 +179,11 @@ impl Rootfs {
         io::copy(&mut source, &mut io::sink())?;
         ensure!(source.limit() > 0, "Inflated layer exceeds its size limit");
 
+        // Don't keep a layer of mostly headers, ignored bodies or trailing
+        // padding alive for the lifetime of the guest.
+        if staged.is_some_and(|n| n.saturating_sub(payload) > MAX_STAGED_PADDING) {
+            self.retry_unstaged = true;
+        }
         let mut links = Vec::new();
         for (path, update) in &updates {
             if let Update::Link(target) = update {
@@ -174,10 +218,10 @@ impl Rootfs {
             .checked_add(len)
             .context("Rootfs size overflow")
             .map_err(ImageError::Anyhow)?;
-        ensure!(
-            end <= MAX_CONTENT_BYTES,
-            "Rootfs file data exceeds its size limit"
-        );
+        if end > MAX_CONTENT_BYTES {
+            self.retry_unstaged = true;
+            crate::diagnostic::bail!("Rootfs file data exceeds its size limit");
+        }
         ensure!(
             io::copy(&mut input.take(len), &mut self.spool)? == len,
             "Truncated layer file"
@@ -410,5 +454,30 @@ fn joined(parent: &[u8], name: &[u8]) -> Vec<u8> {
         name.to_vec()
     } else {
         [parent, b"/", name].concat()
+    }
+}
+
+#[cfg(test)]
+mod staging_tests {
+    use super::*;
+
+    #[test]
+    fn retry_discards_pending_bytes_and_keeps_the_full_content_budget() -> anyhow::Result<()> {
+        let mut root = Rootfs::new(tempfile::tempfile()?);
+        root.reserve_prefix(32)?;
+        root.spool_file(&b"old"[..], 3)?;
+        assert!(root.spool_file(io::empty(), MAX_CONTENT_BYTES).is_err());
+        assert!(root.needs_retry());
+        let mut root = root.restart()?;
+        assert!(!root.needs_retry());
+        root.spool_file(&b"new"[..], 3)?;
+        let mut file = root.finish()?.files;
+        assert_eq!(file.stream_position()?, 3);
+        assert_eq!(file.metadata()?.len(), 3);
+        file.rewind()?;
+        let mut value = [0; 3];
+        file.read_exact(&mut value)?;
+        assert_eq!(&value, b"new");
+        Ok(())
     }
 }

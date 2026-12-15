@@ -65,6 +65,10 @@ enum Command {
         stored: bool,
         #[arg(long, conflicts_with = "stored")]
         stream: bool,
+        #[arg(long, conflicts_with_all = ["stream", "stored"])]
+        ahead: bool,
+        #[arg(long, conflicts_with_all = ["stream", "stored", "ahead"])]
+        inflate: bool,
     },
 }
 
@@ -81,6 +85,11 @@ pub(crate) fn run_cli() -> CliResult<u8> {
         Command::Container(args) => container::dispatch(args),
         Command::Prepare(args) => prepare::prepare(args),
         Command::RunWorker(args) => run::worker(args),
-        Command::PrepareWorker { stored, stream } => prepare::worker(stored, stream),
+        Command::PrepareWorker {
+            stored,
+            stream,
+            ahead,
+            inflate,
+        } => prepare::worker(stored, stream, ahead, inflate),
     }
 }

@@ -51,6 +51,9 @@ impl Interpreter {
         }
     }
 
+    // Linked paths supply constant operands. Inline the shared operations so
+    // a known branch, address or transfer does not dispatch a second time.
+    #[inline(always)]
     fn operand(&self, operand: Operand, width: Width) -> u64 {
         match operand {
             Operand::Immediate(value) => value & width.mask(),
@@ -78,6 +81,7 @@ impl Interpreter {
         }
     }
 
+    #[inline(always)]
     fn add(&mut self, left: u64, right: u64, width: Width, carry: bool, flags: bool) -> u64 {
         let total = left.wrapping_add(right).wrapping_add(u64::from(carry));
         let result = total & width.mask();
@@ -96,6 +100,7 @@ impl Interpreter {
         result
     }
 
+    #[inline(always)]
     fn branch(&mut self, branch: Branch, pc: u64, next: u64) -> u64 {
         let mut link = false;
         let dest = match branch {
@@ -128,6 +133,7 @@ impl Interpreter {
         dest
     }
 
+    #[inline(always)]
     fn transfer_address(&self, address: Address, pc: u64) -> (u64, Option<(Reg, u64)>) {
         match address {
             Address::Literal(offset) => (pc.wrapping_add_signed(offset), None),
@@ -188,6 +194,7 @@ impl Interpreter {
         }
     }
 
+    #[inline(always)]
     fn transfer(&mut self, transfer: Transfer, pc: u64) -> Result<(), Stop> {
         let (address, writeback) = self.transfer_address(transfer.address, pc);
         let bytes = usize::from(transfer.bytes);

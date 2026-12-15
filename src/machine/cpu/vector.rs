@@ -134,7 +134,7 @@ pub(super) enum Op {
         first: usize,
         second: Option<u8>,
         bits: u32,
-        full: bool,
+        elements: u32,
         operation: LaneOperation,
     },
     Permute {
@@ -644,7 +644,7 @@ pub(super) fn decode(word: u32) -> Option<Op> {
             first,
             second: Some(register as u8),
             bits,
-            full,
+            elements,
             operation: LaneOperation::Multiply {
                 operation,
                 element: Some(element),
@@ -809,14 +809,16 @@ pub(super) fn decode(word: u32) -> Option<Op> {
             first,
             second: None,
             bits,
-            full: full && !scalar_zero,
+            elements: if scalar_zero { 1 } else { elements },
             operation,
         });
     }
+    // Scalar saturating add/subtract accepts B, H, S and D. Other
+    // scalar operations in this group have only the D form.
     let scalar_lane = matches!(
         word & 0xdfe0_fc00,
         0x5ee0_3400 | 0x5ee0_3c00 | 0x5ee0_8400 | 0x5ee0_8c00
-    );
+    ) || matches!(word & 0xdf20_fc00, 0x5e20_0c00 | 0x5e20_2c00);
     let lane_encoding = word & 0xbf20_fc00;
     let operation = match if scalar_lane {
         lane_encoding & !(1 << 28)
@@ -881,7 +883,7 @@ pub(super) fn decode(word: u32) -> Option<Op> {
             first,
             second: Some(second as u8),
             bits,
-            full: full && !scalar_lane,
+            elements: if scalar_lane { 1 } else { elements },
             operation,
         });
     }
@@ -1312,12 +1314,11 @@ pub(super) fn step(regs: &mut Registers, op: Op) {
             first,
             second,
             bits,
-            full,
+            elements,
             operation,
         } => {
             let first = regs.simd[first];
             let second = second.map_or([0; 2], |reg| regs.simd[usize::from(reg)]);
-            let elements = (if full { 128 } else { 64 }) / bits;
             let mut result = [0; 2];
             for index in 0..elements {
                 let left = lane(first, index, bits);

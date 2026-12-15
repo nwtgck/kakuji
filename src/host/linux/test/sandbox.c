@@ -63,11 +63,13 @@ static int test_close(int fd)
     return result(CLOSE_RULESET, 0);
 }
 
-static void check(bool tty, int expected_error)
+static void check(bool tty, int expected_error, char expected_ready)
 {
     memset(called, 0, sizeof(called));
-    int status = restrict_process(tty);
+    char ready = 0;
+    int status = restrict_process(tty, &ready);
     assert(status == (expected_error ? -1 : 0));
+    assert(ready == expected_ready);
     assert(!expected_error || errno == expected_error);
     if (!expected_error) {
         assert(called[PARENT_DEATH] && called[CLOSE_RANGE] && called[NO_NEW_PRIVS]);
@@ -82,43 +84,45 @@ static void check(bool tty, int expected_error)
 
 int main(void)
 {
-    check(false, EINVAL); /* Missing parent PID. */
+    check(false, EINVAL, 0); /* Missing parent PID. */
     char parent[32];
     snprintf(parent, sizeof(parent), "%ld", (long)getppid());
     assert(setenv("KAKUJI_PARENT_PID", parent, 1) == 0);
 
-    check(false, 0);
-    check(true, 0);
+    check(false, 0, '3');
+    check(true, 0, '3');
     errors[LANDLOCK_ABI] = ENOSYS;
-    check(false, 0);
+    check(false, 0, '2');
     errors[CREATE_RULESET] = EACCES;
-    check(true, 0);
+    check(true, 0, '2');
     errors[RESTRICT_SELF] = EPERM;
-    check(false, 0);
+    check(false, 0, '2');
     errors[RESTRICT_SELF] = E2BIG;
-    check(false, 0);
+    check(false, 0, '2');
     errors[INSTALL_FILTER] = ENOSYS;
-    check(false, 0);
+    check(false, 0, '1');
     errors[LANDLOCK_ABI] = EOPNOTSUPP;
     errors[INSTALL_FILTER] = EPERM;
-    check(true, 0);
+    check(true, 0, '0');
     errors[INSTALL_FILTER] = errors[PROBE_FILTER] = EINVAL;
-    check(false, 0);
+    check(false, 0, '1');
 
     errors[INSTALL_FILTER] = EINVAL;
     errors[PROBE_FILTER] = EFAULT;
-    check(false, EINVAL);
+    check(false, EINVAL, 0);
+    errors[INSTALL_FILTER] = ENOMEM;
+    check(false, ENOMEM, 0);
     errors[CREATE_RULESET] = E2BIG;
-    check(false, E2BIG);
+    check(false, E2BIG, 0);
     errors[RESTRICT_SELF] = ENOMEM;
-    check(false, ENOMEM);
+    check(false, ENOMEM, 0);
     errors[CLOSE_RULESET] = EIO;
-    check(false, EIO);
+    check(false, EIO, 0);
     errors[PARENT_DEATH] = EPERM;
-    check(false, EPERM);
+    check(false, EPERM, 0);
     errors[CLOSE_RANGE] = ENOSYS;
-    check(false, ENOSYS);
+    check(false, ENOSYS, 0);
     errors[NO_NEW_PRIVS] = EPERM;
-    check(false, EPERM);
+    check(false, EPERM, 0);
     return 0;
 }

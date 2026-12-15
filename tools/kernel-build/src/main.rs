@@ -5,10 +5,11 @@ mod command;
 mod diagnostic;
 mod error;
 mod observation;
+mod sections;
 
 use diagnostic::Required as _;
 use error::{BuildResult, ensure};
-use object::{Object, ObjectSection, SectionFlags, elf};
+use object::Object;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::Path;
@@ -16,13 +17,24 @@ use std::path::Path;
 fn configure(repo: &Path, source: &Path) -> BuildResult<()> {
     let arch = source.join("arch/kakuji");
     fs::create_dir_all(arch.join("include/asm"))?;
-    for name in ["Kconfig", "Makefile", "observation.c"] {
-        let input = fs::read(repo.join("kernel/overlay/arch/kakuji").join(name))?;
-        let dest = arch.join(name);
+    for name in [
+        "arch/kakuji/Kconfig",
+        "arch/kakuji/Makefile",
+        "arch/kakuji/observation.c",
+        "fs/fuse/kakuji_watch.c",
+        "lib/raid/xor/kakuji/xor_arch.h",
+        "lib/raid/raid6/kakuji/pq_arch.h",
+    ] {
+        let input = fs::read(repo.join("kernel/overlay").join(name))?;
+        let dest = source.join(name);
+        let dir = dest.parent().or_invariant("Missing overlay directory")?;
+        ensure!(!dir.is_symlink(), "Expected a private overlay directory");
+        fs::create_dir_all(dir)?;
         if fs::read(&dest).ok().as_ref() != Some(&input) {
             fs::write(dest, input)?;
         }
     }
+    command::apply_share_watch(repo, source)?;
     // Keep the pinned arm64 tree intact. A nested overlay may replace an
     // individual header without maintaining a fork of the other headers.
     for name in ["", "include", "include/asm"] {
@@ -34,6 +46,11 @@ fn configure(repo: &Path, source: &Path) -> BuildResult<()> {
             }
         }
     }
+    // Kbuild still compiles the arm64 XOR object, even when it is not selected.
+    let neon = source.join("lib/raid/xor/kakuji/xor-neon.h");
+    if !neon.is_symlink() {
+        symlink("../arm64/xor-neon.h", neon)?;
+    }
     if !source.join("lib/crypto/kakuji").is_symlink() {
         symlink("arm64", source.join("lib/crypto/kakuji"))?;
     }
@@ -41,7 +58,6 @@ fn configure(repo: &Path, source: &Path) -> BuildResult<()> {
 }
 
 fn sections(build: &Path, output: &Path, artifacts: &Path) -> BuildResult<()> {
-    use std::io::Write as _;
     let bytes = fs::read(build.join("vmlinux"))?;
     let elf = object::File::parse(bytes.as_slice())?;
     ensure!(
@@ -51,34 +67,7 @@ fn sections(build: &Path, output: &Path, artifacts: &Path) -> BuildResult<()> {
         "Expected a linked arm64 Linux kernel"
     );
     observation::generate(build, &elf, artifacts)?;
-    let base = elf
-        .section_by_name(".head.text")
-        .or_invariant("Missing kernel header")?
-        .address();
-    let mut regions = Vec::new();
-    for section in elf.sections() {
-        let SectionFlags::Elf { sh_flags } = section.flags() else {
-            continue;
-        };
-        let flags = u64::from(elf::SHF_EXECINSTR | elf::SHF_ALLOC);
-        if sh_flags & flags == flags && section.size() != 0 {
-            ensure!(
-                section.address() >= base && (section.address() | section.size()) & 3 == 0,
-                "Bad executable kernel section"
-            );
-            regions.push((section.address() - base, section.size()));
-        }
-    }
-    regions.sort_unstable();
-    ensure!(
-        regions.first().is_some_and(|s| s.0 == 0),
-        "Missing executable entry section"
-    );
-    let mut out = fs::File::create(output)?;
-    for (offset, size) in regions {
-        writeln!(&mut out, "{offset:x} {size:x}")?;
-    }
-    Ok(())
+    sections::write(&elf, output)
 }
 
 fn main() -> BuildResult<()> {
@@ -135,7 +124,7 @@ fn main() -> BuildResult<()> {
         fs::rename(scratch.path().join(name), artifacts.join(name))?;
     }
     command::compile_guest_init(&repo, &artifacts.join("guest-init"))?;
-    fs::write(artifacts.join("format"), "linux-aarch64-machine-v20\n")?;
+    fs::write(artifacts.join("format"), "linux-aarch64-machine-v27\n")?;
     fs::rename(&artifacts, &output)?;
     println!("{}", output.display());
     Ok(())

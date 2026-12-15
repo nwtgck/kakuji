@@ -128,6 +128,7 @@ impl Line {
 // within that guest. Always perform execute translation before lookup.
 pub(super) struct Code {
     lines: Vec<Line>,
+    path_versions: [u64; translated::PATH_COUNT],
     user_evictions: usize,
     sampled_at: u64,
     #[cfg(test)]
@@ -138,6 +139,7 @@ impl Code {
     pub(super) fn new() -> Self {
         Self {
             lines: std::iter::repeat_with(Line::empty).take(SLOTS).collect(),
+            path_versions: [u64::MAX; translated::PATH_COUNT],
             user_evictions: 0,
             sampled_at: 0,
             #[cfg(test)]
@@ -272,15 +274,23 @@ impl Interpreter {
                     continue;
                 }
             }
-            let offset = (pa & !LINE_MASK).wrapping_sub(RAM) as usize;
-            let Some(line) = code.lookup(pc, kernel, offset, &self.bytes) else {
-                break;
-            };
             // The single CPU can also write code through a different virtual
             // mapping. Watch the physical frame until this dispatch returns.
-            self.executing_frame = pa & !PAGE_MASK;
             let mut cursor = Cursor::new(pc, count);
-            let result = self.dispatch(line, &mut cursor);
+            let result = if kernel
+                && let Some(dispatch) =
+                    translated::path(self, &mut code.path_versions, pa, Cursor::LIMIT - count)
+            {
+                self.executing_frame = pa & !PAGE_MASK;
+                dispatch(self, &mut cursor)
+            } else {
+                let offset = (pa & !LINE_MASK).wrapping_sub(RAM) as usize;
+                let Some(line) = code.lookup(pc, kernel, offset, &self.bytes) else {
+                    break;
+                };
+                self.executing_frame = pa & !PAGE_MASK;
+                self.dispatch(line, &mut cursor)
+            };
             self.ticks = start + (cursor.count() - bias);
             match result {
                 Ok(target) => pc = target,

@@ -147,11 +147,21 @@ fn run_init() -> io::Result<()> {
 
 fn enter_root() -> io::Result<()> {
     std::env::set_current_dir("/merged")?;
+    // Make the image the root of the mount namespace too. Linux rejects
+    // user namespace creation from a chroot below that root.
+    rustix::mount::mount_move(".", "/")?;
     std::os::unix::fs::chroot(".")?;
     for (name, path) in [("devtmpfs", "/dev"), ("proc", "/proc"), ("sysfs", "/sys")] {
         fs::create_dir_all(path)?;
         mount(name, path, name, Flags::empty(), None)?;
     }
+    mount(
+        "cgroup2",
+        "/sys/fs/cgroup",
+        "cgroup2",
+        Flags::NOSUID | Flags::NODEV | Flags::NOEXEC,
+        None,
+    )?;
     // devtmpfs supplies the devices, but userspace provides the per-process
     // links used by shells for redirection and process substitution.
     for (path, target) in [

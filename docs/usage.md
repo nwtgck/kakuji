@@ -5,7 +5,7 @@
 - [Local images](#local-images), [prepared images](#prepared-images) and [registries](#use-a-named-image)
 - [Commands and terminals](#commands-and-terminals), [environment variables](#guest-environment-variables) and [memory and CPUs](#memory-and-cpus)
 - [Host files](#share-host-files), [outbound access](#outbound-network-access) and [port forwarding](#port-forwarding)
-- [Guest mounts and FUSE](#mount-a-directory-inside-the-guest) and [TUN/TAP](#create-a-virtual-network-interface-inside-a-guest)
+- [Guest mounts and FUSE](#mount-a-directory-inside-the-guest), [disk images](#mount-a-disk-image), [namespaces and cgroups](#use-namespaces-and-cgroups) and [TUN/TAP](#create-a-virtual-network-interface-inside-a-guest)
 - [Control and exec](#run-another-command-in-a-guest), [stdio](#control-a-guest-over-standard-input-and-output) and [the browser GUI](#browser-gui)
 - [Event log](#guest-event-log) and [profiling](#guest-profiling)
 - [CLI help](#cli-help)
@@ -140,7 +140,9 @@ The short form `./data=/data` means `host:./data=guest:/data`. Guest destination
 
 Kakuji opens shared files on demand. Symlinks inside a share resolve in the guest namespace. Share only paths you intend to expose to the guest. Host shares do not support special files, hard link creation, changes of ownership, or shared memory mappings.
 
-Share the containing directory if your editor replaces files when saving. A single-file mount stays attached to the original file. Use polling to detect host edits in the guest. Shared files appear to belong to guest root, so a non-root user may be unable to reopen a file they created with private permissions.
+Share the containing directory if your editor replaces files when saving. A single-file mount stays attached to the original file. On Linux hosts, guest programs can use inotify to detect host edits, even on read-only shares. On macOS hosts, use polling to detect host edits.
+
+Shared files appear to belong to guest root, so a non-root user may be unable to reopen a file they created with private permissions.
 
 ## Outbound network access
 
@@ -184,6 +186,14 @@ kakuji run ./app.tar -- sh -ec '
 ```
 
 The guest also supports FUSE. A filesystem server can use `/dev/fuse` inside the guest without installing FUSE on the host.
+
+## Mount a disk image
+
+As root inside the guest, run `mount -o loop disk.img /mnt` to mount an ext4 or Btrfs filesystem from a guest file. The loop devices belong to the guest. No host privileges are required. Use an image with the appropriate filesystem tools to create disks or take Btrfs snapshots.
+
+## Use namespaces and cgroups
+
+With util-linux installed, run `unshare --user --map-root-user id -u` as a regular guest user. It prints `0` inside the new user namespace. Guest root can also create cgroup v2 groups under `/sys/fs/cgroup` to limit CPU time, memory or process counts within the guest.
 
 ## Create a virtual network interface inside a guest
 
@@ -276,11 +286,14 @@ kakuji run --event-log ./events.jsonl --allow-net example.com:443 ./app.tar bash
 
 Each record includes the elapsed time in microseconds (`elapsed_us`) and one of these events.
 
+- On Linux hosts, `host.sandbox` is the first record. It reports `landlock` and `seccomp` as `applied` or `unavailable` for the worker before it loads the image. Only the local event log receives this record.
 - `syscall.unsupported` records an `ENOSYS` result with the AArch64 syscall number and its name when known. Programs sometimes probe a feature and successfully fall back.
+- `socket.unsupported_family` records the requested address family, socket type and protocol when `socket` returns `EAFNOSUPPORT`.
+- `socket.unsupported_option` records the operation, level and option number when `getsockopt` or `setsockopt` returns `ENOPROTOOPT`. The option value stays private.
 - `cpu.exception` records an undefined instruction, breakpoint or alignment fault. Linux decides how to handle the exception. The program may continue running.
 - `network.denied` records a DNS lookup or TCP connection rejected by an outbound permission rule. A connection that fails after authorization does not produce this event.
 
-The guest process and thread IDs (`pid` and `tid`) are available for syscall and CPU events. Both are `null` for network denials.
+The guest process and thread IDs (`pid` and `tid`) are available for syscall, socket and CPU events. Both are `null` for network denials and the host sandbox record.
 
 The log can contain guest addresses, hostnames and IP addresses. Kakuji omits command text, environment variables and packet contents. Repeated events produce separate lines. A write failure stops logging and produces a warning while the guest continues.
 

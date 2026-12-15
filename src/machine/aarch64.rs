@@ -32,7 +32,6 @@ const PAGE_MASK: u64 = 4095;
 const ALIGNMENT_FAULT: u8 = 0x21;
 pub(super) const RAM: u64 = 0x4000_0000;
 pub(super) const ENTRY: u64 = RAM + 0x20_0000;
-const WFI: u32 = 0xd503207f;
 #[cfg(kakuji_probe)]
 const LINK: u64 = 0xffff_8000_8000_0000;
 const CLOCK: u64 = 10_000_000;
@@ -548,6 +547,7 @@ impl Interpreter {
         }
     }
 
+    #[inline(always)]
     fn atomic(&mut self, atomic: Atomic, pc: u64) -> Result<(), Stop> {
         let address = self.value(atomic.base, Width::Double);
         let bytes = u64::from(atomic.bytes) * if atomic.second.is_some() { 2 } else { 1 };
@@ -969,7 +969,19 @@ impl Interpreter {
                 diagnostics.before_poll(console);
             }
             if let Some(timeout) = deadline {
-                console.wait_for_io(RAM, &mut self.bytes, timeout, diagnostics.poll_control())?;
+                let changes = self.shares.as_ref().and_then(|shares| shares.wake_fd());
+                console.wait_for_io(
+                    RAM,
+                    &mut self.bytes,
+                    timeout,
+                    diagnostics.poll_control(),
+                    changes,
+                )?;
+            }
+            if let Some(shares) = &mut self.shares
+                && shares.take_change()?
+            {
+                self.gic.set_line(super::shares::IRQ, true);
             }
             console.poll(RAM, &mut self.bytes)?;
             if OBSERVE {

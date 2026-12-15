@@ -27,6 +27,8 @@ mod guest_pty;
 #[cfg(target_os = "linux")]
 #[path = "run/host_memory.rs"]
 mod host_memory;
+#[path = "run/image_filesystems.rs"]
+mod image_filesystems;
 #[path = "run/inet_options.rs"]
 mod inet_options;
 #[path = "run/ipv6.rs"]
@@ -41,6 +43,8 @@ mod linux_abi;
 mod memory;
 #[path = "run/mounts.rs"]
 mod mounts;
+#[path = "run/namespaces.rs"]
+mod namespaces;
 #[path = "run/pidfd.rs"]
 mod pidfd;
 #[path = "run/pipe.rs"]
@@ -118,8 +122,9 @@ os.execv(sys.executable, [sys.executable, '-S', '-c', sys.argv[1]])
 }
 
 fn image() -> anyhow::Result<OsString> {
-    std::env::var_os("KAKUJI_TEST_IMAGE")
-        .context("Set KAKUJI_TEST_IMAGE to a linux/arm64 Python image tar")
+    std::env::var_os("KAKUJI_TEST_IMAGE").context(
+        "Set KAKUJI_TEST_IMAGE to a linux/arm64 image with the tools required by this test",
+    )
 }
 
 #[test]

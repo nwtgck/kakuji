@@ -8,6 +8,10 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::FileExt as _;
 use std::rc::Rc;
 
+// Private virtiofs operations used by the shares driver only.
+const WATCH_ADD: u32 = 0x4b570001;
+const WATCH_DEL: u32 = 0x4b570002;
+const WATCH_READ: u32 = 0x4b570003;
 const ROOT: u64 = 1;
 // Ordinary shares have bit 62 set. This node can never name an exported path.
 const STDIN: u64 = 2;
@@ -40,6 +44,8 @@ pub(super) struct Export {
     handles: BTreeMap<u64, Handle>,
     directories: BTreeMap<u64, (u64, Directory)>,
     next: u64,
+    watches: usize,
+    pub(super) signal: Option<std::fs::File>,
 }
 
 impl Export {
@@ -51,10 +57,19 @@ impl Export {
             handles: BTreeMap::new(),
             directories: BTreeMap::new(),
             next: 1,
+            watches: 0,
+            signal: None,
         }
     }
 
     pub(super) fn reset(&mut self) {
+        if self.watches != 0
+            && let Some(root) = self.roots.first()
+        {
+            let _ = root.changes(true);
+        }
+        self.watches = 0;
+        self.signal = None;
         self.nodes.clear();
         self.handles.clear();
         self.directories.clear();
@@ -317,7 +332,12 @@ impl Export {
         Ok(out)
     }
 
-    fn rename(&mut self, node: u64, input: &Input<'_>, extended: bool) -> Reply<()> {
+    fn rename_entries(
+        &self,
+        node: u64,
+        input: &Input<'_>,
+        extended: bool,
+    ) -> Reply<(Entry, Entry)> {
         let base = if extended {
             if input.word(8)? != 0 {
                 return Err(EINVAL);
@@ -329,6 +349,11 @@ impl Export {
         let old = input.name(base)?;
         let source = self.child(node, old)?;
         let dest = self.child(input.long(0)?, input.name(base + old.len() + 1)?)?;
+        Ok((source, dest))
+    }
+
+    fn rename(&mut self, node: u64, input: &Input<'_>, extended: bool) -> Reply<()> {
+        let (source, dest) = self.rename_entries(node, input, extended)?;
         source.rename(&dest)?;
         for n in self.nodes.values_mut() {
             if !Rc::ptr_eq(&source.mount, &n.entry.mount) {
@@ -351,6 +376,21 @@ impl Export {
             return self.stdin.as_mut().ok_or(ESTALE)?.request(op, input);
         }
         match op {
+            WATCH_ADD | WATCH_DEL => {
+                let add = op == WATCH_ADD;
+                if let Some(signal) = self.entry(node)?.watch(node, input.long(0)?, add)? {
+                    self.signal = Some(signal);
+                }
+                self.watches = if add {
+                    self.watches.saturating_add(1)
+                } else {
+                    self.watches.saturating_sub(1)
+                };
+                if self.watches == 0 {
+                    self.signal = None;
+                }
+            }
+            WATCH_READ => return self.roots.first().ok_or(ENOSYS)?.changes(false),
             INIT => return wire::init(&input),
             DESTROY => self.reset(),
             LOOKUP | SYMLINK | MKDIR | MKNOD => {
@@ -476,6 +516,35 @@ impl Export {
         Ok(Vec::new())
     }
 
+    // A guest mutation already passes through Linux fsnotify. Bracket just
+    // that request, including writes on directly transferred descriptors.
+    fn mutation(&self, op: u32, node: u64, input: &Input<'_>) -> Reply<(Entry, u32, Vec<u8>)> {
+        const MODIFY: u32 = 0x02;
+        const ATTRIB: u32 = 0x04;
+        const CLOSE_WRITE: u32 = 0x08;
+        const MOVE: u32 = 0xc0 | 0x800;
+        const CREATED: u32 = 0x100;
+        const DELETED: u32 = 0x200 | 0x400;
+        let (entry, mask) = match op {
+            MKDIR => (self.child(node, input.name(8)?)?, CREATED),
+            CREATE | MKNOD => (self.child(node, input.name(16)?)?, CREATED | CLOSE_WRITE),
+            SYMLINK => (self.child(node, input.name(0)?)?, CREATED),
+            UNLINK | RMDIR => (self.child(node, input.name(0)?)?, DELETED | ATTRIB),
+            RENAME | RENAME2 => {
+                let (source, dest) = self.rename_entries(node, input, op == RENAME2)?;
+                return Ok((source, MOVE | ATTRIB | DELETED, dest.path));
+            }
+            SETATTR => (self.entry(node)?.clone(), ATTRIB | MODIFY | CLOSE_WRITE),
+            WRITE => (self.entry(node)?.clone(), MODIFY),
+            OPEN if input.word(0)? & 0x200 != 0 => (self.entry(node)?.clone(), MODIFY),
+            RELEASE if self.handle(node, input.long(0)?)?.write => {
+                (self.entry(node)?.clone(), CLOSE_WRITE)
+            }
+            _ => return Err(EINVAL),
+        };
+        Ok((entry, mask, Vec::new()))
+    }
+
     pub(super) fn request(&mut self, packet: &[u8], capacity: usize) -> Vec<u8> {
         if packet.len() < 40 {
             return Vec::new();
@@ -514,7 +583,21 @@ impl Export {
         }
         let mut out = vec![0; 16];
         wire::long(&mut out, 8, unique);
-        match self.dispatch(op, node, input) {
+        let mutation = if self.watches != 0 {
+            self.mutation(op, node, &input).ok()
+        } else {
+            None
+        };
+        if let Some((entry, _, _)) = &mutation {
+            entry.watch_barrier(0, &[]);
+        }
+        let result = self.dispatch(op, node, input);
+        if let Some((entry, mask, dest)) = mutation
+            && result.is_ok()
+        {
+            entry.watch_barrier(mask, &dest);
+        }
+        match result {
             Ok(bytes) if bytes.len() <= capacity - 16 => out.extend(bytes),
             Ok(_) => wire::word(&mut out, 4, (-EIO) as u32),
             Err(errno) => wire::word(&mut out, 4, (-errno) as u32),

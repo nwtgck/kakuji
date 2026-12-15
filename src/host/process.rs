@@ -46,7 +46,7 @@ const READY_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) const RUN_WORKER_COMMAND: &str = "__run-worker";
 pub(crate) const PREPARE_WORKER_COMMAND: &str = "__prepare-worker";
-const WORKER_FD_COUNT: usize = 3;
+const WORKER_FD_COUNT: usize = 5;
 
 pub(crate) struct RunOptions {
     pub(crate) control: Option<crate::control::Config>,
@@ -76,7 +76,7 @@ pub(crate) struct WorkerFiles {
     pub(crate) stream_modes: StreamModes,
     pub(crate) memory: u64,
     pub(crate) gui: Option<File>,
-    pub(crate) event_log: Option<File>,
+    pub(crate) event_log: Option<(File, WorkerReady)>,
     pub(crate) network_events: Option<File>,
     pub(crate) profile: Option<File>,
     pub(crate) ports: Option<(File, Vec<u8>)>,
@@ -86,7 +86,24 @@ pub(crate) struct WorkerFiles {
 // launcher if that worker exits before consuming the loader's metadata.
 pub(super) struct Startup {
     pub(super) notice: UnixStream,
-    loader: Option<RunProcess>,
+    loader: Option<Loader>,
+    staged_spool: Option<File>,
+}
+
+struct Loader {
+    _primary: RunProcess,
+    inflater: Option<RunProcess>,
+}
+
+// Only the launcher truncates its own anonymous file. The loader's
+// sequential writer sets the logical end. The inflater and the disk
+// use positional I/O, so neither can change this shared file position.
+fn discard_staging_tail(mut spool: File) -> io::Result<()> {
+    let end = spool.stream_position()?;
+    if end < spool.metadata()?.len() {
+        spool.set_len(end)?;
+    }
+    Ok(())
 }
 
 impl Startup {
@@ -96,7 +113,12 @@ impl Startup {
         // Either the run worker has consumed the entire tree or it no
         // longer needs one. Cancel and reap a loader that is still alive.
         drop(self.loader);
-        Ok(count == 1 && byte[0] == b'K')
+        let validated = count == 1 && byte[0] == b'K';
+        if validated && let Some(spool) = self.staged_spool {
+            discard_staging_tail(spool)
+                .map_err(|e| HostError::Io(e).context("Releasing unused image staging space"))?;
+        }
+        Ok(validated)
     }
 }
 
@@ -279,7 +301,7 @@ pub(crate) fn run_worker(
             .map_err(|e| HostError::Io(e).context("Starting the Kakuji worker"))?,
     );
     drop(worker);
-    ready(&mut control)
+    let worker_ready = ready(&mut control)
         .map_err(|e| HostError::Io(e).context("Waiting for the isolated Kakuji worker"))?;
     // An extra isolated prepare worker can overlap layer extraction with
     // Linux boot. Keep profiling and control startup ordered: readiness and
@@ -325,12 +347,20 @@ pub(crate) fn run_worker(
             loader.is_some().into(),
         ],
     )?;
+    let staged_spool = loader
+        .as_ref()
+        .is_some_and(|l| l.inflater.is_some())
+        .then_some(spool);
     let startup = if tty || loader.is_some() {
         let (notice, sender) = UnixStream::pair()?;
         #[cfg(target_os = "macos")]
         rustix::net::sockopt::set_socket_nosigpipe(&sender, true)?;
         send_files(&control, b'V', &[sender.as_fd()])?;
-        Some(Startup { notice, loader })
+        Some(Startup {
+            notice,
+            loader,
+            staged_spool,
+        })
     } else {
         None
     };
@@ -344,7 +374,9 @@ pub(crate) fn run_worker(
         )?;
     }
     if let Some(file) = &event_log {
-        send_files(&control, b'E', &[file.as_fd()])?;
+        // Return the constructor's result with the log FD. Only the run
+        // worker writes the log, using the same clock as the guest events.
+        send_files(&control, worker_ready.0, &[file.as_fd()])?;
     }
     let denials = if network.egress_enabled() && (event_log.is_some() || external.is_some()) {
         let (send, receive) = UnixDatagram::pair()?;
@@ -379,7 +411,7 @@ pub(crate) fn run_worker(
     if mounts.enabled() {
         super::mount::serve(control, mounts)?;
     }
-    drop((image, spool));
+    drop(image);
     // Start the control thread only after every worker descriptor is in
     // place. From here on, join it on both success and failure.
     let server = match external {
@@ -426,7 +458,7 @@ fn spawn_prepare(executable: &Path, mode: Option<&str>) -> HostResult<(UnixStrea
     if let Some(mode) = mode {
         // The run worker reports loader errors from its metadata channel.
         // A cancelled guest closing that channel should not print a second error.
-        if mode == "--stream" {
+        if matches!(mode, "--stream" | "--ahead" | "--inflate") {
             worker.stderr(Stdio::null());
         }
         worker.arg(mode);
@@ -442,17 +474,58 @@ fn spawn_prepare(executable: &Path, mode: Option<&str>) -> HostResult<(UnixStrea
     Ok((control, child))
 }
 
-fn start_loader(executable: &Path, image: &File, spool: &File) -> HostResult<(File, RunProcess)> {
-    let (read, write) = UnixStream::pair()?;
+fn start_inflater(
+    executable: &Path,
+    image: &File,
+    scratch: &File,
+) -> HostResult<(RunProcess, UnixStream)> {
+    let (ask, reply) = UnixStream::pair()?;
     #[cfg(target_os = "macos")]
-    rustix::net::sockopt::set_socket_nosigpipe(&write, true)?;
-    let (control, child) = spawn_prepare(executable, Some("--stream"))?;
+    for socket in [&ask, &reply] {
+        rustix::net::sockopt::set_socket_nosigpipe(socket, true)?;
+    }
+    let (control, child) = spawn_prepare(executable, Some("--inflate"))?;
     send_files(
         &control,
         b'P',
-        &[image.as_fd(), spool.as_fd(), write.as_fd()],
+        &[image.as_fd(), scratch.as_fd(), reply.as_fd()],
     )?;
-    Ok((File::from(OwnedFd::from(read)), child))
+    Ok((child, ask))
+}
+
+fn start_loader(executable: &Path, image: &File, spool: &File) -> HostResult<(File, Loader)> {
+    let (read, write) = UnixStream::pair()?;
+    #[cfg(target_os = "macos")]
+    rustix::net::sockopt::set_socket_nosigpipe(&write, true)?;
+    // Don't delay the Linux boot or the main extraction worker on a
+    // two-core host. No image data is read by the helper until requested.
+    let extra = if std::thread::available_parallelism().is_ok_and(|n| n.get() >= 3)
+        && image.metadata().is_ok_and(|m| m.len() >= (32 << 20))
+    {
+        start_inflater(executable, image, spool).ok()
+    } else {
+        None
+    };
+    let mode = if extra.is_some() {
+        "--ahead"
+    } else {
+        "--stream"
+    };
+    let (control, child) = spawn_prepare(executable, Some(mode))?;
+    let mut files = vec![image.as_fd(), spool.as_fd(), write.as_fd()];
+    // The extra descriptor reads from the same spool without disturbing
+    // the sequential writer. Transfer the complete set in one message.
+    if let Some((_, ask)) = &extra {
+        files.extend([spool.as_fd(), ask.as_fd()]);
+    }
+    send_files(&control, b'P', &files)?;
+    Ok((
+        File::from(OwnedFd::from(read)),
+        Loader {
+            _primary: child,
+            inflater: extra.map(|(c, _)| c),
+        },
+    ))
 }
 
 pub(crate) enum PrepareSource {
@@ -625,14 +698,43 @@ pub(super) fn send_files(
     Ok(())
 }
 
-fn ready(reader: &mut (impl io::Read + AsFd)) -> io::Result<()> {
-    match readiness_byte(reader, READY_TIMEOUT)? {
-        b'K' => Ok(()),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Invalid worker readiness response",
-        )),
+#[derive(Debug)]
+pub(crate) struct WorkerReady(u8);
+
+impl WorkerReady {
+    fn parse(byte: u8) -> io::Result<Self> {
+        match byte {
+            b'K' | b'0'..=b'3' => Ok(Self(byte)),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid worker readiness response",
+            )),
+        }
     }
+
+    pub(crate) fn log_sandbox(self, log: &crate::guest::diagnostic::JsonLines) {
+        // macOS and older worker objects only signal readiness.
+        if self.0 == b'K' {
+            return;
+        }
+        // linux/sandbox.c reports bit 0 for Landlock and bit 1 for seccomp.
+        let applied = self.0 - b'0';
+        let status = |bit: u8| {
+            if applied & bit != 0 {
+                "applied"
+            } else {
+                "unavailable"
+            }
+        };
+        log.record(serde_json::json!({
+            "event": "host.sandbox", "elapsed_us": 0, "pid": null, "tid": null,
+            "landlock": status(1), "seccomp": status(2),
+        }));
+    }
+}
+
+fn ready(reader: &mut (impl io::Read + AsFd)) -> io::Result<WorkerReady> {
+    WorkerReady::parse(readiness_byte(reader, READY_TIMEOUT)?)
 }
 
 fn readiness_byte(reader: &mut (impl io::Read + AsFd), timeout: Duration) -> io::Result<u8> {
@@ -783,6 +885,13 @@ pub(crate) fn receive_worker_files(
     } else {
         (None, None)
     };
+    let event_log = if event_log {
+        let (byte, files) = receive_file_list(1)?;
+        let [file] = files.try_into().map_err(|_| HostError::DescriptorCount)?;
+        Some((file, WorkerReady::parse(byte)?))
+    } else {
+        None
+    };
     Ok(WorkerFiles {
         stream_modes: StreamModes {
             readable_input: readable != 0,
@@ -799,7 +908,7 @@ pub(crate) fn receive_worker_files(
         stdin,
         tty,
         memory,
-        event_log: receive_diagnostic(event_log, b'E')?,
+        event_log,
         network_events: receive_diagnostic(network_events, b'D')?,
         profile: receive_diagnostic(profile, b'S')?,
         gui: receive_gui_channel(gui)?,

@@ -4,7 +4,7 @@
 
 ## Build
 
-Build the guest kernel on Linux ARM64. You need tar, Rust and Cargo, Clang, GNU binutils, Make, Flex, Bison, M4 and the usual Linux kernel build prerequisites. The build was tested with Rust 1.100.1 and Clang 18.1.3.
+Build the guest kernel on Linux ARM64. You need Git, tar, Rust and Cargo, Clang, GNU binutils, Make, Flex, Bison, M4 and the usual Linux kernel build prerequisites. The build was tested with Rust 1.100.1 and Clang 18.1.3.
 
 Run the commands below from the repository root. Use a case-sensitive filesystem for the kernel build directory. The artifact output directory must not already exist.
 
@@ -27,7 +27,7 @@ export PATH="$PWD/target/aarch64-unknown-linux-gnu/release:$PATH"
 kakuji --version
 ```
 
-The [build tool](../tools/kernel-build/) translates the pinned [Linux kernel](../kernel/linux) to Safe Rust. The guest artifacts can be reused across hosts. Cargo compiles the Linux worker for the target CPU when it builds the CLI.
+The [build tool](../tools/kernel-build/) uses `git apply` to apply the [kernel patches](../kernel/patches/) to a private copy of the pinned [Linux kernel](../kernel/linux), then translates it to Safe Rust. This also works with the source archive outside a Git checkout. The guest artifacts can be reused across hosts. Cargo compiles the Linux worker for the target CPU when it builds the CLI.
 
 On Linux, Kakuji applies Landlock and seccomp to its workers independently when available. Neither is required to run a guest.
 

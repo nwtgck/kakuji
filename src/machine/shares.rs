@@ -7,7 +7,9 @@ use super::Stop;
 use super::ram::Ram;
 use super::virtio::{Action, Memory, QueueError, Transport};
 use crate::host::mount::Mount;
+use rustix::event::{PollFd, PollFlags};
 use std::fs::File;
+use std::io::{self, Read as _};
 use std::rc::Rc;
 
 pub(super) struct RegularInput {
@@ -43,6 +45,7 @@ pub(super) struct Device {
     // Queue 0 handles high-priority requests, queue 1 ordinary requests.
     bus: Transport<2>,
     export: fuse::Export,
+    config_irq: bool,
 }
 
 impl Device {
@@ -50,11 +53,34 @@ impl Device {
         Self {
             bus: Transport::default(),
             export: fuse::Export::new(roots, input),
+            config_irq: false,
         }
     }
 
     pub(super) fn irq(&self) -> bool {
-        self.bus.irq
+        self.bus.irq || self.config_irq
+    }
+
+    pub(super) fn wake_fd(&self) -> Option<PollFd<'_>> {
+        self.export
+            .signal
+            .as_ref()
+            .map(|fd| PollFd::new(fd, PollFlags::IN))
+    }
+
+    pub(super) fn take_change(&mut self) -> Result<bool, Stop> {
+        let Some(signal) = &mut self.export.signal else {
+            return Ok(false);
+        };
+        let mut word = [0; 8];
+        match signal.read_exact(&mut word) {
+            Ok(()) => {
+                self.config_irq = true;
+                Ok(true)
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
+            Err(error) => Err(Stop::ShareNotification(error)),
+        }
     }
 
     pub(super) fn access(
@@ -82,14 +108,24 @@ impl Device {
             }
             (0xac, Some(_)) => return Ok(0),
             (0xb0 | 0xb4, None) => return Ok(u32::MAX), // No DAX window
-            (0x70, Some(0)) => self.export.reset(),
+            (0x70, Some(0)) => {
+                self.config_irq = false;
+                self.export.reset();
+            }
             _ => {}
         }
         match self
             .bus
             .access(addr, bytes, write, 26, [0, 1], QUEUE_SIZE)?
         {
-            Action::Value(value) => Ok(value),
+            Action::Value(value) => match (addr & 0xfff, write) {
+                (0x60, None) => Ok(value | (u32::from(self.config_irq) << 1)),
+                (0x64, Some(ack)) => {
+                    self.config_irq &= ack & 2 == 0;
+                    Ok(value)
+                }
+                _ => Ok(value),
+            },
             Action::Notify(queue) => {
                 let mut mem = Memory { base, data };
                 for _ in 0..QUEUE_SIZE {
@@ -133,5 +169,23 @@ impl Device {
             bytes = &bytes[count..];
         }
         Ok(response.len() as u32)
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn a_closed_notification_channel_is_not_a_serial_error() -> io::Result<()> {
+        let mut device = Device::new(Vec::new(), None);
+        assert!(matches!(device.take_change(), Ok(false)));
+        device.export.signal = Some(tempfile::tempfile()?);
+        let Err(Stop::ShareNotification(error)) = device.take_change() else {
+            panic!("expected a shared filesystem notification error");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(!device.irq());
+        Ok(())
     }
 }

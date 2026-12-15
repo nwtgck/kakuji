@@ -495,6 +495,7 @@ impl Console {
         data: &mut Ram,
         timeout: std::time::Duration,
         observations: Option<PollFd<'_>>,
+        changes: Option<PollFd<'_>>,
     ) -> Result<(), Stop> {
         if timeout.is_zero() || self.irq() {
             return Ok(());
@@ -535,6 +536,7 @@ impl Console {
             }
         }
         fds.extend(observations);
+        fds.extend(changes);
         // Terminal size changes do not necessarily make stdin readable.
         let timeout = if self.tty {
             timeout.min(std::time::Duration::from_millis(50))

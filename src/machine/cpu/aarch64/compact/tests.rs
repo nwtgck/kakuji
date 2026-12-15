@@ -74,6 +74,13 @@ fn check(word: u32, regs: Registers, cpus: &mut [Interpreter; 2]) -> anyhow::Res
 }
 
 #[test]
+fn decoded_registers_preserve_each_index_and_exclude_the_zero_or_stack_slot() {
+    for n in 0..=u8::MAX {
+        assert_eq!(super::gpr(n).map(|reg| reg as u8), (n < 31).then_some(n));
+    }
+}
+
+#[test]
 fn bitfields_match_the_full_interpreter() -> anyhow::Result<()> {
     let mut cpus = [mapped(DATA, false), mapped(DATA, false)];
     for sf in [0, 1] {
@@ -313,6 +320,148 @@ fn decoded_instructions_follow_remaps_and_reclaimed_physical_memory() {
     cpu.regs.pc = 0;
     run(&mut cpu, &mut cache, 1);
     assert_eq!(cpu.regs.x[0], 10);
+}
+
+fn compare_branch_steps(
+    slow: &mut Interpreter,
+    fast: &mut Interpreter,
+    code: &mut Code,
+    steps: u64,
+) {
+    for _ in 0..steps {
+        slow.execute::<false>().unwrap();
+    }
+    run(fast, code, steps);
+    assert_eq!(fast.ticks, slow.ticks);
+    assert_eq!(fast.regs, slow.regs);
+    assert_eq!(fast.sys, slow.sys);
+    let page = 0x4000..0x4000 + PAGE;
+    assert_eq!(
+        fast.bytes.window(0).unwrap()[page.clone()],
+        slow.bytes.window(0).unwrap()[page]
+    );
+}
+
+#[test]
+fn cold_and_cached_branches_take_exceptions_at_the_target() {
+    // Exercise branch targets at 256 bytes, around 1 KiB and on an unmapped page.
+    for target in [256u64, 1020, 1024, PAGE as u64] {
+        for (word, class) in [
+            (0xd400_0021u32, 0x15), // svc #1
+            (0xd420_0040, 0x3c),    // brk #2
+            (0, 0),                 // undefined instruction
+            (0xf940_006a, 0x24),    // ldr x10, [x3]
+            (0xf900_006a, 0x24),    // str x10, [x3]
+        ] {
+            if target == PAGE as u64 && word != 0 {
+                continue;
+            }
+            let mut slow = mapped(0, true);
+            let mut fast = mapped(0, true);
+            let mut code = Code::new();
+            for cpu in [&mut slow, &mut fast] {
+                cpu.sys.vbar = 0x8000;
+                cpu.bytes
+                    .write(0x4000, &0xd63f_03c0u32.to_le_bytes())
+                    .unwrap(); // blr x30
+                if target != PAGE as u64 {
+                    cpu.bytes
+                        .write(0x4000 + target as usize, &word.to_le_bytes())
+                        .unwrap();
+                }
+            }
+            // Repeat without changing the instruction bytes or discarding the decoded line.
+            for _ in 0..2 {
+                for cpu in [&mut slow, &mut fast] {
+                    cpu.sys.user = true;
+                    cpu.sys.daif = 0;
+                    cpu.regs = Registers::new(0, 0x600);
+                    cpu.regs.x[30] = target;
+                    cpu.regs.x[3] = PAGE as u64;
+                    cpu.regs.x[10] = 0x55;
+                }
+                compare_branch_steps(&mut slow, &mut fast, &mut code, 2);
+                assert_eq!(fast.regs.x[30], 4);
+                assert_eq!(fast.regs.x[10], 0x55);
+                assert_eq!(fast.regs.pc, 0x8400);
+                let expected = if target == PAGE as u64 { 0x20 } else { class };
+                assert_eq!(fast.sys.esr >> 26, expected);
+                assert_eq!(fast.sys.elr, target + if expected == 0x15 { 4 } else { 0 });
+                if matches!(expected, 0x20 | 0x24) {
+                    assert_eq!(fast.sys.far, PAGE as u64);
+                    assert_eq!(fast.sys.esr & (1 << 6) != 0, word == 0xf900_006a);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cached_branches_keep_sp_zero_and_vector_registers_distinct() {
+    let mut slow = mapped(0, true);
+    let mut fast = mapped(0, true);
+    let mut code = Code::new();
+    let value = 0xcafe_1234_5678_9000;
+    for cpu in [&mut slow, &mut fast] {
+        cpu.regs.simd[31] = [value, !value];
+        cpu.bytes
+            .write(0x4000, &0x1400_0040u32.to_le_bytes())
+            .unwrap(); // b .+256
+        for (dst, word) in cpu.bytes.window_mut(0).unwrap()[0x4100..]
+            .chunks_exact_mut(4)
+            .zip([
+                0x9e66_03ffu32, // fmov xzr, d31 (valid, no compact form)
+                0x9e66_03fe,    // fmov x30, d31
+                0x9100_03df,    // mov sp, x30
+                0x9100_03e0,    // mov x0, sp
+                0x2a1e_03e1,    // mov w1, w30
+                0xaa1f_03fe,    // mov x30, xzr
+                0x17ff_ffba,    // b .-280
+            ])
+        {
+            dst.copy_from_slice(&word.to_le_bytes());
+        }
+    }
+    compare_branch_steps(&mut slow, &mut fast, &mut code, 8);
+    assert_eq!((fast.regs.pc, fast.regs.sp, fast.regs.x[30]), (0, value, 0));
+    assert_eq!((fast.regs.x[0], fast.regs.x[1]), (value, 0x5678_9000));
+    for budget in [1, 2, 511, 512, 513] {
+        compare_branch_steps(&mut slow, &mut fast, &mut code, budget);
+    }
+}
+
+#[test]
+fn cached_branch_to_cached_store_invalidates_the_next_instruction() {
+    use super::super::super::ram::REGION;
+    let mut cpu = mapped(0, true);
+    let mut code = Code::new();
+    cpu.bytes
+        .write(0x3008, &(FRAME | 0x443).to_le_bytes())
+        .unwrap();
+    let scratch = (RAM + REGION as u64) | 0x443;
+    cpu.bytes.write(0x3010, &scratch.to_le_bytes()).unwrap();
+    for (offset, word) in [
+        (0x4000, 0x1400_0040u32), // b .+256
+        (0x4100, 0xb900_0041),    // str w1, [x2]
+        (0x4104, 0x9100_0400),    // add x0, x0, #1
+    ] {
+        cpu.bytes.write(offset, &word.to_le_bytes()).unwrap();
+    }
+    // Warm the branch, store and add without touching the code region's version.
+    cpu.regs.x[1] = 0x9100_1c00; // add x0, x0, #7
+    cpu.regs.x[2] = 2 * PAGE as u64;
+    run(&mut cpu, &mut code, 3);
+    assert_eq!(cpu.regs.x[0], 1);
+    assert_eq!(
+        cpu.load_bytes::<4>(2 * PAGE as u64).unwrap(),
+        0x9100_1c00u32.to_le_bytes()
+    );
+    cpu.regs.pc = 0;
+    cpu.regs.x[2] = PAGE as u64 + 260;
+    assert_eq!(cpu.advance(&mut code, 3).unwrap(), 2);
+    assert_eq!((cpu.regs.pc, cpu.ticks, cpu.regs.x[0]), (260, 5, 1));
+    run(&mut cpu, &mut code, 1);
+    assert_eq!((cpu.regs.pc, cpu.ticks, cpu.regs.x[0]), (264, 6, 8));
 }
 
 #[test]
@@ -878,4 +1027,111 @@ fn synchronous_el0_exceptions_keep_the_faulting_pc_in_both_execution_paths() {
             (CODE + 1, 0x8a00_0000, CODE + 1)
         );
     }
+}
+
+#[test]
+fn cached_dispatch_respects_every_interruption_in_mixed_spans() {
+    // The branch goes back to the first add. It does not consume any
+    // following words in this line. A sampled counter is visible in x1.
+    let words = [
+        0x9100_0400u32, // add x0, x0, #1
+        0xd53b_e041,    // mrs x1, cntvct_el0
+        0xf100_041f,    // cmp x0, #1
+        0x5400_0040,    // b.eq .+8
+        0x9100_0463,    // add x3, x3, #1
+        0x1000_0002,    // adr x2, .
+        0x17ff_fffa,    // b .-24
+    ];
+    for slot in [0, 1, 2, 3, 57, 58, 60, 63] {
+        let mut fast = mapped(DATA, false);
+        let mut slow = mapped(DATA, false);
+        let start = DATA + slot * 4;
+        for cpu in [&mut fast, &mut slow] {
+            for (offset, word) in words.iter().enumerate() {
+                cpu.store(start + offset as u64 * 4, &word.to_le_bytes())
+                    .unwrap();
+            }
+        }
+        let mut cache = Code::new();
+        enable_timer_irq(&mut fast);
+        for budget in 1..=80 {
+            for cpu in [&mut fast, &mut slow] {
+                cpu.regs = Registers::new(start, 0);
+                cpu.ticks = 80 - budget;
+            }
+            for _ in 0..budget {
+                slow.execute::<false>().unwrap();
+            }
+            let mut actual = 0;
+            while actual < budget {
+                let n = fast.advance(&mut cache, 512).unwrap();
+                assert!((1..=budget - actual).contains(&n));
+                actual += n;
+            }
+            assert_eq!(fast.ticks, 80);
+            assert_eq!(fast.regs, slow.regs, "slot {slot}, budget {budget}");
+            assert_eq!(fast.gic.pending(fast.ticks / 16), Some(27));
+        }
+    }
+}
+
+#[test]
+fn a_cached_span_aborts_before_a_replaced_or_faulting_slot() {
+    for offset in 0..4 {
+        let mut fast = mapped(DATA, false);
+        let mut slow = mapped(DATA, false);
+        let mut cache = Code::new();
+        for slot in 0..8 {
+            for cpu in [&mut fast, &mut slow] {
+                cpu.store(DATA + slot * 4, &0x9100_0400u32.to_le_bytes())
+                    .unwrap();
+            }
+        }
+        run(&mut fast, &mut cache, 8);
+        for cpu in [&mut fast, &mut slow] {
+            cpu.regs = Registers::new(DATA, 0);
+            cpu.regs.x[2] = DATA + (offset + 1) * 4;
+            cpu.regs.x[3] = 0x9100_0800; // add x0, x0, #2
+            cpu.store(DATA + offset * 4, &0xb900_0043u32.to_le_bytes())
+                .unwrap(); // str w3, [x2]
+            cpu.ticks = 0;
+        }
+        run(&mut fast, &mut cache, 8);
+        for _ in 0..8 {
+            slow.execute::<false>().unwrap();
+        }
+        assert_eq!(fast.regs.x[0], 8);
+        assert_eq!(fast.regs, slow.regs);
+        for cpu in [&mut fast, &mut slow] {
+            cpu.regs = Registers::new(DATA, 0);
+            cpu.sys.vbar = DATA;
+            cpu.ticks = 0;
+        }
+        run(&mut fast, &mut cache, offset + 1);
+        for _ in 0..=offset {
+            slow.execute::<false>().unwrap();
+        }
+        assert_eq!(fast.sys.elr, DATA + offset * 4);
+        assert_eq!(fast.regs, slow.regs);
+        assert_eq!((fast.sys.far, fast.sys.esr), (slow.sys.far, slow.sys.esr));
+    }
+}
+
+#[test]
+fn line_stops_when_a_load_updates_the_executing_page_table() {
+    let mut cpu = mapped(0, false);
+    cpu.sys.tcr |= super::super::TCR_HA;
+    // Loading from VA zero sets the leaf's access flag. Model a cached
+    // line executing from another offset within that same physical page.
+    cpu.bytes.window_mut(0).unwrap()[0x3000..0x3008].copy_from_slice(&(FRAME | 0x43).to_le_bytes());
+    cpu.executing_frame = RAM + 0x3000;
+    let mut line = Instructions::empty();
+    line.insert(CODE, decode(0xf940_0020)); // ldr x0, [x1]
+    line.insert(CODE + 4, decode(0x9100_0442)); // add x2, x2, #1
+    let (mut pc, mut retired, mut remaining) = (CODE, 0, 2);
+    cpu.run_compact(&line, &mut pc, &mut retired, &mut remaining)
+        .unwrap();
+    assert_eq!(cpu.executing_frame, super::super::batch::INVALID);
+    assert_eq!((pc, retired, remaining), (CODE + 4, 1, 1));
+    assert_eq!(cpu.regs.x[2], 0);
 }

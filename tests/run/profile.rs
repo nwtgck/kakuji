@@ -203,6 +203,11 @@ print('private marker')
     assert_eq!(output.stdout, b"private marker\n");
     assert!(output.stderr.is_empty());
     let records = rows(&events)?;
+    #[cfg(target_os = "linux")]
+    let records = {
+        assert_eq!(records[0]["event"], "host.sandbox");
+        &records[1..]
+    };
     // EINVAL alone cannot distinguish an unknown operation from bad
     // arguments to an operation Linux implements.
     assert!(records.iter().all(|r| r["event"] == "cpu.exception"
@@ -215,6 +220,7 @@ print('private marker')
         .collect();
     assert_eq!(unknown, (10000..10100).collect::<Vec<_>>());
     let records = rows(&profile)?;
+    assert!(records.iter().all(|r| r["event"] != "host.sandbox"));
     let last = records.last().context("Missing final record")?;
     assert_eq!(last["exit_code"], 0);
     let calls = last["syscalls"]

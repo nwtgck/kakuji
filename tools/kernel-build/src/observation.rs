@@ -60,7 +60,7 @@ pub(super) fn generate(
         .section_by_name(".kakuji.layout")
         .or_invariant("Missing Linux diagnostic offsets")?
         .data()?;
-    let fields = ["PID", "TGID", "REGS_SIZE", "SYSCALL_NO"];
+    let fields = ["PID", "TGID", "REGS_SIZE", "SYSCALL_NO", "ORIG_X0"];
     ensure!(
         offsets.len() == fields.len() * 4,
         "Invalid Linux diagnostic offsets"

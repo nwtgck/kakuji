@@ -46,6 +46,11 @@ const READ_DIR: u8 = 16;
 const CLOSE_DIR: u8 = 17;
 const SYNC_DIR: u8 = 18;
 const STAT_DIR: u8 = 19;
+const WATCH_ADD: u8 = 20;
+const WATCH_DEL: u8 = 21;
+const WATCH_READ: u8 = 22;
+const WATCH_BARRIER: u8 = 23;
+const WATCH_RESET: u8 = 24;
 const READ: u64 = 1;
 const WRITE: u64 = 2;
 const EIO: i32 = 5;
@@ -122,6 +127,14 @@ impl From<WireMetadata> for Metadata {
 }
 
 impl Mount {
+    pub(crate) fn changes(self: &Rc<Self>, reset: bool) -> Result<Vec<u8>, i32> {
+        Entry {
+            mount: self.clone(),
+            path: Vec::new(),
+        }
+        .request(if reset { WATCH_RESET } else { WATCH_READ }, 0, &[])
+    }
+
     pub(crate) fn statfs(self: &Rc<Self>) -> Result<[u64; 8], i32> {
         let root = Entry {
             mount: self.clone(),
@@ -136,6 +149,27 @@ impl Mount {
 }
 
 impl Entry {
+    pub(crate) fn watch(&self, node: u64, token: u64, add: bool) -> Result<Option<File>, i32> {
+        let response = self.request(
+            if add { WATCH_ADD } else { WATCH_DEL },
+            token,
+            &node.to_le_bytes(),
+        )?;
+        match response.as_slice() {
+            [] => Ok(None),
+            [1] if add => {
+                let [file] = super::process::receive_files(b'M').map_err(|_| EIO)?;
+                Ok(Some(file))
+            }
+            _ => Err(EIO),
+        }
+    }
+
+    pub(crate) fn watch_barrier(&self, mask: u32, dest: &[u8]) {
+        // Observation failure cannot turn a committed write into a failed one.
+        let _ = self.request(WATCH_BARRIER, u64::from(mask), dest);
+    }
+
     pub(crate) fn check_write(&self) -> Result<(), i32> {
         if self.mount.writable {
             Ok(())

@@ -15,24 +15,46 @@ use std::io;
 #[path = "emit/loops.rs"]
 mod loops;
 
-#[derive(Default)]
-struct Operands(Vec<u8>);
+#[cfg(any(kakuji_probe, test))]
+#[path = "emit/paths.rs"]
+mod paths;
 
-impl Operands {
+// Templates read operands from the compact pool. Specialized paths emit
+// the same operation with literal operands so rustc can fold the dispatch.
+#[derive(Default)]
+struct Operands<const LITERAL: bool>(Vec<u8>);
+
+impl<const LITERAL: bool> Operands<LITERAL> {
     fn byte(&mut self, n: u8) -> String {
+        if LITERAL {
+            return format!("{n}u8");
+        }
         let i = self.0.len();
         self.0.push(n);
         format!("a[{i}]")
     }
     fn number(&mut self, n: u64) -> String {
+        if LITERAL {
+            return format!("{n}u64");
+        }
         let i = self.0.len();
         self.0.extend_from_slice(&n.to_le_bytes());
         format!("number(a,{i})")
     }
     fn signed(&mut self, n: i64) -> String {
+        if LITERAL {
+            return format!("{n}i64");
+        }
         format!("{} as i64", self.number(n as u64))
     }
     fn reg(&mut self, r: Reg) -> String {
+        if LITERAL {
+            return match r {
+                Reg::X(n) => format!("Reg::X({n})"),
+                Reg::Zero => "Reg::Zero".into(),
+                Reg::Sp => "Reg::Sp".into(),
+            };
+        }
         let n = match r {
             Reg::X(i) => i,
             Reg::Zero => 31,
@@ -389,6 +411,7 @@ fn optional(v: Option<impl std::fmt::Display>) -> String {
 #[cfg(kakuji_probe)]
 pub(super) fn generate(image: &[u8]) -> io::Result<()> {
     let mut loops = loops::Loops::default();
+    let mut paths = paths::Paths::default();
     let mut entries = Vec::new();
     let mut representatives = Vec::new();
     let mut sites = 0;
@@ -399,19 +422,22 @@ pub(super) fn generate(image: &[u8]) -> io::Result<()> {
     let mut ends = 0;
     let mut skipped = 0;
     for line in fs::read_to_string("sections.txt")?.lines() {
-        let mut fields = line
-            .split_ascii_whitespace()
-            .map(|s| usize::from_str_radix(s, 16).expect("section offset"));
-        let start = fields.next().expect("start");
-        let size = fields.next().expect("size");
+        let mut fields = line.split_ascii_whitespace();
+        let start =
+            usize::from_str_radix(fields.next().expect("start"), 16).expect("section offset");
+        let size = usize::from_str_radix(fields.next().expect("size"), 16).expect("section size");
         let end = start + size;
+        if let Some(role) = fields.next() {
+            paths.hint(start..end, role);
+            continue;
+        }
         assert!(end <= image.len() && start >= entries.len() && (start | size) & 3 == 0);
         loops.scan(start, &image[start..end]);
         entries.resize(start, 0);
         for b in image[start..end].chunks_exact(4) {
             let word = u32::from_le_bytes(b.try_into().expect("word"));
             let entry = words.entry(word).or_insert_with(|| {
-                let mut args = Operands::default();
+                let mut args = Operands::<false>::default();
                 let op = decode(word);
                 if op.ends_block() {
                     ends += 1;
@@ -440,6 +466,7 @@ pub(super) fn generate(image: &[u8]) -> io::Result<()> {
     source.push_str("_=>unreachable!(\"unknown compiled instruction\")}}\n");
     writeln!(source, "const TEMPLATES:&[u32]=&{representatives:?};").expect("string write");
     loops.emit(&mut source);
+    paths.emit(&mut source, image);
     eprintln!(
         "kernel translation: words={} unique={} control={} templates={} skipped={} index={} operands={} source={}",
         sites,
@@ -467,14 +494,14 @@ pub(super) fn bind(word: u32, templates: &[u32]) -> Option<(u32, [u8; 32])> {
             .iter()
             .enumerate()
             .map(|(i, &example)| {
-                let body = Operands::default()
+                let body = Operands::<false>::default()
                     .operation(decode(example))
                     .expect("template");
                 (body, i as u32 + 1)
             })
             .collect()
     });
-    let mut args = Operands::default();
+    let mut args = Operands::<false>::default();
     let body = args.operation(decode(word))?;
     let mut bytes = [0; 32];
     bytes.get_mut(..args.0.len())?.copy_from_slice(&args.0);

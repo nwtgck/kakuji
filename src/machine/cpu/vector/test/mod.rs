@@ -1,6 +1,63 @@
 use super::{Registers, decode, step};
 
 #[test]
+fn scalar_uqsub_ignores_inactive_lanes_and_preserves_sticky_qc() {
+    let mut regs = Registers::default();
+    let op = decode(0x7e7f_2fde).unwrap(); // uqsub h30, h30, h31
+    regs.fpsr = 1;
+    regs.simd[30] = [7, u64::MAX];
+    regs.simd[31] = [0x0001_0005, u64::MAX];
+    step(&mut regs, op);
+    assert_eq!(regs.simd[30], [2, 0]);
+    assert_eq!(regs.fpsr, 1);
+    step(&mut regs, op);
+    assert_eq!(regs.simd[30], [0; 2]);
+    assert_eq!(regs.fpsr, 1 | (1 << 27));
+    regs.simd[30] = [5, 1];
+    step(&mut regs, op);
+    assert_eq!(regs.simd[30], [0; 2]);
+    assert_eq!(regs.fpsr, 1 | (1 << 27));
+}
+
+#[test]
+fn saturating_add_and_subtract_use_the_encoded_lane_count() {
+    for size in 0..4 {
+        let bits = 8 << size;
+        let max = u64::MAX >> (64 - bits);
+        let sign = 1u64 << (bits - 1);
+        for (base, left, expected) in [
+            (0x0e22_0c20, sign - 1, sign - 1), // SQADD
+            (0x0e22_2c20, sign, sign),         // SQSUB
+            (0x2e22_0c20, max, max),           // UQADD
+            (0x2e22_2c20, 0, 0),               // UQSUB
+        ] {
+            let word = base | (size << 22);
+            for (form, lanes) in [(0x5000_0000, 1), (0, 64 / bits), (0x4000_0000, 128 / bits)] {
+                if form == 0 && bits == 64 {
+                    assert!(decode(word).is_none()); // No 1D vector encoding.
+                    continue;
+                }
+                // Only the last active lane saturates. Rd starts nonzero.
+                let shift = (lanes - 1) * bits % 64;
+                let half = ((lanes - 1) * bits / 64) as usize;
+                let mut regs = Registers::default();
+                regs.simd[0] = [u64::MAX; 2];
+                regs.simd[1][half] = left << shift;
+                regs.simd[2][half] = 1 << shift;
+                step(&mut regs, decode(word | form).unwrap());
+                let mut result = [0; 2];
+                result[half] = expected << shift;
+                assert_eq!(regs.simd[0], result);
+                assert_eq!(regs.fpsr, 1 << 27);
+            }
+        }
+    }
+    for word in [0x5e62_8420, 0x5e62_0420, 0x5e62_2420] {
+        assert!(decode(word).is_none());
+    }
+}
+
+#[test]
 fn rounds_and_saturates_doubling_high_products() {
     let mut regs = Registers::default();
     // sqrdmulh v26.8h, v26.8h, v7.h[3]. Ties round towards positive infinity.

@@ -30,9 +30,30 @@ kakuji run --image alpine:3 unshare -muinp --fork --mount-proc ps aux
 kakuji run --image alpine:3 tunctl -t tap0
 ```
 
+Create a 1 TiB virtual disk and take a read-only Btrfs snapshot. This example assumes `./linux.tar` includes `btrfs-progs`, `util-linux` and standard shell tools, with root as the default guest user.
+
+```bash
+kakuji run ./linux.tar -- sh -e <<'EOF'
+truncate -s 1T /disk.img
+mkfs.btrfs -q /disk.img
+mount -o loop /disk.img /mnt
+df -hT /mnt
+
+echo before > /mnt/file
+btrfs subvolume snapshot -r /mnt /mnt/snapshot
+echo after > /mnt/file
+grep -H . /mnt/file /mnt/snapshot/file
+
+umount /mnt
+du -h /disk.img
+EOF
+```
+
+The live file reads `after` and the snapshot still reads `before`. The disk image is sparse, so `du` shows only a few MiB in use. It disappears when the guest exits.
+
 [`kakuji run --help`](src/cli/test/resources/help_kakuji_run.txt)
 
-You can run all four Alpine examples as an ordinary user on the host, with no special permission flags. In Docker, by contrast, similar operations often require [relaxing the default security restrictions](https://docs.docker.com/engine/containers/run/#runtime-privilege-and-linux-capabilities) with `--cap-add`, `--device` or, in some cases, `--privileged`.
+You can run these examples as an ordinary user on the host, with no special permission flags. In Docker, by contrast, similar operations often require [relaxing the default security restrictions](https://docs.docker.com/engine/containers/run/#runtime-privilege-and-linux-capabilities) with `--cap-add`, `--device` or, in some cases, `--privileged`.
 
 Kakuji means "each individually" in Japanese. The name also plays on *kaku* ("core") because each environment has its own Linux kernel.
 
@@ -52,7 +73,7 @@ You can give a program root privileges in its own Linux environment while keepin
 
 - Independent filesystems, processes and network stacks.
 - Software virtualization without KVM or other hardware virtualization support.
-- Guest-local [mounts and FUSE](docs/usage.md#mount-a-directory-inside-the-guest), [TUN/TAP](docs/usage.md#create-a-virtual-network-interface-inside-a-guest) and namespaces.
+- Guest-local [mounts and FUSE](docs/usage.md#mount-a-directory-inside-the-guest), [ext4 and Btrfs disk images](docs/usage.md#mount-a-disk-image), [TUN/TAP](docs/usage.md#create-a-virtual-network-interface-inside-a-guest), [namespaces and cgroups](docs/usage.md#use-namespaces-and-cgroups).
 - Explicit access to host files and external networks.
 
 ### Linux environments as processes
@@ -280,7 +301,7 @@ The viewer listens on `127.0.0.1` by default. [Run the GUI from a local archive]
 
 Diagnose a program without mixing diagnostics into its output.
 
-- [`--event-log events.jsonl`](docs/usage.md#guest-event-log) records unsupported syscalls, selected CPU exceptions and denied connections.
+- [`--event-log events.jsonl`](docs/usage.md#guest-event-log) records unsupported syscalls and socket operations, selected CPU exceptions, denied connections and Linux worker protections.
 - [`--profile profile.jsonl`](docs/usage.md#guest-profiling) shows time spent in setup, Linux, userspace and idle waits.
 - [Control events](src/cli/test/resources/spec/events/overview.txt) let a client subscribe while a guest is running.
 
@@ -302,6 +323,6 @@ TCP and HTTP control endpoints and the GUI have no authentication or encryption.
 
 ## Licenses
 
-Kakuji's original code is available under the [MIT License](LICENSE). The embedded Linux kernel and [kernel overlay](kernel/overlay/arch/kakuji) are subject to [GPLv2](https://docs.kernel.org/process/license-rules.html). Other components retain their own licenses, including [musl](LICENSES/musl-COPYRIGHT) and the [viewer](assets/gui/NOTICE).
+Kakuji's original code is available under the [MIT License](LICENSE). The embedded Linux kernel, [kernel overlay](kernel/overlay/) and [kernel patches](kernel/patches/) are subject to [GPLv2](https://docs.kernel.org/process/license-rules.html). Other components retain their own licenses, including [musl](LICENSES/musl-COPYRIGHT) and the [viewer](assets/gui/NOTICE).
 
 Each ZIP includes `LICENSE`, third-party notices in `LICENSES/` and the source revisions in `REVISIONS`. Download `kakuji-source-with-linux.tar.gz` from the same release or Actions run for the matching source, including the pinned Linux tree and build scripts. GitHub's automatic source downloads omit the Linux submodule.

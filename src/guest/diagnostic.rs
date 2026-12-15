@@ -27,17 +27,25 @@ impl JsonLines {
     }
 
     pub(crate) fn events(
-        file: Option<File>,
+        events: Option<(File, crate::host::process::WorkerReady)>,
         observer: Option<std::rc::Rc<crate::control::observe::Observer>>,
         start: Instant,
     ) -> Self {
-        Self {
+        let (file, ready) = events.unzip();
+        let mut log = Self {
             file,
-            observer,
+            observer: None,
             start,
             kind: "event log",
             failed: Cell::new(false),
+        };
+        // Host details belong only in the local file. Attach the control
+        // observer after writing the startup record.
+        if let Some(ready) = ready {
+            ready.log_sandbox(&log);
         }
+        log.observer = observer;
+        log
     }
 
     pub(crate) fn enabled(&self) -> bool {

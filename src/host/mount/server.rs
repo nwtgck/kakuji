@@ -9,6 +9,9 @@ use rustix::io::Errno;
 
 use super::*;
 
+#[cfg(target_os = "linux")]
+mod watch;
+
 const MAX_HANDLES: usize = 1024;
 const MAX_MOUNTS: usize = 64;
 
@@ -101,6 +104,8 @@ pub(in crate::host) fn serve(mut socket: UnixStream, sources: Sources) -> HostRe
                 next: 1,
                 open: BTreeMap::new(),
                 directories: BTreeMap::new(),
+                #[cfg(target_os = "linux")]
+                watches: watch::Watches::default(),
             };
             if send(&mut socket, &data).is_ok() {
                 let _ = server.run(&mut socket);
@@ -147,6 +152,8 @@ fn send(socket: &mut UnixStream, bytes: &[u8]) -> io::Result<()> {
 }
 
 struct Server {
+    #[cfg(target_os = "linux")]
+    watches: watch::Watches,
     sources: Sources,
     next: u64,
     // Keep operations on an open file tied to its inode across renames.
@@ -157,6 +164,8 @@ struct Server {
 impl Server {
     fn run(&mut self, socket: &mut UnixStream) -> io::Result<()> {
         loop {
+            #[cfg(target_os = "linux")]
+            self.watches.wait(socket)?;
             let mut header = [0; 14];
             socket.read_exact(&mut header)?;
             let op = header[0];
@@ -192,6 +201,17 @@ impl Server {
         extra: &[u8],
     ) -> io::Result<(Vec<u8>, Option<File>)> {
         let source = self.sources.0.get(usize::from(index)).ok_or(Errno::INVAL)?;
+        if matches!(
+            op,
+            WATCH_ADD | WATCH_DEL | WATCH_READ | WATCH_BARRIER | WATCH_RESET
+        ) {
+            #[cfg(target_os = "linux")]
+            return self
+                .watches
+                .dispatch(&self.sources, index, op, param, path, extra);
+            #[cfg(not(target_os = "linux"))]
+            return Err(Errno::OPNOTSUPP.into());
+        }
         if !source.writable
             && !matches!(
                 op,
@@ -379,6 +399,14 @@ fn metadata(st: fs::Stat, link: Option<Vec<u8>>) -> io::Result<WireMetadata> {
 
 impl Source {
     fn parent<'a>(&self, path: &'a [u8]) -> io::Result<(File, &'a [u8])> {
+        self.walk_parent(path, |_| Ok(()))
+    }
+
+    fn walk_parent<'a>(
+        &self,
+        path: &'a [u8],
+        mut visit: impl FnMut(&File) -> io::Result<()>,
+    ) -> io::Result<(File, &'a [u8])> {
         if !self.directory {
             return Err(Errno::NOTDIR.into());
         }
@@ -393,6 +421,7 @@ impl Source {
                 OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
                 Mode::empty(),
             )?);
+            visit(&parent)?;
         }
         Ok((parent, name))
     }

@@ -68,6 +68,8 @@ enum Stop {
     Mapping(std::io::Error),
     #[cfg(not(kakuji_probe))]
     Loading(Box<MachineError>),
+    #[cfg(not(kakuji_probe))]
+    ShareNotification(std::io::Error),
     Serial(std::io::Error),
 }
 
@@ -83,6 +85,8 @@ impl std::fmt::Display for Stop {
             Self::MisalignedPc(addr) => write!(f, "misaligned {addr:#x}"),
             #[cfg(not(kakuji_probe))]
             Self::Mapping(e) => write!(f, "mapping guest memory: {e}"),
+            #[cfg(not(kakuji_probe))]
+            Self::ShareNotification(e) => write!(f, "reading shared filesystem notifications: {e}"),
             Self::Serial(e) => write!(f, "serial output failed: {e}"),
             Self::Queue(error) => write!(f, "invalid virtqueue: {error:?}"),
             Self::Device(addr) => write!(f, "unsupported device access at {addr:#x}"),

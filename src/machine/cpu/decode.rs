@@ -1,3 +1,33 @@
+pub(super) const WFI: u32 = 0xd503_207f;
+
+// Side-effect-free reads in linked EL1 text only. Writes, interrupt masks
+// and timers need the complete single-step path.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum KernelRegister {
+    SpEl0,
+    TpidrEl1,
+    TcrEl1,
+    ElrEl1,
+    SpsrEl1,
+    EsrEl1,
+    FarEl1,
+}
+
+impl KernelRegister {
+    pub(super) fn decode_read(word: u32) -> Option<Self> {
+        Some(match word & !31 {
+            0xd538_4100 => Self::SpEl0,
+            0xd538_d080 => Self::TpidrEl1,
+            0xd538_2040 => Self::TcrEl1,
+            0xd538_4020 => Self::ElrEl1,
+            0xd538_4000 => Self::SpsrEl1,
+            0xd538_5200 => Self::EsrEl1,
+            0xd538_6000 => Self::FarEl1,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Width {
     Word,

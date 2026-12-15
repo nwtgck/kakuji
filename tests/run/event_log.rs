@@ -22,7 +22,7 @@ fn records(path: &Path) -> anyhow::Result<Vec<Value>> {
         assert!(elapsed >= previous);
         previous = elapsed;
         for field in ["pid", "tid"] {
-            if event["event"] == "network.denied" {
+            if event["event"] == "network.denied" || event["event"] == "host.sandbox" {
                 assert_eq!(event.get(field), Some(&Value::Null));
             } else {
                 assert!(event[field].as_u64().is_some_and(|id| id > 0));
@@ -31,6 +31,34 @@ fn records(path: &Path) -> anyhow::Result<Vec<Value>> {
         events.push(event);
     }
     Ok(events)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn worker_protections_are_logged_once_before_image_loading() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let source = directory.path().join("invalid.tar");
+    fs::write(&source, b"invalid")?;
+    let path = directory.path().join("events.jsonl");
+    let output = runner()
+        .arg("--event-log")
+        .arg(&path)
+        .arg(source)
+        .output()?;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(!String::from_utf8(output.stderr)?.contains("host.sandbox"));
+    let events = records(&path)?;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["event"], "host.sandbox");
+    assert_eq!(events[0]["elapsed_us"], 0);
+    for field in ["landlock", "seccomp"] {
+        assert!(matches!(
+            events[0][field].as_str(),
+            Some("applied" | "unavailable")
+        ));
+    }
+    Ok(())
 }
 
 #[test]
@@ -55,7 +83,15 @@ import ctypes, errno, os, socket, sys
 libc = ctypes.CDLL(None, use_errno=True)
 assert libc.syscall(10000) == -1 and ctypes.get_errno() == errno.ENOSYS
 assert libc.socket(12345, 3, 16) == -1 and ctypes.get_errno() == errno.EAFNOSUPPORT
+# The same errno from another syscall and a different errno from socket
+# must not be classified as a failed socket family request.
+pair = (ctypes.c_int * 2)()
+assert libc.socketpair(12346, 3, 16, pair) == -1 and ctypes.get_errno() == errno.EAFNOSUPPORT
+assert libc.socket(12347, 0x10000000, 16) == -1 and ctypes.get_errno() == errno.EINVAL
+assert libc.getsockopt(-1, 1, 123457, None, None) == -1 and ctypes.get_errno() == errno.EBADF
+assert libc.setsockopt(-1, 1, 123458, None, 0) == -1 and ctypes.get_errno() == errno.EBADF
 with socket.socket() as client:
+    assert client.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) == socket.SOCK_STREAM
     for operation in (client.getsockopt, client.setsockopt):
         args = () if operation == client.getsockopt else (b'private option value',)
         try:
@@ -64,7 +100,12 @@ with socket.socket() as client:
             assert error.errno == errno.ENOPROTOOPT
         else:
             raise AssertionError('unknown socket option succeeded')
-    assert client.connect_ex(('127.0.0.2', 8080)) == errno.ENETUNREACH
+    # Keep the port reserved but not listening on the guest's loopback.
+    with socket.socket() as bound:
+        bound.bind(('127.0.0.2', 0))
+        assert client.connect_ex(bound.getsockname()) == errno.ECONNREFUSED
+with socket.socket() as client:
+    assert client.connect_ex(('203.0.113.1', 80)) == errno.ENETUNREACH
 print(os.getpid())
 print('private marker', file=sys.stderr)
 sys.exit(17)
@@ -85,29 +126,36 @@ sys.exit(17)
         && e["number"] == 10000
         && e["name"].is_null()
         && e["errno"] == "ENOSYS"));
-    assert!(events.iter().any(|e| e["pid"] == pid
-        && e["event"] == "socket.unsupported_family"
-        && e["family"] == 12345
-        && e["socket_type"] == 3
-        && e["protocol"] == 16
-        && e["errno"] == "EAFNOSUPPORT"));
-    for operation in ["getsockopt", "setsockopt"] {
-        assert!(events.iter().any(|e| e["pid"] == pid
-            && e["event"] == "socket.unsupported_option"
-            && e["name"] == operation
-            && e["protocol"] == "tcp"
-            && e["level"] == 1
-            && e["option"] == 123456
-            && e["errno"] == "ENOPROTOOPT"
-            && e.get("value").is_none()));
+    let sockets: Vec<_> = events
+        .iter()
+        .filter(|e| {
+            e["pid"] == pid
+                && matches!(
+                    e["event"].as_str(),
+                    Some("socket.unsupported_family" | "socket.unsupported_option")
+                )
+        })
+        .collect();
+    assert_eq!(sockets.len(), 3, "{sockets:?}");
+    assert_eq!(sockets[0]["event"], "socket.unsupported_family");
+    assert_eq!(sockets[0]["tid"], pid);
+    assert_eq!(sockets[0]["family"], 12345);
+    assert_eq!(sockets[0]["socket_type"], 3);
+    assert_eq!(sockets[0]["protocol"], 16);
+    assert_eq!(sockets[0]["errno"], "EAFNOSUPPORT");
+    for (event, operation) in sockets[1..].iter().zip(["getsockopt", "setsockopt"]) {
+        assert_eq!(event["event"], "socket.unsupported_option");
+        assert_eq!(event["tid"], pid);
+        assert_eq!(event["name"], operation);
+        assert_eq!(event["level"], 1);
+        assert_eq!(event["option"], 123456);
+        assert_eq!(event["errno"], "ENOPROTOOPT");
+        assert!(event.get("protocol").is_none());
+        assert!(event.get("value").is_none());
     }
     assert!(!fs::read_to_string(&path)?.contains("private option value"));
-    assert!(events.iter().any(|e| e["pid"] == pid
-        && e["event"] == "network.denied"
-        && e["protocol"] == "tcp"
-        && e["host"] == "127.0.0.2"
-        && e["port"] == 8080
-        && e["reason"] == "disabled"));
+    // Both failures came from guest Linux. No host policy was consulted.
+    assert!(events.iter().all(|e| e["event"] != "network.denied"));
     Ok(())
 }
 

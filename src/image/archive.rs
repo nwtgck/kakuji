@@ -1,5 +1,7 @@
+mod ahead;
 use crate::diagnostic::ensure;
 use crate::image::{ImageError, ImageResult};
+pub(crate) use ahead::inflate;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom, Take};
@@ -9,7 +11,7 @@ use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 
 use super::launch::ImageConfig;
-use super::rootfs::{ImageRootfs, Rootfs, guest_path};
+use super::rootfs::{ImageRootfs, guest_path};
 
 pub(crate) const MAX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_ARCHIVE_MEMBERS: usize = 8192;
@@ -112,12 +114,13 @@ impl Image {
     }
 
     pub(super) fn extract(self, spool: File) -> ImageResult<(ImageConfig, ImageRootfs)> {
-        self.extract_with(spool, |_| Ok(()))
+        self.extract_with(spool, None, |_| Ok(()))
     }
 
     pub(super) fn extract_with(
         mut self,
         spool: File,
+        ahead: Option<[File; 2]>,
         launch: impl FnOnce(&ImageConfig) -> ImageResult<()>,
     ) -> ImageResult<(ImageConfig, ImageRootfs)> {
         let manifest: Vec<Manifest> = self.json("manifest.json")?;
@@ -134,13 +137,8 @@ impl Image {
             "Image has too many layers"
         );
         launch(&config.config)?;
-        let mut rootfs = Rootfs::new(spool);
-        for name in &image.layers {
-            self.with_member(name, |body| rootfs.apply_layer(body))
-                .with_context(|| format!("Reading layer {name}"))
-                .map_err(ImageError::Anyhow)?;
-        }
-        Ok((config.config, rootfs.finish()?))
+        let rootfs = self.apply_layers(&image.layers, spool, ahead)?;
+        Ok((config.config, rootfs))
     }
 
     fn member(&self, name: &str) -> ImageResult<Member> {

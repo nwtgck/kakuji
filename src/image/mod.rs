@@ -10,7 +10,8 @@ mod pipeline;
 mod prepared;
 pub(crate) mod registry;
 mod rootfs;
-pub(crate) use pipeline::{Stream, can_overlap, stream_image};
+pub(crate) use archive::inflate;
+pub(crate) use pipeline::{Stream, can_overlap, stream_image, stream_with_ahead};
 
 use std::ffi::OsString;
 use std::fs::File;

@@ -2,13 +2,67 @@
 //! installed by Linux and pages reused after free_initmem must never run
 //! stale code, even if their virtual address is unchanged.
 use super::super::LINUX_IMAGE;
+#[cfg(not(kakuji_probe))]
+use super::compact::Cursor;
 use super::*;
 
 include!(concat!(env!("KAKUJI_ARTIFACTS_DIR"), "/kernel.rs"));
 
 #[cfg(not(kakuji_probe))]
+type Dispatch = fn(&mut Interpreter, &mut Cursor) -> Result<u64, Stop>;
+
+#[cfg(not(kakuji_probe))]
+struct KernelPath {
+    length: u64,
+    chunks: &'static [(u64, usize)],
+    dispatch: Dispatch,
+}
+
+#[cfg(not(kakuji_probe))]
+pub(super) const PATH_COUNT: usize = PATHS.len();
+
+#[cfg(not(kakuji_probe))]
+#[inline(always)]
+pub(super) fn path(
+    cpu: &Interpreter,
+    versions: &mut [u64; PATH_COUNT],
+    pa: u64,
+    budget: u64,
+) -> Option<Dispatch> {
+    let id = path_id(pa.wrapping_sub(ENTRY))?;
+    validate(cpu, versions, pa, budget, id)
+}
+
+#[cfg(not(kakuji_probe))]
+#[inline(never)]
+fn validate(
+    cpu: &Interpreter,
+    versions: &mut [u64; PATH_COUNT],
+    pa: u64,
+    budget: u64,
+    id: usize,
+) -> Option<Dispatch> {
+    let path = &PATHS[id];
+    if budget < path.length {
+        return None;
+    }
+    // An executable translation has already been obtained for this page.
+    // Check every visited instruction, including disjoint branch targets.
+    let version = cpu.bytes.version((pa - RAM) as usize)?;
+    if versions[id] != version || version == u64::MAX {
+        for &(offset, size) in path.chunks {
+            if !cpu.original_code(ENTRY + offset, size) {
+                return None;
+            }
+        }
+        versions[id] = version;
+    }
+    Some(path.dispatch)
+}
+
+#[cfg(not(kakuji_probe))]
 impl Interpreter {
-    // The translator only emits loops contained in one instruction page.
+    // The translator only specializes code contained in one instruction page.
     // The caller has checked execute permission at the entry point.
     fn original_code(&self, pa: u64, len: usize) -> bool {
         let offset = pa.wrapping_sub(ENTRY) as usize;
@@ -409,3 +463,7 @@ impl Interpreter {
         true
     }
 }
+
+#[cfg(all(test, not(kakuji_probe)))]
+#[path = "test/paths.rs"]
+mod path_tests;

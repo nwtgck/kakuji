@@ -19,7 +19,7 @@ pub(in crate::machine) struct Diagnostics {
 
 impl Diagnostics {
     pub(in crate::machine) fn new(
-        events: Option<File>,
+        events: Option<(File, crate::host::process::WorkerReady)>,
         profile: Option<File>,
         tty: bool,
         control: Option<File>,
@@ -97,16 +97,10 @@ impl Diagnostics {
         }
         if !user
             && cpu.sys.user
-            && cpu.regs.x[0] == (-38i64) as u64
             && let Some(log) = &self.events
-            && log.enabled_for("syscall.unsupported")
-            && let Some((pid, tid, nr)) = unsupported(cpu)
+            && let Some(event) = unsupported(cpu, log)
         {
-            let name = SYSCALLS.get(nr as usize).copied().flatten();
-            log.record(json!({
-                "event":"syscall.unsupported", "elapsed_us":log.start.elapsed().as_micros(),
-                "pid":pid, "tid":tid, "number":nr, "name":name, "errno":"ENOSYS",
-            }));
+            log.record(event);
         }
     }
 
@@ -155,16 +149,57 @@ impl Diagnostics {
 
 // A sleeping syscall can resume after many other threads. Read the returning
 // task's own pt_regs and per-CPU entry pointer, never the most recent SVC.
-fn unsupported(cpu: &Interpreter) -> Option<(u32, u32, u32)> {
+fn unsupported(cpu: &Interpreter, log: &JsonLines) -> Option<serde_json::Value> {
+    // Linux arm64 return values, independent of the host's errno numbers.
+    const ENOSYS: i64 = -38;
+    const ENOPROTOOPT: i64 = -92;
+    const EAFNOSUPPORT: i64 = -97;
+    let result = cpu.regs.x[0] as i64;
+    let event = match result {
+        ENOSYS => "syscall.unsupported",
+        EAFNOSUPPORT => "socket.unsupported_family",
+        ENOPROTOOPT => "socket.unsupported_option",
+        _ => return None,
+    };
+    if !log.enabled_for(event) {
+        return None;
+    }
     let regs = cpu.sys.sp_el1.checked_sub(REGS_SIZE)?;
-    let nr =
-        u32::from_le_bytes(cpu.inspect_as(regs.checked_add(SYSCALL_NO)?, Access::Read, false)?);
+    let syscall = regs.checked_add(SYSCALL_NO)?;
+    let nr = u32::from_le_bytes(cpu.inspect_as(syscall, Access::Read, false)?);
     if nr == u32::MAX {
         // NO_SYSCALL on interrupt and fault returns.
         return None;
     }
+    let name = SYSCALLS.get(nr as usize).copied().flatten();
     let (pid, tid) = current_task(cpu)?;
-    Some((pid, tid, nr))
+    let elapsed = log.start.elapsed().as_micros();
+    match (result, name) {
+        (ENOSYS, _) => Some(json!({
+            "event":event, "elapsed_us":elapsed, "pid":pid, "tid":tid,
+            "number":nr, "name":name, "errno":"ENOSYS",
+        })),
+        (EAFNOSUPPORT, Some("socket")) => {
+            // Linux replaced x0 with the result, but restored x1 and x2.
+            let orig_x0 = regs.checked_add(ORIG_X0)?;
+            let family = u64::from_le_bytes(cpu.inspect_as(orig_x0, Access::Read, false)?) as i32;
+            Some(json!({
+                "event":event, "elapsed_us":elapsed, "pid":pid, "tid":tid,
+                "family":family, "socket_type":cpu.regs.x[1] as i32,
+                "protocol":cpu.regs.x[2] as i32, "errno":"EAFNOSUPPORT",
+            }))
+        }
+        (ENOPROTOOPT, Some("getsockopt" | "setsockopt")) => {
+            // Neither the descriptor nor the option level identifies the
+            // socket protocol. Never follow the caller's option buffer.
+            Some(json!({
+                "event":event, "elapsed_us":elapsed, "pid":pid, "tid":tid,
+                "name":name, "level":cpu.regs.x[1] as i32, "option":cpu.regs.x[2] as i32,
+                "errno":"ENOPROTOOPT",
+            }))
+        }
+        _ => None,
+    }
 }
 
 fn current_task(cpu: &Interpreter) -> Option<(u32, u32)> {
@@ -386,14 +421,10 @@ fn control_switches_observation_only_after_explicit_subscription() -> std::io::R
         assert!(diagnostics.service_control());
         // A network-only filter keeps the CPU observation loop disabled.
         assert_eq!(diagnostics.enabled(), mask & 5 != 0);
-        assert_eq!(
-            diagnostics
-                .events
-                .as_ref()
-                .unwrap()
-                .enabled_for("network.denied"),
-            mask & 2 != 0
-        );
+        let log = diagnostics.events.as_ref().unwrap();
+        assert_eq!(log.enabled_for("network.denied"), mask & 2 != 0);
+        assert!(!log.enabled_for("socket.unsupported_family"));
+        assert!(!log.enabled_for("socket.unsupported_option"));
         let mut ack = [0; 11];
         controller.read_exact(&mut ack)?;
         assert_eq!(&ack[..3], &[9, 0, 12]);

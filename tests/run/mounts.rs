@@ -376,3 +376,97 @@ for path, expected in [('/work/project', errno.ENOTEMPTY), ('/work/project/data'
     assert_eq!(fs::read(data.join("result"))?, b"sample file");
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn inotify_on_a_read_only_mount_reports_host_writes_and_replacements() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data = temp.path().join("data");
+    fs::create_dir(&data)?;
+    fs::write(data.join("direct"), b"old")?;
+    fs::write(data.join("replace"), b"old")?;
+    let script = r#"
+import ctypes, os, select, struct, time
+lib = ctypes.CDLL(None, use_errno=True)
+fd = lib.inotify_init1(os.O_NONBLOCK)
+assert fd >= 0, ctypes.get_errno()
+MODIFY, MOVED_FROM, MOVED_TO, DELETE_SELF, IGNORED = 2, 64, 128, 1024, 32768
+
+def watch(path, mask):
+    wd = lib.inotify_add_watch(fd, path, mask)
+    assert wd >= 0, (path, ctypes.get_errno())
+    return wd
+
+directory = watch(b'/data', MODIFY | MOVED_FROM | MOVED_TO)
+direct = watch(b'/data/direct', MODIFY)
+old = watch(b'/data/replace', DELETE_SELF)
+os.write(1, b'R')
+required = {(directory, MODIFY, b'direct'), (direct, MODIFY, b''),
+            (old, DELETE_SELF, b''), (old, IGNORED, b'')}
+source = destination = 0
+deadline = time.monotonic() + 10
+while required or not source or not destination:
+    remaining = deadline - time.monotonic()
+    assert remaining > 0 and select.select([fd], [], [], remaining)[0], (required, source, destination)
+    data = os.read(fd, 65536)
+    offset = 0
+    while offset < len(data):
+        wd, mask, cookie, length = struct.unpack_from('iIII', data, offset)
+        offset += 16
+        name = data[offset:offset+length].rstrip(b'\0')
+        offset += length
+        event = wd, mask, name
+        required.discard(event)
+        if event == (directory, MOVED_FROM, b'staging'):
+            source = cookie
+        if event == (directory, MOVED_TO, b'replace'):
+            destination = cookie
+assert source == destination
+os.close(fd)
+assert open('/data/direct', 'rb').read() == b'written'
+assert open('/data/replace', 'rb').read() == b'replaced'
+"#;
+    let mut child = runner()
+        .args(["--no-tty", "--mount"])
+        .arg(format!("{}=/data", data.display()))
+        .arg(image()?)
+        .args(["--", "python3", "-S", "-c", script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let exchange = (|| -> anyhow::Result<()> {
+        let stdout = child.stdout.as_mut().context("Missing guest stdout")?;
+        let mut fds = [PollFd::new(stdout, PollFlags::IN)];
+        let timeout = Timespec {
+            tv_sec: 30,
+            tv_nsec: 0,
+        };
+        anyhow::ensure!(
+            poll(&mut fds, Some(&timeout))? > 0,
+            "Guest watches not ready"
+        );
+        let mut ready = [0; 1];
+        stdout.read_exact(&mut ready)?;
+        anyhow::ensure!(ready == *b"R", "Unexpected readiness marker {ready:?}");
+        fs::write(data.join("direct"), b"written")?;
+        fs::write(data.join("staging"), b"replaced")?;
+        fs::rename(data.join("staging"), data.join("replace"))?;
+        let start = std::time::Instant::now();
+        while child.try_wait()?.is_none() {
+            anyhow::ensure!(start.elapsed().as_secs() < 30, "Guest did not exit");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        Ok(())
+    })();
+    if exchange.is_err() {
+        let _ = child.kill();
+    }
+    let output = child.wait_with_output()?;
+    exchange.with_context(|| format!("Guest output {output:?}"))?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert!(!data.join("staging").exists());
+    Ok(())
+}

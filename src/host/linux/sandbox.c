@@ -133,7 +133,7 @@ static int prepare_worker(void)
 
 /* Kakuji isolates guests through its virtual CPU, RAM and device interfaces.
  * Landlock and seccomp add independent protections where the host allows them.
- * Allocation failures and unexpected errors must still fail startup. */
+ * Each attempt returns 1 when applied, 0 when unavailable, or -1 on error. */
 static int hardening_failure(int error)
 {
     switch (error) {
@@ -175,8 +175,10 @@ static int try_landlock(void)
     int saved_errno = errno;
     if (close(ruleset) != 0)
         return -1;
+    if (restricted == 0)
+        return 1;
     /* A parent sandbox may already have used all Landlock layers. */
-    if (restricted == 0 || saved_errno == E2BIG)
+    if (saved_errno == E2BIG)
         return 0;
     return hardening_failure(saved_errno);
 }
@@ -201,7 +203,7 @@ static int try_seccomp(bool tty)
         .filter = rules,
     };
     if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &program) == 0)
-        return 0;
+        return 1;
     if (errno != EINVAL)
         return hardening_failure(errno);
 
@@ -214,11 +216,18 @@ static int try_seccomp(bool tty)
     return -1;
 }
 
-static int restrict_process(bool tty)
+static int restrict_process(bool tty, char *ready)
 {
-    if (prepare_worker() != 0 || try_landlock() != 0)
+    if (prepare_worker() != 0)
         return -1;
-    return try_seccomp(tty);
+    const int landlock = try_landlock();
+    if (landlock < 0)
+        return -1;
+    const int seccomp = try_seccomp(tty);
+    if (seccomp < 0)
+        return -1;
+    *ready = '0' + landlock + 2 * seccomp;
+    return 0;
 }
 
 /* Linked into the Rust executable. The dynamic loader has opened its system
@@ -229,10 +238,11 @@ static void restrict_run_worker(void)
     const char *worker = getenv("KAKUJI_INTERNAL_WORKER");
     if (!worker || (strcmp(worker, "1") != 0 && strcmp(worker, "2") != 0))
         return;
-    if (restrict_process(strcmp(worker, "2") == 0) != 0) {
+    char ready;
+    if (restrict_process(strcmp(worker, "2") == 0, &ready) != 0) {
         perror("Applying Kakuji worker isolation");
         _exit(125);
     }
-    if (write(STDIN_FILENO, "K", 1) != 1)
+    if (write(STDIN_FILENO, &ready, 1) != 1)
         _exit(125);
 }

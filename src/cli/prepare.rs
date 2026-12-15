@@ -50,8 +50,18 @@ pub(super) fn prepare(args: PrepareArgs) -> CliResult<u8> {
     process::prepare_worker(&executable, source, output).map_err(CliError::Host)
 }
 
-pub(super) fn worker(stored: bool, stream: bool) -> CliResult<u8> {
-    if stream {
+pub(super) fn worker(stored: bool, stream: bool, ahead: bool, inflate: bool) -> CliResult<u8> {
+    if inflate {
+        let [image, scratch, reply] = process::receive_prepare_files()?;
+        crate::image::inflate(image, scratch, reply)
+            .context("Inflating the next layer")
+            .map_err(CliError::Anyhow)?;
+    } else if ahead {
+        let [image, spool, channel, scratch, ask] = process::receive_prepare_files()?;
+        crate::image::stream_with_ahead(image, spool, channel, Some([scratch, ask]))
+            .context("Streaming image metadata")
+            .map_err(CliError::Anyhow)?;
+    } else if stream {
         let [image, spool, channel] = process::receive_prepare_files()?;
         crate::image::stream_image(image, spool, channel)
             .context("Streaming image metadata")

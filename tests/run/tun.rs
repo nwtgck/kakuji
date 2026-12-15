@@ -138,7 +138,12 @@ if pid == 0:
     for op, ip in [(0x8916, '192.0.2.1'), (0x8918, '192.0.2.2')]:
         io(s, op, req[:16] + struct.pack('H2x4s16x', 2, socket.inet_aton(ip)))
     io(s, 0x8914, req[:16] + struct.pack('H22x', 1))
-    expect(errno.EACCES, lambda: s.sendto(b'x', ('203.0.113.1', 1234)))
+    # Only the point-to-point peer has a route. Nothing else should reach the queue.
+    expect(errno.ENETUNREACH, lambda: s.sendto(b'x', ('203.0.113.1', 1234)))
+    expect(errno.EAGAIN, lambda: os.read(fd, 64))
+    # The default UDP policy allows fragmentation on this link.
+    IP_MTU_DISCOVER, IP_PMTUDISC_DO = 10, 2
+    s.setsockopt(socket.IPPROTO_IP, IP_MTU_DISCOVER, IP_PMTUDISC_DO)
     expect(errno.EMSGSIZE, lambda: s.sendto(bytes(1473), ('192.0.2.2', 1234)))
     assert s.sendto(b'hello', ('192.0.2.2', 1234)) == 5
     assert os.read(fd, 8) == bytes.fromhex('0100080045000021')
@@ -146,9 +151,13 @@ if pid == 0:
     os._exit(0)
 assert os.waitpid(pid, 0) == (pid, 0)
 expect(errno.ENODEV, lambda: io(s, 0x8933, arg))
-os.setuid(1000)
+s.close()
+# Open before dropping credentials to test TUNSETIFF separately from device permissions.
 fd = new()
+os.setuid(1000)
+expect(errno.EACCES, new)
 expect(errno.EPERM, lambda: io(fd, 0x400454ca, req))
+os.close(fd)
 "#,
     )
 }
@@ -160,7 +169,10 @@ fn route_dumps_track_guest_links_and_addresses() -> anyhow::Result<()> {
         r#"
 import errno, fcntl, os, select, socket, struct
 
-assert socket.if_nameindex() == [(1, 'lo')]
+# Linux may have registered fallback tunnel devices such as sit0 at boot.
+initial = dict(socket.if_nameindex())
+loopback = socket.if_nametoindex('lo')
+assert initial[loopback] == 'lo' and 'tap0' not in initial.values()
 fd = os.open('/dev/net/tun', os.O_RDWR)
 fcntl.ioctl(fd, 0x400454ca, struct.pack('16sH22x', b'tap0', 0x1002))
 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as ctl:
@@ -168,7 +180,9 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as ctl:
         fcntl.ioctl(ctl, command, struct.pack('16sH2x4s16x', b'tap0', 2, socket.inet_aton(value)))
     q = fcntl.ioctl(ctl, 0x8942, struct.pack('16s24x', b'tap0'))
     assert struct.unpack_from('I', q, 16)[0] > 0
-assert socket.if_nameindex() == [(1, 'lo'), (2, 'tap0')]
+tap = socket.if_nametoindex('tap0')
+assert tap not in initial
+assert dict(socket.if_nameindex()) == {**initial, tap: 'tap0'}
 s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW | socket.SOCK_NONBLOCK, 0)
 s.bind((0, 0))
 port, groups = s.getsockname()
@@ -204,14 +218,20 @@ while data:
             records[index] = (socket.inet_ntoa(attrs[4:size]), bits)
         attrs = attrs[(size+3)&~3:]
     data = data[(length+3)&~3:]
-assert records == {1: ('127.0.0.1',8), 2: ('192.0.2.1',24)}
+assert records == {loopback: ('127.0.0.1',8), tap: ('192.0.2.1',24)}
 assert struct.unpack('IHHIIi', s.recv(4096)) == (20,3,2,47,port,0)
 assert not select.select([s], [], [], 0)[0]
+# A header-only RTM_NEWLINK lacks the family byte and gets no reply.
 s.send(struct.pack('IHHII',16,16,1,48,0))
+assert not select.select([s], [], [], 0)[0]
+unknown = struct.pack('IHHIIB3x', 17, 0xffff, 1, 49, 0, socket.AF_UNSPEC)
+assert s.send(unknown) == len(unknown)
 err = s.recv(4096)
-assert struct.unpack_from('i',err,16)[0] == -errno.EOPNOTSUPP
+assert struct.unpack_from('IHHIIi', err) == (len(err), 2, 0, 49, port, -errno.EOPNOTSUPP)
+assert err[20:37] == unknown[:17]
+s.close()
 os.close(fd)
-assert socket.if_nameindex() == [(1, 'lo')]
+assert dict(socket.if_nameindex()) == initial
 "#,
     )
 }

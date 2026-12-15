@@ -1,0 +1,214 @@
+use super::{image, runner};
+
+// Only the guest shell sees the disk image, loop device and mount point.
+const SCRIPT: &str = r#"
+fs=$1
+dir=$(mktemp -d /tmp/filesystem.XXXXXX)
+disk=$dir/disk.img
+mnt=$dir/mnt
+mkdir "$mnt"
+case "$fs" in
+    ext4)
+        truncate -s 32M "$disk"
+        mkfs.ext4 -q -F "$disk"
+        ;;
+    btrfs)
+        truncate -s 128M "$disk"
+        mkfs.btrfs -q -f "$disk"
+        ;;
+esac
+
+attach() {
+    mount -t "$fs" -o loop "$disk" "$mnt"
+    device=$(awk -v path="$mnt" -v fs="$fs" '$2 == path && $3 == fs {print $1}' /proc/self/mounts)
+    case "$device" in
+        /dev/loop[0-9]*) ;;
+        *) echo "Missing $fs loop mount at $mnt" >&2; exit 1 ;;
+    esac
+    test -b "$device"
+    backing=/sys/class/block/${device##*/}/loop/backing_file
+    test -n "$(cat "$backing")"
+}
+
+detach() {
+    umount "$mnt"
+    test ! -e "$mnt/marker"
+    # Linux may finish releasing an autoclear loop device asynchronously.
+    retries=20
+    while test -e "$backing"; do
+        if test "$retries" -eq 0; then
+            echo "$device is still attached after umount" >&2
+            exit 1
+        fi
+        retries=$((retries - 1))
+        sleep 0.1
+    done
+}
+
+attach
+printf 'persisted\n' > "$mnt/marker"
+if test "$fs" = btrfs; then
+    btrfs subvolume create "$mnt/live"
+    # Use data larger than an inline extent and require a real clone.
+    dd if=/dev/zero of="$dir/expected" bs=4096 count=16 status=none
+    printf 'original\n' >> "$dir/expected"
+    cp "$dir/expected" "$mnt/live/original"
+    cp --reflink=always "$mnt/live/original" "$mnt/clone"
+    btrfs subvolume snapshot -r "$mnt/live" "$mnt/snapshot"
+    printf 'changed\n' > "$mnt/live/original"
+fi
+detach
+
+attach
+test "$(cat "$mnt/marker")" = persisted
+if test "$fs" = btrfs; then
+    test "$(cat "$mnt/live/original")" = changed
+    cmp "$dir/expected" "$mnt/clone"
+    cmp "$dir/expected" "$mnt/snapshot/original"
+    if (echo unexpected > "$mnt/snapshot/new") 2>/dev/null; then
+        echo "Read-only snapshot accepted a write" >&2
+        exit 1
+    fi
+    test ! -e "$mnt/snapshot/new"
+    rm "$dir/expected"
+fi
+detach
+rm "$disk"
+rmdir "$mnt" "$dir"
+echo "$fs remounted and released"
+"#;
+
+fn check_filesystem(fs: &str) -> anyhow::Result<()> {
+    let output = runner()
+        .args(["--memory", "1G"])
+        .arg(image()?)
+        .args(["--", "sh", "-euc", SCRIPT, "filesystem", fs])
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        output
+            .stdout
+            .ends_with(format!("{fs} remounted and released\n").as_bytes()),
+        "{output:?}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 image with util-linux, coreutils, awk and e2fsprogs"]
+fn ext4_persists_files_across_loop_mounts() -> anyhow::Result<()> {
+    check_filesystem("ext4")
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 image with util-linux, coreutils, awk, cmp and btrfs-progs"]
+fn btrfs_preserves_reflinks_and_read_only_snapshots_across_loop_mounts() -> anyhow::Result<()> {
+    check_filesystem("btrfs")
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 image with acl, util-linux, coreutils, grep, e2fsprogs and btrfs-progs"]
+fn posix_acls_control_inheritance_and_access_across_filesystems() -> anyhow::Result<()> {
+    let script = r#"
+umask 077
+dir=$(mktemp -d /acl.XXXXXX)
+chmod 755 "$dir"
+mnt=$dir/mnt
+disk=$dir/disk.img
+mkdir -m 755 "$mnt"
+
+as_user() {
+    setpriv --reuid="$1" --regid=12345 --clear-groups sh -euc "$2" acl "$sub"
+}
+
+for fs in overlay tmpfs ext4 btrfs; do
+    echo "Checking $fs"
+    case "$fs" in
+        overlay) grep -q ' / overlay ' /proc/self/mounts ;;
+        tmpfs) mount -t tmpfs tmpfs "$mnt" ;;
+        ext4)
+            truncate -s 32M "$disk"
+            mkfs.ext4 -q -F "$disk"
+            mount -t "$fs" -o loop "$disk" "$mnt"
+            ;;
+        btrfs)
+            truncate -s 128M "$disk"
+            mkfs.btrfs -q -f "$disk"
+            mount -t "$fs" -o loop "$disk" "$mnt"
+            ;;
+    esac
+    mkdir -m 755 "$mnt/shared"
+    setfacl -m d:u::rwx,d:u:12345:rwx,d:g::---,d:m::rwx,d:o::--- "$mnt/shared"
+    sub=$mnt/shared/sub
+    mkdir "$sub"
+    printf original > "$sub/file"
+    case "$fs" in
+        ext4|btrfs)
+            umount "$mnt"
+            mount -t "$fs" -o loop "$disk" "$mnt"
+            ;;
+    esac
+
+    # The inherited ACL overrides umask but cannot grant execute on a new regular file.
+    getfacl -cnp "$sub" | grep -qx 'default:user:12345:rwx'
+    test "$(stat -c %a "$sub/file")" = 660
+    as_user 12346 'test ! -r "$1/file"'
+    setfacl -k "$sub"
+    printf private > "$sub/private"
+    as_user 12345 'test ! -r "$1/private"; test "$(cat "$1/file")" = original; printf changed > "$1/file"'
+    test "$(cat "$sub/file")" = changed
+    setfacl -b "$sub/file"
+    as_user 12345 'test -x "$1"; test ! -r "$1/file"'
+
+    rm -r "$mnt/shared"
+    if test "$fs" != overlay; then umount "$mnt"; fi
+    rm -f "$disk"
+done
+rmdir "$mnt" "$dir"
+echo "ACLs checked"
+"#;
+    let output = runner()
+        .args(["--memory", "1G"])
+        .arg(image()?)
+        .args(["--", "sh", "-euc", script])
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stdout.ends_with(b"ACLs checked\n"), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 image with util-linux and coreutils"]
+fn loop_devices_are_created_on_demand_and_released_independently() -> anyhow::Result<()> {
+    let script = r#"
+dir=$(mktemp -d /tmp/loops.XXXXXX)
+test -c /dev/loop-control
+test -b /dev/loop0
+test ! -e /dev/loop1
+for i in 0 1 2 3 4 5 6 7 8; do
+    disk=$dir/$i.img
+    truncate -s 1M "$disk"
+    device=$(losetup --find --show "$disk")
+    test "$device" = "/dev/loop$i"
+    test -b "$device"
+    test "$(cat /sys/class/block/loop$i/loop/backing_file)" = "$disk"
+    printf "value%s" "$i" | dd of="$device" status=none conv=fsync
+done
+for i in 0 1 2 3 4 5 6 7 8; do
+    test "$(head -c 6 /dev/loop$i)" = "value$i"
+    losetup -d "/dev/loop$i"
+    test "$(head -c 6 "$dir/$i.img")" = "value$i"
+    test ! -e "/sys/class/block/loop$i/loop/backing_file"
+    rm "$dir/$i.img"
+done
+rmdir "$dir"
+echo released
+"#;
+    let output = runner()
+        .arg(image()?)
+        .args(["--", "sh", "-euc", script])
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"released\n");
+    Ok(())
+}
