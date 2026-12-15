@@ -1,0 +1,221 @@
+use std::fs::File;
+use std::io::{Read as _, Write as _};
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::Path;
+
+use crate::cli::CliResult;
+use crate::cli::exec::{Incoming, negotiate};
+use crate::control::bridge::CHUNK;
+use crate::control::wire::{self, Fd, FileAction, Format, HandleOp, Message, Outcome, Resource};
+use crate::diagnostic::{bail, ensure};
+
+use super::{Node, temporary_name};
+
+pub(super) struct Guest {
+    socket: File,
+    format: Format,
+    incoming: Incoming,
+}
+
+impl Guest {
+    pub(super) fn new(socket: File) -> CliResult<Self> {
+        let mut incoming = Incoming::default();
+        let format = negotiate(&socket, &mut incoming)?;
+        Ok(Self {
+            socket,
+            format,
+            incoming,
+        })
+    }
+
+    // The connection is private to this copy. Reuse the request ID only
+    // after the previous response and its stream have finished.
+    fn request(&mut self, message: Message) -> CliResult<Message> {
+        self.socket
+            .write_all(&wire::encode(self.format, message)?)?;
+        self.incoming.response(&self.socket, self.format)
+    }
+
+    fn stream(
+        &mut self,
+        path: &Path,
+        action: FileAction,
+        mut output: impl FnMut(&[u8]) -> CliResult<()>,
+    ) -> CliResult<bool> {
+        let stat = matches!(action, FileAction::Stat(_));
+        let request = Message::File {
+            id: 2,
+            action,
+            path: path.as_os_str().as_bytes().to_vec(),
+        };
+        let Message::Started { id: 2, stream } = self.request(request)? else {
+            bail!("Expected a container file stream");
+        };
+        let mut stdout_done = false;
+        let mut stderr_done = false;
+        loop {
+            match self.incoming.response(&self.socket, self.format)? {
+                Message::Data {
+                    stream: s,
+                    fd: Fd::Stdout,
+                    bytes,
+                } if s == stream && !stdout_done => output(&bytes)?,
+                Message::Data {
+                    stream: s,
+                    fd: Fd::Stderr,
+                    ..
+                } if s == stream && !stderr_done => {}
+                Message::Eof {
+                    stream: s,
+                    fd: Fd::Stdout,
+                } if s == stream => stdout_done = true,
+                Message::Eof {
+                    stream: s,
+                    fd: Fd::Stderr,
+                } if s == stream => stderr_done = true,
+                Message::FileDone { stream: s, errno }
+                    if s == stream && stdout_done && stderr_done =>
+                {
+                    match errno {
+                        0 => return Ok(true),
+                        2 if stat => return Ok(false), // Linux ENOENT
+                        _ => bail!(
+                            "Container file operation on {path:?} failed with Linux errno {errno}"
+                        ),
+                    }
+                }
+                Message::Failed { stream: s, message } if s == stream => {
+                    bail!("Container file operation failed: {message}")
+                }
+                _ => bail!("Unexpected container file stream response"),
+            }
+        }
+    }
+
+    fn action(&mut self, path: &Path, action: FileAction) -> CliResult<()> {
+        self.stream(path, action, |_| Ok(()))?;
+        Ok(())
+    }
+
+    pub(super) fn stat(&mut self, path: &Path) -> CliResult<Option<Node>> {
+        let mut bytes = Vec::new();
+        if !self.stream(path, FileAction::Stat(false), |data| {
+            ensure!(
+                bytes.len() + data.len() <= 4096,
+                "Invalid container file metadata"
+            );
+            bytes.extend_from_slice(data);
+            Ok(())
+        })? {
+            return Ok(None);
+        }
+        #[derive(serde::Deserialize)]
+        struct Stat {
+            mode: u32,
+        }
+        let Ok(stat) = serde_json::from_slice::<Stat>(&bytes) else {
+            bail!("Invalid container file metadata for {path:?}");
+        };
+        Ok(Some(Node::from_mode(stat.mode)?))
+    }
+
+    pub(super) fn list(&mut self, path: &Path, limit: usize) -> CliResult<Vec<u8>> {
+        let mut names = Vec::new();
+        self.stream(path, FileAction::List, |data| {
+            ensure!(
+                names.len() + data.len() <= limit,
+                "Container directory listing is too large"
+            );
+            names.extend_from_slice(data);
+            Ok(())
+        })?;
+        Ok(names)
+    }
+
+    pub(super) fn mkdir(&mut self, path: &Path) -> CliResult<()> {
+        self.action(path, FileAction::Mkdir(0o700))
+    }
+
+    pub(super) fn chmod(&mut self, path: &Path, mode: u16) -> CliResult<()> {
+        self.action(path, FileAction::Chmod(mode))
+    }
+
+    pub(super) fn download(&mut self, path: &Path, file: &mut File) -> CliResult<()> {
+        self.stream(path, FileAction::Read, |data| {
+            file.write_all(data)?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    fn resource(&mut self, op: Resource) -> CliResult<Outcome> {
+        match self.request(Message::Resource { id: 2, op })? {
+            Message::Outcome {
+                id: 2,
+                value: Outcome::Status(errno),
+            } if errno != 0 => {
+                bail!("Container file handle operation failed with Linux errno {errno}")
+            }
+            Message::Outcome { id: 2, value } => Ok(value),
+            _ => bail!("Expected a container file handle response"),
+        }
+    }
+
+    fn write(&mut self, handle: u64, mut file: File) -> CliResult<()> {
+        let mut buffer = [0; CHUNK];
+        loop {
+            let n = file.read(&mut buffer)?;
+            if n == 0 {
+                return Ok(());
+            }
+            let mut bytes = &buffer[..n];
+            while !bytes.is_empty() {
+                let op = HandleOp::Write(bytes.to_vec());
+                let Outcome::Written(count) = self.resource(Resource::Handle { handle, op })?
+                else {
+                    bail!("Expected a container write result");
+                };
+                ensure!(
+                    (1..=bytes.len()).contains(&(count as usize)),
+                    "Invalid container write count"
+                );
+                bytes = &bytes[count as usize..];
+            }
+        }
+    }
+
+    // The streaming fs.write operation truncates an existing path. Use a
+    // new, exclusive handle so a failed copy never truncates the target.
+    pub(super) fn upload(&mut self, path: &Path, file: File, mode: u16) -> CliResult<()> {
+        let temporary = path.with_file_name(temporary_name()?);
+        let open = Resource::Open {
+            path: temporary.as_os_str().as_bytes().to_vec(),
+            flags: vec!["write".into(), "exclusive".into()],
+            mode: 0o600,
+        };
+        let Outcome::Opened(handle) = self.resource(open)? else {
+            bail!("Expected a new container file handle");
+        };
+        let result = (|| {
+            let write = self.write(handle, file);
+            let close = self.resource(Resource::Handle {
+                handle,
+                op: HandleOp::Close,
+            });
+            write?;
+            ensure!(
+                close? == Outcome::Status(0),
+                "Expected container file close"
+            );
+            self.chmod(&temporary, mode)?;
+            self.action(
+                &temporary,
+                FileAction::Rename(path.as_os_str().as_bytes().to_vec()),
+            )
+        })();
+        if result.is_err() {
+            let _ = self.action(&temporary, FileAction::Unlink);
+        }
+        result
+    }
+}

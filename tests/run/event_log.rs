@@ -61,6 +61,33 @@ fn worker_protections_are_logged_once_before_image_loading() -> anyhow::Result<(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn stderr_receives_events_even_when_it_is_a_socket() -> anyhow::Result<()> {
+    use std::io::Read as _;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let directory = tempfile::tempdir()?;
+    let source = directory.path().join("invalid.tar");
+    fs::write(&source, b"invalid")?;
+    let (mut reader, writer) = UnixStream::pair()?;
+    let output = runner()
+        .args(["--event-log", "/dev/stderr"])
+        .arg(source)
+        .stderr(OwnedFd::from(writer))
+        .output()?;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let mut stderr = String::new();
+    reader.read_to_string(&mut stderr)?;
+    let mut lines = stderr.lines();
+    let event: Value = serde_json::from_str(lines.next().context("Missing event")?)?;
+    assert_eq!(event["event"], "host.sandbox");
+    assert!(lines.any(|line| line.starts_with("kakuji: ")));
+    Ok(())
+}
+
 #[test]
 fn never_overwrites_an_existing_path() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
@@ -69,7 +96,12 @@ fn never_overwrites_an_existing_path() -> anyhow::Result<()> {
     let output = runner().arg("--event-log").arg(&path).arg(&path).output()?;
     assert!(!output.status.success());
     assert!(String::from_utf8(output.stderr)?.contains("Creating guest event log"));
-    assert_eq!(fs::read(path)?, b"original");
+    assert_eq!(fs::read(&path)?, b"original");
+    let link = directory.path().join("stderr");
+    std::os::unix::fs::symlink("/dev/stderr", &link)?;
+    let output = runner().arg("--event-log").arg(&link).arg(&path).output()?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8(output.stderr)?.contains("Creating guest event log"));
     Ok(())
 }
 

@@ -63,7 +63,7 @@ fn check(word: u32, regs: Registers, cpus: &mut [Interpreter; 2]) -> anyhow::Res
     } else {
         assert_eq!((pc, retired, remaining), (CODE, 42, 1));
     }
-    if matches!(op, Op::Transfer(_)) {
+    if matches!(op, Op::Transfer(_) | Op::VectorTransfer(_)) {
         assert_eq!(
             fast.load_bytes::<PAGE>(DATA).unwrap(),
             reference.load_bytes::<PAGE>(DATA).unwrap(),
@@ -78,6 +78,77 @@ fn decoded_registers_preserve_each_index_and_exclude_the_zero_or_stack_slot() {
     for n in 0..=u8::MAX {
         assert_eq!(super::gpr(n).map(|reg| reg as u8), (n < 31).then_some(n));
     }
+}
+
+#[test]
+fn widening_multiply_uses_word_sources_and_a_doubleword_accumulator() -> anyhow::Result<()> {
+    let mut cpus = [mapped(DATA, false), mapped(DATA, false)];
+    for base in [0x9b20_0000, 0x9ba0_0000] {
+        // SMADDL, UMADDL
+        for add in [0, 1, 2, 31] {
+            // XZR selects SMULL or UMULL.
+            for dst in [0, 1, 2, 30] {
+                let word = base | (1 << 16) | (add << 10) | dst;
+                for rhs in [0, 1, 0x8000_0000, u64::MAX] {
+                    let mut regs = Registers::new(CODE, 0);
+                    regs.x[0] = 0x1234_5678_8000_0001;
+                    regs.x[1] = rhs;
+                    regs.x[2] = u64::MAX;
+                    check(word, regs, &mut cpus)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn shifted_add_and_subtract_match_the_interpreter() -> anyhow::Result<()> {
+    let mut cpus = [mapped(DATA, false), mapped(DATA, false)];
+    for (sf, bits) in [(0, 32), (1, 64)] {
+        for sub in 0..=1 {
+            for shift in 1..bits {
+                for dst in [0, 1, 2] {
+                    let word = 0x0b41_0000 | (sf << 31) | (sub << 30) | (shift << 10) | dst;
+                    let mut regs = Registers::new(CODE, 0);
+                    regs.x[0] = 0xffff_ffff_ffff_fff0;
+                    regs.x[1] = 0x89ab_cdef_9123_4567;
+                    check(word, regs, &mut cpus)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn sha_registers_match_the_interpreter() -> anyhow::Result<()> {
+    let mut cpus = [mapped(DATA, false), mapped(DATA, false)];
+    for instruction in [
+        0x5e02_0020,
+        0x5e02_1020,
+        0x5e02_2020,
+        0x5e28_0820,
+        0x5e02_3020,
+        0x5e28_1820,
+        0x5e02_4020,
+        0x5e02_5020,
+        0x5e28_2820,
+        0x5e02_6020,
+        0xce62_8020,
+        0xce62_8420,
+        0xcec0_8020,
+        0xce62_8820,
+    ] {
+        for dst in [0, 1, 2, 31] {
+            let mut regs = Registers::new(CODE, 0);
+            for (i, pair) in regs.simd.iter_mut().enumerate() {
+                *pair = [(i as u64).wrapping_mul(0xa910_29db_fc22_5b67), !i as u64];
+            }
+            check(instruction | dst, regs, &mut cpus)?;
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -629,6 +700,81 @@ fn cached_user_code_cannot_supply_a_kernel_translation() {
 }
 
 #[test]
+fn compact_conditions_keep_the_original_width_and_flags() -> anyhow::Result<()> {
+    let mut cpus = [mapped(DATA, false), mapped(DATA, false)];
+    for sf in [0, 1 << 31] {
+        for flags in 0..16 {
+            for condition in 0..16 {
+                let mut regs = Registers::new(CODE, 0);
+                regs.x[0] = u64::MAX;
+                regs.x[1] = 0x1234_5678_0000_0004;
+                regs.x[2] = 0x8000_0000;
+                regs.nzcv = flags << 28;
+                for word in [
+                    0x1a82_0020, // CSEL with two register sources.
+                    0x1a9f_0020, // CSEL with ZR as the second operand.
+                    0x1a80_0420, // CSINC with destination aliasing the second operand.
+                    0x1a9f_07e0, // CSINC with two zero sources.
+                    0x7a44_0823, // CCMP with an immediate and fallback flags.
+                ] {
+                    check(word | sf | (condition << 12), regs.clone(), &mut cpus)?;
+                }
+                check(0x6b02_0021 | sf, regs, &mut cpus)?; // SUBS
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn compact_transfers_match_single_steps_at_page_boundaries() -> anyhow::Result<()> {
+    for read_only in [false, true] {
+        let mut cpus = [mapped(DATA, read_only), mapped(DATA, read_only)];
+        let initial = std::array::from_fn::<_, PAGE, _>(|n| (n as u8).wrapping_mul(37));
+        for cpu in &mut cpus {
+            cpu.bytes.write((FRAME - RAM) as usize, &initial).unwrap();
+        }
+        for offset in [
+            36,
+            PAGE - 48,
+            PAGE - 47,
+            PAGE - 16,
+            PAGE - 15,
+            PAGE - 7,
+            PAGE - 3,
+            PAGE - 1,
+            PAGE,
+        ] {
+            let base = DATA + offset as u64;
+            let mut regs = Registers::new(CODE, base);
+            regs.x[3] = base;
+            regs.x[30] = u64::MAX;
+            regs.simd[0] = [1, 2];
+            regs.simd[31] = [3, 4];
+            for word in [
+                0xad7f_807f, // ldp q31, q0, [x3, #-16]
+                0xad3f_807f, // stp q31, q0, [x3, #-16]
+                0xad40_ffe0, // ldp q0, q31, [sp, #16]
+                0xad00_ffe0, // stp q0, q31, [sp, #16]
+                0x3dc0_047f, // ldr q31, [x3, #16]
+                0x3d80_047f, // str q31, [x3, #16]
+                0x4c40_707f, // ld1 {v31.16b}, [x3]
+                0x4c00_707f, // st1 {v31.16b}, [x3]
+                0x4c40_7fff, // ld1 {v31.2d}, [sp]
+                0x4c00_7bff, // st1 {v31.4s}, [sp]
+                0x3840_147e, // ldrb w30, [x3], #1
+                0x785f_e47e, // ldrh w30, [x3], #-2
+                0xb840_47fe, // ldr w30, [sp], #4
+                0xf840_847e, // ldr x30, [x3], #8
+            ] {
+                check(word, regs.clone(), &mut cpus)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn vector_byte_steps_match_lane_operations_with_overlapping_registers() -> anyhow::Result<()> {
     let mut cpus = [mapped(DATA, false), mapped(DATA, false)];
     for seed in 0..=255u8 {
@@ -644,11 +790,21 @@ fn vector_byte_steps_match_lane_operations_with_overlapping_registers() -> anyho
                 }));
             }
         }
+        regs.simd[1][0] = regs.simd[0][0];
+        regs.x[1] = u64::from(seed) | 0x1234_5678_9000;
         for word in [
             0xd53b_d041, // mrs x1, tpidr_el0
             0x9e66_03fe, // fmov x30, d31
             0x0e20_9800, // cmeq v0.8b, v0.8b, #0
             0x4e20_9801, // cmeq v1.16b, v0.16b, #0
+            0x4e01_0c20, // dup v0.16b, w1
+            0x6e20_8c22, // cmeq v2.16b, v1.16b, v0.16b
+            0x6e21_8c21, // cmeq v1.16b, v1.16b, v1.16b
+            0x6e3f_8c1f, // cmeq v31.16b, v0.16b, v31.16b
+            0x0f0c_8443, // shrn v3.8b, v2.8h, #4
+            0x0f08_87ff, // shrn v31.8b, v31.8h, #8
+            0x0f0f_8400, // shrn v0.8b, v0.8h, #1
+            0x0e21_2801, // xtn v1.8b, v0.8h
             0x6e22_ac20, // uminp v0.16b, v1.16b, v2.16b
             0x6e20_ac00, // uminp v0.16b, v0.16b, v0.16b
             0x6e21_a421, // umaxp v1.16b, v1.16b, v1.16b

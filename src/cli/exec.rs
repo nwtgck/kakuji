@@ -42,36 +42,42 @@ fn terminal_size() -> Option<Size> {
 
 pub(super) fn exec(args: ExecArgs) -> CliResult<u8> {
     let tty = args.tty || (!args.no_tty && process::stdio_shares_terminal());
-    let size = tty.then(|| terminal_size().unwrap_or(Size { rows: 24, cols: 80 }));
-    let argv = args.command.into_iter().map(OsString::into_vec).collect();
     let socket = args
         .endpoint
         .connect()
         .context("Connecting to the guest")
         .map_err(CliError::Anyhow)?;
+    execute(socket, args.command, tty, true)
+}
+
+pub(super) fn execute(
+    socket: File,
+    command: Vec<OsString>,
+    tty: bool,
+    interactive: bool,
+) -> CliResult<u8> {
+    let size = tty.then(|| terminal_size().unwrap_or(Size { rows: 24, cols: 80 }));
+    let argv = command.into_iter().map(OsString::into_vec).collect();
     let mut incoming = Incoming::default();
     let (format, stream) = start(&socket, &mut incoming, argv, size)?;
-    let _raw = tty.then(RawInput::start).transpose()?;
+    let _raw = (tty && interactive).then(RawInput::start).transpose()?;
+    let stdin = io::stdin();
+    // A noninteractive container exec must never consume its caller's input.
+    let closed = (!interactive)
+        .then(|| File::open("/dev/null"))
+        .transpose()?;
+    let input = closed.as_ref().map_or(stdin.as_fd(), AsFd::as_fd);
     relay(
         &socket,
         &mut incoming,
         format,
         stream,
         size,
-        [
-            io::stdin().as_fd(),
-            io::stdout().as_fd(),
-            io::stderr().as_fd(),
-        ],
+        [input, io::stdout().as_fd(), io::stderr().as_fd()],
     )
 }
 
-fn start(
-    mut socket: &File,
-    incoming: &mut Incoming,
-    argv: Vec<Vec<u8>>,
-    tty: Option<Size>,
-) -> CliResult<(Format, u64)> {
+pub(super) fn negotiate(mut socket: &File, incoming: &mut Incoming) -> CliResult<Format> {
     let hello = Message::Hello {
         id: 1,
         accept: vec!["cbor-seq".into(), "ndjson".into()],
@@ -82,6 +88,16 @@ fn start(
         _ => bail!("Expected a control format selection"),
     };
 
+    Ok(format)
+}
+
+fn start(
+    mut socket: &File,
+    incoming: &mut Incoming,
+    argv: Vec<Vec<u8>>,
+    tty: Option<Size>,
+) -> CliResult<(Format, u64)> {
+    let format = negotiate(socket, incoming)?;
     let request = Message::Exec {
         id: 2,
         argv,
@@ -98,7 +114,7 @@ fn start(
 // A read may contain the reply and the first output frames. Retain the
 // unconsumed suffix across negotiation and the switch to nonblocking I/O.
 #[derive(Default)]
-struct Incoming {
+pub(super) struct Incoming {
     buffer: Vec<u8>,
     offset: usize,
 }
@@ -137,7 +153,7 @@ impl Incoming {
         Ok(())
     }
 
-    fn response(&mut self, socket: &File, format: Format) -> CliResult<Message> {
+    pub(super) fn response(&mut self, socket: &File, format: Format) -> CliResult<Message> {
         loop {
             if let Some(message) = self.next(format)? {
                 return Ok(message);

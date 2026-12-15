@@ -10,7 +10,7 @@ use super::protocol::{self, CAPACITY, CHUNK, Command, HEADER, WINDOW};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::{OFlags, fcntl_setfl};
 use rustix::io::{Errno, ioctl_fionread};
-use rustix::process::{Pid, PidfdFlags, Signal, kill_process_group, pidfd_open};
+use rustix::process::{Pid, PidfdFlags, Signal, kill_process_group, pidfd_open, pidfd_send_signal};
 use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::fs::File;
@@ -400,12 +400,27 @@ struct Supervisor<'a> {
 }
 
 impl Supervisor<'_> {
-    fn request(&mut self, frame: &[u8]) -> io::Result<()> {
+    fn request(&mut self, frame: &[u8], primary: Option<&OwnedFd>) -> io::Result<()> {
         let (header, payload) = frame
             .split_at_checked(HEADER)
             .ok_or_else(protocol::invalid)?;
         let stream = u64::from_le_bytes(protocol::fixed(&header[1..])?);
         let command = super::decode::decode(header[0], stream, payload)?;
+        if let Command::StopPrimary { force } = command {
+            // The pidfd belongs to the exact child we spawned. Its numeric
+            // PID can never redirect a late stop request to a different task.
+            if let Some(pidfd) = primary {
+                let signal = if force { Signal::KILL } else { Signal::TERM };
+                // A concurrent exit is normal. A failed signal must not
+                // disconnect the supervisor or abort unrelated commands.
+                if let Err(error) = pidfd_send_signal(pidfd, signal)
+                    && error != Errno::SRCH
+                {
+                    eprintln!("kakuji: Stopping the main command: {error}");
+                }
+            }
+            return Ok(());
+        }
         if let Command::Inspect { .. } = command {
             let reply = match inspect::snapshot(&self.proc) {
                 Ok(bytes) => Reply::new(event::SNAPSHOT, stream, bytes),
@@ -490,6 +505,7 @@ impl Supervisor<'_> {
             }
             Command::Data { .. }
             | Command::Credit { .. }
+            | Command::StopPrimary { .. }
             | Command::Inspect { .. }
             | Command::Exec { .. } => return Err(protocol::invalid()),
         }
@@ -570,6 +586,13 @@ fn run(
         replies: VecDeque::new(),
     };
     let primary_exit = primary.as_deref().map(watch).transpose()?;
+    if primary_exit.is_some() {
+        // Stream zero is private to the launcher for socket-backed guests.
+        // Publish readiness only after spawn and pidfd_open have succeeded.
+        supervisor
+            .replies
+            .push_back(Reply::new(event::STARTED, 0, []));
+    }
     loop {
         if let Some(child) = &mut primary
             && child.try_wait()?.is_some()
@@ -590,7 +613,7 @@ fn run(
         if supervisor.replies.len() < MAX_REPLIES
             && let Some(frame) = link.try_receive(&mut scratch)?
         {
-            supervisor.request(frame)?;
+            supervisor.request(frame, primary_exit.as_ref())?;
         }
         let mut i = 0;
         while i < supervisor.executions.len() && supervisor.replies.len() < MAX_REPLIES {

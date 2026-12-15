@@ -283,21 +283,19 @@ kakuji prepare --image ubuntu:24.04 > ubuntu.kakuji
 
 ### Version compatibility
 
-Until the CLI and Kakuji's local image format stabilize, updates may introduce breaking changes to either. If a previously pulled image no longer loads, run `kakuji pull --image <name>` again. To recreate a prepared `.kakuji` file, run `kakuji prepare` again on the original `.tar`. Archives created by `docker save` use Docker's format, so you can keep running them directly.
+The CLI and the `.kakuji` format may change between versions. Keep the original Docker tar so you can run it directly or use `kakuji prepare` again after an update.
 
 ### Docker-style commands
 
 `kakuji run` is the native interface. Its options evolve around Kakuji's own way of running Linux.
 
-`kakuji container` (alias `kakuji cont`) follows Docker's CLI conventions as it adds support for more commands and options. Both Kakuji interfaces share the same runtime and image store.
+`kakuji container` (alias `kakuji cont`) supports the [Docker-style commands](docs/usage.md#docker-style-commands) `run`, `ps`, `exec`, `cp`, `stop`, `pull`, `images`, `rmi`, `save` and `load`.
 
 ```bash
 kakuji run --image python:3.14-slim bash
 docker run -it python:3.14-slim bash
 kakuji cont run -it python:3.14-slim bash
 ```
-
-[Docker-style options](docs/usage.md#docker-style-commands)
 
 ## GUI
 

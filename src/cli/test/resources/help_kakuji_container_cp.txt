@@ -1,0 +1,10 @@
+Copy files or directories between a container and the host
+
+Usage: kakuji container cp <SRC> <DEST>
+
+Arguments:
+  <SRC>   Local path or CONTAINER:PATH. End a directory with /. to copy its contents
+  <DEST>  Destination on the other side. Its parent directory must exist
+
+Options:
+  -h, --help  Print help

@@ -2,6 +2,13 @@ use super::Registers;
 use super::decode::sign_extend;
 use super::float::Size;
 
+#[path = "vector/sha1.rs"]
+mod sha1;
+#[path = "vector/sha256.rs"]
+mod sha256;
+#[path = "vector/sha512.rs"]
+mod sha512;
+
 #[derive(Clone, Copy)]
 pub(super) enum Operation {
     And,
@@ -80,7 +87,30 @@ pub(super) enum MultiplyResult {
 }
 
 #[derive(Clone, Copy)]
+pub(super) enum Sha {
+    Sha1(sha1::Operation),
+    Sha256(sha256::Operation),
+    Sha512(sha512::Operation),
+}
+
+impl Sha {
+    pub(super) fn apply(self, dst: [u64; 2], first: [u64; 2], second: [u64; 2]) -> [u64; 2] {
+        match self {
+            Self::Sha1(op) => op.apply(dst, first, second),
+            Self::Sha256(op) => op.apply(dst, first, second),
+            Self::Sha512(op) => op.apply(dst, first, second),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum Op {
+    Sha {
+        dst: usize,
+        first: usize,
+        second: usize,
+        operation: Sha,
+    },
     CountBits {
         dst: usize,
         source: usize,
@@ -379,6 +409,18 @@ pub(super) fn decode(word: u32) -> Option<Op> {
     let second = field(word, 16, 31) as usize;
     let full = field(word, 30, 1) != 0;
     let encoding = word & 0xffff_fc00;
+    if let Some(operation) = sha1::decode(word)
+        .map(Sha::Sha1)
+        .or_else(|| sha256::decode(word).map(Sha::Sha256))
+        .or_else(|| sha512::decode(word).map(Sha::Sha512))
+    {
+        return Some(Op::Sha {
+            dst,
+            first,
+            second,
+            operation,
+        });
+    }
     if word & 0x9fbf_fc00 == 0x0ea0_f800 {
         let double = field(word, 22, 1) != 0;
         if double && !full {
@@ -1059,6 +1101,14 @@ fn multiply_result(product: u64, accumulator: u64, operation: MultiplyResult) ->
 
 pub(super) fn step(regs: &mut Registers, op: Op) {
     match op {
+        Op::Sha {
+            dst,
+            first,
+            second,
+            operation,
+        } => {
+            regs.simd[dst] = operation.apply(regs.simd[dst], regs.simd[first], regs.simd[second]);
+        }
         Op::CountBits { dst, source, full } => {
             let [low, high] = regs.simd[source].map(|half| {
                 u64::from_le_bytes(half.to_le_bytes().map(|byte| byte.count_ones() as u8))

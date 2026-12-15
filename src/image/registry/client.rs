@@ -13,7 +13,10 @@ use ureq::http::StatusCode;
 use ureq::tls::TlsConfig;
 use ureq::{Agent, ResponseExt};
 
-use super::super::archive::{Config, MAX_ARCHIVE_BYTES, MAX_JSON_BYTES, MAX_LAYERS, Manifest};
+use super::super::archive::{
+    Config, MAX_ARCHIVE_BYTES, MAX_JSON_BYTES, MAX_LAYERS, Manifest, PullOrigin, append,
+    member_size,
+};
 use super::challenge::Bearer;
 use super::reference::{DOCKER_HUB, ImageReference, digest_hex};
 
@@ -140,7 +143,7 @@ impl Registry {
         let ManifestContent::Image { config, layers } = content else {
             bail!("Expected an image manifest for linux/arm64");
         };
-        repository.write_archive(&config, &layers, output, progress)?;
+        repository.write_archive(reference, &digest, &config, &layers, output, progress)?;
         Ok(digest)
     }
 
@@ -255,6 +258,8 @@ impl Repository<'_> {
 
     fn write_archive(
         &mut self,
+        reference: &ImageReference,
+        digest: &str,
         config: &Blob,
         layers: &[Blob],
         output: impl Write,
@@ -282,7 +287,12 @@ impl Repository<'_> {
             paths.push(layer.archive_path()?);
         }
         let manifest = serde_json::to_vec(&[Manifest {
+            kakuji_pull: Some(PullOrigin {
+                reference: reference.to_string(),
+                digest: digest.to_owned(),
+            }),
             config: config_path.clone(),
+            repo_tags: reference.tag().map(|tag| vec![tag]),
             layers: paths.clone(),
         }])?;
         let mut size = 1024 + member_size(manifest.len() as u64);
@@ -357,22 +367,6 @@ fn read_json(body: impl Read) -> ImageResult<Vec<u8>> {
         "Registry JSON is too large"
     );
     Ok(bytes)
-}
-
-fn member_size(size: u64) -> u64 {
-    512 + size.div_ceil(512) * 512
-}
-
-fn append(
-    archive: &mut tar::Builder<impl Write>,
-    path: &str,
-    size: u64,
-    input: impl Read,
-) -> io::Result<()> {
-    let mut header = tar::Header::new_ustar();
-    header.set_mode(0o644);
-    header.set_size(size);
-    archive.append_data(&mut header, path, input)
 }
 
 struct VerifiedBody<R> {

@@ -168,6 +168,13 @@ fn translation_hits_keep_permissions_separate_across_levels_and_generation_wrap(
 }
 
 #[test]
+fn instruction_features_advertise_sha1_sha256_and_sha512() {
+    let mut c = cpu();
+    c.privileged(0xd538_0600, 0).unwrap(); // mrs x0, ID_AA64ISAR0_EL1
+    assert_eq!((c.regs.x[0] >> 8) & 0xff, 0x21);
+}
+
+#[test]
 fn hardware_access_flags_require_enablement_and_preserve_write_protection() {
     let mut c = mapped_cpu();
     let leaf = RAM + 0x3000;

@@ -1,2 +1,14 @@
 # SPDX-License-Identifier: GPL-2.0-only
+# Modified by Kakuji on 2026-12-15 to select Linux's generic SHA routines.
+# The kernel translator does not handle the arm64 SIMD paths. Supply the
+# first defaults before lib/crypto/Kconfig, keeping userspace HWCAP intact.
+config CRYPTO_LIB_SHA1_ARCH
+	def_bool n
+
+config CRYPTO_LIB_SHA256_ARCH
+	def_bool n
+
+config CRYPTO_LIB_SHA512_ARCH
+	def_bool n
+
 source "arch/arm64/Kconfig"

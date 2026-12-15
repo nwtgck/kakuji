@@ -1,0 +1,11 @@
+Save one or more local images to a Docker tar archive
+
+Usage: kakuji container save [OPTIONS] <IMAGE>...
+
+Arguments:
+  <IMAGE>...  Local image name. Omit the tag to save all local tags in the repository
+
+Options:
+  -o, --output <FILE>        Write the tar to FILE instead of standard output
+      --platform <PLATFORM>  Select the platform to save [default: linux/arm64] [possible values: linux/arm64]
+  -h, --help                 Print help

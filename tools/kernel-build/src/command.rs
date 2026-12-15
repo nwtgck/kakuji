@@ -160,10 +160,16 @@ fn source_package_patches_only_its_own_build_tree_once() -> anyhow::Result<()> {
     std::fs::create_dir_all(repo.join("kernel/linux"))?;
     let input = repo.join("kernel/linux/Makefile");
     std::fs::write(&input, "original\n")?;
+    let notice = repo.join("kernel/linux/NOTICE");
+    std::fs::write(&notice, "original\n")?;
     std::fs::create_dir_all(repo.join("kernel/patches"))?;
     std::fs::write(
         repo.join("kernel/patches/share-watch.patch"),
         "--- a/Makefile\n+++ b/Makefile\n@@ -1 +1 @@\n-original\n+patched\n",
+    )?;
+    std::fs::write(
+        repo.join("kernel/patches/share-watch-notices.patch"),
+        "--- a/NOTICE\n+++ b/NOTICE\n@@ -1 +1 @@\n-original\n+updated\n",
     )?;
 
     let work = tempfile::tempdir()?;
@@ -177,33 +183,43 @@ fn source_package_patches_only_its_own_build_tree_once() -> anyhow::Result<()> {
         assert_eq!(copy, source);
         apply_share_watch(repo, &copy)?;
         assert_eq!(std::fs::read_to_string(copy.join("Makefile"))?, "patched\n");
+        assert_eq!(std::fs::read_to_string(copy.join("NOTICE"))?, "updated\n");
     }
+    // Reuse a build tree that predates the separate notice patch.
+    std::fs::copy(&notice, source.join("NOTICE"))?;
+    apply_share_watch(repo, &source)?;
+    assert_eq!(std::fs::read_to_string(source.join("NOTICE"))?, "updated\n");
     assert_eq!(
         std::fs::read_to_string(stamp)?,
         format!("source-package-v2 {id}")
     );
     assert_eq!(std::fs::read_to_string(input)?, "original\n");
+    assert_eq!(std::fs::read_to_string(notice)?, "original\n");
+    Ok(())
+}
+
+pub(crate) fn apply_share_watch(repo: &Path, source: &Path) -> BuildResult<()> {
+    // Keep the notices separate so existing build trees still match the original patch.
+    let patches = repo.join("kernel/patches");
+    for name in ["share-watch.patch", "share-watch-notices.patch"] {
+        apply_patch_once(source, &patches.join(name))?;
+    }
     Ok(())
 }
 
 // Patch only the private kernel archive. Do not inherit a surrounding Git
 // worktree when the build directory lies under the Kakuji checkout.
-pub(crate) fn apply_share_watch(repo: &Path, source: &Path) -> BuildResult<()> {
-    let patch = repo.join("kernel/patches/share-watch.patch");
-    let mut apply = Command::new("git");
-    apply
-        .current_dir(source)
-        .env("GIT_CEILING_DIRECTORIES", source.parent().unwrap_or(source))
-        .args(["apply", "--whitespace=error"]);
-    let mut reverse = Command::new("git");
-    let applied = reverse
-        .current_dir(source)
-        .env("GIT_CEILING_DIRECTORIES", source.parent().unwrap_or(source))
-        .args(["apply", "--check", "--reverse"])
-        .arg(&patch)
-        .output()?;
+fn apply_patch_once(source: &Path, patch: &Path) -> BuildResult<()> {
+    let apply = || {
+        let mut git = Command::new("git");
+        git.current_dir(source)
+            .env("GIT_CEILING_DIRECTORIES", source.parent().unwrap_or(source))
+            .arg("apply");
+        git
+    };
+    let applied = apply().args(["--check", "--reverse"]).arg(patch).output()?;
     if !applied.status.success() {
-        checked(apply.arg(patch))?;
+        checked(apply().arg("--whitespace=error").arg(patch))?;
     }
     Ok(())
 }

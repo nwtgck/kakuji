@@ -28,7 +28,7 @@ Options:
       --gui <PORT_OR_ADDRESS>
           Serve the guest GUI over HTTP. Anyone who can connect can control it
       --event-log <PATH>
-          Log ENOSYS returns, selected CPU exceptions and network denials to a new JSON Lines file
+          Write guest events as JSON Lines to a new file or /dev/stderr
       --profile <PATH>
           Write guest timing and syscall statistics to a new JSON Lines file
       --allow-net <DESTINATION>

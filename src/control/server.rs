@@ -1,4 +1,6 @@
+mod lifecycle;
 use crate::control::{ControlError, ControlResult};
+use lifecycle::Lifecycle;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io;
@@ -21,8 +23,16 @@ use super::session::Client;
 const MAX_CLIENTS: usize = bridge::MAX_CHILDREN + 2;
 
 pub(crate) enum Config {
-    Stdio { input: File, output: File },
+    Stdio {
+        input: File,
+        output: File,
+    },
     Socket(Endpoint),
+    Container {
+        socket: std::path::PathBuf,
+        stop: std::os::unix::net::UnixDatagram,
+        ready: lifecycle::Ready,
+    },
 }
 
 pub(crate) struct Setup {
@@ -38,7 +48,20 @@ impl Config {
             Self::Socket(Endpoint::HttpUnix(_)) => Some(http::Service::new(None)),
             _ => None,
         };
+        let mut lifecycle = None;
         let (listener, clients) = match self {
+            Self::Container {
+                socket,
+                stop,
+                ready,
+            } => {
+                let listener = Listener::bind(Endpoint::Unix(socket))?;
+                let Listener::Unix { identity, .. } = &listener else {
+                    unreachable!("Container control uses Unix sockets");
+                };
+                lifecycle = Some(Lifecycle::new(stop, ready, *identity));
+                (Some(listener), Vec::new())
+            }
             Self::Stdio { input, output } => {
                 (None, vec![Client::new(input, output, true).with_idle(idle)])
             }
@@ -54,6 +77,7 @@ impl Config {
                 link,
                 observations: Some(observations),
                 listener,
+                lifecycle,
                 http,
                 clients,
                 next_token: 1,
@@ -110,6 +134,7 @@ struct Server {
     link: Launcher,
     observations: Option<Launcher>,
     listener: Option<Listener>,
+    lifecycle: Option<Lifecycle>,
     http: Option<http::Service>,
     clients: Vec<Client>,
     next_token: u64,
@@ -161,6 +186,10 @@ impl Server {
             {
                 fds.push(PollFd::new(listener, PollFlags::IN));
             }
+            let stop_index = self.lifecycle.as_ref().map(|lifecycle| {
+                fds.push(PollFd::new(&lifecycle.stop, PollFlags::IN));
+                fds.len() - 1
+            });
             if !awaiting {
                 fds.push(self.link.poll_fd());
                 if let Some(observations) = &self.observations {
@@ -197,19 +226,20 @@ impl Server {
                     },
                 ));
             }
-            let timeout = if immediate {
-                Some(Timespec {
-                    tv_sec: 0,
-                    tv_nsec: 0,
-                })
+            let mut wait = if immediate {
+                Some(Duration::ZERO)
             } else if awaiting || self.clients.iter().any(Client::awaiting_observation) {
-                Some(Timespec {
-                    tv_sec: 0,
-                    tv_nsec: 100_000_000,
-                })
+                Some(Duration::from_millis(100))
             } else {
                 None
             };
+            if let Some(stop) = self.lifecycle.as_ref().and_then(Lifecycle::timeout) {
+                wait = Some(wait.map_or(stop, |current| current.min(stop)));
+            }
+            let timeout = wait.map(|duration| Timespec {
+                tv_sec: duration.as_secs() as i64,
+                tv_nsec: duration.subsec_nanos().into(),
+            });
             match poll(&mut fds, timeout.as_ref()) {
                 Err(Errno::INTR) => continue,
                 result => {
@@ -219,11 +249,15 @@ impl Server {
             immediate = false;
             let accept =
                 self.listener.is_some() && accepting && fds[0].revents().contains(PollFlags::IN);
+            let stopping = stop_index.is_some_and(|i| !fds[i].revents().is_empty());
             let ready: Vec<_> = fds[base..]
                 .chunks_exact(2)
                 .map(|pair| (pair[0].revents(), pair[1].revents()))
                 .collect();
             drop(fds);
+            if stopping && let Some(lifecycle) = &mut self.lifecycle {
+                lifecycle.request()?;
+            }
             for (client, (input, output)) in self.clients.iter_mut().zip(ready) {
                 #[cfg(target_os = "linux")]
                 if !client.primary && input.contains(PollFlags::RDHUP) {
@@ -407,6 +441,12 @@ impl Server {
                 break;
             };
             received = true;
+            if matches!(event, Event::Started { stream: 0 }) && self.listener.is_some() {
+                if let Some(lifecycle) = &mut self.lifecycle {
+                    lifecycle.started()?;
+                }
+                continue;
+            }
             let token = match &event {
                 Event::Started { stream }
                 | Event::Rejected { stream, .. }
@@ -429,6 +469,9 @@ impl Server {
     fn to_worker(&mut self) -> io::Result<bool> {
         if !self.link.flush()? {
             return Ok(false);
+        }
+        if let Some(lifecycle) = &mut self.lifecycle {
+            lifecycle.flush(&mut self.link)?;
         }
         while let Some(&stream) = self.cancel.front() {
             if !self.link.try_send(&Command::Cancel { stream })? {

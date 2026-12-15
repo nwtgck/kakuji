@@ -1,0 +1,44 @@
+--- a/fs/notify/inotify/inotify_user.c
++++ b/fs/notify/inotify/inotify_user.c
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ /*
+  * fs/inotify_user.c - inotify support for userspace
+- *
++ * Modified by Kakuji on 2026-12-15 (6264049) to register shared-file watches.
+  * Authors:
+  *	John McCutchan	<ttb@tentacle.dhs.org>
+  *	Robert Love	<rml@novell.com>
+--- a/fs/fuse/virtio_fs.c
++++ b/fs/fuse/virtio_fs.c
+@@ -3,7 +3,7 @@
+  * virtio-fs: Virtio Filesystem
+  * Copyright (C) 2018 Red Hat, Inc.
+  */
+-
++/* Modified by Kakuji on 2026-12-15 (6264049) to forward host file changes. */
+ #include <linux/fs.h>
+ #include <linux/dax.h>
+ #include <linux/pci.h>
+--- a/fs/notify/fsnotify.c
++++ b/fs/notify/fsnotify.c
+@@ -2,7 +2,7 @@
+ /*
+  *  Copyright (C) 2008 Red Hat, Inc., Eric Paris <eparis@redhat.com>
+  */
+-
++/* Modified by Kakuji on 2026-12-15 (6264049) to notify parents without a child inode. */
+ #include <linux/dcache.h>
+ #include <linux/fs.h>
+ #include <linux/gfp.h>
+--- a/fs/notify/mark.c
++++ b/fs/notify/mark.c
+@@ -2,7 +2,7 @@
+ /*
+  *  Copyright (C) 2008 Red Hat, Inc., Eric Paris <eparis@redhat.com>
+  */
+-
++/* Modified by Kakuji on 2026-12-15 (6264049) to release shared-file watches. */
+ /*
+  * fsnotify inode mark locking/lifetime/and refcnting
+  *

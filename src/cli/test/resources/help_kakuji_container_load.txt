@@ -1,0 +1,9 @@
+Load images and tags from a Docker tar archive
+
+Usage: kakuji container load [OPTIONS]
+
+Options:
+  -i, --input <FILE>         Read the tar from FILE instead of standard input
+  -q, --quiet                Suppress progress output
+      --platform <PLATFORM>  Select the platform to load [default: linux/arm64] [possible values: linux/arm64]
+  -h, --help                 Print help

@@ -52,7 +52,7 @@ enum Command {
     Control(control::ControlArgs),
     /// Download and prepare a named image without starting a guest.
     Pull(pull::PullArgs),
-    /// Pull and run named container images.
+    /// Manage and run container images.
     #[command(visible_alias = "cont")]
     Container(container::ContainerArgs),
     /// Write a prepared Kakuji image from a local Docker tar or a named image.

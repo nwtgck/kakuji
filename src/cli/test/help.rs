@@ -100,3 +100,115 @@ fn kakuji_control_spec() {
     assert_eq!(help(&["kakuji", "control", "spec", "--help"]), expected);
     assert_eq!(help(&["kakuji", "control", "spec", "-h"]), expected);
 }
+
+#[test]
+fn kakuji_container_save() {
+    let expected = include_str!("resources/help_kakuji_container_save.txt");
+    assert_eq!(help(&["kakuji", "container", "save", "--help"]), expected);
+    assert_eq!(help(&["kakuji", "container", "save", "-h"]), expected);
+}
+
+#[test]
+fn kakuji_container_load() {
+    let expected = include_str!("resources/help_kakuji_container_load.txt");
+    assert_eq!(help(&["kakuji", "container", "load", "--help"]), expected);
+    assert_eq!(help(&["kakuji", "container", "load", "-h"]), expected);
+}
+
+#[test]
+fn kakuji_cont_save() {
+    let expected = include_str!("resources/help_kakuji_container_save.txt");
+    assert_eq!(help(&["kakuji", "cont", "save", "--help"]), expected);
+    assert_eq!(help(&["kakuji", "cont", "save", "-h"]), expected);
+}
+
+#[test]
+fn kakuji_cont_load() {
+    let expected = include_str!("resources/help_kakuji_container_load.txt");
+    assert_eq!(help(&["kakuji", "cont", "load", "--help"]), expected);
+    assert_eq!(help(&["kakuji", "cont", "load", "-h"]), expected);
+}
+
+#[test]
+fn kakuji_container_images() {
+    let expected = include_str!("resources/help_kakuji_container_images.txt");
+    assert_eq!(help(&["kakuji", "container", "images", "--help"]), expected);
+    assert_eq!(help(&["kakuji", "container", "images", "-h"]), expected);
+}
+
+#[test]
+fn kakuji_container_rmi() {
+    let expected = include_str!("resources/help_kakuji_container_rmi.txt");
+    assert_eq!(help(&["kakuji", "container", "rmi", "--help"]), expected);
+    assert_eq!(help(&["kakuji", "container", "rmi", "-h"]), expected);
+}
+
+#[test]
+fn kakuji_cont_images() {
+    let expected = include_str!("resources/help_kakuji_container_images.txt");
+    assert_eq!(help(&["kakuji", "cont", "images", "--help"]), expected);
+    assert_eq!(help(&["kakuji", "cont", "images", "-h"]), expected);
+}
+
+#[test]
+fn kakuji_cont_rmi() {
+    let expected = include_str!("resources/help_kakuji_container_rmi.txt");
+    assert_eq!(help(&["kakuji", "cont", "rmi", "--help"]), expected);
+    assert_eq!(help(&["kakuji", "cont", "rmi", "-h"]), expected);
+}
+
+#[test]
+fn kakuji_container_ps() {
+    let expected = include_str!("resources/help_kakuji_container_ps.txt");
+    assert_eq!(help(&["kakuji", "container", "ps", "--help"]), expected);
+    assert_eq!(help(&["kakuji", "container", "ps", "-h"]), expected);
+}
+
+#[test]
+fn kakuji_cont_ps() {
+    let expected = include_str!("resources/help_kakuji_container_ps.txt");
+    assert_eq!(help(&["kakuji", "cont", "ps", "--help"]), expected);
+    assert_eq!(help(&["kakuji", "cont", "ps", "-h"]), expected);
+}
+
+#[test]
+fn kakuji_container_exec() {
+    let expected = include_str!("resources/help_kakuji_container_exec.txt");
+    assert_eq!(help(&["kakuji", "container", "exec", "--help"]), expected);
+    assert_eq!(help(&["kakuji", "container", "exec", "-h"]), expected);
+}
+
+#[test]
+fn kakuji_cont_exec() {
+    let expected = include_str!("resources/help_kakuji_container_exec.txt");
+    assert_eq!(help(&["kakuji", "cont", "exec", "--help"]), expected);
+    assert_eq!(help(&["kakuji", "cont", "exec", "-h"]), expected);
+}
+
+#[test]
+fn kakuji_container_cp() {
+    let expected = include_str!("resources/help_kakuji_container_cp.txt");
+    assert_eq!(help(&["kakuji", "container", "cp", "--help"]), expected);
+    assert_eq!(help(&["kakuji", "container", "cp", "-h"]), expected);
+}
+
+#[test]
+fn kakuji_cont_cp() {
+    let expected = include_str!("resources/help_kakuji_container_cp.txt");
+    assert_eq!(help(&["kakuji", "cont", "cp", "--help"]), expected);
+    assert_eq!(help(&["kakuji", "cont", "cp", "-h"]), expected);
+}
+
+#[test]
+fn kakuji_container_stop() {
+    let expected = include_str!("resources/help_kakuji_container_stop.txt");
+    assert_eq!(help(&["kakuji", "container", "stop", "--help"]), expected);
+    assert_eq!(help(&["kakuji", "container", "stop", "-h"]), expected);
+}
+
+#[test]
+fn kakuji_cont_stop() {
+    let expected = include_str!("resources/help_kakuji_container_stop.txt");
+    assert_eq!(help(&["kakuji", "cont", "stop", "--help"]), expected);
+    assert_eq!(help(&["kakuji", "cont", "stop", "-h"]), expected);
+}

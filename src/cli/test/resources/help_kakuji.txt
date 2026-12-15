@@ -7,7 +7,7 @@ Commands:
   exec       Run another command inside a running guest
   control    Inspect the protocol for controlling a running guest
   pull       Download and prepare a named image without starting a guest
-  container  Pull and run named container images [alias: cont]
+  container  Manage and run container images [alias: cont]
   prepare    Write a prepared Kakuji image from a local Docker tar or a named image
 
 Options:

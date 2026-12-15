@@ -1,8 +1,11 @@
-use crate::diagnostic::ensure;
 use crate::image::{ImageError, ImageResult};
+mod catalog;
 mod challenge;
 mod client;
 mod reference;
+mod transfer;
+pub(crate) use catalog::LocalImage;
+pub(crate) use transfer::Selection;
 
 use std::fs;
 use std::io::Write;
@@ -62,19 +65,14 @@ impl ImageStore {
         let digest = registry.download(reference, staged.as_file_mut(), progress)?;
         // Prepare once on pull so later runs can read file ranges directly.
         let _ = writeln!(progress, "Preparing image {reference}");
-        let status = crate::host::process::prepare_worker(
-            executable,
-            crate::host::process::PrepareSource::Tar(staged.path().to_owned()),
-            crate::host::process::PrepareOutput::Path(self.path(reference)),
-        )
-        .map_err(ImageError::Host)?;
-        ensure!(status == 0, "Image preparation failed with status {status}");
+        self.install(executable, reference, staged)?;
         Ok(digest)
     }
 }
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    use crate::diagnostic::ensure;
     use std::io::Seek as _;
     use std::process::{Command, Stdio};
 
@@ -97,18 +95,59 @@ mod tests {
         fs::create_dir_all(&directory)?;
         fs::write(store.path(&reference), b"KAKUJI\0\x01")?;
         let mut progress = Vec::new();
-        store.pull_from(&executable, &reference, &registry, &mut progress)?;
+        let digest = store.pull_from(&executable, &reference, &registry, &mut progress)?;
         let progress = String::from_utf8(progress)?;
         assert!(progress.starts_with("Pulling docker.io/library/alpine:3\n"));
         assert!(progress.contains("Downloading layer 1/"));
         assert!(progress.ends_with("Preparing image docker.io/library/alpine:3\n"));
-        assert_eq!(fs::read_dir(&directory)?.count(), 1);
+        assert!(store.archive(&reference).is_file());
 
         let run = |arguments: &[&str], input: Stdio| {
             let mut command = Command::new(&executable);
             crate::host::environment::set_test_data_home(&mut command, data.path());
             command.args(arguments).stdin(input).output()
         };
+        let pinned = format!("alpine@{digest}");
+        store.pull_from(
+            &executable,
+            &pinned.parse()?,
+            &registry,
+            &mut std::io::sink(),
+        )?;
+        let shown = run(
+            &["container", "images", "--digests", "alpine"],
+            Stdio::null(),
+        )?;
+        assert!(shown.status.success());
+        assert_eq!(String::from_utf8(shown.stdout)?.matches(&digest).count(), 2);
+        let removed = run(&["cont", "rmi", &pinned], Stdio::null())?;
+        assert!(removed.status.success());
+        assert_eq!(
+            String::from_utf8(removed.stdout)?,
+            format!("Untagged: {pinned}\n")
+        );
+        let transfer = run(&["cont", "save", "alpine:3"], Stdio::null())?;
+        ensure!(
+            transfer.status.success(),
+            "{}",
+            String::from_utf8_lossy(&transfer.stderr)
+        );
+        let mut exported_tar = tempfile::tempfile()?;
+        exported_tar.write_all(&transfer.stdout)?;
+        exported_tar.rewind()?;
+        let restored = run(&["cont", "load", "-q"], Stdio::from(exported_tar))?;
+        ensure!(
+            restored.status.success(),
+            "{}",
+            String::from_utf8_lossy(&restored.stderr)
+        );
+        assert_eq!(restored.stdout, b"Loaded image: alpine:3\n");
+        let loaded = run(
+            &["container", "images", "--digests", "alpine"],
+            Stdio::null(),
+        )?;
+        let listed = String::from_utf8(loaded.stdout)?;
+        assert!(loaded.status.success() && !listed.contains(&digest) && listed.contains("<none>"));
         let stored = fs::read(store.path(&reference))?;
         let output = run(
             &["prepare", "--image", "alpine:3", "--pull=never"],
@@ -221,7 +260,7 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(output.stdout, b"shared\n");
-        assert_eq!(fs::read_dir(&directory)?.count(), 1);
+        assert!(store.archive(&reference).is_file());
 
         let output = run(
             &["run", "--image", "--pull=never", "alpine:absent"],
@@ -293,7 +332,7 @@ mod tests {
         let mut progress = Vec::new();
         store.pull_from(&executable, &mirror, &registry, &mut progress)?;
         assert!(String::from_utf8(progress)?.starts_with(&format!("Pulling {other}\n")));
-        assert_eq!(fs::read_dir(&directory)?.count(), 2);
+        assert!(store.archive(&mirror).is_file());
         fs::remove_file(store.path(&reference))?;
         for command in [
             ["cont", "run", "--pull=never", other, "echo", "mirror"],

@@ -40,6 +40,9 @@ Options:
 {options}"
 )]
 pub(super) struct RunArgs {
+    /// Assign a name to the running container.
+    #[arg(long, value_parser = super::sessions::name)]
+    name: Option<String>,
     /// Keep standard input open.
     #[arg(short, long)]
     interactive: bool,
@@ -114,6 +117,10 @@ pub(super) fn run(args: RunArgs) -> CliResult<u8> {
         PullPolicy::Never => Fetch::LocalOnly,
     };
     let path = fetch.resolve(&executable, &image)?;
+    // Only container run opts into discovery. Never register a plain
+    // kakuji run, even with --image or --control. Its guest must stay
+    // private to the caller and the control endpoint they explicitly chose.
+    let (_registration, control) = super::sessions::register(args.name, &image)?.unzip();
     process::run_worker(
         &executable,
         Some(&path),
@@ -126,7 +133,7 @@ pub(super) fn run(args: RunArgs) -> CliResult<u8> {
             stdin: args.interactive,
             memory: None,
             gui: None,
-            control: None,
+            control,
             event_log: None,
             profile: None,
             network: NetworkPolicy {

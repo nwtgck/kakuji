@@ -1,0 +1,16 @@
+Cargo.toml [aarch64-unknown-linux-musl, x86_64-unknown-linux-musl, aarch64-apple-darwin]
+  runtime ciborium v0.2.2 | license=Apache-2.0 | features=default,std
+    kakuji -> ciborium v0.2.2
+  runtime ciborium-io v0.2.2 | license=Apache-2.0 | features=alloc,std
+    kakuji -> ciborium v0.2.2 -> ciborium-io v0.2.2
+    kakuji -> ciborium v0.2.2 -> ciborium-ll v0.2.2 -> ciborium-io v0.2.2
+  runtime ciborium-ll v0.2.2 | license=Apache-2.0 | features=
+    kakuji -> ciborium v0.2.2 -> ciborium-ll v0.2.2
+  runtime ring v0.17.14 | license=Apache-2.0 AND ISC | features=alloc,default,dev_urandom_fallback
+    kakuji -> ring v0.17.14
+    kakuji -> rustls v0.23.48 -> ring v0.17.14
+    kakuji -> rustls v0.23.48 -> rustls-webpki v0.103.17 -> ring v0.17.14
+    kakuji -> ureq v3.6.0 -> rustls v0.23.48 -> ring v0.17.14
+    kakuji -> ureq v3.6.0 -> rustls v0.23.48 -> rustls-webpki v0.103.17 -> ring v0.17.14
+  runtime webpki-roots v1.0.12 | license=CDLA-Permissive-2.0 | features=
+    kakuji -> ureq v3.6.0 -> webpki-roots v1.0.12

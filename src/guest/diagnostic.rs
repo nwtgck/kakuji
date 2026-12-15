@@ -5,8 +5,8 @@ use std::time::Instant;
 
 use serde::Serialize;
 
-// The launcher creates one append-only file per output, outside the guest
-// descriptor table. A single scheduler writes complete lines across fork/exec.
+// The launcher supplies a new file or a duplicate of its stderr, outside
+// the guest descriptor table. One scheduler writes events across fork/exec.
 pub(crate) struct JsonLines {
     file: Option<File>,
     observer: Option<std::rc::Rc<crate::control::observe::Observer>>,
@@ -39,7 +39,7 @@ impl JsonLines {
             kind: "event log",
             failed: Cell::new(false),
         };
-        // Host details belong only in the local file. Attach the control
+        // Host details belong only in the local log. Attach the control
         // observer after writing the startup record.
         if let Some(ready) = ready {
             ready.log_sandbox(&log);

@@ -728,6 +728,7 @@ impl Interpreter {
                             0x1800a0 => 0x80000000,
                             0x180400 => 0x11,
                             0x180500 => 0x1030_5106,
+                            0x180600 => 0x2100, // ID_AA64ISAR0_EL1: SHA-1, SHA-256, SHA-512
                             0x180700 => 5,
                             0x180720 => 1, // ID_AA64MMFR1_EL1.HAFDBS: access flags only
                             // ID_AA64MMFR2_EL1.BBM. Each hit supplies one checked

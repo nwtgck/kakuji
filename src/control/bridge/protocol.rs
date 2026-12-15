@@ -47,6 +47,10 @@ impl ExecOptions {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
+    // Reserved for container lifecycle management, never a client stream.
+    StopPrimary {
+        force: bool,
+    },
     Inspect {
         stream: u64,
     },

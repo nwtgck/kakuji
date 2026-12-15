@@ -7,6 +7,8 @@ Arguments:
   [COMMAND]...  Replace the image's Cmd
 
 Options:
+      --name <NAME>
+          Assign a name to the running container
   -i, --interactive
           Keep standard input open
   -t, --tty

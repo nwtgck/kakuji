@@ -58,7 +58,12 @@ jobs:
             -v /usr:/usr:ro -v /etc/alternatives:/etc/alternatives:ro \
             -e PATH=/rust/bin:/usr/bin:/bin -e HOME=/tmp -e GITHUB_SHA \
             -e CARGO_HOME=/scratch/cargo -e CARGO_NET_OFFLINE=true \
+            -e CARGO_TARGET_DIR=/scratch/license-target -e CARGO_BUILD_BUILD_DIR=/scratch/license-build \
             ubuntu:24.04 bash -euo pipefail -s <<'OFFLINE'
+
+              # Compare the release dependency graphs with the reviewed baseline.
+              cargo test --manifest-path tools/check-licenses/Cargo.toml --frozen
+              cargo run --manifest-path tools/check-licenses/Cargo.toml --frozen
 
               # GitHub's generated source archive omits the Linux submodule.
               dir=/scratch/source/kakuji
@@ -71,7 +76,8 @@ jobs:
               cp -a assets/gui/node_modules "$dir/assets/gui/"
               cd "$dir"
               cargo vendor --frozen --versioned-dirs --sync guest/init/Cargo.toml \
-                --sync tools/kernel-build/Cargo.toml vendor > vendor-config.toml
+                --sync tools/kernel-build/Cargo.toml --sync tools/check-licenses/Cargo.toml \
+                vendor > vendor-config.toml
               cat vendor-config.toml >> .cargo/config.toml
               rust_docs="$(rustc --print sysroot)/share/doc/rust"
               cp -R "$rust_docs/licenses" LICENSES/rust
@@ -88,6 +94,11 @@ jobs:
               find vendor -type f \( -iname 'LICENSE*' -o -iname 'COPYING*' -o -iname 'NOTICE*' \
                 -o -iname 'COPYRIGHT*' -o -name Cargo.toml \) -exec cp --parents -t "$notices" {} +
               mv "$notices/vendor" "$notices/LICENSES/crates"
+              for file in musl-COPYRIGHT rust/COPYRIGHT-library.html linux/COPYING \
+                linux/LICENSES/preferred/GPL-2.0 linux/LICENSES/exceptions/Linux-syscall-note \
+                wland/NOTICE wland/LICENSE; do
+                test -s "$notices/LICENSES/$file"
+              done
               tar -C "$notices" -czf /scratch/licenses.tar.gz LICENSE LICENSES REVISIONS
 
           OFFLINE

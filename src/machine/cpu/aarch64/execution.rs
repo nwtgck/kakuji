@@ -195,6 +195,31 @@ impl Interpreter {
     }
 
     #[inline(always)]
+    fn transfer_vector_pair(&mut self, address: u64, a: u8, b: u8, load: bool) -> Result<(), Stop> {
+        // A fault in the second half leaves both registers unchanged.
+        if load {
+            let pair = self.load_bytes::<32>(address)?;
+            let halves = pair.as_chunks::<16>().0;
+            self.regs.simd[a as usize] = vector_words(halves[0]);
+            self.regs.simd[b as usize] = vector_words(halves[1]);
+        } else {
+            let pair = [self.regs.simd[a as usize], self.regs.simd[b as usize]].map(vector_bytes);
+            self.store(address, pair.as_flattened())?;
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn transfer_vector(&mut self, address: u64, reg: u8, load: bool) -> Result<(), Stop> {
+        if load {
+            self.regs.simd[reg as usize] = vector_words(self.load_bytes(address)?);
+        } else {
+            self.store(address, &vector_bytes(self.regs.simd[reg as usize]))?;
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
     fn transfer(&mut self, transfer: Transfer, pc: u64) -> Result<(), Stop> {
         let (address, writeback) = self.transfer_address(transfer.address, pc);
         let bytes = usize::from(transfer.bytes);
@@ -213,23 +238,9 @@ impl Interpreter {
         } else if let (DataReg::Vector(a), Some(DataReg::Vector(b)), 16) =
             (transfer.first, transfer.second, bytes)
         {
-            // A fault in the second half leaves both registers unchanged.
-            if transfer.load {
-                let pair = self.load_bytes::<32>(address)?;
-                let halves = pair.as_chunks::<16>().0;
-                self.regs.simd[a as usize] = vector_words(halves[0]);
-                self.regs.simd[b as usize] = vector_words(halves[1]);
-            } else {
-                let pair =
-                    [self.regs.simd[a as usize], self.regs.simd[b as usize]].map(vector_bytes);
-                self.store(address, pair.as_flattened())?;
-            }
+            self.transfer_vector_pair(address, a, b, transfer.load)?;
         } else if let (DataReg::Vector(reg), None, 16) = (transfer.first, transfer.second, bytes) {
-            if transfer.load {
-                self.regs.simd[reg as usize] = vector_words(self.load_bytes(address)?);
-            } else {
-                self.store(address, &vector_bytes(self.regs.simd[reg as usize]))?;
-            }
+            self.transfer_vector(address, reg, transfer.load)?;
         } else if transfer.second.is_none()
             && let DataReg::General(reg) = transfer.first
         {

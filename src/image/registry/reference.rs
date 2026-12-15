@@ -7,11 +7,45 @@ use std::str::FromStr;
 
 pub(super) const DOCKER_HUB: &str = "docker.io";
 
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 pub(crate) struct ImageReference {
     pub(super) registry: String,
     pub(super) repository: String,
     pub(super) selector: String,
+}
+
+impl ImageReference {
+    // Docker archive tags use familiar names. Storage keys always include
+    // the registry and the full repository path.
+    pub(super) fn familiar_name(&self) -> String {
+        // Omitting the registry must not turn a repository component into
+        // a different registry when the saved tag is loaded again.
+        if self.registry == DOCKER_HUB
+            && !self
+                .repository
+                .split_once('/')
+                .is_some_and(|(name, _)| registry_host(name))
+        {
+            let name = self
+                .repository
+                .strip_prefix("library/")
+                .filter(|s| !s.contains('/'))
+                .unwrap_or(&self.repository);
+            name.to_owned()
+        } else {
+            format!("{}/{}", self.registry, self.repository)
+        }
+    }
+
+    pub(super) fn tag(&self) -> Option<String> {
+        (!self.selector.starts_with("sha256:"))
+            .then(|| format!("{}:{}", self.familiar_name(), self.selector))
+    }
+
+    pub(crate) fn familiar(&self) -> String {
+        self.tag()
+            .unwrap_or_else(|| format!("{}@{}", self.familiar_name(), self.selector))
+    }
 }
 
 impl fmt::Display for ImageReference {
@@ -42,11 +76,7 @@ impl FromStr for ImageReference {
         // Isolate the registry first so a port or IPv6 address cannot become a tag.
         // A bare name such as "alpine:3" always refers to a Docker Hub repository.
         let (registry, path) = match name.split_once('/') {
-            Some((host, path))
-                if host.contains(['.', ':']) || host.eq_ignore_ascii_case("localhost") =>
-            {
-                (parse_registry(host)?, path)
-            }
+            Some((host, path)) if registry_host(host) => (parse_registry(host)?, path),
             _ => (DOCKER_HUB.to_owned(), name),
         };
         let (name, tag) = path.rsplit_once(':').unwrap_or((path, "latest"));
@@ -67,6 +97,10 @@ impl FromStr for ImageReference {
             selector: digest.unwrap_or(tag).to_owned(),
         })
     }
+}
+
+fn registry_host(value: &str) -> bool {
+    value.contains(['.', ':']) || value.eq_ignore_ascii_case("localhost")
 }
 
 fn parse_registry(authority: &str) -> ImageResult<String> {
@@ -204,6 +238,25 @@ mod tests {
             let image = input.parse::<ImageReference>()?;
             assert_eq!(image.to_string(), canonical);
             assert_eq!(canonical.parse::<ImageReference>()?.to_string(), canonical);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn saved_tags_keep_their_registry_and_repository() -> anyhow::Result<()> {
+        for name in [
+            "docker.io/library/busybox",
+            "docker.io/library/nested/demo",
+            "docker.io/localhost/demo",
+            "docker.io/example.org/test:1",
+            "example.org/guest:v2",
+        ] {
+            let image: ImageReference = name.parse()?;
+            let tag = image.tag().expect("tagged input");
+            assert_eq!(
+                tag.parse::<ImageReference>()?.to_string(),
+                image.to_string()
+            );
         }
         Ok(())
     }

@@ -81,7 +81,7 @@ pub(super) struct RunArgs {
     /// Serve the guest GUI over HTTP. Anyone who can connect can control it.
     #[arg(long, value_name = "PORT_OR_ADDRESS")]
     gui: Option<GuiAddress>,
-    /// Log ENOSYS returns, selected CPU exceptions and network denials to a new JSON Lines file.
+    /// Write guest events as JSON Lines to a new file or /dev/stderr.
     #[arg(long, value_name = "PATH")]
     event_log: Option<PathBuf>,
     /// Write guest timing and syscall statistics to a new JSON Lines file.

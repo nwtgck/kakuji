@@ -82,7 +82,11 @@ enum Step {
     KernelState(u32),
     Store16(Reg, Reg, i16),
     BytesEqualZero(u8, u8, bool),
+    RepeatByte(u8, Gpr),
+    CompareBytes(u8, u8, u8),
+    NarrowBytes(u8, u8, u8),
     PairBytes(u8, u8, u8, bool),
+    Sha(u8, u8, u8, super::super::vector::Sha),
     VectorLow(Gpr, u8),
     Extended(u16),
     Load64(Gpr, Reg, i32),
@@ -92,6 +96,9 @@ enum Step {
     Store32(Gpr, Reg, i32),
     Store8(Gpr, Reg, i32),
     Load16(Gpr, Reg, i32),
+    VectorPair(u8, u8, Reg, i16, bool),
+    VectorTransfer(u8, Reg, i16, bool),
+    LoadPost(Gpr, Reg, i16, u8),
     LoadPair(Gpr, Gpr, Reg, i16),
     StorePair(Gpr, Gpr, Reg, i16),
     LoadIndex(Gpr, Reg, Index, u8),
@@ -109,6 +116,7 @@ enum Step {
     And(Gpr, Gpr, u32),
     Clear(Gpr, Gpr, u32),
     Multiply32(Gpr, Gpr, Gpr),
+    MultiplyLong(Gpr, Gpr, Gpr, Option<Gpr>, bool),
     FromSp(Gpr),
     ToSp(Gpr),
     StackAdjust(i32),
@@ -120,6 +128,9 @@ enum Step {
     Increment64(Gpr, Gpr, i32),
     Increment32(Gpr, Gpr, i32),
     Add64(Gpr, Gpr, Gpr),
+    Select(Gpr, Option<Gpr>, Option<Gpr>, Width, u16, bool),
+    CompareIf(Gpr, u8, Width, u16, u8),
+    SubtractRegs(Gpr, Gpr, Gpr, Width),
     Compare64(Gpr, Gpr),
     Compare32(Gpr, Gpr),
     CompareImmediate64(Gpr, u32),
@@ -136,6 +147,7 @@ enum Step {
     MultiplyAdd(Gpr, Gpr, Gpr, Gpr, Width),
     Bitfield(Gpr, Gpr, u8, u8, Option<Width>),
     AddShift(Gpr, Gpr, Gpr, Width, u8),
+    AddRight(Gpr, Gpr, Gpr, Width, u8, bool),
     AddExtended(Gpr, Gpr, Gpr, bool, u8),
     Logic(Gpr, Gpr, Gpr, Logic, Width, Shift, u8),
     TestImmediate(Gpr, Width, u32),
@@ -500,6 +512,17 @@ impl Interpreter {
                             (x[a as usize] as u32).wrapping_mul(x[b as usize] as u32) as u64;
                         continue;
                     }
+                    Step::MultiplyLong(d, a, b, add, signed) => {
+                        let lhs = x[a as usize] as u32;
+                        let rhs = x[b as usize] as u32;
+                        let product = if signed {
+                            (lhs as i32 as i64 * rhs as i32 as i64) as u64
+                        } else {
+                            u64::from(lhs) * u64::from(rhs)
+                        };
+                        x[d as usize] = product.wrapping_add(add.map_or(0, |reg| x[reg as usize]));
+                        continue;
+                    }
                     Step::FromSp(d) => {
                         x[d as usize] = self.regs.sp;
                         continue;
@@ -515,6 +538,28 @@ impl Interpreter {
                     Step::StackOffset(d, n) => {
                         x[d as usize] = self.regs.sp.wrapping_add_signed(n as i64);
                         continue;
+                    }
+                    Step::VectorPair(a, b, base, n, load) => {
+                        let address = self
+                            .value(base, Width::Double)
+                            .wrapping_add_signed(n as i64);
+                        self.transfer_vector_pair(address, a, b, load)
+                            .inspect_err(fault)?;
+                    }
+                    Step::VectorTransfer(reg, base, n, load) => {
+                        let address = self
+                            .value(base, Width::Double)
+                            .wrapping_add_signed(n as i64);
+                        self.transfer_vector(address, reg, load)
+                            .inspect_err(fault)?;
+                    }
+                    Step::LoadPost(d, base, n, bytes) => {
+                        let address = self.value(base, Width::Double);
+                        let value = self
+                            .load_scalar(address, bytes as usize)
+                            .inspect_err(fault)?;
+                        self.regs.x[d as usize] = value;
+                        self.set(base, Width::Double, address.wrapping_add_signed(n as i64));
                     }
                     Step::LoadPair(a, b, base, n) => {
                         let address = self
@@ -642,6 +687,37 @@ impl Interpreter {
                         )
                         .inspect_err(fault)?;
                     }
+                    Step::Select(dst, a, b, width, mask, increment) => {
+                        let selected = if mask & (1 << (self.regs.nzcv >> 28)) != 0 {
+                            a.map_or(0, |a| x[a as usize])
+                        } else {
+                            b.map_or(0, |b| x[b as usize])
+                                .wrapping_add(u64::from(increment))
+                        };
+                        x[dst as usize] = selected & width.mask();
+                        continue;
+                    }
+                    Step::CompareIf(a, n, width, mask, flags) => {
+                        self.regs.nzcv = if mask & (1 << (self.regs.nzcv >> 28)) != 0 {
+                            match width {
+                                Width::Word => comparison::<32>(x[a as usize], u64::from(n)),
+                                Width::Double => comparison::<0>(x[a as usize], u64::from(n)),
+                            }
+                        } else {
+                            u32::from(flags) << 28
+                        };
+                        continue;
+                    }
+                    Step::SubtractRegs(dst, a, b, width) => {
+                        let lhs = x[a as usize];
+                        let rhs = x[b as usize];
+                        self.regs.nzcv = match width {
+                            Width::Word => comparison::<32>(lhs, rhs),
+                            Width::Double => comparison::<0>(lhs, rhs),
+                        };
+                        x[dst as usize] = lhs.wrapping_sub(rhs) & width.mask();
+                        continue;
+                    }
                     Step::Compare64(a, b) => {
                         self.regs.nzcv = comparison::<0>(x[a as usize], x[b as usize]);
                         if !remaining.is_empty()
@@ -763,6 +839,18 @@ impl Interpreter {
                             x[a as usize].wrapping_add(x[b as usize] << n) & width.mask();
                         continue;
                     }
+                    Step::AddRight(d, a, b, width, n, sub) => {
+                        // Ignore the upper half of an X register before a W-register shift.
+                        let rhs = (x[b as usize] & width.mask()) >> n;
+                        let lhs = x[a as usize];
+                        let result = if sub {
+                            lhs.wrapping_sub(rhs)
+                        } else {
+                            lhs.wrapping_add(rhs)
+                        };
+                        x[d as usize] = result & width.mask();
+                        continue;
+                    }
                     Step::AddExtended(d, a, b, signed, n) => {
                         let operand = x[b as usize] as u32;
                         let extended = if signed {
@@ -834,6 +922,12 @@ impl Interpreter {
                         x[dst as usize] = reg.read(&self.sys);
                         continue;
                     }
+                    Step::Sha(d, n, m, operation) => {
+                        let q = &mut self.regs.simd;
+                        q[d as usize] =
+                            operation.apply(q[d as usize], q[n as usize], q[m as usize]);
+                        continue;
+                    }
                     Step::VectorLow(d, s) => {
                         x[d as usize] = self.regs.simd[s as usize][0];
                         continue;
@@ -842,6 +936,22 @@ impl Interpreter {
                         let input = vector_bytes(self.regs.simd[s as usize]);
                         let [lo, hi] = vector_words(equal_zero(&input));
                         self.regs.simd[d as usize] = [lo, if full { hi } else { 0 }];
+                        continue;
+                    }
+                    Step::RepeatByte(d, s) => {
+                        let repeated = u64::from_le_bytes([x[s as usize] as u8; 8]);
+                        self.regs.simd[d as usize] = [repeated; 2];
+                        continue;
+                    }
+                    Step::CompareBytes(d, a, b) => {
+                        let left = vector_bytes(self.regs.simd[a as usize]);
+                        let right = vector_bytes(self.regs.simd[b as usize]);
+                        self.regs.simd[d as usize] = vector_words(compare_bytes(&left, &right));
+                        continue;
+                    }
+                    Step::NarrowBytes(d, s, shift) => {
+                        let input = vector_bytes(self.regs.simd[s as usize]);
+                        self.regs.simd[d as usize] = [narrow_bytes(&input, shift), 0];
                         continue;
                     }
                     Step::PairBytes(d, a, b, min) => {
@@ -969,6 +1079,19 @@ impl Interpreter {
 #[inline(never)]
 fn equal_zero(bytes: &[u8; 16]) -> [u8; 16] {
     bytes.map(|b| if b == 0 { 0xff } else { 0 })
+}
+
+#[inline(never)]
+fn compare_bytes(a: &[u8; 16], b: &[u8; 16]) -> [u8; 16] {
+    std::array::from_fn(|i| if a[i] == b[i] { 0xff } else { 0 })
+}
+
+#[inline(never)]
+fn narrow_bytes(bytes: &[u8; 16], shift: u8) -> u64 {
+    let lanes = bytes.as_chunks::<2>().0;
+    u64::from_le_bytes(std::array::from_fn(|i| {
+        (u16::from_le_bytes(lanes[i]) >> shift) as u8
+    }))
 }
 
 #[inline(never)]

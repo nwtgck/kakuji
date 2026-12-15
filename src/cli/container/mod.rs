@@ -1,7 +1,16 @@
 use crate::cli::CliResult;
+mod cp;
 mod env_file;
+mod exec;
+mod images;
+mod load;
+mod ps;
 mod pull;
+mod rmi;
 mod run;
+mod save;
+mod sessions;
+mod stop;
 
 use clap::{Args, Subcommand};
 
@@ -17,12 +26,36 @@ enum Command {
     Pull(pull::PullArgs),
     /// Run a command from a named image.
     Run(run::RunArgs),
+    /// List running containers.
+    Ps(ps::PsArgs),
+    /// Run a command in a running container.
+    Exec(exec::ExecArgs),
+    /// Copy files or directories between a container and the host.
+    Cp(cp::CpArgs),
+    /// Stop one or more running containers.
+    Stop(stop::StopArgs),
+    /// Save one or more local images to a Docker tar archive.
+    Save(save::SaveArgs),
+    /// Load images and tags from a Docker tar archive.
+    Load(load::LoadArgs),
+    /// List local images.
+    Images(images::ImagesArgs),
+    /// Remove local image references.
+    Rmi(rmi::RmiArgs),
 }
 
 pub(super) fn dispatch(args: ContainerArgs) -> CliResult<u8> {
     match args.command {
         Command::Pull(args) => pull::pull(args),
         Command::Run(args) => run::run(args),
+        Command::Ps(args) => ps::ps(args),
+        Command::Exec(args) => exec::exec(args),
+        Command::Cp(args) => cp::cp(args),
+        Command::Stop(args) => stop::stop(args),
+        Command::Save(args) => save::save(args),
+        Command::Load(args) => load::load(args),
+        Command::Images(args) => images::images(args),
+        Command::Rmi(args) => rmi::rmi(args),
     }
 }
 
@@ -133,7 +166,9 @@ mod tests {
     #[test]
     fn container_rejects_every_other_prefix() {
         for name in ["c", "co", "con", "conta", "contai", "contain", "containe"] {
-            for command in ["pull", "run"] {
+            for command in [
+                "pull", "run", "ps", "exec", "cp", "stop", "save", "load", "images", "rmi",
+            ] {
                 let Err(error) = Cli::try_parse_from(["kakuji", name, command, "alpine:3"]) else {
                     panic!("Unexpectedly accepted {name} {command}");
                 };

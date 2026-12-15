@@ -30,11 +30,70 @@ pub(super) fn lower(op: Op, pc: u64) -> Option<Step> {
     use Width::Double;
     Some(match op {
         Op::Hint => Step::Hint,
+        Op::Select {
+            dst: X(d),
+            first,
+            second,
+            width,
+            cond,
+            invert: false,
+            increment,
+        } => {
+            let source = |reg| match reg {
+                X(r) => Some(Some(gpr(r)?)),
+                Reg::Zero => Some(None),
+                Reg::Sp => None,
+            };
+            Step::Select(
+                gpr(d)?,
+                source(first)?,
+                source(second)?,
+                width,
+                CONDITION_MASKS[cond as usize],
+                increment,
+            )
+        }
+        Op::Compare {
+            lhs: X(a),
+            rhs: Operand::Immediate(n),
+            width,
+            cond,
+            nzcv,
+            sub: true,
+        } => Step::CompareIf(
+            gpr(a)?,
+            u8::try_from(n).ok()?,
+            width,
+            CONDITION_MASKS[cond as usize],
+            (nzcv >> 28) as u8,
+        ),
+        Op::Add {
+            dst: X(d),
+            lhs: X(a),
+            rhs: Operand::Register(X(b)),
+            width,
+            sub: true,
+            flags: true,
+            carry: false,
+        } => Step::SubtractRegs(gpr(d)?, gpr(a)?, gpr(b)?, width),
         Op::System {
             gpr: X(dst),
             system: SystemReg::Tls,
             read: true,
         } => Step::ReadTls(gpr(dst)?),
+        Op::Vector(Vector::Duplicate {
+            dst,
+            first,
+            element: None,
+            bits: 8,
+            full: true,
+        }) => Step::RepeatByte(dst as u8, gpr(first as u8)?),
+        Op::Vector(Vector::Sha {
+            dst,
+            first,
+            second,
+            operation,
+        }) => Step::Sha(dst as u8, first as u8, second as u8, operation),
         Op::Vector(Vector::MoveScalar {
             dst,
             first,
@@ -50,6 +109,22 @@ pub(super) fn lower(op: Op, pc: u64) -> Option<Step> {
             elements: elements @ (8 | 16),
             operation: LaneOperation::Equal,
         }) => Step::BytesEqualZero(dst as u8, first as u8, elements == 16),
+        Op::Vector(Vector::Lanes {
+            dst,
+            first,
+            second: Some(second),
+            bits: 8,
+            elements: 16,
+            operation: LaneOperation::Equal,
+        }) => Step::CompareBytes(dst as u8, first as u8, second),
+        Op::Vector(Vector::Narrow {
+            dst,
+            first,
+            bits: 8,
+            shift,
+            upper: false,
+            round: false,
+        }) => Step::NarrowBytes(dst as u8, first as u8, shift as u8),
         Op::Vector(Vector::Lanes {
             dst,
             first,
@@ -188,6 +263,22 @@ pub(super) fn lower(op: Op, pc: u64) -> Option<Step> {
             sub: false,
             long: None,
         } => Step::Multiply32(gpr(d)?, gpr(a)?, gpr(b)?),
+        Op::Multiply {
+            dst: X(d),
+            first: X(a),
+            second: X(b),
+            add,
+            width: Double,
+            sub: false,
+            long: Some(signed),
+        } => {
+            let add = match add {
+                X(c) => Some(gpr(c)?),
+                Reg::Zero => None,
+                Reg::Sp => return None,
+            };
+            Step::MultiplyLong(gpr(d)?, gpr(a)?, gpr(b)?, add, signed)
+        }
         Op::Add {
             dst: Reg::Zero,
             lhs: X(a),
@@ -240,6 +331,15 @@ pub(super) fn lower(op: Op, pc: u64) -> Option<Step> {
             flags: false,
             carry: false,
         } => Step::AddShift(gpr(d)?, gpr(a)?, gpr(b)?, width, n as u8),
+        Op::Add {
+            dst: X(d),
+            lhs: X(a),
+            rhs: Operand::Shifted(X(b), Shift::Right, n),
+            width,
+            sub,
+            flags: false,
+            carry: false,
+        } => Step::AddRight(gpr(d)?, gpr(a)?, gpr(b)?, width, n as u8, sub),
         Op::Add {
             dst: X(d),
             lhs: X(a),
@@ -334,6 +434,11 @@ pub(super) fn lower(op: Op, pc: u64) -> Option<Step> {
             width,
             kind: Binary::Shift(shift),
         } => Step::ShiftRegister(gpr(d)?, gpr(a)?, gpr(b)?, width, shift),
+        Op::VectorTransfer(transfer)
+            if transfer.count == 1 && transfer.register_bytes == 16 && transfer.post.is_none() =>
+        {
+            Step::VectorTransfer(transfer.first, transfer.base, 0, transfer.load)
+        }
         Op::Transfer(transfer) => return lower_transfer(transfer),
         Op::Branch(branch) => match branch {
             Branch::Direct(offset, false) => Step::Jump(offset as i32),
@@ -361,6 +466,29 @@ fn lower_transfer(transfer: Transfer) -> Option<Step> {
     use Reg::X;
     use Width::Double;
     Some(match transfer {
+        Transfer {
+            address: Address::Offset(base, Operand::Immediate(imm)),
+            first: DataReg::Vector(a),
+            second,
+            sign: None,
+            bytes: 16,
+            load,
+        } => {
+            let offset = i16::try_from(imm as i64).ok()?;
+            match second {
+                Some(DataReg::Vector(b)) => Step::VectorPair(a, b, base, offset, load),
+                None => Step::VectorTransfer(a, base, offset, load),
+                _ => return None,
+            }
+        }
+        Transfer {
+            address: Address::PostIndex(base, n),
+            first: DataReg::General(X(reg)),
+            second: None,
+            sign: None,
+            bytes: bytes @ (1 | 2 | 4 | 8),
+            load: true,
+        } => Step::LoadPost(gpr(reg)?, base, i16::try_from(n).ok()?, bytes),
         Transfer {
             address: Address::Offset(base, Operand::Immediate(imm)),
             first: DataReg::General(X(a)),

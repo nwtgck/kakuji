@@ -1,10 +1,12 @@
 mod ahead;
+mod transfer;
 use crate::diagnostic::ensure;
 use crate::image::{ImageError, ImageResult};
 pub(crate) use ahead::inflate;
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom, Take};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Take};
+pub(super) use transfer::Writer;
 
 use crate::image::sha256::Sha256;
 use anyhow::Context as _;
@@ -17,12 +19,24 @@ pub(crate) const MAX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_ARCHIVE_MEMBERS: usize = 8192;
 pub(super) const MAX_JSON_BYTES: u64 = 1024 * 1024;
 pub(super) const MAX_LAYERS: usize = 64;
+pub(super) const MAX_IMAGES: usize = 64;
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub(super) struct Manifest {
+    // Only locally pulled archives have a verified registry origin. Never
+    // retain this extension on load or export it in a Docker archive.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) kakuji_pull: Option<PullOrigin>,
     pub(super) config: String,
+    pub(super) repo_tags: Option<Vec<String>>,
     pub(super) layers: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct PullOrigin {
+    pub(super) reference: String,
+    pub(super) digest: String,
 }
 
 #[derive(Deserialize)]
@@ -190,4 +204,20 @@ impl Image {
         }
         Ok(decoded)
     }
+}
+
+pub(super) fn member_size(size: u64) -> u64 {
+    512 + size.div_ceil(512) * 512
+}
+
+pub(super) fn append(
+    archive: &mut tar::Builder<impl io::Write>,
+    path: &str,
+    size: u64,
+    input: impl Read,
+) -> io::Result<()> {
+    let mut header = tar::Header::new_ustar();
+    header.set_mode(0o644);
+    header.set_size(size);
+    archive.append_data(&mut header, path, input)
 }

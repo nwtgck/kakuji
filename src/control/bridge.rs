@@ -144,6 +144,7 @@ impl Launcher {
     }
     pub(super) fn try_send(&mut self, message: &Command) -> io::Result<bool> {
         match message {
+            Command::StopPrimary { force } => self.0.send(9, 0, &[u8::from(*force)]),
             Command::Inspect { stream } => self.0.send(8, *stream, &[]),
             Command::Exec {
                 stream,

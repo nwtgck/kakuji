@@ -1,0 +1,10 @@
+Remove local image references
+
+Usage: kakuji container rmi [OPTIONS] <IMAGE>...
+
+Arguments:
+  <IMAGE>...  Local image name, digest reference or unambiguous image ID
+
+Options:
+  -f, --force  Allow an image ID to remove all of its references
+  -h, --help   Print help

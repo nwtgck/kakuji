@@ -58,6 +58,16 @@ cargo build --release --locked
 ./target/aarch64-apple-darwin/release/kakuji run --tty ./app.tar -- sh
 ```
 
+## Dependency licenses
+
+Run the same offline [license check](distribution/licenses.md) as CI after changing dependencies or features. It works without guest artifacts.
+
+```bash
+cargo run --manifest-path tools/check-licenses/Cargo.toml --frozen
+```
+
+Append `-- --strict` to fail on any pending review, including those already recorded.
+
 ## Tests
 
 After building the artifacts, run the CLI and runtime tests. On Linux ARM64, also run the kernel build tool tests.

@@ -4,7 +4,7 @@ use std::env;
 use std::io;
 use std::path::PathBuf;
 
-const ARTIFACT_FORMAT: &str = "linux-aarch64-machine-v30";
+const ARTIFACT_FORMAT: &str = "linux-aarch64-machine-v31";
 const ARTIFACTS_DIR_ENV: &str = "KAKUJI_ARTIFACTS_DIR";
 
 fn main() -> io::Result<()> {

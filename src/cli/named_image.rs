@@ -50,6 +50,9 @@ pub(super) enum Fetch {
 impl Fetch {
     pub(super) fn resolve(self, executable: &Path, image: &ImageReference) -> CliResult<PathBuf> {
         let store = ImageStore::open()?;
+        if !matches!(self, Self::Refresh) {
+            store.refresh_cache(executable, image)?;
+        }
         let path = store.path(image);
         if self.should_pull(image, &path)? {
             store.pull(executable, image, &mut io::stderr())?;

@@ -85,9 +85,67 @@ kakuji cont run -p 5353:53/udp example
 
 Pull progress goes to standard error. With `container pull -q`, standard output contains only the resolved image name.
 
+### Work with running containers
+
+Start a container in one terminal. The name is optional.
+
+```bash
+kakuji cont run --name box -it alpine:3 sh
+```
+
+In another terminal, select it by name, full ID or a unique ID prefix. Use `ps -q` for IDs only or `ps --no-trunc` for full IDs.
+
+```bash
+kakuji cont ps
+kakuji cont exec -it box sh
+printf 'hello\n' | kakuji cont exec -i box sh -c 'cat > /tmp/message'
+kakuji cont cp box:/tmp/message ./message
+kakuji cont cp ./message box:/tmp/copy
+kakuji cont stop -t 5 box
+```
+
+`exec` starts another command with the container's initial environment and working directory. Use `-i` to send input and `-t` to request a terminal. `stop` sends SIGTERM to the main command, then SIGKILL after the timeout (10 seconds by default).
+
+`cp` copies regular files and directories in either direction. End a source directory with `/.` to copy its contents. Container paths start at `/`, even without a leading slash. The destination's parent must exist. Symbolic links, special files and tar streams are unsupported.
+
+Only running `container run` guests appear in `ps`. Plain `kakuji run` stays private even with `--image` or `--control`. Each launcher uses private Unix sockets scoped to the same host user and Kakuji data directory. There is no daemon or container history. If the host prohibits Unix sockets, an unnamed foreground run can still start without registration. Using `--name` requires sockets.
+
+### Save and load images
+
+Use `container save` to export local images as a Docker image tar. A repository name without a tag selects all its local tags. The archive contains the original image configuration and layers. Changes made inside a running guest stay in that guest.
+
+```bash
+kakuji cont save alpine:3 > alpine.tar
+kakuji cont load < alpine.tar
+kakuji cont save -o images.tar alpine ubuntu:24.04
+kakuji cont load -i images.tar
+kakuji cont run --pull=never alpine:3 ls -la
+```
+
+Both commands work offline. They support tagged `linux/arm64` images and accept `--platform linux/arm64`. Use a tag when pulling images for transfer. Digest-only references and untagged image IDs are unsupported. Loading a tag replaces the previous local image for that tag. With `load -q`, only the loaded names are printed.
+
+`load` accepts plain or gzip-compressed Docker archives with `manifest.json`. Decompress other formats first. A tar may contain up to 64 images and 256 tags within the 1 GiB archive limit. Loading stages up to 4 GiB of source archives and prepared images before replacing local tags.
+
+### List and remove local images
+
+```bash
+kakuji cont images
+kakuji cont images --digests ubuntu
+kakuji cont images -q --no-trunc ubuntu:24.04
+kakuji cont rmi alpine:3 ubuntu:24.04
+```
+
+`images` lists one row per local reference. Filter by repository or tag. `IMAGE ID` is the SHA-256 of the original image configuration. Use `--no-trunc` to see the full ID. `--digests` also shows the registry digest from a pull. Imported Docker archives have no verified registry digest. `CREATED` is the creation date from the image configuration when available.
+
+`SIZE` measures the stored Docker archive for that reference. The prepared cache uses additional space. Multiple tags can share the same files.
+
+`rmi` removes a tag or an explicitly pulled digest reference. An omitted tag means `latest`. You can also specify a full or unambiguous short image ID. Removing all references to the same ID requires `-f` when there is more than one. Removing an image leaves guests that already opened it running.
+
 ### Image storage
 
 On Linux, named images are stored under `$XDG_DATA_HOME/kakuji/`, with `~/.local/share/kakuji/` as the default. On macOS the directory is `~/Library/Application Support/kakuji/`. The same directory holds all persistent Kakuji data so it can be backed up or removed together.
+
+Pulling or loading stores a Docker archive alongside the prepared image. Kakuji can prepare the local archive again if the cache is missing or the prepared format changes, even with `--pull never`. An older store with only a prepared image needs a new pull or load before `container save` can export it. Such entries also lack the name and ID needed for `container images`. You can still remove one by passing its exact name to `container rmi`.
 
 ## Commands and terminals
 
@@ -319,6 +377,8 @@ Use `--event-log PATH` to diagnose a guest without mixing diagnostics into its o
 kakuji run --event-log ./events.jsonl --allow-net example.com:443 ./app.tar bash
 ```
 
+For live diagnostics, use `kakuji run --event-log /dev/stderr ./app.tar bash`. Kakuji writes events to its standard error stream, which can also carry guest output and warnings. Use a separate file if you need to parse every line as JSON.
+
 Each record includes the elapsed time in microseconds (`elapsed_us`) and one of these events.
 
 - On Linux hosts, `host.sandbox` is the first record. It reports `landlock` and `seccomp` as `applied` or `unavailable` for the worker before it loads the image. Only the local event log receives this record.
@@ -359,4 +419,12 @@ Choose a command to read its full help text. For your installed version, append 
     - [`kakuji control spec`](../src/cli/test/resources/help_kakuji_control_spec.txt)
   - [`kakuji container`](../src/cli/test/resources/help_kakuji_container.txt) (alias `kakuji cont`)
     - [`kakuji container run`](../src/cli/test/resources/help_kakuji_container_run.txt)
+    - [`kakuji container ps`](../src/cli/test/resources/help_kakuji_container_ps.txt)
+    - [`kakuji container exec`](../src/cli/test/resources/help_kakuji_container_exec.txt)
+    - [`kakuji container cp`](../src/cli/test/resources/help_kakuji_container_cp.txt)
+    - [`kakuji container stop`](../src/cli/test/resources/help_kakuji_container_stop.txt)
     - [`kakuji container pull`](../src/cli/test/resources/help_kakuji_container_pull.txt)
+    - [`kakuji container save`](../src/cli/test/resources/help_kakuji_container_save.txt)
+    - [`kakuji container load`](../src/cli/test/resources/help_kakuji_container_load.txt)
+    - [`kakuji container images`](../src/cli/test/resources/help_kakuji_container_images.txt)
+    - [`kakuji container rmi`](../src/cli/test/resources/help_kakuji_container_rmi.txt)

@@ -1,6 +1,80 @@
 use super::{Registers, decode, step};
 
 #[test]
+fn sha256_matches_aarch64_with_distinct_and_overlapping_operands() {
+    // Recorded on AArch64. Each pair lists the low and high 64-bit halves.
+    let d = [0x0d7f_73a0_f9b3_29e7, 0xbdc9_e8d8_826b_4685];
+    let n = [0xc7e0_af5b_9a87_be91, 0xa75e_cdf8_937f_6d9e];
+    let m = [0x837f_933f_a2df_a388, 0xc0c7_87c6_5211_3dd3];
+    for (word, expected) in [
+        (0x5e02_4020, [0xac31_d2a2_8a22_ef5c, 0xad2d_630a_6a82_b510]), // SHA256H
+        (0x5e02_5020, [0x14ce_923a_bbb0_0a0c, 0x8e10_cb36_d775_9b7a]), // SHA256H2
+        (0x5e28_2820, [0xd868_5267_9710_3db3, 0x9d8b_86e6_5f5f_c83d]), // SHA256SU0
+        (0x5e02_6020, [0xd42a_6ad8_7adb_2047, 0xd8ac_066a_1dff_f97b]), // SHA256SU1
+        (0x5e00_4000, [0xeefd_1a1c_4789_7539, 0x44f5_7f48_187c_39f5]),
+        (0x5e00_5000, [0x2a37_39da_d50f_20f0, 0xfb4f_6c75_0e6d_ab30]),
+        (0x5e28_2800, [0xd868_5267_9710_3db3, 0xd886_e5db_5f5f_c83d]),
+        (0x5e00_6000, [0x5942_f54c_d2e5_8930, 0xdb97_09f3_b5bf_f9a9]),
+    ] {
+        let mut regs = Registers::default();
+        regs.simd[..3].copy_from_slice(&[d, n, m]);
+        step(&mut regs, decode(word).unwrap());
+        assert_eq!(regs.simd[..3], [expected, n, m], "{word:#x}");
+    }
+    assert!(decode(0x5e29_2820).is_none()); // Reserved SHA256SU0 encoding.
+}
+
+#[test]
+fn sha512_matches_aarch64_with_distinct_and_overlapping_operands() {
+    // Recorded on AArch64. Each pair lists the low and high 64-bit halves.
+    let d = [0x0d7f_73a0_f9b3_29e7, 0xbdc9_e8d8_826b_4685];
+    let n = [0xc7e0_af5b_9a87_be91, 0xa75e_cdf8_937f_6d9e];
+    let m = [0x837f_933f_a2df_a388, 0xc0c7_87c6_5211_3dd3];
+    for (word, expected) in [
+        (0xce62_8020, [0xcf7f_b345_e5d6_bfd7, 0x00b5_b404_2ce3_8225]), // SHA512H
+        (0xce62_8420, [0xd04b_7a4d_b2cb_4ba6, 0x3bb9_df65_1b23_2e29]), // SHA512H2
+        (0xcec0_8020, [0x67a2_21f6_2266_4870, 0x3182_5f34_a457_9e10]), // SHA512SU0
+        (0xce62_8820, [0x5cc7_c77e_4c4f_6693, 0x546a_30b7_7486_0784]), // SHA512SU1
+        (0xce60_8000, [0x28b3_b18a_8f6c_7024, 0x7309_f74f_9e19_14cd]),
+        (0xce60_8400, [0x8b90_6432_da70_d6b9, 0xaff6_8ed4_56d0_886c]),
+        (0xcec0_8000, [0x67a2_21f6_2266_4870, 0x1f72_211d_203e_880e]),
+        (0xce60_8800, [0x29f1_68a8_9371_f077, 0xfffc_a88f_511f_1684]),
+    ] {
+        let mut regs = Registers::default();
+        regs.simd[..3].copy_from_slice(&[d, n, m]);
+        step(&mut regs, decode(word).unwrap());
+        assert_eq!(regs.simd[..3], [expected, n, m], "{word:#x}");
+    }
+}
+
+#[test]
+fn sha1_matches_aarch64_with_distinct_and_overlapping_operands() {
+    // Recorded on AArch64. Each pair lists the low and high 64-bit halves.
+    let d = [0x0d7f_73a0_f9b3_29e7, 0xbdc9_e8d8_826b_4685];
+    let n = [0xc7e0_af5b_9a87_be91, 0xa75e_cdf8_937f_6d9e];
+    let m = [0x837f_933f_a2df_a388, 0xc0c7_87c6_5211_3dd3];
+    for (word, expected) in [
+        (0x5e02_0020, [0x722d_804b_3746_3894, 0x092e_1a7c_f6ec_823e]), // SHA1C
+        (0x5e02_2020, [0x5098_cced_c18d_ccd4, 0x004e_0066_3af1_3eff]), // SHA1M
+        (0x5e02_1020, [0x1430_3a8d_6315_3db9, 0x69aa_9f45_63c8_3495]), // SHA1P
+        (0x5e28_0820, [0x0000_0000_66a1_efa4, 0x0000_0000_0000_0000]), // SHA1H
+        (0x5e02_3020, [0x33c9_0847_d907_ccea, 0xbaee_c045_4afd_c5c7]), // SHA1SU0
+        (0x5e28_1820, [0x3c00_3c7d_7ca7_0d78, 0x82dd_cb41_4a6b_16fa]), // SHA1SU1
+        (0x5e00_0000, [0x9247_5dd7_0902_4b1b, 0x76ad_d6e9_c964_0804]),
+        (0x5e00_2000, [0x70b7_c9d9_5610_9b41, 0x6dcd_bcd3_cd68_c4c4]),
+        (0x5e00_1000, [0xc64e_2f20_3ca8_225e, 0x972a_5bb2_763f_ba53]),
+        (0x5e28_0800, [0x0000_0000_fe6c_ca79, 0x0000_0000_0000_0000]),
+        (0x5e00_3000, [0xbdc9_e8d8_826b_4685, 0x0d7f_73a0_f9b3_29e7]),
+        (0x5e28_1800, [0x1e28_6a4b_e998_b48f, 0xa8a2_b8ae_7f45_5cba]),
+    ] {
+        let mut regs = Registers::default();
+        regs.simd[..3].copy_from_slice(&[d, n, m]);
+        step(&mut regs, decode(word).unwrap());
+        assert_eq!(regs.simd[..3], [expected, n, m], "{word:#x}");
+    }
+}
+
+#[test]
 fn scalar_uqsub_ignores_inactive_lanes_and_preserves_sticky_qc() {
     let mut regs = Registers::default();
     let op = decode(0x7e7f_2fde).unwrap(); // uqsub h30, h30, h31

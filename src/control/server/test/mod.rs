@@ -120,3 +120,85 @@ fn subscription_replies_wait_for_the_guest_filter() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn only_a_ready_primary_can_be_stopped_and_a_second_request_can_shorten_the_grace_period()
+-> anyhow::Result<()> {
+    let (sender, stop) = std::os::unix::net::UnixDatagram::pair()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut lifecycle = Lifecycle::new(
+        stop,
+        Box::new(move |identity| {
+            tx.send(identity).unwrap();
+            Ok(())
+        }),
+        (13, 17),
+    );
+    let (mut link, mut worker) = bridge::pair()?;
+    sender.send(&0u32.to_le_bytes())?;
+    lifecycle.request()?;
+    lifecycle.flush(&mut link)?;
+    assert!(worker.try_recv()?.is_none());
+    lifecycle.started()?;
+    assert_eq!(rx.try_recv()?, (13, 17));
+    sender.send(&10u32.to_le_bytes())?;
+    lifecycle.request()?;
+    lifecycle.flush(&mut link)?;
+    assert_eq!(
+        worker.try_recv()?,
+        Some(Command::StopPrimary { force: false })
+    );
+    assert!(lifecycle.timeout().is_some());
+    sender.send(&0u32.to_le_bytes())?;
+    lifecycle.request()?;
+    drop(sender);
+    lifecycle.flush(&mut link)?;
+    assert_eq!(
+        worker.try_recv()?,
+        Some(Command::StopPrimary { force: true })
+    );
+    assert!(lifecycle.timeout().is_none());
+    Ok(())
+}
+
+#[test]
+fn launcher_escalates_after_the_stop_client_exits() -> anyhow::Result<()> {
+    // No filesystem sockets or external clients are needed. Exercise the
+    // real poll loop with the same private messages guest init exchanges.
+    let Setup {
+        mut server,
+        mut worker,
+        events: _events,
+    } = Config::Socket(Endpoint::Tcp((std::net::Ipv4Addr::LOCALHOST, 0).into())).bind(false)?;
+    let (sender, stop) = std::os::unix::net::UnixDatagram::pair()?;
+    stop.set_nonblocking(true)?;
+    let (tx, ready) = mpsc::channel();
+    server.lifecycle = Some(Lifecycle::new(
+        stop,
+        Box::new(move |identity| {
+            tx.send(identity).unwrap();
+            Ok(())
+        }),
+        (13, 17),
+    ));
+    let (exit, rx) = mpsc::channel();
+    let server = thread::spawn(move || server.run(rx));
+    assert!(worker.try_send(&Event::Started { stream: 0 })?);
+    assert!(worker.flush()?);
+    assert_eq!(ready.recv_timeout(Duration::from_secs(5))?, (13, 17));
+
+    let start = Instant::now();
+    sender.send(&1u32.to_le_bytes())?;
+    drop(sender);
+    let timeout = Timespec::try_from(Duration::from_secs(5))?;
+    for force in [false, true] {
+        let mut fds = [PollFd::new(&worker, PollFlags::IN)];
+        assert!(poll(&mut fds, Some(&timeout))? > 0);
+        assert_eq!(worker.try_recv()?, Some(Command::StopPrimary { force }));
+    }
+    assert!(start.elapsed() >= Duration::from_secs(1));
+    drop(worker);
+    exit.send(137)?;
+    server.join().expect("Control server stopped")?;
+    Ok(())
+}

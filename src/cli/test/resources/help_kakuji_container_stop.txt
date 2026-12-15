@@ -1,0 +1,10 @@
+Stop one or more running containers
+
+Usage: kakuji container stop [OPTIONS] <CONTAINER>...
+
+Arguments:
+  <CONTAINER>...  Container names or IDs
+
+Options:
+  -t, --timeout <SECONDS>  Seconds to wait after SIGTERM before sending SIGKILL [default: 10]
+  -h, --help               Print help

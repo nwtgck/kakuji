@@ -3,6 +3,7 @@ use super::{image, runner};
 // Only the guest shell sees the disk image, loop device and mount point.
 const SCRIPT: &str = r#"
 fs=$1
+shift
 dir=$(mktemp -d /tmp/filesystem.XXXXXX)
 disk=$dir/disk.img
 mnt=$dir/mnt
@@ -10,11 +11,11 @@ mkdir "$mnt"
 case "$fs" in
     ext4)
         truncate -s 32M "$disk"
-        mkfs.ext4 -q -F "$disk"
+        mkfs.ext4 -q -F "$@" "$disk"
         ;;
     btrfs)
         truncate -s 128M "$disk"
-        mkfs.btrfs -q -f "$disk"
+        mkfs.btrfs -q -f "$@" "$disk"
         ;;
 esac
 
@@ -78,11 +79,12 @@ rmdir "$mnt" "$dir"
 echo "$fs remounted and released"
 "#;
 
-fn check_filesystem(fs: &str) -> anyhow::Result<()> {
+fn check_filesystem(fs: &str, mkfs_args: &[&str]) -> anyhow::Result<()> {
     let output = runner()
         .args(["--memory", "1G"])
         .arg(image()?)
         .args(["--", "sh", "-euc", SCRIPT, "filesystem", fs])
+        .args(mkfs_args)
         .output()?;
     assert!(output.status.success(), "{output:?}");
     assert!(
@@ -97,13 +99,20 @@ fn check_filesystem(fs: &str) -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires a linux/arm64 image with util-linux, coreutils, awk and e2fsprogs"]
 fn ext4_persists_files_across_loop_mounts() -> anyhow::Result<()> {
-    check_filesystem("ext4")
+    check_filesystem("ext4", &[])
 }
 
 #[test]
 #[ignore = "requires a linux/arm64 image with util-linux, coreutils, awk, cmp and btrfs-progs"]
 fn btrfs_preserves_reflinks_and_read_only_snapshots_across_loop_mounts() -> anyhow::Result<()> {
-    check_filesystem("btrfs")
+    check_filesystem("btrfs", &[])
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 image with util-linux, coreutils, awk, cmp and btrfs-progs with --csum sha256"]
+fn btrfs_verifies_sha256_checksums_across_loop_mounts() -> anyhow::Result<()> {
+    // Exercise the kernel's SHA-256 path when the guest CPU advertises SHA instructions.
+    check_filesystem("btrfs", &["--csum", "sha256"])
 }
 
 #[test]

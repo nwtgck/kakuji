@@ -8,6 +8,10 @@ use std::time::Duration;
 use anyhow::Context as _;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
+#[path = "run/container_cp.rs"]
+mod container_cp;
+#[path = "run/container_sessions.rs"]
+mod container_sessions;
 #[path = "run/control.rs"]
 mod control;
 #[path = "run/environment.rs"]
@@ -29,6 +33,8 @@ mod guest_pty;
 mod host_memory;
 #[path = "run/image_filesystems.rs"]
 mod image_filesystems;
+#[path = "run/image_transfer.rs"]
+mod image_transfer;
 #[path = "run/inet_options.rs"]
 mod inet_options;
 #[path = "run/ipv6.rs"]

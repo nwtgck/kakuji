@@ -244,7 +244,17 @@ pub(crate) fn run_worker(
         event_log.is_none() || event_log != profile,
         "Use separate paths for --event-log and --profile"
     );
-    let event_log = diagnostic_file(event_log, "event log")?;
+    let event_log = match event_log {
+        // Duplicate the launcher's stream before PTY redirection. Reopening
+        // /dev/stderr as a path can fail for pipes and Unix sockets.
+        Some(path) if path.as_os_str() == "/dev/stderr" => {
+            let fd = io::stderr().as_fd().try_clone_to_owned().map_err(|e| {
+                HostError::Io(e).context("Duplicating stderr for the guest event log")
+            })?;
+            Some(File::from(fd))
+        }
+        path => diagnostic_file(path, "event log")?,
+    };
     let profile = diagnostic_file(profile, "profile")?;
     let spool =
         tempfile::tempfile().map_err(|e| HostError::Io(e).context("Creating rootfs spool"))?;

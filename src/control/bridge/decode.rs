@@ -17,6 +17,9 @@ impl Size {
 
 pub(crate) fn decode(tag: u8, stream: u64, payload: &[u8]) -> io::Result<Command> {
     Ok(match tag {
+        9 if stream == 0 && matches!(payload, [0 | 1]) => Command::StopPrimary {
+            force: payload == [1],
+        },
         8 if payload.is_empty() => Command::Inspect { stream },
         1 | 2 => {
             let (tty, args) = if tag == 2 {
