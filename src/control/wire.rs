@@ -6,7 +6,7 @@ mod spec;
 #[cfg(test)]
 mod test;
 
-use super::bridge::Size;
+use super::bridge::{ExecOptions, Size};
 pub(super) use codec::{HttpCallError, decode_frame, http_call};
 pub(crate) use codec::{decode, encode};
 use serde::{Deserialize, Serialize};
@@ -35,9 +35,67 @@ pub(crate) enum Fd {
     Stderr,
 }
 
+mod resources;
+pub(crate) use resources::{FLAGS, FileAction, HandleOp, Outcome, Resource};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SocketAction {
+    Connect,
+    Listen,
+    Bind,
+}
+impl SocketAction {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Connect => "connect",
+            Self::Listen => "listen",
+            Self::Bind => "bind",
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Half {
+    Read,
+    Write,
+    Both,
+}
+
 #[derive(Debug, PartialEq)]
 #[cfg_attr(test, derive(Clone))]
 pub(crate) enum Message {
+    SocketOpen {
+        id: u64,
+        action: SocketAction,
+        kind: String,
+        address: String,
+    },
+    SocketReady {
+        id: u64,
+        stream: u64,
+        local: String,
+    },
+    SocketAccepted {
+        listener: u64,
+        stream: u64,
+        peer: String,
+    },
+    SocketShutdown {
+        stream: u64,
+        how: Half,
+    },
+    SocketClose {
+        stream: u64,
+    },
+    SocketClosed {
+        stream: u64,
+        errno: i32,
+    },
+    SocketDatagram {
+        stream: u64,
+        peer: String,
+        bytes: Vec<u8>,
+    },
     Hello {
         id: u64,
         accept: Vec<String>,
@@ -49,6 +107,7 @@ pub(crate) enum Message {
     Exec {
         id: u64,
         argv: Vec<Vec<u8>>,
+        options: ExecOptions,
         tty: Option<Size>,
     },
     Started {
@@ -84,6 +143,29 @@ pub(crate) enum Message {
     Failed {
         stream: u64,
         message: String,
+    },
+    File {
+        id: u64,
+        path: Vec<u8>,
+        action: FileAction,
+    },
+    Resource {
+        id: u64,
+        op: Resource,
+    },
+    Outcome {
+        id: u64,
+        value: Outcome,
+    },
+    FileDone {
+        stream: u64,
+        errno: u8,
+    },
+    Shutdown {
+        id: u64,
+    },
+    ShuttingDown {
+        id: u64,
     },
     Inspect {
         id: u64,

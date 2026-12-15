@@ -12,7 +12,7 @@ This runtime supports up to 16 simultaneous additional commands per guest over d
 
 Start with one UTF-8 JSON-RPC 2.0 object per LF-terminated line. Batch arrays are unsupported.
 
-Omit params or send an empty object for inspect, events.subscribe (all events) and events.unsubscribe.
+Omit params or send an empty object for machine.shutdown, inspect, fs.sync, process.list, events.subscribe (all events) and events.unsubscribe.
 
 Limits
   327680 bytes per message including any LF

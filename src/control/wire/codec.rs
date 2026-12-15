@@ -1,3 +1,5 @@
+mod resources;
+use super::{FLAGS, HandleOp, Resource};
 use crate::control::ControlResult;
 use crate::diagnostic::{DiagnosticError, bail, ensure};
 use std::borrow::Cow;
@@ -7,9 +9,10 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ciborium::Value;
 use serde::{Deserialize, Serialize};
 
-use super::super::bridge::{CHUNK, MAX_ARGS, Snapshot, valid_args};
+use super::super::bridge::{CHUNK, MAX_ARGS, Snapshot};
+use super::SocketAction;
 use super::schema::*;
-use super::{Format, MAX_FRAME, MAX_ID, Message, RequestError, Size};
+use super::{ExecOptions, FileAction, Format, MAX_FRAME, MAX_ID, Message, RequestError, Size};
 
 #[cfg(test)]
 mod test;
@@ -62,11 +65,6 @@ fn safe(value: u64) -> Result<u64, DiagnosticError> {
 fn size(rows: u16, cols: u16) -> Result<Size, DiagnosticError> {
     ensure!(rows > 0 && cols > 0, "Terminal dimensions must be positive");
     Ok(Size { rows, cols })
-}
-
-fn check_argv(argv: &[Vec<u8>]) -> Result<(), DiagnosticError> {
-    ensure!(valid_args(argv), "Invalid or oversized command arguments");
-    Ok(())
 }
 
 // A missing ID here means the method schema and decoder disagree. The
@@ -139,6 +137,66 @@ impl Frame<Params> {
 
     fn from_message(format: Format, message: Message) -> ControlResult<Self> {
         Ok(match message {
+            Message::Resource { id, op } => resources::call(format, id, op),
+            Message::Outcome { id, value } => return resources::reply(format, id, value),
+            Message::File { id, path, action } => resources::path_call(format, id, path, action),
+            Message::SocketOpen {
+                id,
+                action,
+                kind,
+                address,
+            } => match action {
+                SocketAction::Connect => Self::call(Some(id), SocketConnect { kind, address }),
+                SocketAction::Listen => Self::call(Some(id), SocketListen { kind, address }),
+                SocketAction::Bind => Self::call(Some(id), SocketBind { kind, address }),
+            },
+            Message::SocketReady { id, stream, local } => {
+                return Self::reply(id, SocketReady { stream, local });
+            }
+            Message::SocketAccepted {
+                listener,
+                stream,
+                peer,
+            } => Self::call(
+                None,
+                SocketAccepted {
+                    listener,
+                    stream,
+                    peer,
+                },
+            ),
+            Message::SocketShutdown { stream, how } => {
+                Self::call(None, SocketShutdown { stream, how })
+            }
+            Message::SocketClose { stream } => Self::call(None, SocketClose { stream }),
+            Message::SocketClosed { stream, errno } => {
+                Self::call(None, SocketClosed { stream, errno })
+            }
+            Message::SocketDatagram {
+                stream,
+                peer,
+                bytes,
+            } => {
+                // Always encode as binary. Escaped JSON text could exceed MAX_FRAME.
+                let data = match format {
+                    Format::Cbor => Value::Bytes(bytes),
+                    Format::Json => {
+                        Value::Map(vec![("base64".into(), STANDARD.encode(&bytes).into())])
+                    }
+                };
+                Self::call(None, SocketDatagram { stream, peer, data })
+            }
+            Message::FileDone { stream, errno } => Self::call(
+                None,
+                FileDone {
+                    stream: safe(stream)?,
+                    errno,
+                },
+            ),
+            Message::Shutdown { id } => Self::call(Some(id), Shutdown {}),
+            Message::ShuttingDown { id } => {
+                return Self::reply(id, ShuttingDown { stopping: true });
+            }
             Message::Inspect { id } => Self::call(Some(id), Inspect {}),
             Message::Snapshot { id, snapshot } => return Self::reply(id, snapshot),
             Message::Subscribe { id, events } => Self::call(
@@ -158,8 +216,16 @@ impl Frame<Params> {
             Message::Dropped { count } => Self::call(None, Dropped { count }),
             Message::Hello { id, accept } => Self::call(Some(id), Hello { accept }),
             Message::Selected { id, format } => return Self::reply(id, Selected { format }),
-            Message::Exec { id, argv, tty } => {
-                check_argv(&argv)?;
+            Message::Exec {
+                id,
+                argv,
+                tty,
+                options,
+            } => {
+                ensure!(
+                    options.valid(&argv),
+                    "Invalid command context or argument size"
+                );
                 if let Some(t) = tty {
                     size(t.rows, t.cols)?;
                 }
@@ -167,6 +233,8 @@ impl Frame<Params> {
                     Some(id),
                     Exec {
                         argv: argv.into_iter().map(|a| encode_arg(format, a)).collect(),
+                        cwd: options.cwd,
+                        env: (!options.env.is_empty()).then_some(options.env),
                         tty: Some(tty.is_some()),
                         rows: tty.map(|s| s.rows),
                         cols: tty.map(|s| s.cols),
@@ -291,9 +359,15 @@ impl Frame {
                 }
                 let params = match (method, params) {
                     (_, Some(params)) => params,
-                    (Method::Subscribe | Method::Unsubscribe | Method::Inspect, None) => {
-                        Value::Map(Vec::new())
-                    }
+                    (
+                        Method::Subscribe
+                        | Method::Unsubscribe
+                        | Method::Inspect
+                        | Method::Sync
+                        | Method::ProcessList
+                        | Method::Shutdown,
+                        None,
+                    ) => Value::Map(Vec::new()),
                     _ => return Err(err(-32602, "Missing control parameters")),
                 };
                 match decode_call(format, method, id.flatten(), params) {
@@ -305,13 +379,22 @@ impl Frame {
                 }
             }
             (Some(Some(id)), None, None, Some(result), None) => {
-                if let Ok(Started { stream }) = result.deserialized() {
+                if let Ok(SocketReady { stream, local }) = result.deserialized() {
+                    if !(1..=MAX_ID).contains(&stream) {
+                        return Err(err(-32600, "Invalid socket stream"));
+                    }
+                    Ok(Message::SocketReady { id, stream, local })
+                } else if let Ok(Started { stream }) = result.deserialized() {
                     if !(1..=MAX_ID).contains(&stream) {
                         return Err(err(-32600, "Invalid execution stream"));
                     }
                     Ok(Message::Started { id, stream })
+                } else if let Ok(ShuttingDown { stopping: true }) = result.deserialized() {
+                    Ok(Message::ShuttingDown { id })
                 } else if let Ok(Subscription { subscribed }) = result.deserialized() {
                     Ok(Message::Subscription { id, subscribed })
+                } else if let Some(value) = resources::outcome(format, &result) {
+                    Ok(Message::Outcome { id, value })
                 } else if let Ok(snapshot) = result.deserialized() {
                     // Both counters are required even when their value is null.
                     // Serde alone also accepts omitted Option fields.
@@ -358,6 +441,25 @@ pub(in crate::control) fn http_call(
     let method = match path {
         "/exec" => Method::Exec,
         "/inspect" => Method::Inspect,
+        "/fs/read" => Method::ReadFile,
+        "/fs/write" => Method::WriteFile,
+        "/fs/chmod" => Method::Chmod,
+        "/fs/stat" => Method::Stat,
+        "/fs/list" => Method::List,
+        "/fs/mkdir" => Method::Mkdir,
+        "/fs/rename" => Method::Rename,
+        "/fs/unlink" => Method::Unlink,
+        "/fs/rmdir" => Method::Rmdir,
+        "/fs/chown" => Method::Chown,
+        "/fs/link" => Method::Link,
+        "/fs/symlink" => Method::Symlink,
+        "/fs/readlink" => Method::Readlink,
+        "/fs/truncate" => Method::Truncate,
+        "/fs/sync" => Method::Sync,
+        "/process/list" => Method::ProcessList,
+        "/process/inspect" => Method::ProcessInspect,
+        "/process/signal" => Method::ProcessSignal,
+        "/machine/shutdown" => Method::Shutdown,
         "/events/subscribe" => Method::Subscribe,
         // The HTTP adapter only forwards supported paths.
         _ => return Err(HttpCallError::Schema),
@@ -377,7 +479,7 @@ pub(in crate::control) fn http_call(
     let Value::Map(fields) = &mut params else {
         return Err(HttpCallError::Invalid);
     };
-    let mut upload = false;
+    let mut upload = matches!(method, Method::WriteFile);
     if matches!(method, Method::Exec)
         && let Some(i) = fields
             .iter()
@@ -390,6 +492,10 @@ pub(in crate::control) fn http_call(
         upload = enabled;
     }
     match decode_call(format, method, Some(1), params) {
+        Ok(Message::Resource {
+            op: Resource::Handle { .. },
+            ..
+        }) => Err(HttpCallError::Invalid),
         Ok(message) => Ok((message, upload)),
         Err(CallError::Invalid(_) | CallError::Field(_) | CallError::Base64(_)) => {
             Err(HttpCallError::Invalid)
@@ -406,7 +512,278 @@ fn decode_call(
     id: Option<u64>,
     params: Value,
 ) -> Result<Message, CallError> {
+    let path_bytes = |value| resources::path(format, value);
+    let file = |path, action| {
+        Ok::<_, CallError>(Message::File {
+            id: id.ok_or(CallError::MissingId)?,
+            path: path_bytes(path)?,
+            action,
+        })
+    };
+    let resource = |op| {
+        Ok::<_, CallError>(Message::Resource {
+            id: id.ok_or(CallError::MissingId)?,
+            op,
+        })
+    };
+    let by_handle = |handle, op| {
+        ensure!((1..=MAX_ID).contains(&handle), "Invalid file handle");
+        resource(Resource::Handle { handle, op })
+    };
+    let socket_stream = |stream| {
+        ensure!(stream != 0, "Socket streams are positive");
+        safe(stream)
+    };
+    let open_socket = |action, kind: String, address: String| {
+        ensure!(
+            match action {
+                SocketAction::Bind => matches!(kind.as_str(), "udp" | "unixgram"),
+                SocketAction::Connect | SocketAction::Listen =>
+                    matches!(kind.as_str(), "tcp" | "unix"),
+            },
+            "Invalid socket kind"
+        );
+        ensure!(
+            !address.is_empty() && address.len() <= 255 && !address.contains('\0'),
+            "Invalid socket address"
+        );
+        if matches!(kind.as_str(), "tcp" | "udp") {
+            ensure!(
+                address.parse::<std::net::SocketAddr>().is_ok(),
+                "Expected numeric guest IP and port"
+            );
+        }
+        Ok::<_, CallError>(Message::SocketOpen {
+            id: id.ok_or(CallError::MissingId)?,
+            action,
+            kind,
+            address,
+        })
+    };
     Ok(match method {
+        Method::SocketConnect => {
+            let SocketConnect { kind, address } = params.deserialized()?;
+            open_socket(SocketAction::Connect, kind, address)?
+        }
+        Method::SocketListen => {
+            let SocketListen { kind, address } = params.deserialized()?;
+            open_socket(SocketAction::Listen, kind, address)?
+        }
+        Method::SocketBind => {
+            let SocketBind { kind, address } = params.deserialized()?;
+            open_socket(SocketAction::Bind, kind, address)?
+        }
+        Method::SocketAccepted => {
+            let SocketAccepted {
+                listener,
+                stream,
+                peer,
+            } = params.deserialized()?;
+            Message::SocketAccepted {
+                listener: socket_stream(listener)?,
+                stream: socket_stream(stream)?,
+                peer,
+            }
+        }
+        Method::SocketShutdown => {
+            let SocketShutdown { stream, how } = params.deserialized()?;
+            Message::SocketShutdown {
+                stream: socket_stream(stream)?,
+                how,
+            }
+        }
+        Method::SocketClose => {
+            let SocketClose { stream } = params.deserialized()?;
+            Message::SocketClose {
+                stream: socket_stream(stream)?,
+            }
+        }
+        Method::SocketClosed => {
+            let SocketClosed { stream, errno } = params.deserialized()?;
+            ensure!((0..=4095).contains(&errno), "Invalid socket result");
+            Message::SocketClosed {
+                stream: socket_stream(stream)?,
+                errno,
+            }
+        }
+        Method::SocketDatagram => {
+            let SocketDatagram { stream, peer, data } = params.deserialized()?;
+            let bytes = arg(format, data)?;
+            ensure!(
+                peer.len() <= 255 && !peer.contains('\0') && bytes.len() <= 65535,
+                "Invalid datagram"
+            );
+            Message::SocketDatagram {
+                stream: socket_stream(stream)?,
+                peer,
+                bytes,
+            }
+        }
+        Method::ReadFile => {
+            let ReadFile {
+                path,
+                handle,
+                count,
+            } = params.deserialized()?;
+            match (path, handle, count) {
+                (Some(path), None, None) => file(path, FileAction::Read)?,
+                (None, Some(handle), count) => {
+                    let count = count.unwrap_or(CHUNK as u32);
+                    ensure!(count as usize <= CHUNK, "Handle read exceeds chunk size");
+                    by_handle(handle, HandleOp::Read(count))?
+                }
+                _ => bail!("Supply path or handle with optional count"),
+            }
+        }
+        Method::WriteFile => {
+            let WriteFile { path, handle, data } = params.deserialized()?;
+            match (path, handle, data) {
+                (Some(path), None, None) => file(path, FileAction::Write)?,
+                (None, Some(handle), Some(data)) => {
+                    let bytes = arg(format, data)?;
+                    ensure!(bytes.len() <= CHUNK, "Handle write exceeds chunk size");
+                    by_handle(handle, HandleOp::Write(bytes))?
+                }
+                _ => bail!("Supply path or both handle and data"),
+            }
+        }
+        Method::Stat => {
+            let Stat { path, follow } = params.deserialized()?;
+            file(path, FileAction::Stat(follow.unwrap_or(true)))?
+        }
+        Method::List => {
+            let List { path } = params.deserialized()?;
+            file(path, FileAction::List)?
+        }
+        Method::Mkdir => {
+            let Mkdir { path, mode } = params.deserialized()?;
+            let mode = mode.unwrap_or(0o777);
+            ensure!(mode <= 0o7777, "Invalid file mode");
+            file(path, FileAction::Mkdir(mode))?
+        }
+        Method::Unlink => {
+            let Unlink { path } = params.deserialized()?;
+            file(path, FileAction::Unlink)?
+        }
+        Method::Rmdir => {
+            let Rmdir { path } = params.deserialized()?;
+            file(path, FileAction::Rmdir)?
+        }
+        Method::Readlink => {
+            let Readlink { path } = params.deserialized()?;
+            file(path, FileAction::Readlink)?
+        }
+        Method::Rename => {
+            let Rename { path, destination } = params.deserialized()?;
+            file(path, FileAction::Rename(path_bytes(destination)?))?
+        }
+        Method::Link => {
+            let Link { path, destination } = params.deserialized()?;
+            file(path, FileAction::Link(path_bytes(destination)?))?
+        }
+        Method::Symlink => {
+            let Symlink { path, target } = params.deserialized()?;
+            file(path, FileAction::Symlink(path_bytes(target)?))?
+        }
+        Method::Chown => {
+            let Chown { path, uid, gid } = params.deserialized()?;
+            ensure!(
+                (uid.is_some() || gid.is_some()) && uid != Some(u32::MAX) && gid != Some(u32::MAX),
+                "Supply a valid uid or gid"
+            );
+            file(path, FileAction::Chown(uid, gid))?
+        }
+        Method::Truncate => {
+            let Truncate { path, size } = params.deserialized()?;
+            ensure!(size <= MAX_ID, "Invalid file size");
+            file(path, FileAction::Truncate(size))?
+        }
+        Method::OpenFile => {
+            let OpenFile { path, flags, mode } = params.deserialized()?;
+            let mode = mode.unwrap_or(0o600);
+            ensure!(mode <= 0o7777, "Invalid file mode");
+            let flags = flags.unwrap_or_else(|| vec!["read".to_owned()]);
+            ensure!(
+                flags.len() <= FLAGS.len() && flags.iter().all(|s| FLAGS.contains(&s.as_str())),
+                "Invalid open flags"
+            );
+            let has = |name: &str| flags.iter().any(|s| s == name);
+            let writable = has("write") || has("append");
+            ensure!(
+                (writable || has("read"))
+                    && (writable || !(has("create") || has("exclusive") || has("truncate")))
+                    && !(has("append") && has("truncate")),
+                "Inconsistent open flags"
+            );
+            resource(Resource::Open {
+                path: path_bytes(path)?,
+                flags,
+                mode,
+            })?
+        }
+        Method::Fsync => {
+            let Fsync { handle } = params.deserialized()?;
+            by_handle(handle, HandleOp::Fsync)?
+        }
+        Method::Close => {
+            let Close { handle } = params.deserialized()?;
+            by_handle(handle, HandleOp::Close)?
+        }
+        Method::Seek => {
+            let Seek {
+                handle,
+                offset,
+                whence,
+            } = params.deserialized()?;
+            let whence = whence.unwrap_or_else(|| "start".into());
+            ensure!(
+                offset.unsigned_abs() <= MAX_ID
+                    && matches!(whence.as_str(), "start" | "current" | "end")
+                    && (offset >= 0 || whence != "start"),
+                "Invalid seek"
+            );
+            by_handle(handle, HandleOp::Seek { offset, whence })?
+        }
+        Method::Sync => {
+            let Sync {} = params.deserialized()?;
+            resource(Resource::Sync)?
+        }
+        Method::ProcessList => {
+            let ProcessList {} = params.deserialized()?;
+            resource(Resource::ProcessList)?
+        }
+        Method::ProcessInspect => {
+            let ProcessInspect { pid } = params.deserialized()?;
+            ensure!((1..=i32::MAX as u32).contains(&pid), "Invalid pid");
+            resource(Resource::ProcessInspect(pid))?
+        }
+        Method::ProcessSignal => {
+            let ProcessSignal { pid, signal } = params.deserialized()?;
+            ensure!(
+                (1..=i32::MAX as u32).contains(&pid) && (1..=31).contains(&signal),
+                "Invalid pid or signal"
+            );
+            resource(Resource::Signal { pid, signal })?
+        }
+        Method::Chmod => {
+            let Chmod { path, mode } = params.deserialized()?;
+            ensure!(mode <= 0o7777, "Invalid file mode");
+            file(path, FileAction::Chmod(mode))?
+        }
+        Method::FileDone => {
+            let FileDone { stream, errno } = params.deserialized()?;
+            ensure!(stream != 0 && errno != 255, "Invalid file result");
+            Message::FileDone {
+                stream: safe(stream)?,
+                errno,
+            }
+        }
+        Method::Shutdown => {
+            let Shutdown {} = params.deserialized()?;
+            Message::Shutdown {
+                id: id.ok_or(CallError::MissingId)?,
+            }
+        }
         Method::Inspect => {
             let Inspect {} = params.deserialized()?;
             Message::Inspect {
@@ -445,6 +822,8 @@ fn decode_call(
         Method::Exec => {
             let Exec {
                 argv,
+                cwd,
+                env,
                 tty,
                 rows,
                 cols,
@@ -454,7 +833,14 @@ fn decode_call(
                 .into_iter()
                 .map(|a| arg(format, a))
                 .collect::<Result<Vec<_>, CallError>>()?;
-            check_argv(&argv)?;
+            let options = ExecOptions {
+                cwd,
+                env: env.unwrap_or_default(),
+            };
+            ensure!(
+                options.valid(&argv),
+                "Invalid command context or argument size"
+            );
             let tty = if tty.unwrap_or(false) {
                 Some(size(rows.unwrap_or(24), cols.unwrap_or(80))?)
             } else {
@@ -465,6 +851,7 @@ fn decode_call(
                 None
             };
             Message::Exec {
+                options,
                 id: id.ok_or(CallError::MissingId)?,
                 argv,
                 tty,

@@ -1,12 +1,14 @@
 exec (client request)
   Start a command in the running guest.
   params.argv  Array of arguments. The first identifies the program. No shell expansion.
+  params.cwd (optional)  Guest working directory, absolute or relative to the initial working directory.
+  params.env (optional)  Guest variable names and string values to add or replace for this execution only.
   params.tty (optional)  Allocate a terminal. Defaults to false.
   params.rows (optional)  Initial terminal height in rows, 1 to 65535. Defaults to 24.
   params.cols (optional)  Initial terminal width in columns, 1 to 65535. Defaults to 80.
-  result.stream  Positive stream number assigned to this execution.
+  result.stream  Positive stream number assigned to this operation.
   Client
-    {"id":1,"jsonrpc":"2.0","method":"exec","params":{"argv":["cat"],"tty":false}}
+    {"id":1,"jsonrpc":"2.0","method":"exec","params":{"argv":["cat"],"cwd":"/tmp","env":{"LANG":"C"},"tty":false}}
   Server
     {"id":1,"jsonrpc":"2.0","result":{"stream":7}}
   Client
@@ -20,13 +22,13 @@ exec (client request)
 
 This runtime supports up to 16 simultaneous additional commands per guest over direct sockets, HTTP or stdio. Available resources may allow fewer commands. Inspect reads guest Linux state on demand. Event subscriptions report unsupported Linux system calls, outbound network policy denials and selected guest CPU exceptions.
 
-The command starts with the initial guest user, working directory and environment. Default TERM=xterm applies only to terminal commands. Explicit settings take precedence. Arguments use text strings. For non-UTF-8 arguments use a JSON object with a single base64 key or a CBOR byte string. Arguments must contain no NUL bytes. The program name must be nonempty.
+The command starts with the initial guest user, working directory and environment. Optional cwd and env apply only to this command. Each env entry adds or replaces a guest variable. No host variables are inherited. Default TERM=xterm applies only to terminal commands. Explicit settings take precedence. Arguments use text strings. For non-UTF-8 arguments use a JSON object with a single base64 key or a CBOR byte string. Arguments must contain no NUL bytes. The program name must be nonempty.
 
-Wait for the exec result before sending input. Use data and eof for stdin. Send base64 with the standard alphabet and padding. The server can send output before stdin closes. On a terminal, eof sends the configured EOF character in canonical mode. It sends no bytes in raw mode.
+Wait for result.stream before sending input. Use data and eof for stdin. Send base64 with the standard alphabet and padding. The server can send output before stdin closes. On a terminal, eof sends the configured EOF character in canonical mode. It sends no bytes in raw mode.
 
-Read stdout and stderr concurrently. Each preserves its own byte order. A terminal merges both into stdout. After both output EOFs expect exit. A failed notification ends the execution abnormally. A disconnect before completion leaves the result unknown.
+Read stdout and stderr concurrently. Each preserves its own byte order. A terminal merges both into stdout. After both output EOFs expect exit for a command or fs.done for a file operation. A failed notification ends the execution abnormally. A disconnect before completion leaves the result unknown.
 
-Closing a connection cancels its additional executions. The guest ends when its main command exits. The protocol and the prepared image format may change independently.
+Closing a connection cancels its commands and releases its files and sockets. The guest ends when its main command exits. Use machine.shutdown to stop an idle guest. The protocol and the prepared image format may change independently.
 
 Limits
   327680 bytes per message including any LF

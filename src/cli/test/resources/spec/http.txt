@@ -12,8 +12,10 @@ POST /exec takes the parameters of exec plus an optional boolean stdin (default 
 
 POST /exec/{stream}/stdin sends one application/octet-stream body when stdin was requested. Content-Length and chunked transfer are supported. A successful upload ends input. POST /exec/{stream}/cancel takes an empty body. Both return 204 on acceptance. Read completion on the original response.
 
+Use POST /fs/METHOD for all path operations except fs.open. Streams end in fs.done or failed. Upload fs.write input via /exec/{stream}/stdin. File handles and socket methods require a direct connection. POST /fs/sync, /machine/shutdown, /process/list, /process/inspect and /process/signal return a single response.
+
 POST /inspect takes {} and returns one snapshot. POST /events/subscribe takes {} or a list of event names in the events field and streams the subscription result and event notifications.
 
 After sending the complete request, you may close the write side and keep reading the response. Closing the connection ends the subscription or execution once detected. An idle TCP connection can take time to detect. Use POST /exec/{stream}/cancel for prompt cancellation.
 
-Responses use the direct protocol messages with request ID 1. Use Accept application/x-ndjson (default) or application/cbor-seq for streams, application/json (default) or application/cbor for inspect. A rejected command returns 422 with one error. Excess HTTP streams receive 429. Unsupported request and response formats return 415 and 406 before execution.
+Responses use the direct protocol messages with request ID 1. Use Accept application/x-ndjson (default) or application/cbor-seq for streams, application/json (default) or application/cbor for single responses. A rejected command returns 422 with one error. Excess HTTP streams receive 429. Unsupported request and response formats return 415 and 406 before execution.

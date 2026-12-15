@@ -141,7 +141,28 @@ impl Adapter {
         }
         if !matches!(
             request.path.as_str(),
-            "/exec" | "/inspect" | "/events/subscribe"
+            "/exec"
+                | "/inspect"
+                | "/events/subscribe"
+                | "/fs/read"
+                | "/fs/write"
+                | "/fs/chmod"
+                | "/fs/stat"
+                | "/fs/list"
+                | "/fs/mkdir"
+                | "/fs/rename"
+                | "/fs/unlink"
+                | "/fs/rmdir"
+                | "/fs/chown"
+                | "/fs/link"
+                | "/fs/symlink"
+                | "/fs/readlink"
+                | "/fs/truncate"
+                | "/fs/sync"
+                | "/process/list"
+                | "/process/inspect"
+                | "/process/signal"
+                | "/machine/shutdown"
         ) {
             return reject(conn, 404, "Unknown control operation");
         }
@@ -152,7 +173,18 @@ impl Adapter {
         } else {
             return reject(conn, 415, "Expected application/json or application/cbor");
         };
-        let Some(output) = choose(&request, request.path != "/inspect") else {
+        let Some(output) = choose(
+            &request,
+            !matches!(
+                request.path.as_str(),
+                "/inspect"
+                    | "/machine/shutdown"
+                    | "/fs/sync"
+                    | "/process/list"
+                    | "/process/inspect"
+                    | "/process/signal"
+            ),
+        ) else {
             return reject(conn, 406, "Unsupported response format");
         };
         let data = match conn.read_body(wire::MAX_FRAME) {

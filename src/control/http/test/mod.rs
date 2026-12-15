@@ -340,6 +340,7 @@ fn rejected_command_returns_its_http_slot_before_adapter_teardown() -> anyhow::R
     adapter.forward(
         &mut conn,
         Message::Exec {
+            options: Default::default(),
             id: 1,
             argv: vec![b"cat".to_vec()],
             tty: None,

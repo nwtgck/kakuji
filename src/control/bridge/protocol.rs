@@ -1,4 +1,5 @@
 //! Private messages from the launcher to the execution supervisor.
+use std::collections::BTreeMap;
 use std::io;
 
 // Shared by the guest supervisor, launcher admission limits and control spec.
@@ -8,11 +9,40 @@ pub(crate) const MAX_PROCESSES: usize = 512;
 pub(crate) const MAX_COMM: usize = 64;
 pub(crate) const CHUNK: usize = 16 * 1024;
 pub(crate) const WINDOW: usize = 128 * 1024;
+pub(crate) const FILE_HELPER: &str = "control-file";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Size {
     pub rows: u16,
     pub cols: u16,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExecOptions {
+    pub cwd: Option<String>,
+    pub env: BTreeMap<String, String>,
+}
+
+impl ExecOptions {
+    pub fn valid(&self, argv: &[Vec<u8>]) -> bool {
+        valid_args(argv)
+            && self
+                .cwd
+                .as_ref()
+                .is_none_or(|dir| !dir.is_empty() && dir.len() <= 4095 && !dir.contains('\0'))
+            && self.env.len() <= MAX_ARGS
+            && self.env.iter().all(|(key, value)| {
+                !key.is_empty() && !key.contains(['=', '\0']) && !value.contains('\0')
+            })
+            && self.cwd.as_ref().map_or(0, String::len)
+                + self
+                    .env
+                    .iter()
+                    .map(|(k, v)| k.len() + v.len() + 2)
+                    .sum::<usize>()
+                + argv.iter().map(|a| a.len() + 4).sum::<usize>()
+                <= MAX_ARG_BYTES
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -23,6 +53,7 @@ pub(crate) enum Command {
     Exec {
         stream: u64,
         argv: Vec<Vec<u8>>,
+        options: ExecOptions,
         tty: Option<Size>,
     },
     Data {

@@ -14,7 +14,7 @@ fn losing_the_launcher_while_waiting_for_stdio_closes_the_stream() -> anyhow::Re
         output: input.try_clone()?,
         input,
     }
-    .bind()?
+    .bind(false)?
     .start()?;
     // A launch failure can drop the exit sender before the first request.
     drop(tx);
@@ -29,7 +29,7 @@ fn bad_stream_transition_only_cancels_the_affected_connection() -> anyhow::Resul
         mut server,
         mut worker,
         ..
-    } = Config::Socket(Endpoint::Tcp((std::net::Ipv4Addr::LOCALHOST, 0).into())).bind()?;
+    } = Config::Socket(Endpoint::Tcp((std::net::Ipv4Addr::LOCALHOST, 0).into())).bind(false)?;
     let mut peers = Vec::new();
     for _ in 0..2 {
         let (mut peer, socket) = UnixStream::pair()?;
@@ -82,7 +82,7 @@ fn subscription_replies_wait_for_the_guest_filter() -> anyhow::Result<()> {
         output: input.try_clone()?,
         input,
     }
-    .bind()?;
+    .bind(false)?;
 
     let network = setup.network_subscription();
     let Setup {

@@ -5,7 +5,7 @@ mod console;
 mod shares;
 
 use crate::host::memory::MIN_GUEST_MEMORY;
-use crate::host::process::{OutputMode, WorkerFiles};
+use crate::host::process::{ImageSource, OutputMode, WorkerFiles};
 use crate::image::disk::Disk;
 use crate::image::{self, Launch};
 use std::ffi::OsString;
@@ -83,17 +83,20 @@ fn launch_image(
             user,
         },
         disk,
-    ) = if files.streaming {
-        let (launch, stream) =
-            image::Stream::start(files.image, files.spool, command).map_err(MachineError::Image)?;
-        (launch, BootDisk::Pending(stream))
-    } else {
-        let (launch, root) =
-            image::load(files.image, files.spool, command).map_err(MachineError::Image)?;
-        (
-            launch,
-            BootDisk::Ready(Disk::new(root).map_err(MachineError::Disk)?),
-        )
+    ) = match files.image {
+        ImageSource::Streaming(file) => {
+            let (launch, stream) =
+                image::Stream::start(file, files.spool, command).map_err(MachineError::Image)?;
+            (launch, BootDisk::Pending(stream))
+        }
+        ImageSource::Local { file, idle } => {
+            let (launch, root) =
+                image::load(file, files.spool, command, idle).map_err(MachineError::Image)?;
+            (
+                launch,
+                BootDisk::Ready(Disk::new(root).map_err(MachineError::Disk)?),
+            )
+        }
     };
     let control = files
         .control

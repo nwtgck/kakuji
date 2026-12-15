@@ -225,7 +225,10 @@ impl Adapter {
         upload: bool,
         output: Format,
     ) -> Result<(), ExchangeError> {
-        let single = matches!(msg, Message::Inspect { .. });
+        let single = matches!(
+            msg,
+            Message::Inspect { .. } | Message::Shutdown { .. } | Message::Resource { .. }
+        );
         if !single && !self.register()? {
             return request::reject(conn, 429, "Too many control streams");
         }
@@ -279,7 +282,10 @@ impl Adapter {
             let item = self
                 .next(|| body.disconnected())
                 .map_err(ExchangeError::Control)?;
-            let finished = matches!(item, Message::Exit { .. } | Message::Failed { .. });
+            let finished = matches!(
+                item,
+                Message::Exit { .. } | Message::FileDone { .. } | Message::Failed { .. }
+            );
             if finished {
                 self.unregister();
             }

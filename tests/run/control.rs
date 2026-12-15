@@ -833,3 +833,162 @@ fn sixteen_additional_commands_share_the_guest_and_reuse_slots() -> anyhow::Resu
     assert!(main.0.wait()?.success());
     Ok(())
 }
+
+// A self-contained AArch64 executable lets this test run without any
+// external images, cross compiler, shell, libraries or registry access.
+fn exit_42() -> Vec<u8> {
+    let mut elf = vec![0; 132];
+    elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    for (offset, value) in [(16, 2u16), (18, 183), (52, 64), (54, 56), (56, 1)] {
+        elf[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    }
+    for (offset, value) in [
+        (20, 1u32),
+        (64, 1),           // PT_LOAD
+        (68, 5),           // read and execute
+        (120, 0xd2800540), // mov x0, 42
+        (124, 0xd2800ba8), // mov x8, __NR_exit
+        (128, 0xd4000001), // svc 0
+    ] {
+        elf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    for (offset, value) in [
+        (24, 0x400000u64 + 120),
+        (32, 64),
+        (80, 0x400000),
+        (88, 0x400000),
+        (96, 132),
+        (104, 132),
+        (112, 4096),
+    ] {
+        elf[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    elf
+}
+
+#[test]
+fn idle_guest_accepts_a_binary_and_runs_it_without_an_image() -> anyhow::Result<()> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let (mut client, guest) = UnixStream::pair()?;
+    client.set_read_timeout(Some(Duration::from_secs(30)))?;
+    client.set_write_timeout(Some(Duration::from_secs(30)))?;
+    let mut reader = BufReader::new(client.try_clone()?);
+    let mut main = Guest(
+        runner()
+            .args(["--control", "stdio:", "--idle"])
+            .stdin(Stdio::from(OwnedFd::from(guest.try_clone()?)))
+            .stdout(Stdio::from(OwnedFd::from(guest)))
+            .spawn()?,
+    );
+    let elf = exit_42();
+    for (id, method, params, expected) in [
+        (1, "fs.read", json!({"path":"/tmp/missing"}), 2),
+        (2, "fs.write", json!({"path":"/tmp/test"}), 0),
+        (3, "fs.read", json!({"path":"/tmp/test"}), 0),
+        (4, "exec", json!({"argv":["/tmp/test"]}), 0),
+        (5, "fs.chmod", json!({"path":"/tmp/test","mode":0o755}), 0),
+        (6, "exec", json!({"argv":["/tmp/test"]}), 42),
+    ] {
+        send(
+            &mut client,
+            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),
+        )?;
+        let reply = receive(&mut reader)?;
+        assert_eq!(reply["id"], id);
+        if id == 4 {
+            // A new file is not executable until chmod succeeds.
+            assert_eq!(reply["error"]["code"], -32001);
+            continue;
+        }
+        let stream = reply["result"]["stream"]
+            .as_u64()
+            .context("Missing stream")?;
+        assert_ne!(stream, 0);
+        if method == "fs.write" {
+            send(
+                &mut client,
+                json!({"jsonrpc":"2.0","method":"data","params":{
+                    "stream":stream,"fd":"stdin","encoding":"base64","data":STANDARD.encode(&elf)
+                }}),
+            )?;
+            send(
+                &mut client,
+                json!({"jsonrpc":"2.0","method":"eof","params":{"stream":stream,"fd":"stdin"}}),
+            )?;
+        }
+        let mut output = Vec::new();
+        let mut closed = [false; 2];
+        loop {
+            let message = receive(&mut reader)?;
+            let params = &message["params"];
+            assert_eq!(params["stream"], stream);
+            match message["method"].as_str() {
+                Some("data") => {
+                    assert_eq!(params["fd"], "stdout");
+                    let data = params["data"].as_str().context("Missing output")?;
+                    if params["encoding"] == "base64" {
+                        output.extend(STANDARD.decode(data)?);
+                    } else {
+                        output.extend(data.as_bytes());
+                    }
+                }
+                Some("eof") => {
+                    let index = usize::from(params["fd"] == "stderr");
+                    assert!(!std::mem::replace(&mut closed[index], true));
+                }
+                Some("fs.done") if method != "exec" => {
+                    assert_eq!(params["errno"], expected);
+                    break;
+                }
+                Some("exit") if method == "exec" => {
+                    assert_eq!(params["code"], expected);
+                    break;
+                }
+                _ => anyhow::bail!("Unexpected message {message}"),
+            }
+        }
+        assert_eq!(closed, [true, true]);
+        if id == 3 {
+            assert_eq!(output, elf);
+        } else {
+            assert!(output.is_empty());
+        }
+    }
+    send(
+        &mut client,
+        json!({"jsonrpc":"2.0","id":7,"method":"machine.shutdown"}),
+    )?;
+    assert_eq!(receive(&mut reader)?["result"]["stopping"], true);
+    assert_eq!(reader.read(&mut [0])?, 0);
+    assert!(main.0.wait()?.success());
+    Ok(())
+}
+
+#[test]
+fn idle_stdio_eof_drains_inspection_without_a_main_stream() -> anyhow::Result<()> {
+    let mut main = runner()
+        .args(["--control", "stdio:", "--idle"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    writeln!(
+        main.stdin.take().context("Missing controller input")?,
+        "{}",
+        json!({"jsonrpc":"2.0","id":1,"method":"inspect"})
+    )?;
+    let output = main.wait_with_output()?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    // Exactly one JSON value, with no stream 0 EOF or exit messages.
+    let message: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(message["id"], 1);
+    assert_eq!(message["result"]["processes"][0]["pid"], 1);
+    Ok(())
+}
+
+#[path = "control/resources.rs"]
+mod resources;
+#[path = "control/sockets.rs"]
+mod sockets;

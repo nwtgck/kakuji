@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 
-#[derive(Deserialize, Serialize)]
+#[derive(Default, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub(crate) struct ImageConfig {
     entrypoint: Option<Vec<String>>,
@@ -23,7 +23,7 @@ pub(crate) struct Launch {
 }
 
 impl ImageConfig {
-    pub(crate) fn launch(self, command: Option<Vec<OsString>>) -> ImageResult<Launch> {
+    pub(crate) fn launch(self, command: Option<Vec<OsString>>, idle: bool) -> ImageResult<Launch> {
         let user = self.user.unwrap_or_default();
         ensure!(
             !user.as_bytes().contains(&0),
@@ -37,24 +37,29 @@ impl ImageConfig {
             working_dir.starts_with('/') && !working_dir.as_bytes().contains(&0),
             "Invalid working directory in the image configuration"
         );
-        let mut argv = self
-            .entrypoint
-            .unwrap_or_default()
-            .into_iter()
-            .map(OsString::from)
-            .collect::<Vec<_>>();
-        argv.extend(command.unwrap_or_else(|| {
-            self.cmd
+        let argv = if idle {
+            Vec::new()
+        } else {
+            let mut argv = self
+                .entrypoint
                 .unwrap_or_default()
                 .into_iter()
                 .map(OsString::from)
-                .collect()
-        }));
-        let executable = argv
-            .first()
-            .context("The image has no command")
-            .map_err(ImageError::Anyhow)?;
-        ensure!(!executable.is_empty(), "The image command is empty");
+                .collect::<Vec<_>>();
+            argv.extend(command.unwrap_or_else(|| {
+                self.cmd
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(OsString::from)
+                    .collect()
+            }));
+            let executable = argv
+                .first()
+                .context("The image has no command")
+                .map_err(ImageError::Anyhow)?;
+            ensure!(!executable.is_empty(), "The image command is empty");
+            argv
+        };
         let env = self.env.unwrap_or_default();
         ensure!(
             argv.iter().all(|arg| !arg.as_encoded_bytes().contains(&0))

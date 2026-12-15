@@ -1,0 +1,23 @@
+fs.sync (client request)
+  Ask guest Linux to synchronize its filesystems.
+  result.errno  Zero on success, otherwise the guest Linux errno.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"fs.sync","params":{}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"errno":0}}
+
+This runtime supports up to 16 simultaneous additional commands per guest over direct sockets, HTTP or stdio. Available resources may allow fewer commands. Inspect reads guest Linux state on demand. Event subscriptions report unsupported Linux system calls, outbound network policy denials and selected guest CPU exceptions.
+
+Omit params or send an empty object for machine.shutdown, inspect, fs.sync, process.list, events.subscribe (all events) and events.unsubscribe.
+
+Limits
+  327680 bytes per message including any LF
+  16384 decoded bytes per data notification
+  256 arguments, 49152 bytes total counting 4 extra bytes per argument
+  9007199254740991 maximum ID or stream number
+  32 active executions and pending inspections per connection
+
+Errors
+  error.code  Signed integer error code.
+  error.message  Description of the error.
+  {"error":{"code":-32602,"message":"Invalid arguments"},"id":1,"jsonrpc":"2.0"}

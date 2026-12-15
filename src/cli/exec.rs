@@ -82,7 +82,12 @@ fn start(
         _ => bail!("Expected a control format selection"),
     };
 
-    let request = Message::Exec { id: 2, argv, tty };
+    let request = Message::Exec {
+        id: 2,
+        argv,
+        tty,
+        options: Default::default(),
+    };
     socket.write_all(&wire::encode(format, request)?)?;
     match incoming.response(socket, format)? {
         Message::Started { id: 2, stream } if stream != 0 => Ok((format, stream)),

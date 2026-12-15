@@ -8,9 +8,10 @@ use std::rc::Rc;
 mod decode;
 mod protocol;
 mod snapshot;
+pub(super) mod socket;
 use protocol::{CAPACITY, HEADER, event, fixed, invalid};
 pub(crate) use protocol::{
-    CHUNK, Command, MAX_ARG_BYTES, MAX_ARGS, MAX_CHILDREN, Size, WINDOW, valid_args,
+    CHUNK, Command, ExecOptions, FILE_HELPER, MAX_ARG_BYTES, MAX_ARGS, MAX_CHILDREN, Size, WINDOW,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -144,14 +145,30 @@ impl Launcher {
     pub(super) fn try_send(&mut self, message: &Command) -> io::Result<bool> {
         match message {
             Command::Inspect { stream } => self.0.send(8, *stream, &[]),
-            Command::Exec { stream, argv, tty } => {
-                if !valid_args(argv) {
+            Command::Exec {
+                stream,
+                argv,
+                tty,
+                options,
+            } => {
+                if !options.valid(argv) {
                     return Err(invalid());
                 }
                 let mut payload = Vec::new();
                 if let Some(size) = tty {
                     payload.extend(size.bytes())
                 }
+                if let Some(dir) = &options.cwd {
+                    payload.extend_from_slice(dir.as_bytes());
+                }
+                payload.push(0);
+                for (key, value) in &options.env {
+                    payload.extend_from_slice(key.as_bytes());
+                    payload.push(b'=');
+                    payload.extend_from_slice(value.as_bytes());
+                    payload.push(0);
+                }
+                payload.push(0);
                 for arg in argv {
                     payload.extend(arg);
                     payload.push(0);

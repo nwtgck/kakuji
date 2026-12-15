@@ -6,7 +6,11 @@ use serde_json::Value;
 
 use super::super::bridge::{CHUNK, MAX_ARG_BYTES, MAX_ARGS, MAX_CHILDREN, ProcessInfo, Snapshot};
 use super::schema::{Fault, Field, Method, Operation};
-use super::{EVENT_NAMES, Fd, Format, MAX_ACTIVE, MAX_FRAME, MAX_ID, Message, Size, encode};
+use super::{
+    EVENT_NAMES, Fd, FileAction, Format, HandleOp, MAX_ACTIVE, MAX_FRAME, MAX_ID, Message, Outcome,
+    Resource, Size, encode,
+};
+use super::{Half, SocketAction};
 
 fn runtime() -> String {
     format!(
@@ -14,30 +18,47 @@ fn runtime() -> String {
     )
 }
 
-const START: &str = "Start a guest with kakuji run --control ENDPOINT IMAGE COMMAND. Use kakuji exec ENDPOINT -- COMMAND to start another process in that guest. The CLI requests a terminal when all three standard streams share one. Use --tty to force a terminal or --no-tty for separate pipes.";
+const START: &str = "Start a guest with kakuji run --control ENDPOINT SOURCE [COMMAND] or kakuji run --control ENDPOINT --idle [SOURCE]. Use kakuji exec ENDPOINT -- COMMAND to start another process in that guest. The CLI requests a terminal when all three standard streams share one. Use --tty to force a terminal or --no-tty for separate pipes.";
+const IDLE: &str = "Use kakuji run --control stdio: --idle to start Linux without an image or main command. The guest starts with a writable temporary root. An optional image supplies files, user, environment and working directory. There is no stream 0. Keep stdin open for streaming operations. EOF finishes pending inspections and subscription requests, cancels streams and ends the guest. Socket disconnects only cancel that client's streams. Use machine.shutdown to end an idle guest explicitly.";
+const FILES: &str = "Paths resolve under the original guest user and working directory. Path operations return result.stream except fs.open. Read data on stdout and stderr until both EOFs, then check fs.done for errno 0 or a guest Linux error. A failed notification ends an interrupted operation. Use cancel to stop an operation. File operations share the concurrent execution limit.";
+const HANDLES: &str = "On direct connections fs.open keeps a Linux file open in the guest, using one command slot. Wait for errno 0 and use the returned handle on the same connection. Use fs.read with handle and count or fs.write with handle and data. These return one result with errno instead of a stream. They share the current file offset. Send one operation at a time per handle. Closing a busy handle interrupts that request. Disconnecting closes all handles.";
+const PROCESSES: &str = "Use guest Linux PIDs from process.list or inspect. PIDs can be reused. The guest user must have permission for each operation. Check result.errno for the guest Linux error number or 0 on success.";
+const SOCKETS: &str = "Use stdio, TCP or a Unix control connection for guest sockets. Keep it open. Wait for result.stream and result.local before use. Each connect, listen or bind uses one guest command slot until closed. A listener can have up to 16 accepted streams. Port 0 requests a guest-assigned port. A Unix socket path remains after close. The guest's network permissions apply. Forward only to destinations chosen by the controller.";
+const CONNECTIONS: &str = "On a connected or accepted stream send data with fd stdin, receive data with fd stdout. End writes with eof on stdin and keep receiving until eof on stdout. A socket.closed notification ends the stream. socket.close closes both directions. Closing a listener ends its accepted streams. A failed notification indicates an interrupted operation.";
+const DATAGRAMS: &str = "Use socket.bind for UDP or Unix datagrams. Send one socket.datagram notification per packet and read the same notifications for incoming packets. The peer is the destination on send and the source on receive. Use up to 65535 bytes subject to guest Linux limits. In JSON send text or an object with a base64 key. Receive a base64 object. In CBOR use bytes.";
+const WRITE: &str = "New files start with mode 0600. After result.stream send data on stdin, then eof, and wait for fs.done before using the file. Cancellation or an error can leave a partial file.";
 const ENDPOINTS: &str = "For direct control use a Unix socket path, unix:PATH, a loopback IP and port, or tcp:IP:PORT. A port alone selects 127.0.0.1. Anyone able to connect can run guest commands and access shared files.";
-const STDIO: &str = "With run --control stdio: the controller uses stdin and stdout. Stream 0 carries the main command without a terminal. Send a JSON request or notification first to enable output. Closing the input pipe ends input on all streams. Keep reading until exit. Socket endpoints keep the main command on its original streams.";
+const STDIO: &str = "With run --control stdio: the controller uses stdin and stdout. Send a JSON request or notification first to enable output. When a main command is present, stream 0 carries its data without a terminal. Closing the input pipe ends input on all streams. Read until exit for a main command or EOF for an idle guest. Socket endpoints keep the main command on its original streams.";
 const FRAMING: &str = "Start with one UTF-8 JSON-RPC 2.0 object per LF-terminated line. Batch arrays are unsupported.";
 const HELLO: &str = "The optional hello must be first. Wait for its JSON reply before switching both directions. Without hello, keep using ndjson. With cbor-seq, send a sequence of individual CBOR maps with the same keys, including jsonrpc, without line delimiters.";
 const IDS: &str = "Requests carry a nonnegative integer id. Keep it unique until the result or error arrives. Notifications omit id and expect no reply. Stream numbers belong to one connection. Multiple executions can overlap.";
-const ARGUMENTS: &str = "The command starts with the initial guest user, working directory and environment. Default TERM=xterm applies only to terminal commands. Explicit settings take precedence. Arguments use text strings. For non-UTF-8 arguments use a JSON object with a single base64 key or a CBOR byte string. Arguments must contain no NUL bytes. The program name must be nonempty.";
-const INPUT: &str = "Wait for the exec result before sending input. Use data and eof for stdin. Send base64 with the standard alphabet and padding. The server can send output before stdin closes. On a terminal, eof sends the configured EOF character in canonical mode. It sends no bytes in raw mode.";
-const OUTPUT: &str = "Read stdout and stderr concurrently. Each preserves its own byte order. A terminal merges both into stdout. After both output EOFs expect exit. A failed notification ends the execution abnormally. A disconnect before completion leaves the result unknown.";
-const EMPTY_PARAMS: &str = "Omit params or send an empty object for inspect, events.subscribe (all events) and events.unsubscribe.";
+const ARGUMENTS: &str = "The command starts with the initial guest user, working directory and environment. Optional cwd and env apply only to this command. Each env entry adds or replaces a guest variable. No host variables are inherited. Default TERM=xterm applies only to terminal commands. Explicit settings take precedence. Arguments use text strings. For non-UTF-8 arguments use a JSON object with a single base64 key or a CBOR byte string. Arguments must contain no NUL bytes. The program name must be nonempty.";
+const INPUT: &str = "Wait for result.stream before sending input. Use data and eof for stdin. Send base64 with the standard alphabet and padding. The server can send output before stdin closes. On a terminal, eof sends the configured EOF character in canonical mode. It sends no bytes in raw mode.";
+const OUTPUT: &str = "Read stdout and stderr concurrently. Each preserves its own byte order. A terminal merges both into stdout. After both output EOFs expect exit for a command or fs.done for a file operation. A failed notification ends the execution abnormally. A disconnect before completion leaves the result unknown.";
+const EMPTY_PARAMS: &str = "Omit params or send an empty object for machine.shutdown, inspect, fs.sync, process.list, events.subscribe (all events) and events.unsubscribe.";
 const EVENTS: &str = "Event subscriptions observe the whole guest, including additional commands, independently of --event-log. A successful subscribe or unsubscribe reply confirms that the guest has applied the change. Wait for the reply before triggering the action you want to observe. There is no replay. A slow subscriber can lose observations without affecting guest execution. cpu.exception reports entry into Linux from user space for undefined_instruction, breakpoint, pc_alignment or data_alignment. The record includes pid, tid, kind, pc and instruction (null if unavailable). For alignment faults it also gives address and access (execute, read or write). Linux decides how to handle the exception. A record does not imply an unhandled signal. With outbound TCP enabled, network.denied reports a DNS question or TCP destination rejected by policy. The record includes protocol, host, reason (policy) and the TCP port when applicable. Guest pid and tid are null because the relay cannot identify the task. Connection failures after authorization and guest routing errors are excluded.";
-const CLOSE: &str = "Closing a connection cancels its additional executions. The guest ends when its main command exits. The protocol and the prepared image format may change independently.";
+const CLOSE: &str = "Closing a connection cancels its commands and releases its files and sockets. The guest ends when its main command exits. Use machine.shutdown to stop an idle guest. The protocol and the prepared image format may change independently.";
 const HTTP: &[&str] = &[
     "Start with run --control http://127.0.0.1:8080 or http+unix:./dev.sock. A bare port uses direct TCP. The exec CLI uses direct endpoints. HTTP is local, unencrypted and unauthenticated. Anyone who can connect can run guest commands and access shared files.",
     "Send one HTTP/1.1 POST per connection. Use the listener address in Host or localhost for a Unix socket. No protocol upgrade or hello is needed. Use Content-Type application/json or application/cbor for a single parameter object without a JSON-RPC wrapper.",
     "POST /exec takes the parameters of exec plus an optional boolean stdin (default false). The response starts with result.stream and continues with output, EOFs and exit or failed. Read the response while uploading input.",
     r#"  curl -N -H 'Content-Type: application/json' -d '{"argv":["echo","hello"]}' http://127.0.0.1:8080/exec"#,
     "POST /exec/{stream}/stdin sends one application/octet-stream body when stdin was requested. Content-Length and chunked transfer are supported. A successful upload ends input. POST /exec/{stream}/cancel takes an empty body. Both return 204 on acceptance. Read completion on the original response.",
+    "Use POST /fs/METHOD for all path operations except fs.open. Streams end in fs.done or failed. Upload fs.write input via /exec/{stream}/stdin. File handles and socket methods require a direct connection. POST /fs/sync, /machine/shutdown, /process/list, /process/inspect and /process/signal return a single response.",
     "POST /inspect takes {} and returns one snapshot. POST /events/subscribe takes {} or a list of event names in the events field and streams the subscription result and event notifications.",
     "After sending the complete request, you may close the write side and keep reading the response. Closing the connection ends the subscription or execution once detected. An idle TCP connection can take time to detect. Use POST /exec/{stream}/cancel for prompt cancellation.",
-    "Responses use the direct protocol messages with request ID 1. Use Accept application/x-ndjson (default) or application/cbor-seq for streams, application/json (default) or application/cbor for inspect. A rejected command returns 422 with one error. Excess HTTP streams receive 429. Unsupported request and response formats return 415 and 406 before execution.",
+    "Responses use the direct protocol messages with request ID 1. Use Accept application/x-ndjson (default) or application/cbor-seq for streams, application/json (default) or application/cbor for single responses. A rejected command returns 422 with one error. Excess HTTP streams receive 429. Unsupported request and response formats return 415 and 406 before execution.",
 ];
 const RULES: &[&str] = &[
     START,
+    SOCKETS,
+    CONNECTIONS,
+    DATAGRAMS,
+    IDLE,
+    FILES,
+    HANDLES,
+    PROCESSES,
+    WRITE,
     ENDPOINTS,
     STDIO,
     FRAMING,
@@ -103,7 +124,164 @@ impl Method {
     fn entry(self) -> ControlResult<Entry> {
         let id = 1;
         let stream = 7;
+        let path = |action| {
+            vec![
+                Message::File {
+                    id,
+                    path: b"/tmp/hello".to_vec(),
+                    action,
+                },
+                Message::Started { id, stream },
+            ]
+        };
+        let query = |op, value| vec![Message::Resource { id, op }, Message::Outcome { id, value }];
+        let handle = |op| Resource::Handle { handle: 3, op };
+        let socket = |action, kind: &str, port: u16| {
+            vec![
+                Message::SocketOpen {
+                    id,
+                    action,
+                    kind: kind.into(),
+                    address: format!("127.0.0.1:{port}"),
+                },
+                Message::SocketReady {
+                    id,
+                    stream,
+                    local: "127.0.0.1:42001".into(),
+                },
+            ]
+        };
         let examples = match self {
+            Self::Stat => path(FileAction::Stat(true)),
+            Self::List => path(FileAction::List),
+            Self::Mkdir => path(FileAction::Mkdir(0o755)),
+            Self::Rename => path(FileAction::Rename(b"/tmp/renamed".to_vec())),
+            Self::Unlink => path(FileAction::Unlink),
+            Self::Rmdir => path(FileAction::Rmdir),
+            Self::Chown => path(FileAction::Chown(Some(1000), Some(1000))),
+            Self::Link => path(FileAction::Link(b"/tmp/hardlink".to_vec())),
+            Self::Symlink => path(FileAction::Symlink(b"target".to_vec())),
+            Self::Readlink => path(FileAction::Readlink),
+            Self::Truncate => path(FileAction::Truncate(42)),
+            Self::OpenFile => query(
+                Resource::Open {
+                    path: b"/tmp/hello".to_vec(),
+                    flags: vec!["read".into(), "write".into(), "create".into()],
+                    mode: 0o600,
+                },
+                Outcome::Opened(3),
+            ),
+            Self::Fsync => query(handle(HandleOp::Fsync), Outcome::Status(0)),
+            Self::Close => query(handle(HandleOp::Close), Outcome::Status(0)),
+            Self::Seek => query(
+                handle(HandleOp::Seek {
+                    offset: 0,
+                    whence: "start".into(),
+                }),
+                Outcome::Position(0),
+            ),
+            Self::Sync => query(Resource::Sync, Outcome::Status(0)),
+            Self::ProcessList => query(
+                Resource::ProcessList,
+                Outcome::Processes(vec![ProcessInfo {
+                    pid: 1,
+                    name: "init".into(),
+                    state: "S".into(),
+                }]),
+            ),
+            Self::ProcessInspect => query(
+                Resource::ProcessInspect(1),
+                Outcome::Process("Name:\tinit\nState:\tS (sleeping)\n".into()),
+            ),
+            Self::ProcessSignal => query(
+                Resource::Signal {
+                    pid: 42,
+                    signal: 15,
+                },
+                Outcome::Status(0),
+            ),
+            Self::SocketConnect => socket(SocketAction::Connect, "tcp", 5173),
+            Self::SocketListen => socket(SocketAction::Listen, "tcp", 0),
+            Self::SocketBind => socket(SocketAction::Bind, "udp", 0),
+            Self::SocketAccepted => vec![Message::SocketAccepted {
+                listener: stream,
+                stream: 8,
+                peer: "127.0.0.1:42002".into(),
+            }],
+            Self::SocketClose => vec![Message::SocketClose { stream }],
+            Self::SocketClosed => vec![Message::SocketClosed { stream, errno: 0 }],
+            Self::SocketShutdown => vec![Message::SocketShutdown {
+                stream,
+                how: Half::Write,
+            }],
+            Self::SocketDatagram => vec![Message::SocketDatagram {
+                stream,
+                peer: "127.0.0.1:42002".into(),
+                bytes: b"test".to_vec(),
+            }],
+            Self::ReadFile => vec![
+                Message::File {
+                    id,
+                    path: b"/proc/version".to_vec(),
+                    action: FileAction::Read,
+                },
+                Message::Started { id, stream },
+                Message::Resource {
+                    id: 2,
+                    op: handle(HandleOp::Read(5)),
+                },
+                Message::Outcome {
+                    id: 2,
+                    value: Outcome::Read(b"hello".to_vec()),
+                },
+            ],
+            Self::WriteFile => vec![
+                Message::File {
+                    id,
+                    path: b"/tmp/hello".to_vec(),
+                    action: FileAction::Write,
+                },
+                Message::Started { id, stream },
+                Message::Data {
+                    stream,
+                    fd: Fd::Stdin,
+                    bytes: b"hello\n".to_vec(),
+                },
+                Message::Eof {
+                    stream,
+                    fd: Fd::Stdin,
+                },
+                Message::Eof {
+                    stream,
+                    fd: Fd::Stdout,
+                },
+                Message::Eof {
+                    stream,
+                    fd: Fd::Stderr,
+                },
+                Message::FileDone { stream, errno: 0 },
+                Message::Resource {
+                    id: 2,
+                    op: handle(HandleOp::Write(b"hello".to_vec())),
+                },
+                Message::Outcome {
+                    id: 2,
+                    value: Outcome::Written(5),
+                },
+            ],
+            Self::Chmod => vec![
+                Message::File {
+                    id,
+                    path: b"/tmp/hello".to_vec(),
+                    action: FileAction::Chmod(0o755),
+                },
+                Message::Started { id, stream },
+            ],
+            Self::FileDone => vec![
+                Message::FileDone { stream, errno: 0 },
+                Message::FileDone { stream, errno: 2 },
+            ],
+            Self::Shutdown => vec![Message::Shutdown { id }, Message::ShuttingDown { id }],
             Self::Inspect => vec![
                 Message::Inspect { id },
                 Message::Snapshot {
@@ -162,6 +340,10 @@ impl Method {
             ],
             Self::Exec => vec![
                 Message::Exec {
+                    options: super::super::bridge::ExecOptions {
+                        cwd: Some("/tmp".into()),
+                        env: [("LANG".into(), "C".into())].into(),
+                    },
                     id,
                     argv: vec![b"cat".to_vec()],
                     tty: None,
@@ -260,11 +442,20 @@ struct Listing {
     command: String,
 }
 
-fn overview(events: bool, json: bool) -> ControlResult<String> {
+fn overview(topic: Option<&str>, json: bool) -> ControlResult<String> {
+    let events = topic == Some("events");
+    let sockets = topic == Some("socket");
+    let files = topic == Some("fs");
+    let processes = topic == Some("process");
     let mut methods = Vec::new();
     for method in Method::ALL {
         let op = method.spec();
-        if !events || op.method.starts_with("events.") {
+        if topic.is_none()
+            || op
+                .method
+                .split_once('.')
+                .is_some_and(|(group, _)| Some(group) == topic)
+        {
             methods.push(Listing {
                 method: op.method,
                 description: op.description,
@@ -272,12 +463,24 @@ fn overview(events: bool, json: bool) -> ControlResult<String> {
             });
         }
     }
-    let summary = if events {
+    let summary = if processes {
+        PROCESSES
+    } else if sockets {
+        SOCKETS
+    } else if files {
+        FILES
+    } else if events {
         EVENTS
     } else {
-        "Control a running guest over a Unix socket, loopback TCP or dedicated stdin and stdout pipes. Send one JSON-RPC 2.0 object per line. Use hello to select CBOR. HTTP requires an explicit HTTP endpoint."
+        "Use kakuji run --control stdio: --idle to start Linux without an image or main command. Control a guest over a Unix socket, loopback TCP or dedicated stdin and stdout pipes. Send one JSON-RPC 2.0 object per line. Use hello to select CBOR. HTTP requires an explicit HTTP endpoint."
     };
-    let next = if events {
+    let next = if processes {
+        "kakuji control spec process list"
+    } else if sockets {
+        "kakuji control spec socket connect"
+    } else if files {
+        "kakuji control spec fs write"
+    } else if events {
         "kakuji control spec events subscribe"
     } else {
         "kakuji control spec exec"
@@ -289,12 +492,18 @@ fn overview(events: bool, json: bool) -> ControlResult<String> {
         });
         if events {
             body["events"] = serde_json::json!(EVENT_NAMES);
-        } else {
-            body["topics"] = serde_json::json!({"events":"kakuji control spec events", "http":"kakuji control spec http"});
+        } else if topic.is_none() {
+            body["topics"] = serde_json::json!({"socket":"kakuji control spec socket","process":"kakuji control spec process","fs":"kakuji control spec fs", "events":"kakuji control spec events", "http":"kakuji control spec http"});
         }
         return Ok(serde_json::to_string_pretty(&body)? + "\n");
     }
-    let mut text = String::from(if events {
+    let mut text = String::from(if processes {
+        "Kakuji control processes\n"
+    } else if sockets {
+        "Kakuji control sockets\n"
+    } else if files {
+        "Kakuji control files\n"
+    } else if events {
         "Kakuji control events\n"
     } else {
         "Kakuji control\n"
@@ -312,7 +521,10 @@ fn overview(events: bool, json: bool) -> ControlResult<String> {
         writeln!(text, "  {:<19} {}", op.method, op.description)?;
     }
     writeln!(text, "\nExplore\n  {next}")?;
-    if !events {
+    if topic.is_none() {
+        writeln!(text, "  kakuji control spec socket")?;
+        writeln!(text, "  kakuji control spec fs")?;
+        writeln!(text, "  kakuji control spec process")?;
         writeln!(text, "  kakuji control spec events")?;
         writeln!(text, "  kakuji control spec http")?;
     }
@@ -326,7 +538,33 @@ fn overview(events: bool, json: bool) -> ControlResult<String> {
 impl Method {
     fn rules(self) -> &'static [&'static str] {
         match self {
+            Self::SocketBind | Self::SocketDatagram => &[SOCKETS, DATAGRAMS],
+            Self::SocketConnect
+            | Self::SocketListen
+            | Self::SocketAccepted
+            | Self::SocketShutdown
+            | Self::SocketClose
+            | Self::SocketClosed => &[SOCKETS, CONNECTIONS],
             Self::Hello => &[FRAMING, HELLO, IDS],
+            Self::Stat
+            | Self::List
+            | Self::Mkdir
+            | Self::Rename
+            | Self::Unlink
+            | Self::Rmdir
+            | Self::Chown
+            | Self::Link
+            | Self::Symlink
+            | Self::Readlink
+            | Self::Truncate
+            | Self::Chmod
+            | Self::FileDone => &[FILES],
+            Self::ReadFile => &[FILES, HANDLES],
+            Self::WriteFile => &[FILES, WRITE, INPUT, HANDLES],
+            Self::OpenFile | Self::Close | Self::Seek | Self::Fsync => &[HANDLES],
+            Self::Sync => &[EMPTY_PARAMS],
+            Self::ProcessList | Self::ProcessInspect | Self::ProcessSignal => &[PROCESSES],
+            Self::Shutdown => &[IDLE, EMPTY_PARAMS],
             Self::Inspect => &[FRAMING, EMPTY_PARAMS],
             Self::Subscribe | Self::Unsubscribe => &[FRAMING, EMPTY_PARAMS, EVENTS],
             Self::Event | Self::Dropped => &[EVENTS],
@@ -343,7 +581,7 @@ pub(crate) fn spec(path: &[String], all: bool, json: bool) -> ControlResult<Stri
         "Use --all without an operation name"
     );
     if !all && path.is_empty() {
-        return overview(false, json);
+        return overview(None, json);
     }
     if path == ["http"] {
         return if json {
@@ -358,8 +596,17 @@ pub(crate) fn spec(path: &[String], all: bool, json: bool) -> ControlResult<Stri
             ))
         };
     }
+    if path == ["process"] {
+        return overview(Some("process"), json);
+    }
+    if path == ["socket"] {
+        return overview(Some("socket"), json);
+    }
+    if path == ["fs"] {
+        return overview(Some("fs"), json);
+    }
     if path == ["events"] {
-        return overview(true, json);
+        return overview(Some("events"), json);
     }
     let name = path.join(".");
     let operation = if all {
@@ -481,6 +728,7 @@ fn entry_text(text: &mut String, entry: &Entry) -> std::fmt::Result {
         let from = match op.direction {
             "client" if op.result.is_none() => "Client",
             "server" => "Server",
+            "both" if op.method == "socket.datagram" => "Client or server",
             _ if example.get("id").is_some() && example.get("method").is_some()
                 || example["params"]["fd"] == "stdin" =>
             {

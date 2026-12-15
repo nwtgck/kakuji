@@ -1,9 +1,9 @@
 Run a command from a local file or a named image
 
-Usage: kakuji run [OPTIONS] <SOURCE> [COMMAND]...
+Usage: kakuji run [OPTIONS] [SOURCE] [COMMAND]...
 
 Arguments:
-  <SOURCE>      Path to a local tar or prepared image, or an image name with --image
+  [SOURCE]      Local tar, prepared image or image name with --image. Required unless --idle is set
   [COMMAND]...  Replace the image's Cmd
 
 Options:
@@ -23,6 +23,8 @@ Options:
           Max host CPUs executing guest instructions at once. The runtime currently uses one [default: 1]
       --control <ENDPOINT>
           Accept guest commands at a Unix path, loopback PORT or IP:PORT, stdio:, http://IP:PORT or http+unix:PATH. Anyone who can connect can run commands and access shared files
+      --idle
+          Wait for control requests without a main command. Omit SOURCE for an empty guest
       --gui <PORT_OR_ADDRESS>
           Serve the guest GUI over HTTP. Anyone who can connect can control it
       --event-log <PATH>
@@ -42,4 +44,4 @@ Options:
   -h, --help
           Print help
 
-Use stdio: for a controller on stdin and stdout. The main command then uses stream 0 without a terminal.
+With --control stdio: the controller owns stdin and stdout. A main command uses stream 0 without a terminal. With --idle there is no stream 0.

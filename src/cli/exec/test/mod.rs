@@ -99,6 +99,7 @@ fn early_exit_preserves_buffered_binary_output_without_waiting_for_stdin() -> an
         assert_eq!(
             request,
             Message::Exec {
+                options: Default::default(),
                 id: 2,
                 argv,
                 tty: None

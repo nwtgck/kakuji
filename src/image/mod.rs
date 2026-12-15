@@ -51,10 +51,18 @@ fn has_prepared_signature(file: &mut File) -> ImageResult<bool> {
 }
 
 pub(crate) fn load(
-    mut file: File,
+    file: Option<File>,
     spool: File,
     command: Option<Vec<OsString>>,
+    idle: bool,
 ) -> ImageResult<(Launch, ImageRootfs)> {
+    let Some(mut file) = file else {
+        ensure!(idle, "A guest command requires an image");
+        return Ok((
+            launch::ImageConfig::default().launch(None, true)?,
+            rootfs::Rootfs::empty_guest(spool)?,
+        ));
+    };
     let size = regular_file_size(&file)?;
     let (config, rootfs) = if has_prepared_signature(&mut file)? {
         prepared::read(file, size)
@@ -66,7 +74,7 @@ pub(crate) fn load(
             .context("Reading the Docker image")
             .map_err(ImageError::Anyhow)?
     };
-    Ok((config.launch(command)?, rootfs))
+    Ok((config.launch(command, idle)?, rootfs))
 }
 
 pub(crate) fn prepare(file: File, spool: File, output: impl Write) -> ImageResult<()> {

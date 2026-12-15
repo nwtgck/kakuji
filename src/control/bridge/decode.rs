@@ -1,5 +1,5 @@
 //! Command decoder shared by the guest and launcher protocol tests.
-use super::protocol::{CHUNK, Command, MAX_ARGS, Size, fixed, invalid, valid_args};
+use super::protocol::{CHUNK, Command, ExecOptions, MAX_ARGS, Size, fixed, invalid};
 use std::io;
 impl Size {
     fn parse(bytes: &[u8]) -> io::Result<Self> {
@@ -26,15 +26,39 @@ pub(crate) fn decode(tag: u8, stream: u64, payload: &[u8]) -> io::Result<Command
                 (None, payload)
             };
             let args = args.strip_suffix(&[0]).ok_or_else(invalid)?;
-            let argv: Vec<_> = args
-                .split(|b| *b == 0)
-                .take(MAX_ARGS + 1)
-                .map(<[u8]>::to_vec)
-                .collect();
-            if !valid_args(&argv) {
+            let mut fields = args.split(|b| *b == 0);
+            let mut options = ExecOptions::default();
+            let mut text =
+                || std::str::from_utf8(fields.next().ok_or_else(invalid)?).map_err(|_| invalid());
+            let cwd = text()?;
+            if !cwd.is_empty() {
+                options.cwd = Some(cwd.to_owned());
+            }
+            loop {
+                let entry = text()?;
+                if entry.is_empty() {
+                    break;
+                }
+                let (key, value) = entry.split_once('=').ok_or_else(invalid)?;
+                if options.env.len() == MAX_ARGS
+                    || options
+                        .env
+                        .insert(key.to_owned(), value.to_owned())
+                        .is_some()
+                {
+                    return Err(invalid());
+                }
+            }
+            let argv: Vec<_> = fields.take(MAX_ARGS + 1).map(<[u8]>::to_vec).collect();
+            if !options.valid(&argv) {
                 return Err(invalid());
             }
-            Command::Exec { stream, argv, tty }
+            Command::Exec {
+                stream,
+                argv,
+                tty,
+                options,
+            }
         }
         3 if payload.len() <= CHUNK => Command::Data {
             stream,

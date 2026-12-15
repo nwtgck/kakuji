@@ -49,11 +49,11 @@ struct CpuArgs {
 
 #[derive(Args)]
 #[command(
-    after_help = "Use stdio: for a controller on stdin and stdout. The main command then uses stream 0 without a terminal."
+    after_help = "With --control stdio: the controller owns stdin and stdout. A main command uses stream 0 without a terminal. With --idle there is no stream 0."
 )]
 pub(super) struct RunArgs {
     /// Interpret SOURCE as an image name. The registry defaults to Docker Hub. Reuse images from pull and container pull.
-    #[arg(long)]
+    #[arg(long, requires = "source")]
     image: bool,
     /// Control when to pull a named image. Requires --image.
     #[arg(long, value_enum, requires = "image", default_value = "missing")]
@@ -75,6 +75,9 @@ pub(super) struct RunArgs {
     /// Anyone who can connect can run commands and access shared files.
     #[arg(long, value_name = "ENDPOINT")]
     control: Option<crate::control::Endpoint>,
+    /// Wait for control requests without a main command. Omit SOURCE for an empty guest.
+    #[arg(long, requires = "control", conflicts_with_all = ["command", "tty"])]
+    idle: bool,
     /// Serve the guest GUI over HTTP. Anyone who can connect can control it.
     #[arg(long, value_name = "PORT_OR_ADDRESS")]
     gui: Option<GuiAddress>,
@@ -88,9 +91,9 @@ pub(super) struct RunArgs {
     network: NetworkArgs,
     #[command(flatten)]
     mounts: super::mount::MountArgs,
-    /// Path to a local tar or prepared image, or an image name with --image.
-    #[arg(value_name = "SOURCE")]
-    source: OsString,
+    /// Local tar, prepared image or image name with --image. Required unless --idle is set.
+    #[arg(value_name = "SOURCE", required_unless_present = "idle")]
+    source: Option<OsString>,
     /// Replace the image's Cmd.
     #[arg(trailing_var_arg = true, value_name = "COMMAND", num_args = 1..)]
     pub(super) command: Vec<OsString>,
@@ -139,21 +142,23 @@ pub(super) fn run(args: RunArgs) -> CliResult<u8> {
     let env = crate::host::environment::GuestEnv::default().arguments(args.env)?;
     let mounts = crate::host::mount::Sources::prepare(bindings)?;
     let executable = process::current_executable()?;
-    let tty = !stdio && (args.tty || (!args.no_tty && process::stdio_shares_terminal()));
-    let path = if args.image {
-        args.pull.resolve_name(&executable, &args.source)?
-    } else {
-        args.source.into()
+    let tty =
+        !args.idle && !stdio && (args.tty || (!args.no_tty && process::stdio_shares_terminal()));
+    let path = match args.source {
+        Some(source) if args.image => Some(args.pull.resolve_name(&executable, &source)?),
+        Some(source) => Some(PathBuf::from(source)),
+        None => None,
     };
     process::run_worker(
         &executable,
-        &path,
+        path.as_deref(),
         &args.command,
         process::RunOptions {
             env,
             mounts,
             tty,
-            stdin: !stdio,
+            idle: args.idle,
+            stdin: !args.idle && !stdio,
             control,
             memory: args.cpu.memory,
             gui: args.gui,
@@ -324,6 +329,24 @@ mod tests {
     }
 
     #[test]
+    fn idle_needs_control_but_no_main_command_or_image() -> anyhow::Result<()> {
+        let args = parse(&["--control", "stdio:", "--idle"])?;
+        assert!(args.idle && args.source.is_none() && args.command.is_empty());
+        let args = parse(&["--control", "1234", "--idle", "--image", "alpine"])?;
+        assert_eq!(args.source, Some("alpine".into()));
+        for args in [
+            &["--idle"][..],
+            &["--control", "stdio:"],
+            &["--control", "stdio:", "--idle", "--image"],
+            &["--control", "stdio:", "--idle", "app.tar", "--", "sh"],
+            &["--control", "1234", "--idle", "--tty"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn image_is_an_explicit_source_mode() -> anyhow::Result<()> {
         let registry_image = "mcr.microsoft.com/devcontainers/base:trixie";
         for name in [
@@ -335,16 +358,16 @@ mod tests {
         ] {
             let args = parse(&[name, "--tty"])?;
             assert!(!args.image);
-            assert_eq!(args.source, name);
+            assert_eq!(args.source, Some(name.into()));
             assert!(args.tty);
         }
         let args = parse(&["--image", registry_image, "bash", "-l"])?;
         assert!(args.image);
-        assert_eq!(args.source, registry_image);
+        assert_eq!(args.source, Some(registry_image.into()));
         assert_eq!(args.command, ["bash", "-l"]);
         let args = parse(&["--image", "--memory", "4G", "ubuntu", "ls", "-la"])?;
         assert!(args.image);
-        assert_eq!(args.source, "ubuntu");
+        assert_eq!(args.source, Some("ubuntu".into()));
         assert_eq!(args.pull, PullPolicy::Missing);
         assert_eq!(args.cpu.memory, Some(4 << 30));
         assert_eq!(args.command, ["ls", "-la"]);

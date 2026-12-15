@@ -2,11 +2,27 @@ Kakuji control
 
 This runtime supports up to 16 simultaneous additional commands per guest over direct sockets, HTTP or stdio. Available resources may allow fewer commands. Inspect reads guest Linux state on demand. Event subscriptions report unsupported Linux system calls, outbound network policy denials and selected guest CPU exceptions.
 
-Start a guest with kakuji run --control ENDPOINT IMAGE COMMAND. Use kakuji exec ENDPOINT -- COMMAND to start another process in that guest. The CLI requests a terminal when all three standard streams share one. Use --tty to force a terminal or --no-tty for separate pipes.
+Start a guest with kakuji run --control ENDPOINT SOURCE [COMMAND] or kakuji run --control ENDPOINT --idle [SOURCE]. Use kakuji exec ENDPOINT -- COMMAND to start another process in that guest. The CLI requests a terminal when all three standard streams share one. Use --tty to force a terminal or --no-tty for separate pipes.
+
+Use stdio, TCP or a Unix control connection for guest sockets. Keep it open. Wait for result.stream and result.local before use. Each connect, listen or bind uses one guest command slot until closed. A listener can have up to 16 accepted streams. Port 0 requests a guest-assigned port. A Unix socket path remains after close. The guest's network permissions apply. Forward only to destinations chosen by the controller.
+
+On a connected or accepted stream send data with fd stdin, receive data with fd stdout. End writes with eof on stdin and keep receiving until eof on stdout. A socket.closed notification ends the stream. socket.close closes both directions. Closing a listener ends its accepted streams. A failed notification indicates an interrupted operation.
+
+Use socket.bind for UDP or Unix datagrams. Send one socket.datagram notification per packet and read the same notifications for incoming packets. The peer is the destination on send and the source on receive. Use up to 65535 bytes subject to guest Linux limits. In JSON send text or an object with a base64 key. Receive a base64 object. In CBOR use bytes.
+
+Use kakuji run --control stdio: --idle to start Linux without an image or main command. The guest starts with a writable temporary root. An optional image supplies files, user, environment and working directory. There is no stream 0. Keep stdin open for streaming operations. EOF finishes pending inspections and subscription requests, cancels streams and ends the guest. Socket disconnects only cancel that client's streams. Use machine.shutdown to end an idle guest explicitly.
+
+Paths resolve under the original guest user and working directory. Path operations return result.stream except fs.open. Read data on stdout and stderr until both EOFs, then check fs.done for errno 0 or a guest Linux error. A failed notification ends an interrupted operation. Use cancel to stop an operation. File operations share the concurrent execution limit.
+
+On direct connections fs.open keeps a Linux file open in the guest, using one command slot. Wait for errno 0 and use the returned handle on the same connection. Use fs.read with handle and count or fs.write with handle and data. These return one result with errno instead of a stream. They share the current file offset. Send one operation at a time per handle. Closing a busy handle interrupts that request. Disconnecting closes all handles.
+
+Use guest Linux PIDs from process.list or inspect. PIDs can be reused. The guest user must have permission for each operation. Check result.errno for the guest Linux error number or 0 on success.
+
+New files start with mode 0600. After result.stream send data on stdin, then eof, and wait for fs.done before using the file. Cancellation or an error can leave a partial file.
 
 For direct control use a Unix socket path, unix:PATH, a loopback IP and port, or tcp:IP:PORT. A port alone selects 127.0.0.1. Anyone able to connect can run guest commands and access shared files.
 
-With run --control stdio: the controller uses stdin and stdout. Stream 0 carries the main command without a terminal. Send a JSON request or notification first to enable output. Closing the input pipe ends input on all streams. Keep reading until exit. Socket endpoints keep the main command on its original streams.
+With run --control stdio: the controller uses stdin and stdout. Send a JSON request or notification first to enable output. When a main command is present, stream 0 carries its data without a terminal. Closing the input pipe ends input on all streams. Read until exit for a main command or EOF for an idle guest. Socket endpoints keep the main command on its original streams.
 
 Start with one UTF-8 JSON-RPC 2.0 object per LF-terminated line. Batch arrays are unsupported.
 
@@ -14,17 +30,17 @@ The optional hello must be first. Wait for its JSON reply before switching both 
 
 Requests carry a nonnegative integer id. Keep it unique until the result or error arrives. Notifications omit id and expect no reply. Stream numbers belong to one connection. Multiple executions can overlap.
 
-The command starts with the initial guest user, working directory and environment. Default TERM=xterm applies only to terminal commands. Explicit settings take precedence. Arguments use text strings. For non-UTF-8 arguments use a JSON object with a single base64 key or a CBOR byte string. Arguments must contain no NUL bytes. The program name must be nonempty.
+The command starts with the initial guest user, working directory and environment. Optional cwd and env apply only to this command. Each env entry adds or replaces a guest variable. No host variables are inherited. Default TERM=xterm applies only to terminal commands. Explicit settings take precedence. Arguments use text strings. For non-UTF-8 arguments use a JSON object with a single base64 key or a CBOR byte string. Arguments must contain no NUL bytes. The program name must be nonempty.
 
-Wait for the exec result before sending input. Use data and eof for stdin. Send base64 with the standard alphabet and padding. The server can send output before stdin closes. On a terminal, eof sends the configured EOF character in canonical mode. It sends no bytes in raw mode.
+Wait for result.stream before sending input. Use data and eof for stdin. Send base64 with the standard alphabet and padding. The server can send output before stdin closes. On a terminal, eof sends the configured EOF character in canonical mode. It sends no bytes in raw mode.
 
-Read stdout and stderr concurrently. Each preserves its own byte order. A terminal merges both into stdout. After both output EOFs expect exit. A failed notification ends the execution abnormally. A disconnect before completion leaves the result unknown.
+Read stdout and stderr concurrently. Each preserves its own byte order. A terminal merges both into stdout. After both output EOFs expect exit for a command or fs.done for a file operation. A failed notification ends the execution abnormally. A disconnect before completion leaves the result unknown.
 
-Omit params or send an empty object for inspect, events.subscribe (all events) and events.unsubscribe.
+Omit params or send an empty object for machine.shutdown, inspect, fs.sync, process.list, events.subscribe (all events) and events.unsubscribe.
 
 Event subscriptions observe the whole guest, including additional commands, independently of --event-log. A successful subscribe or unsubscribe reply confirms that the guest has applied the change. Wait for the reply before triggering the action you want to observe. There is no replay. A slow subscriber can lose observations without affecting guest execution. cpu.exception reports entry into Linux from user space for undefined_instruction, breakpoint, pc_alignment or data_alignment. The record includes pid, tid, kind, pc and instruction (null if unavailable). For alignment faults it also gives address and access (execute, read or write). Linux decides how to handle the exception. A record does not imply an unhandled signal. With outbound TCP enabled, network.denied reports a DNS question or TCP destination rejected by policy. The record includes protocol, host, reason (policy) and the TCP port when applicable. Guest pid and tid are null because the relay cannot identify the task. Connection failures after authorization and guest routing errors are excluded.
 
-Closing a connection cancels its additional executions. The guest ends when its main command exits. The protocol and the prepared image format may change independently.
+Closing a connection cancels its commands and releases its files and sockets. The guest ends when its main command exits. Use machine.shutdown to stop an idle guest. The protocol and the prepared image format may change independently.
 
 HTTP control
 
@@ -38,11 +54,13 @@ POST /exec takes the parameters of exec plus an optional boolean stdin (default 
 
 POST /exec/{stream}/stdin sends one application/octet-stream body when stdin was requested. Content-Length and chunked transfer are supported. A successful upload ends input. POST /exec/{stream}/cancel takes an empty body. Both return 204 on acceptance. Read completion on the original response.
 
+Use POST /fs/METHOD for all path operations except fs.open. Streams end in fs.done or failed. Upload fs.write input via /exec/{stream}/stdin. File handles and socket methods require a direct connection. POST /fs/sync, /machine/shutdown, /process/list, /process/inspect and /process/signal return a single response.
+
 POST /inspect takes {} and returns one snapshot. POST /events/subscribe takes {} or a list of event names in the events field and streams the subscription result and event notifications.
 
 After sending the complete request, you may close the write side and keep reading the response. Closing the connection ends the subscription or execution once detected. An idle TCP connection can take time to detect. Use POST /exec/{stream}/cancel for prompt cancellation.
 
-Responses use the direct protocol messages with request ID 1. Use Accept application/x-ndjson (default) or application/cbor-seq for streams, application/json (default) or application/cbor for inspect. A rejected command returns 422 with one error. Excess HTTP streams receive 429. Unsupported request and response formats return 415 and 406 before execution.
+Responses use the direct protocol messages with request ID 1. Use Accept application/x-ndjson (default) or application/cbor-seq for streams, application/json (default) or application/cbor for single responses. A rejected command returns 422 with one error. Excess HTTP streams receive 429. Unsupported request and response formats return 415 and 406 before execution.
 
 Limits
   327680 bytes per message including any LF
@@ -73,12 +91,14 @@ hello (client request)
 exec (client request)
   Start a command in the running guest.
   params.argv  Array of arguments. The first identifies the program. No shell expansion.
+  params.cwd (optional)  Guest working directory, absolute or relative to the initial working directory.
+  params.env (optional)  Guest variable names and string values to add or replace for this execution only.
   params.tty (optional)  Allocate a terminal. Defaults to false.
   params.rows (optional)  Initial terminal height in rows, 1 to 65535. Defaults to 24.
   params.cols (optional)  Initial terminal width in columns, 1 to 65535. Defaults to 80.
-  result.stream  Positive stream number assigned to this execution.
+  result.stream  Positive stream number assigned to this operation.
   Client
-    {"id":1,"jsonrpc":"2.0","method":"exec","params":{"argv":["cat"],"tty":false}}
+    {"id":1,"jsonrpc":"2.0","method":"exec","params":{"argv":["cat"],"cwd":"/tmp","env":{"LANG":"C"},"tty":false}}
   Server
     {"id":1,"jsonrpc":"2.0","result":{"stream":7}}
   Client
@@ -120,7 +140,7 @@ resize (client notification)
     {"jsonrpc":"2.0","method":"resize","params":{"cols":80,"rows":24,"stream":7}}
 
 cancel (client notification)
-  Stop an additional execution and its descendants.
+  Stop a stream operation or an additional command and its descendants.
   params.stream  Stream number on this connection.
   Client
     {"jsonrpc":"2.0","method":"cancel","params":{"stream":7}}
@@ -135,11 +155,333 @@ exit (server notification)
     {"jsonrpc":"2.0","method":"exit","params":{"signal":2,"stream":7}}
 
 failed (server notification)
-  Report a failure after an execution was accepted.
+  Report abnormal termination of a command or stream operation.
   params.stream  Stream number on this connection.
   params.message  Reason the server could not complete the execution.
   Server
     {"jsonrpc":"2.0","method":"failed","params":{"message":"Guest exited","stream":7}}
+
+fs.read (client request)
+  Supply path to stream to stdout, or handle for one bounded read.
+  params.path (optional)  Guest path, absolute or relative to the initial working directory. Use 1 to 4095 bytes without NUL, encoded like an exec argument.
+  params.handle (optional)  File handle returned by fs.open on this connection.
+  params.count (optional)  Maximum bytes to read from a handle, up to 16384. Defaults to 16384.
+  result.stream (optional)  Output stream for a path.
+  result.errno (optional)  Zero on success, otherwise the guest Linux errno.
+  result.data (optional)  Bytes returned for a successful handle read, encoded like an exec argument. Empty at EOF.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"fs.read","params":{"path":"/proc/version"}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"stream":7}}
+  Client
+    {"id":2,"jsonrpc":"2.0","method":"fs.read","params":{"count":5,"handle":3}}
+  Server
+    {"id":2,"jsonrpc":"2.0","result":{"data":"hello","errno":0}}
+
+fs.write (client request)
+  Supply path to create or truncate and write stdin, or handle and data for one bounded write.
+  params.path (optional)  Guest path, absolute or relative to the initial working directory. Use 1 to 4095 bytes without NUL, encoded like an exec argument.
+  params.handle (optional)  File handle returned by fs.open on this connection.
+  params.data (optional)  For a handle, up to 16384 bytes encoded like an exec argument.
+  result.stream (optional)  Input stream for a path.
+  result.errno (optional)  Zero on success, otherwise the guest Linux errno.
+  result.count (optional)  Bytes written for a successful handle write. This can be a short write.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"fs.write","params":{"path":"/tmp/hello"}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"stream":7}}
+  Client
+    {"jsonrpc":"2.0","method":"data","params":{"data":"hello\n","fd":"stdin","stream":7}}
+    {"jsonrpc":"2.0","method":"eof","params":{"fd":"stdin","stream":7}}
+  Server
+    {"jsonrpc":"2.0","method":"eof","params":{"fd":"stdout","stream":7}}
+    {"jsonrpc":"2.0","method":"eof","params":{"fd":"stderr","stream":7}}
+    {"jsonrpc":"2.0","method":"fs.done","params":{"errno":0,"stream":7}}
+  Client
+    {"id":2,"jsonrpc":"2.0","method":"fs.write","params":{"data":"hello","handle":3}}
+  Server
+    {"id":2,"jsonrpc":"2.0","result":{"count":5,"errno":0}}
+
+fs.stat (client request)
+  Stream one JSON line of Linux metadata to stdout. Mode includes the file type.
+  params.path  Guest path, absolute or relative to the initial working directory. Use 1 to 4095 bytes without NUL, encoded like an exec argument.
+  params.follow (optional)  Follow the final symbolic link. Defaults to true.
+  result.stream  Positive stream number assigned to this operation.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"fs.stat","params":{"follow":true,"path":"/tmp/hello"}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"stream":7}}
+
+fs.list (client request)
+  Stream NUL-terminated entry names to stdout, excluding dot and dot-dot.
+  params.path  Guest path, absolute or relative to the initial working directory. Use 1 to 4095 bytes without NUL, encoded like an exec argument.
+  result.stream  Positive stream number assigned to this operation.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"fs.list","params":{"path":"/tmp/hello"}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"stream":7}}
+
+fs.mkdir (client request)
+  Create one guest directory.
+  params.path  Guest path, absolute or relative to the initial working directory. Use 1 to 4095 bytes without NUL, encoded like an exec argument.
+  params.mode (optional)  Requested permissions before umask. Defaults to 511 (0777).
+  result.stream  Positive stream number assigned to this operation.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"fs.mkdir","params":{"mode":493,"path":"/tmp/hello"}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"stream":7}}
+
+fs.rename (client request)
+  Rename a guest file or directory.
+  params.path  Guest path, absolute or relative to the initial working directory. Use 1 to 4095 bytes without NUL, encoded like an exec argument.
+  params.destination  New guest path with the same encoding as path.
+  result.stream  Positive stream number assigned to this operation.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"fs.rename","params":{"destination":"/tmp/renamed","path":"/tmp/hello"}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"stream":7}}
+
+fs.unlink (client request)
+  Unlink a guest file or symbolic link.
+  params.path  Guest path, absolute or relative to the initial working directory. Use 1 to 4095 bytes without NUL, encoded like an exec argument.
+  result.stream  Positive stream number assigned to this operation.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"fs.unlink","params":{"path":"/tmp/hello"}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"stream":7}}
+
+fs.rmdir (client request)
+  Remove an empty guest directory.
+  params.path  Guest path, absolute or relative to the initial working directory. Use 1 to 4095 bytes without NUL, encoded like an exec argument.
+  result.stream  Positive stream number assigned to this operation.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"fs.rmdir","params":{"path":"/tmp/hello"}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"stream":7}}
+
+fs.chown (client request)
+  Set the guest owner, group or both. Follows symbolic links.
+  params.path  Guest path, absolute or relative to the initial working directory. Use 1 to 4095 bytes without NUL, encoded like an exec argument.
+  params.uid (optional)  New guest user ID. Omit to keep the owner.
+  params.gid (optional)  New guest group ID. Omit to keep the group.
+  result.stream  Positive stream number assigned to this operation.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"fs.chown","params":{"gid":1000,"path":"/tmp/hello","uid":1000}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"stream":7}}
+
+fs.link (client request)
+  Make a hard link to a guest file.
+  params.path  Guest path, absolute or relative to the initial working directory. Use 1 to 4095 bytes without NUL, encoded like an exec argument.
+  params.destination  New guest path with the same encoding as path.
+  result.stream  Positive stream number assigned to this operation.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"fs.link","params":{"destination":"/tmp/hardlink","path":"/tmp/hello"}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"stream":7}}
+
+fs.symlink (client request)
+  Create a symbolic link at path.
+  params.path  Guest path, absolute or relative to the initial working directory. Use 1 to 4095 bytes without NUL, encoded like an exec argument.
+  params.target  Stored link target, encoded like path.
+  result.stream  Positive stream number assigned to this operation.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"fs.symlink","params":{"path":"/tmp/hello","target":"target"}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"stream":7}}
+
+fs.readlink (client request)
+  Stream the raw link target to stdout without a trailing newline.
+  params.path  Guest path, absolute or relative to the initial working directory. Use 1 to 4095 bytes without NUL, encoded like an exec argument.
+  result.stream  Positive stream number assigned to this operation.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"fs.readlink","params":{"path":"/tmp/hello"}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"stream":7}}
+
+fs.truncate (client request)
+  Change the length of an existing guest file.
+  params.path  Guest path, absolute or relative to the initial working directory. Use 1 to 4095 bytes without NUL, encoded like an exec argument.
+  params.size  New file length in bytes.
+  result.stream  Positive stream number assigned to this operation.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"fs.truncate","params":{"path":"/tmp/hello","size":42}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"stream":7}}
+
+fs.open (client request)
+  Open a file and retain its guest file description on this connection.
+  params.path  Guest path, absolute or relative to the initial working directory. Use 1 to 4095 bytes without NUL, encoded like an exec argument.
+  params.flags (optional)  Array of read, write, append, create, exclusive, truncate and nonblock. Defaults to [read]. Write or append enables creation with create or exclusive.
+  params.mode (optional)  Creation permissions before umask. Defaults to 384 (0600).
+  result.errno  Zero on success, otherwise the guest Linux errno.
+  result.handle (optional)  File handle returned by fs.open on this connection.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"fs.open","params":{"flags":["read","write","create"],"mode":384,"path":"/tmp/hello"}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"errno":0,"handle":3}}
+
+fs.close (client request)
+  Release an open guest file.
+  params.handle  File handle returned by fs.open on this connection.
+  result.errno  Zero on success, otherwise the guest Linux errno.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"fs.close","params":{"handle":3}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"errno":0}}
+
+fs.seek (client request)
+  Move the shared position of an open guest file.
+  params.handle  File handle returned by fs.open on this connection.
+  params.offset  Signed byte displacement.
+  params.whence (optional)  start, current or end. Defaults to start.
+  result.errno  Zero on success, otherwise the guest Linux errno.
+  result.offset (optional)  New absolute file offset on success.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"fs.seek","params":{"handle":3,"offset":0,"whence":"start"}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"errno":0,"offset":0}}
+
+fs.fsync (client request)
+  Ask guest Linux to synchronize an open file.
+  params.handle  File handle returned by fs.open on this connection.
+  result.errno  Zero on success, otherwise the guest Linux errno.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"fs.fsync","params":{"handle":3}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"errno":0}}
+
+fs.sync (client request)
+  Ask guest Linux to synchronize its filesystems.
+  result.errno  Zero on success, otherwise the guest Linux errno.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"fs.sync","params":{}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"errno":0}}
+
+fs.chmod (client request)
+  Change permissions on a guest path.
+  params.path  Guest path, absolute or relative to the initial working directory. Use 1 to 4095 bytes without NUL, encoded like an exec argument.
+  params.mode  Permission bits as an integer from 0 to 4095. For example, 493 is octal 0755.
+  result.stream  Positive stream number assigned to this operation.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"fs.chmod","params":{"mode":493,"path":"/tmp/hello"}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"stream":7}}
+
+fs.done (server notification)
+  Report the file operation result after both output EOFs.
+  params.stream  Stream number on this connection.
+  params.errno  Zero on success, otherwise the guest Linux errno.
+  Server
+    {"jsonrpc":"2.0","method":"fs.done","params":{"errno":0,"stream":7}}
+    {"jsonrpc":"2.0","method":"fs.done","params":{"errno":2,"stream":7}}
+
+process.list (client request)
+  List guest processes on demand.
+  result.errno  Zero on success, otherwise the guest Linux errno.
+  result.processes (optional)  Guest pid, name and state for up to 512 processes.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"process.list","params":{}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"errno":0,"processes":[{"name":"init","pid":1,"state":"S"}]}}
+
+process.inspect (client request)
+  Read the guest Linux status of a single process.
+  params.pid  Positive guest Linux process ID.
+  result.errno  Zero on success, otherwise the guest Linux errno.
+  result.status (optional)  Guest /proc/PID/status text, up to 16384 bytes, with invalid UTF-8 replaced.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"process.inspect","params":{"pid":1}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"errno":0,"status":"Name:\tinit\nState:\tS (sleeping)\n"}}
+
+process.signal (client request)
+  Send a signal to one guest process using a guest pidfd.
+  params.pid  Positive guest Linux process ID.
+  params.signal  Linux signal number from 1 to 31.
+  result.errno  Zero on success, otherwise the guest Linux errno.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"process.signal","params":{"pid":42,"signal":15}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"errno":0}}
+
+socket.connect (client request)
+  Connect from the guest to a stream server.
+  params.kind  tcp or unix for byte streams.
+  params.address  Guest numeric IP:port (bracket IPv6), or a guest Unix socket path.
+  result.stream  Stream number on this connection.
+  result.local  Bound address in the guest, including any assigned port. Empty for unnamed sockets.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"socket.connect","params":{"address":"127.0.0.1:5173","kind":"tcp"}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"local":"127.0.0.1:42001","stream":7}}
+
+socket.listen (client request)
+  Listen in the guest for incoming streams.
+  params.kind  tcp or unix for byte streams.
+  params.address  Guest numeric IP:port (bracket IPv6), or a guest Unix socket path.
+  result.stream  Stream number on this connection.
+  result.local  Bound address in the guest, including any assigned port. Empty for unnamed sockets.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"socket.listen","params":{"address":"127.0.0.1:0","kind":"tcp"}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"local":"127.0.0.1:42001","stream":7}}
+
+socket.accepted (server notification)
+  Forward a new guest connection to its controller.
+  params.listener  The listening socket's stream.
+  params.stream  New stream for this connection.
+  params.peer  Remote address, empty for an unnamed peer.
+  Server
+    {"jsonrpc":"2.0","method":"socket.accepted","params":{"listener":7,"peer":"127.0.0.1:42002","stream":8}}
+
+socket.bind (client request)
+  Bind a guest datagram socket.
+  params.kind  udp or unixgram for datagrams.
+  params.address  Guest numeric IP:port (bracket IPv6), or a guest Unix socket path.
+  result.stream  Stream number on this connection.
+  result.local  Bound address in the guest, including any assigned port. Empty for unnamed sockets.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"socket.bind","params":{"address":"127.0.0.1:0","kind":"udp"}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"local":"127.0.0.1:42001","stream":7}}
+
+socket.datagram (client or server notification)
+  Send or receive one datagram.
+  params.stream  Stream number on this connection.
+  params.peer  Destination on send, source on receive. Use the address format of the bound socket.
+  params.data  One datagram, possibly empty. Use text or a base64 object in JSON, bytes in CBOR.
+  Client or server
+    {"jsonrpc":"2.0","method":"socket.datagram","params":{"data":{"base64":"dGVzdA=="},"peer":"127.0.0.1:42002","stream":7}}
+
+socket.shutdown (client notification)
+  Shut down one or both directions of a connected stream.
+  params.stream  Stream number on this connection.
+  params.how  read, write or both.
+  Client
+    {"jsonrpc":"2.0","method":"socket.shutdown","params":{"how":"write","stream":7}}
+
+socket.close (client notification)
+  Close a socket. Closing a listener also closes its accepted streams.
+  params.stream  Stream number on this connection.
+  Client
+    {"jsonrpc":"2.0","method":"socket.close","params":{"stream":7}}
+
+socket.closed (server notification)
+  Report completion or a guest socket error.
+  params.stream  Stream number on this connection.
+  params.errno  Zero on close, otherwise a guest Linux errno.
+  Server
+    {"jsonrpc":"2.0","method":"socket.closed","params":{"errno":0,"stream":7}}
+
+machine.shutdown (client request)
+  End an idle guest and all of its operations.
+  result.stopping  True when the launcher accepts shutdown.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"machine.shutdown","params":{}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"stopping":true}}
 
 inspect (client request)
   Read memory usage and processes from guest procfs. An oversized snapshot or a two-second timeout returns an error.

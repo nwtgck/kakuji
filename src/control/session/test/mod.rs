@@ -16,6 +16,7 @@ fn started() -> anyhow::Result<Client> {
     let mut token = 20;
     c.request(
         Message::Exec {
+            options: Default::default(),
             id: 1,
             argv: vec![b"cat".to_vec()],
             tty: None,
@@ -66,6 +67,7 @@ fn exhausted_stream_numbers_leave_inspection_available() -> anyhow::Result<()> {
     let mut next = 1;
     c.request(
         Message::Exec {
+            options: Default::default(),
             id: 5,
             argv: vec![b"cat".to_vec()],
             tty: None,
@@ -251,6 +253,7 @@ fn http_body_is_never_accepted_as_a_direct_command() -> anyhow::Result<()> {
     c.input.extend(wire::encode(
         Format::Json,
         Message::Exec {
+            options: Default::default(),
             id: 1,
             argv: vec![b"true".to_vec()],
             tty: None,
@@ -279,6 +282,7 @@ fn expired_inspection_does_not_block_execution() -> anyhow::Result<()> {
     assert!(c.pending.is_empty() && !c.owns(10) && !c.awaiting_observation());
     c.request(
         Message::Exec {
+            options: Default::default(),
             id: 4,
             argv: vec![b"cat".to_vec()],
             tty: None,
@@ -365,5 +369,76 @@ fn subscription_timeout_removes_the_filter_and_discards_late_confirmations() -> 
         wire::decode(Format::Json, &reply.bytes)?,
         Some((Message::Error { code: -32002, .. }, _))
     ));
+    Ok(())
+}
+
+#[test]
+fn shutdown_cannot_stop_a_guest_with_a_main_command() -> anyhow::Result<()> {
+    let mut c = client()?;
+    let mut next = 1;
+    c.request(Message::Shutdown { id: 1 }, &mut next)?;
+    assert!(!c.shutdown_requested());
+    assert!(matches!(
+        wire::decode(Format::Json, &c.output[0].bytes)?,
+        Some((
+            Message::Error {
+                id: Some(1),
+                code: -32001,
+                ..
+            },
+            _
+        ))
+    ));
+    c.request(Message::Inspect { id: 2 }, &mut next)?;
+    assert_eq!(c.pending.pop_front(), Some(Command::Inspect { stream: 1 }));
+    Ok(())
+}
+
+#[test]
+fn unfinished_connect_cannot_keep_an_idle_guest_alive_after_stdin_closes() -> anyhow::Result<()> {
+    let mut c = client()?.with_idle(true);
+    c.primary = true;
+    let mut token = 10;
+    c.request(
+        Message::SocketOpen {
+            id: 1,
+            action: wire::SocketAction::Connect,
+            kind: "tcp".into(),
+            address: "127.0.0.1:8080".into(),
+        },
+        &mut token,
+    )?;
+    assert!(!c.shutdown_requested());
+    c.read_done = true;
+    assert!(c.shutdown_requested());
+    Ok(())
+}
+
+#[test]
+fn socket_reply_error_preserves_the_token_for_disconnect_cleanup() -> anyhow::Result<()> {
+    let mut c = client()?;
+    let mut token = 20;
+    c.request(
+        Message::SocketOpen {
+            id: 1,
+            action: wire::SocketAction::Bind,
+            kind: "udp".into(),
+            address: "127.0.0.1:0".into(),
+        },
+        &mut token,
+    )?;
+    c.event(20, Event::Started { stream: 20 })?;
+    assert!(
+        c.event(
+            20,
+            Event::Data {
+                stream: 20,
+                stderr: false,
+                bytes: vec![0; 4]
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(c.tokens().collect::<Vec<_>>(), [20]);
     Ok(())
 }

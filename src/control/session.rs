@@ -1,3 +1,5 @@
+mod files;
+mod socket;
 // Public stream numbers are local to a connection. The worker only sees
 // launcher-assigned tokens and never interprets a client request ID.
 use crate::control::ControlResult;
@@ -13,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use super::bridge::{self, Command, Event, WINDOW};
 use super::observe;
-use super::wire::{self, Fd, Format, Message};
+use super::wire::{self, Fd, Format, Message, Outcome};
 use crate::diagnostic::Required as _;
 
 use super::wire::MAX_ACTIVE;
@@ -28,6 +30,8 @@ const MAX_BUFFERED_INPUT: usize = 512 * 1024;
 #[derive(Default)]
 struct Execution {
     number: u64,
+    file: bool,
+    sockets: Option<Box<socket::Sockets>>,
     request: Option<u64>,
     input: usize,
     buffered: VecDeque<u8>,
@@ -48,6 +52,8 @@ pub(super) struct Client {
     pub reader: File,
     pub writer: File,
     pub primary: bool,
+    idle: bool,
+    shutdown: bool,
     pub first: bool,
     pub read_done: bool,
     pub closing: bool,
@@ -67,6 +73,8 @@ pub(super) struct Client {
     lost: u64,
     requests: BTreeMap<u64, (u64, Instant)>,
     sessions: BTreeMap<u64, Execution>,
+    helpers: BTreeMap<u64, files::Helper>,
+    process_lists: std::collections::BTreeSet<u64>,
 }
 
 impl Client {
@@ -79,6 +87,8 @@ impl Client {
             reader,
             writer,
             primary,
+            idle: false,
+            shutdown: false,
             first: true,
             read_done: false,
             closing: false,
@@ -98,7 +108,33 @@ impl Client {
             lost: 0,
             requests: BTreeMap::new(),
             sessions,
+            helpers: BTreeMap::new(),
+            process_lists: std::collections::BTreeSet::new(),
         }
+    }
+
+    pub fn with_idle(mut self, idle: bool) -> Self {
+        self.idle = idle;
+        if idle {
+            self.sessions.remove(&0);
+        }
+        self
+    }
+
+    pub fn shutdown_requested(&self) -> bool {
+        // Wait for accepted single replies. Ongoing streams have no future
+        // controller after EOF and must not keep an idle guest alive.
+        self.shutdown
+            || (self.idle
+                && self.primary
+                && self.read_done
+                && self.input.is_empty()
+                && !self.awaiting_observation()
+                && !self.helpers.values().any(files::Helper::awaiting_query)
+                && self
+                    .sessions
+                    .values()
+                    .all(|session| session.request.is_none() || session.sockets.is_some()))
     }
 
     // Private HTTP adapters issue a single request on each connection. A
@@ -112,11 +148,17 @@ impl Client {
     }
 
     pub fn tokens(&self) -> impl Iterator<Item = u64> + '_ {
-        self.sessions.keys().copied().filter(|&key| key != 0)
+        self.sessions
+            .keys()
+            .copied()
+            .filter(|&key| key != 0)
+            .chain(self.helpers.keys().copied())
     }
 
     pub fn owns(&self, token: u64) -> bool {
-        self.sessions.contains_key(&token) || self.requests.contains_key(&token)
+        self.sessions.contains_key(&token)
+            || self.requests.contains_key(&token)
+            || self.helpers.contains_key(&token)
     }
 
     fn can_process(&self) -> bool {
@@ -303,19 +345,64 @@ impl Client {
             };
             self.input.drain(..n);
             self.request(message, next_token)?;
+            if self.shutdown {
+                return Ok(false);
+            }
         }
         Ok(true)
     }
 
     fn request(&mut self, message: Message, next_token: &mut u64) -> ControlResult<()> {
         let first = std::mem::take(&mut self.first);
+        let Some(message) = self.socket_input(message)? else {
+            return Ok(());
+        };
+        let mut sockets = None;
+        let message = match message {
+            Message::SocketOpen {
+                id,
+                action,
+                kind,
+                address,
+            } => {
+                let (state, argv) = socket::Sockets::start(action, kind, address);
+                sockets = Some(state);
+                Message::Exec {
+                    id,
+                    argv,
+                    tty: None,
+                    options: Default::default(),
+                }
+            }
+            other => other,
+        };
+        // Dispatch through the regular guest child supervisor. Only Linux
+        // inside the guest opens the path, under the same credentials as exec.
+        let (message, file) = match message {
+            Message::File { id, path, action } => {
+                let (argv, write) = files::path_command(action, path);
+                (
+                    Message::Exec {
+                        id,
+                        argv,
+                        tty: None,
+                        options: Default::default(),
+                    },
+                    Some(write),
+                )
+            }
+            other => (other, None),
+        };
         if let Message::Exec { id, .. }
         | Message::Inspect { id }
+        | Message::Resource { id, .. }
+        | Message::Shutdown { id }
         | Message::Subscribe { id, .. }
         | Message::Unsubscribe { id }
         | Message::Hello { id, .. } = &message
             && (self.sessions.values().any(|s| s.request == Some(*id))
-                || self.requests.values().any(|(i, _)| i == id))
+                || self.requests.values().any(|(i, _)| i == id)
+                || self.helpers.values().any(|h| h.id() == Some(*id)))
         {
             return self.error(Some(*id), -32600, "Request ID still in use");
         }
@@ -337,16 +424,27 @@ impl Client {
                     self.closing = true;
                 }
             }
+            Message::Resource { id, op } => return self.resource(id, op, next_token),
+            Message::Shutdown { id } => {
+                if !self.idle {
+                    return self.error(Some(id), -32001, "Shutdown requires an idle guest");
+                }
+                self.shutdown = true;
+                self.queue(Message::ShuttingDown { id })?;
+            }
             Message::Exec { id, .. } | Message::Inspect { id } => {
-                if self.sessions.len() + self.requests.len() >= MAX_ACTIVE {
+                if self.sessions.len() + self.requests.len() + self.helpers.len() >= MAX_ACTIVE {
                     return self.error(Some(id), -32000, "Too many active requests");
                 }
                 let stream = *next_token;
                 let Some(next) = stream.checked_add(1) else {
                     return self.error(Some(id), -32000, "Control token space exhausted");
                 };
-                if let Message::Exec { argv, tty, .. } = message {
-                    if !bridge::valid_args(&argv) {
+                if let Message::Exec {
+                    argv, tty, options, ..
+                } = message
+                {
+                    if !options.valid(&argv) {
                         return self.error(Some(id), -32602, "Invalid command arguments");
                     }
                     let number = self.next;
@@ -358,12 +456,20 @@ impl Client {
                         stream,
                         Execution {
                             number,
+                            sockets,
+                            file: file.is_some(),
+                            eof: file == Some(false),
                             request: Some(id),
                             terminal: tty.is_some(),
                             ..Execution::default()
                         },
                     );
-                    self.pending.push_back(Command::Exec { stream, argv, tty });
+                    self.pending.push_back(Command::Exec {
+                        stream,
+                        argv,
+                        tty,
+                        options,
+                    });
                 } else {
                     self.requests.insert(stream, (id, Instant::now()));
                     self.pending.push_back(Command::Inspect { stream });
@@ -457,6 +563,7 @@ impl Client {
                 break;
             }
             self.requests.remove(&token);
+            self.process_lists.remove(&token);
             self.pending.retain(
                 |command| !matches!(command, Command::Inspect { stream } if *stream == token),
             );
@@ -466,12 +573,27 @@ impl Client {
     }
 
     pub fn event(&mut self, token: u64, event: Event) -> ControlResult<()> {
+        if self.helpers.contains_key(&token) {
+            return self.helper_event(token, event);
+        }
         if let Some((id, _)) = self.requests.remove(&token) {
+            let processes = self.process_lists.remove(&token);
             return match event {
+                Event::Snapshot { snapshot, .. } if processes => self.queue(Message::Outcome {
+                    id,
+                    value: Outcome::Processes(snapshot.processes),
+                }),
                 Event::Snapshot { snapshot, .. } => self.queue(Message::Snapshot { id, snapshot }),
                 Event::Rejected { message, .. } => self.error(Some(id), -32001, &message),
                 _ => self.error(Some(id), -32001, "Unexpected guest inspection reply"),
             };
+        }
+        if self
+            .sessions
+            .get(&token)
+            .is_some_and(|s| s.sockets.is_some())
+        {
+            return self.socket_event(token, event);
         }
         let session = self
             .sessions
@@ -522,12 +644,25 @@ impl Client {
                 Ok(())
             }
             Event::Exit { code, signal, .. } => {
+                let file = session.file;
                 self.sessions.remove(&token);
-                self.queue(Message::Exit {
-                    stream,
-                    code,
-                    signal,
-                })
+                if !file {
+                    self.queue(Message::Exit {
+                        stream,
+                        code,
+                        signal,
+                    })
+                } else if signal.is_some() || code == 255 {
+                    self.queue(Message::Failed {
+                        stream,
+                        message: "Guest file operation interrupted".into(),
+                    })
+                } else {
+                    self.queue(Message::FileDone {
+                        stream,
+                        errno: code,
+                    })
+                }
             }
             Event::Consumed { bytes, .. } => {
                 ensure!(session.input >= bytes as usize, "Unexpected input credit");
@@ -591,6 +726,8 @@ impl Client {
         for (key, session) in std::mem::take(&mut self.sessions) {
             if let Some(id) = session.request {
                 self.error(Some(id), -32002, "Guest exited before execution started")?;
+            } else if let Some(mut sockets) = session.sockets {
+                sockets.failed(self, session.number)?;
             } else if key == 0 && !self.first && !self.closing {
                 // Boot or exec can fail before the guest attaches its pipes.
                 for (closed, fd) in session
@@ -609,10 +746,15 @@ impl Client {
                 })?;
             }
         }
+        for helper in std::mem::take(&mut self.helpers).into_values() {
+            if let Some(id) = helper.id() {
+                self.error(Some(id), -32002, "Guest exited")?;
+            }
+        }
         for (id, _) in std::mem::take(&mut self.requests).into_values() {
             self.error(Some(id), -32002, "Guest exited")?;
         }
-        if self.primary && !self.first && !self.closing {
+        if self.primary && !self.idle && !self.first && !self.closing {
             self.queue(Message::Exit {
                 stream: 0,
                 code,

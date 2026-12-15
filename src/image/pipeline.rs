@@ -115,7 +115,7 @@ impl Stream {
         input.read_exact(&mut data)?;
         let config: ImageConfig = serde_json::from_slice(&data)?;
         let stream = Self { input, spool };
-        match config.launch(command) {
+        match config.launch(command, false) {
             Ok(launch) => Ok((launch, stream)),
             Err(error) => {
                 // Match sequential loading: report an invalid layer before

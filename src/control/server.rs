@@ -32,14 +32,16 @@ pub(crate) struct Setup {
 }
 
 impl Config {
-    pub(crate) fn bind(self) -> ControlResult<Setup> {
+    pub(crate) fn bind(self, idle: bool) -> ControlResult<Setup> {
         let http = match &self {
             Self::Socket(Endpoint::HttpTcp(addr)) => Some(http::Service::new(Some(*addr))),
             Self::Socket(Endpoint::HttpUnix(_)) => Some(http::Service::new(None)),
             _ => None,
         };
         let (listener, clients) = match self {
-            Self::Stdio { input, output } => (None, vec![Client::new(input, output, true)]),
+            Self::Stdio { input, output } => {
+                (None, vec![Client::new(input, output, true).with_idle(idle)])
+            }
             Self::Socket(endpoint) => (Some(Listener::bind(endpoint)?), Vec::new()),
         };
         let (link, worker) = bridge::pair()?;
@@ -48,6 +50,7 @@ impl Config {
             worker,
             events,
             server: Server {
+                idle,
                 link,
                 observations: Some(observations),
                 listener,
@@ -103,6 +106,7 @@ impl Running {
 }
 
 struct Server {
+    idle: bool,
     link: Launcher,
     observations: Option<Launcher>,
     listener: Option<Listener>,
@@ -254,6 +258,9 @@ impl Server {
                     }
                 }
             }
+            if self.clients.iter().any(Client::shutdown_requested) {
+                return self.finish(0);
+            }
             self.prune();
             if primary && self.clients.is_empty() {
                 return Ok(());
@@ -276,7 +283,7 @@ impl Server {
                         };
                         // Allocation and setup failures belong to the accepted socket.
                         if let Some(client) = client {
-                            self.clients.push(client);
+                            self.clients.push(client.with_idle(self.idle));
                         }
                     }
                     Err(AcceptError::NonLocal | AcceptError::Peer(_)) => {}

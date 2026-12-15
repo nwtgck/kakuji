@@ -246,6 +246,37 @@ EOF
 
 The first message enables output. The controller reads JSON lines containing guest output, end-of-stream notifications and the exit status. Kakuji writes its own diagnostics to stderr.
 
+### Start a guest without a main command
+
+Use `--idle` with `--control` to wait for requests. You can omit the image and start Linux with a temporary writable root. This example takes one snapshot and exits when stdin closes.
+
+```bash
+kakuji run --control stdio: --idle <<'EOF'
+{"jsonrpc":"2.0","id":1,"method":"inspect"}
+EOF
+```
+
+To use an image's files, user, working directory and environment without starting its entrypoint or default command, add a source such as `./app.tar` after `--idle`.
+
+An idle guest has no stream 0. Keep stdin open for streaming operations. For example, send `fs.write` with a guest path and wait for `result.stream`. Send the file on that stream with `data` and `eof`, then check that `fs.done` reports `errno` 0. Use `fs.chmod` to set execute permissions before starting an uploaded static Linux arm64 program with `exec`. Use `fs.read` to stream a file back.
+
+Closing stdin cancels outstanding streams and stops an idle stdio guest. Socket clients can disconnect and reconnect. Send `machine.shutdown` to end an idle guest explicitly.
+
+### Work with guest files and processes
+
+Use `fs.list` and `fs.stat` to explore the guest filesystem. Paths resolve with the initial guest user's permissions and working directory. To keep a file open across requests, call `fs.open` and use the returned handle on the same connection. You can read, write, seek and sync the file even after renaming it. Finish with `fs.close`. Each open handle uses one guest command slot.
+
+Use `process.list` to find a guest PID, `process.inspect` to read its Linux status and `process.signal` to send a signal. An `exec` request can set `cwd` and `env` just for that command.
+
+### Forward connections through a control client
+
+Use a direct connection over stdio, TCP or a Unix socket for guest sockets and open file handles. HTTP supports individual path and process operations. The controller chooses which client-side services to expose. Guest sockets use the guest's network permissions.
+
+- To reach a guest service from the client, call `socket.connect` with `{"kind":"tcp","address":"127.0.0.1:5173"}`. Wait for `result.stream` and relay bytes between that stream and the client-side connection.
+- To reach a client service from the guest, call `socket.listen` with `{"kind":"tcp","address":"127.0.0.1:0"}`. The guest can connect to the address in `result.local`. For each `socket.accepted` notification, relay its new stream to a destination chosen in advance by the controller.
+
+Send `data` on stdin and receive it on stdout. To finish sending while still reading a response, send `eof` on stdin. Use `socket.close` to close both directions. The same operations work with guest Unix stream sockets. For UDP and Unix datagrams, use `socket.bind` and `socket.datagram` to preserve message boundaries.
+
 ### Explore the protocol
 
 Explore the protocol offline with the same Kakuji binary. Add `--json` to any of these commands for machine-readable output. The protocol and prepared image format can change independently.
@@ -254,6 +285,10 @@ Explore the protocol offline with the same Kakuji binary. Add `--json` to any of
 kakuji control spec
 kakuji control spec exec
 kakuji control spec inspect
+kakuji control spec fs write
+kakuji control spec process
+kakuji control spec socket listen
+kakuji control spec machine shutdown
 kakuji control spec events subscribe
 kakuji control spec http
 kakuji control spec --all

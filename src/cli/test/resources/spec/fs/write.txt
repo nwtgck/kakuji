@@ -1,0 +1,45 @@
+fs.write (client request)
+  Supply path to create or truncate and write stdin, or handle and data for one bounded write.
+  params.path (optional)  Guest path, absolute or relative to the initial working directory. Use 1 to 4095 bytes without NUL, encoded like an exec argument.
+  params.handle (optional)  File handle returned by fs.open on this connection.
+  params.data (optional)  For a handle, up to 16384 bytes encoded like an exec argument.
+  result.stream (optional)  Input stream for a path.
+  result.errno (optional)  Zero on success, otherwise the guest Linux errno.
+  result.count (optional)  Bytes written for a successful handle write. This can be a short write.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"fs.write","params":{"path":"/tmp/hello"}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"stream":7}}
+  Client
+    {"jsonrpc":"2.0","method":"data","params":{"data":"hello\n","fd":"stdin","stream":7}}
+    {"jsonrpc":"2.0","method":"eof","params":{"fd":"stdin","stream":7}}
+  Server
+    {"jsonrpc":"2.0","method":"eof","params":{"fd":"stdout","stream":7}}
+    {"jsonrpc":"2.0","method":"eof","params":{"fd":"stderr","stream":7}}
+    {"jsonrpc":"2.0","method":"fs.done","params":{"errno":0,"stream":7}}
+  Client
+    {"id":2,"jsonrpc":"2.0","method":"fs.write","params":{"data":"hello","handle":3}}
+  Server
+    {"id":2,"jsonrpc":"2.0","result":{"count":5,"errno":0}}
+
+This runtime supports up to 16 simultaneous additional commands per guest over direct sockets, HTTP or stdio. Available resources may allow fewer commands. Inspect reads guest Linux state on demand. Event subscriptions report unsupported Linux system calls, outbound network policy denials and selected guest CPU exceptions.
+
+Paths resolve under the original guest user and working directory. Path operations return result.stream except fs.open. Read data on stdout and stderr until both EOFs, then check fs.done for errno 0 or a guest Linux error. A failed notification ends an interrupted operation. Use cancel to stop an operation. File operations share the concurrent execution limit.
+
+New files start with mode 0600. After result.stream send data on stdin, then eof, and wait for fs.done before using the file. Cancellation or an error can leave a partial file.
+
+Wait for result.stream before sending input. Use data and eof for stdin. Send base64 with the standard alphabet and padding. The server can send output before stdin closes. On a terminal, eof sends the configured EOF character in canonical mode. It sends no bytes in raw mode.
+
+On direct connections fs.open keeps a Linux file open in the guest, using one command slot. Wait for errno 0 and use the returned handle on the same connection. Use fs.read with handle and count or fs.write with handle and data. These return one result with errno instead of a stream. They share the current file offset. Send one operation at a time per handle. Closing a busy handle interrupts that request. Disconnecting closes all handles.
+
+Limits
+  327680 bytes per message including any LF
+  16384 decoded bytes per data notification
+  256 arguments, 49152 bytes total counting 4 extra bytes per argument
+  9007199254740991 maximum ID or stream number
+  32 active executions and pending inspections per connection
+
+Errors
+  error.code  Signed integer error code.
+  error.message  Description of the error.
+  {"error":{"code":-32602,"message":"Invalid arguments"},"id":1,"jsonrpc":"2.0"}

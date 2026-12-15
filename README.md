@@ -78,7 +78,7 @@ You can give a program root privileges in its own Linux environment while keepin
 
 ### Linux environments as processes
 
-No daemon is required. Each guest lives only as long as its main command runs.
+No daemon is required. By default, the guest exits when its main command finishes.
 
 ```bash
 printf 'print(6 * 7)\n' | kakuji run --image python:3.14-slim python3
@@ -131,7 +131,7 @@ kakuji run --port guest:5432=host:5432 --image alpine:3 sh
 
 ## Control
 
-You can inspect a running guest from the host without installing any tools in the image.
+You can run more commands, inspect processes and transfer files in a running guest without installing any extra tools in the image.
 
 Keep a shell open in one terminal.
 
@@ -150,13 +150,25 @@ printf 'hello\n' | kakuji exec ./dev.sock -- wc -c
 
 A single connection can carry multiple commands and live events.
 
-- `exec` starts another command in the same guest with its own input and output streams.
+- `exec` starts a command with its own input and output streams, working directory and environment.
+- `fs.read`, `fs.write` and `fs.chmod` let you transfer files and run an uploaded program even in [a guest started without an image](docs/usage.md#start-a-guest-without-a-main-command).
+- `socket.connect` and `socket.listen` let a client [forward connections in either direction](docs/usage.md#forward-connections-through-a-control-client).
 - `inspect` lists processes and reports memory usage even if the image has no `ps` or `free`.
 - `events.subscribe` lets you see when a program tries to reach a blocked destination or calls an unsupported syscall.
 
 ### How to connect
 
 A program or AI agent can launch Kakuji as a subprocess and [control the guest through its pipes](docs/usage.md#control-a-guest-over-standard-input-and-output). With `stdio:`, there's no listening port or socket file. This works even in a sandbox that blocks listening sockets.
+
+Try it without downloading an image. `--idle` boots Linux and waits for requests without starting a main command.
+
+```bash
+kakuji run --control stdio: --idle <<'EOF'
+{"jsonrpc":"2.0","id":1,"method":"inspect"}
+EOF
+```
+
+Kakuji prints the guest's memory usage and process list as JSON, then exits when stdin closes. Keep stdin open to send more requests to the same guest.
 
 <details>
 <summary>Try the same <code>wc -c</code> example over standard input and output</summary>

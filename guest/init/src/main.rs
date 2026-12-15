@@ -29,6 +29,8 @@ mod protocol;
 #[path = "../../../src/host/egress/relay.rs"]
 mod relay;
 mod shares;
+#[path = "../../../src/control/bridge/socket.rs"]
+mod socket_frame;
 #[path = "../../../src/guest/streams.rs"]
 mod stream_modes;
 mod streams;
@@ -211,7 +213,7 @@ fn launch() -> io::Result<u8> {
         .and_then(|n| n.parse::<usize>().ok())
         .ok_or_else(invalid)?;
     let argv: Vec<_> = fields.by_ref().take(count).map(OsStr::from_bytes).collect();
-    if count == 0 || argv.len() != count {
+    if argv.len() != count || (count == 0 && tty) {
         return Err(invalid());
     }
     rustix::process::setsid()?;
@@ -262,8 +264,18 @@ fn launch() -> io::Result<u8> {
     shares::install(&shares)?;
     let home = account.apply()?;
     std::env::set_current_dir(OsStr::from_bytes(dir))?;
-    let mut command = Command::new(argv[0]);
-    command.args(&argv[1..]).env_clear();
+    // An idle supervisor only needs the environment template. It never
+    // spawns a main command or opens a terminal on its behalf.
+    let mut command = match argv.split_first() {
+        Some((program, args)) => {
+            let mut command = Command::new(program);
+            command.args(args);
+            command
+        }
+        None if control.is_some() => Command::new("/proc/self/exe"),
+        None => return Err(invalid()),
+    };
+    command.env_clear();
     for entry in fields {
         if entry.is_empty() {
             continue;
@@ -278,6 +290,9 @@ fn launch() -> io::Result<u8> {
         command.env(OsStr::from_bytes(name), OsStr::from_bytes(value));
     }
     let error = match control {
+        Some((port, _, default_term, proc)) if argv.is_empty() => {
+            return control::serve_idle(port, &command, default_term, proc);
+        }
         Some((port, true, default_term, proc)) => {
             return Ok(control::serve_stdio(port, &mut command, default_term, proc));
         }
@@ -311,6 +326,12 @@ fn main() -> ExitCode {
     if process::id() != 1 {
         let mut argv = std::env::args_os().skip(1);
         let action = argv.next();
+        if action.as_deref() == Some(OsStr::new(socket_frame::HELPER)) {
+            return control::socket::enter(argv);
+        }
+        if action.as_deref() == Some(OsStr::new(protocol::FILE_HELPER)) {
+            return control::file::enter(argv);
+        }
         if action.as_deref() == Some(OsStr::new(control::terminal::HELPER)) {
             return control::terminal::enter(argv);
         }

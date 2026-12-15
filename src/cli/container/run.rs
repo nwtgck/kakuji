@@ -116,12 +116,13 @@ pub(super) fn run(args: RunArgs) -> CliResult<u8> {
     let path = fetch.resolve(&executable, &image)?;
     process::run_worker(
         &executable,
-        &path,
+        Some(&path),
         command,
         RunOptions {
             env,
             mounts,
             tty: args.tty,
+            idle: false,
             stdin: args.interactive,
             memory: None,
             gui: None,

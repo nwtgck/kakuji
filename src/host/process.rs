@@ -49,6 +49,7 @@ pub(crate) const PREPARE_WORKER_COMMAND: &str = "__prepare-worker";
 const WORKER_FD_COUNT: usize = 5;
 
 pub(crate) struct RunOptions {
+    pub(crate) idle: bool,
     pub(crate) control: Option<crate::control::Config>,
     pub(crate) env: environment::GuestEnv,
     pub(crate) mounts: super::mount::Sources,
@@ -61,14 +62,18 @@ pub(crate) struct RunOptions {
     pub(crate) network: NetworkPolicy,
 }
 
+pub(crate) enum ImageSource {
+    Local { file: Option<File>, idle: bool },
+    Streaming(File),
+}
+
 pub(crate) struct WorkerFiles {
     pub(crate) control: Option<File>,
     pub(crate) observations: Option<File>,
     pub(crate) control_stdio: bool,
     pub(crate) env: environment::GuestEnv,
     pub(crate) mounts: Vec<std::rc::Rc<super::mount::Mount>>,
-    pub(crate) image: File,
-    pub(crate) streaming: bool,
+    pub(crate) image: ImageSource,
     pub(crate) validation: Option<File>,
     pub(crate) spool: File,
     pub(crate) stdin: File,
@@ -209,11 +214,12 @@ fn private_pipe_writer(fd: std::os::fd::BorrowedFd<'_>) -> Option<OwnedFd> {
 
 pub(crate) fn run_worker(
     executable: &Path,
-    image: &Path,
+    image: Option<&Path>,
     argv: &[OsString],
     options: RunOptions,
 ) -> HostResult<u8> {
     let RunOptions {
+        idle,
         control: external,
         env,
         mounts,
@@ -228,10 +234,12 @@ pub(crate) fn run_worker(
     network.validate_forwards()?;
     let gui = gui.map(GuiListener::bind).transpose()?;
     let mut external = external
-        .map(crate::control::Config::bind)
+        .map(|config| config.bind(idle))
         .transpose()
         .map_err(HostError::Control)?;
-    let image = open_image(image)?;
+    ensure!(!idle || external.is_some(), "Idle guests require control");
+    ensure!(image.is_some() || idle, "A guest command requires an image");
+    let image = image.map(open_image).transpose()?;
     ensure!(
         event_log.is_none() || event_log != profile,
         "Use separate paths for --event-log and --profile"
@@ -309,17 +317,22 @@ pub(crate) fn run_worker(
     let loader = if profile.is_none()
         && event_log.is_none()
         && external.is_none()
-        && crate::image::can_overlap(&image)
+        && let Some(image) = &image
+        && crate::image::can_overlap(image)
     {
         // If the host cannot start another worker, keep the original
         // descriptors. A successful transfer is the final fallible step.
-        start_loader(executable, &image, &spool).ok()
+        start_loader(executable, image, &spool).ok()
     } else {
         None
     };
-    let (image, loader) = match loader {
-        Some((channel, child)) => (channel, Some(child)),
-        None => (image, None),
+    // Keep the descriptor packet fixed-size. An empty guest needs only
+    // the spool, so pass it in both slots and discard the duplicate.
+    let (image, loader, source) = match loader {
+        Some((channel, child)) => (Some(channel), Some(child), 1),
+        None if idle && image.is_none() => (None, None, 3),
+        None if idle => (image, None, 2),
+        None => (image, None, 0),
     };
     let stdin = io::stdin();
     let null_input = (!attach_input && terminal.is_none())
@@ -332,7 +345,15 @@ pub(crate) fn run_worker(
         .or_else(|| null_input.as_ref().map(AsFd::as_fd))
         .unwrap_or_else(|| stdin.as_fd());
     let marker = if tty { b'T' } else { b'F' };
-    send_files(&control, marker, &[image.as_fd(), spool.as_fd(), input])?;
+    send_files(
+        &control,
+        marker,
+        &[
+            image.as_ref().unwrap_or(&spool).as_fd(),
+            spool.as_fd(),
+            input,
+        ],
+    )?;
     // Inspect descriptor flags here, before passing them to a worker that
     // may be unable to call F_GETFL under host restrictions.
     let readable = rustix::fs::fcntl_getfl(input)
@@ -340,12 +361,7 @@ pub(crate) fn run_worker(
     let [out, err] = outputs;
     io::Write::write_all(
         &mut control,
-        &[
-            readable.into(),
-            out as u8,
-            err as u8,
-            loader.is_some().into(),
-        ],
+        &[readable.into(), out as u8, err as u8, source],
     )?;
     let staged_spool = loader
         .as_ref()
@@ -854,9 +870,20 @@ pub(crate) fn receive_worker_files(
     let mut modes = [0; 4];
     super::channel::Control.read_exact(&mut modes)?;
     let [readable, out, err, loading] = modes;
-    let streaming = match loading {
-        0 => false,
-        1 => true,
+    let image = match loading {
+        0 => ImageSource::Local {
+            file: Some(image),
+            idle: false,
+        },
+        1 => ImageSource::Streaming(image),
+        2 if control && !tty => ImageSource::Local {
+            file: Some(image),
+            idle: true,
+        },
+        3 if control && !tty => ImageSource::Local {
+            file: None,
+            idle: true,
+        },
         _ => crate::diagnostic::bail!("Invalid image source mode"),
     };
     let output_mode = |v| match v {
@@ -869,7 +896,7 @@ pub(crate) fn receive_worker_files(
         output_mode(out).or_invariant("Invalid stdout mode")?,
         output_mode(err).or_invariant("Invalid stderr mode")?,
     ];
-    let validation = if tty || streaming {
+    let validation = if tty || matches!(image, ImageSource::Streaming(_)) {
         let [sender] = receive_files(b'V')?;
         Some(sender)
     } else {
@@ -902,7 +929,6 @@ pub(crate) fn receive_worker_files(
         control,
         observations,
         image,
-        streaming,
         validation,
         spool,
         stdin,

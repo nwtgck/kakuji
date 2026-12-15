@@ -337,7 +337,7 @@ mod tests {
         write(config, ImageRootfs { files, entries }, &mut image)?;
         let size = image.stream_position()?;
         image.set_len(size - 1)?;
-        let failure = match super::super::load(image, tempfile::tempfile()?, None) {
+        let failure = match super::super::load(Some(image), tempfile::tempfile()?, None, false) {
             Ok(_) => anyhow::bail!("Opened a prepared image with truncated file data"),
             Err(error) => error,
         };

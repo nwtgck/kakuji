@@ -9,6 +9,17 @@ fn one(format: Format, frame: &[u8]) -> crate::control::ControlResult<Message> {
 #[test]
 fn messages_round_trip() -> anyhow::Result<()> {
     let messages = [
+        Message::File {
+            id: 1,
+            path: b"/tmp/\xff".to_vec(),
+            action: FileAction::Write,
+        },
+        Message::FileDone {
+            stream: 1,
+            errno: 13,
+        },
+        Message::Shutdown { id: 2 },
+        Message::ShuttingDown { id: 2 },
         Message::Subscribe {
             id: 1,
             events: vec![],
@@ -35,6 +46,7 @@ fn messages_round_trip() -> anyhow::Result<()> {
             format: Format::Cbor,
         },
         Message::Exec {
+            options: Default::default(),
             id: 2,
             argv: vec![b"cat".to_vec(), vec![0xff]],
             tty: Some(Size { rows: 42, cols: 95 }),
@@ -153,6 +165,7 @@ fn optional_parameters_and_terminal_defaults() -> anyhow::Result<()> {
     assert_eq!(
         json(r#"{"jsonrpc":"2.0","id":0,"method":"exec","params":{"argv":["cat"]}}"#)?,
         Message::Exec {
+            options: Default::default(),
             id: 0,
             argv: vec![b"cat".to_vec()],
             tty: None
@@ -163,6 +176,7 @@ fn optional_parameters_and_terminal_defaults() -> anyhow::Result<()> {
             r#"{"jsonrpc":"2.0","id":99,"method":"exec","params":{"argv":["x",{"base64":"/w=="}],"tty":true}}"#
         )?,
         Message::Exec {
+            options: Default::default(),
             id: 99,
             argv: vec![b"x".to_vec(), vec![255]],
             tty: Some(Size { rows: 24, cols: 80 })
@@ -248,6 +262,11 @@ fn rejects_invalid_fields_and_ids() {
         r#"{"jsonrpc":"2.0","id":null,"method":"inspect"}"#,
         r#"{"jsonrpc":"2.0","id":1,"method":"cancel","params":{"stream":1}}"#,
         r#"{"jsonrpc":"2.0","method":"exec","params":{"argv":["id"]}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"fs.read","params":{"path":""}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"fs.write","params":{"path":"a\u0000b"}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"fs.chmod","params":{"path":"a","mode":4096}}"#,
+        r#"{"jsonrpc":"2.0","method":"fs.done","params":{"stream":0,"errno":0}}"#,
+        r#"{"jsonrpc":"2.0","method":"machine.shutdown"}"#,
         r#"{"jsonrpc":"2.0","id":1,"method":"exec","params":{"argv":[""]}}"#,
         r#"{"jsonrpc":"2.0","id":1,"method":"exec","params":{"argv":["a\u0000b"]}}"#,
         r#"{"jsonrpc":"2.0","id":1,"method":"exec","params":{"argv":["who"],"rows":1}}"#,
@@ -286,6 +305,7 @@ fn frame_and_payload_limits() -> anyhow::Result<()> {
     );
     assert!(decode(Format::Json, &vec![b' '; MAX_FRAME]).is_err());
     let argv = |arg: Vec<u8>| Message::Exec {
+        options: Default::default(),
         id: 9,
         argv: vec![arg],
         tty: None,
@@ -298,6 +318,7 @@ fn frame_and_payload_limits() -> anyhow::Result<()> {
             encode(
                 format,
                 Message::Exec {
+                    options: Default::default(),
                     id: 1,
                     argv: vec![vec![42]; MAX_ARGS + 1],
                     tty: None
@@ -460,4 +481,54 @@ fn malformed_cbor_map_waits_for_its_boundary() -> anyhow::Result<()> {
     assert_eq!(err.consumed, Some(used));
     assert_eq!(one(Format::Cbor, &input[used..])?, next);
     Ok(())
+}
+
+#[test]
+fn file_handles_preserve_binary_data_in_both_formats() -> anyhow::Result<()> {
+    let data = vec![0, 255, 0];
+    for message in [
+        Message::Resource {
+            id: 1,
+            op: Resource::Handle {
+                handle: 2,
+                op: HandleOp::Write(data.clone()),
+            },
+        },
+        Message::Outcome {
+            id: 1,
+            value: Outcome::Read(data),
+        },
+    ] {
+        for format in [Format::Json, Format::Cbor] {
+            let frame = encode(format, message.clone())?;
+            assert_eq!(one(format, &frame)?, message);
+            if format == Format::Cbor {
+                assert!(frame.windows(4).any(|part| part == [0x43, 0, 255, 0]));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn resource_calls_reject_ambiguous_or_unbounded_parameters() {
+    use serde_json::json;
+    for (method, params) in [
+        ("fs.read", json!({"path":"/tmp/a","handle":1})),
+        ("fs.read", json!({"handle":1,"count":16385})),
+        ("fs.write", json!({"handle":1})),
+        ("fs.write", json!({"handle":1,"data":"a".repeat(16385)})),
+        ("fs.open", json!({"path":"a","flags":["read","truncate"]})),
+        ("fs.open", json!({"path":"a","flags":["unsupported"]})),
+        ("fs.seek", json!({"handle":1,"offset":-1})),
+        ("fs.unlink", json!({"path":"a\0b"})),
+        ("fs.chown", json!({"path":"a"})),
+        ("process.signal", json!({"pid":1,"signal":0})),
+        ("exec", json!({"argv":["pwd"],"cwd":""})),
+        ("exec", json!({"argv":["pwd"],"env":{"A=B":"C"}})),
+        ("exec", json!({"argv":["pwd"],"env":{"A":"B\0C"}})),
+    ] {
+        let message = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+        assert!(json(&message.to_string()).is_err(), "{method}");
+    }
 }

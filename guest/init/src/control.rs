@@ -1,6 +1,8 @@
 //! Run commands under the same Linux credentials, working directory and
 //! initial environment as the main application. No host paths are involved.
+pub(super) mod file;
 mod inspect;
+pub(super) mod socket;
 pub(super) mod terminal;
 use super::framed::FramedChannel;
 use super::protocol::event;
@@ -78,6 +80,7 @@ impl Execution {
         argv: &[Vec<u8>],
         tty: Option<protocol::Size>,
         default_term: bool,
+        options: protocol::ExecOptions,
     ) -> io::Result<Self> {
         let mut program = if tty.is_some() {
             let mut helper = Program::new("/proc/self/exe");
@@ -103,6 +106,10 @@ impl Execution {
                 program.env_remove("TERM");
             }
         }
+        if let Some(cwd) = options.cwd {
+            program.current_dir(cwd);
+        }
+        program.envs(options.env);
         Self::spawn(&mut program, stream, tty)
     }
 
@@ -411,7 +418,10 @@ impl Supervisor<'_> {
             self.replies.push_back(reply);
             return Ok(());
         }
-        if let Command::Exec { argv, tty, .. } = command {
+        if let Command::Exec {
+            argv, tty, options, ..
+        } = command
+        {
             let reply = if self
                 .executions
                 .first()
@@ -431,7 +441,8 @@ impl Supervisor<'_> {
                     "Too many concurrent guest commands",
                 )
             } else {
-                match Execution::start(self.parent, stream, &argv, tty, self.default_term) {
+                match Execution::start(self.parent, stream, &argv, tty, self.default_term, options)
+                {
                     Ok(execution) => {
                         self.executions.push(execution);
                         Reply::new(event::STARTED, stream, [])
@@ -483,6 +494,27 @@ impl Supervisor<'_> {
             | Command::Exec { .. } => return Err(protocol::invalid()),
         }
         Ok(())
+    }
+}
+
+pub(super) fn serve_idle(
+    port: File,
+    parent: &Program,
+    default_term: bool,
+    proc: File,
+) -> io::Result<u8> {
+    // The launcher owns the serial connection for the guest's lifetime.
+    // Closing an individual socket client never closes this connection.
+    match run(port, parent, default_term, None, Vec::new(), proc) {
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
+            ) =>
+        {
+            Ok(0)
+        }
+        result => result,
     }
 }
 
