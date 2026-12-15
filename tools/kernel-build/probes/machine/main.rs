@@ -3,6 +3,10 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
+#[cfg(kernel_translation)]
+#[path = "../../../../src/artifacts.rs"]
+mod artifacts;
+
 include!("../../../../src/machine/cpu.rs");
 
 fn main() -> std::io::Result<std::process::ExitCode> {

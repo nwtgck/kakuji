@@ -115,6 +115,7 @@ fn start(
 // unconsumed suffix across negotiation and the switch to nonblocking I/O.
 #[derive(Default)]
 pub(super) struct Incoming {
+    decoder: wire::Decoder,
     buffer: Vec<u8>,
     offset: usize,
 }
@@ -124,7 +125,8 @@ impl Incoming {
         if self.offset == self.buffer.len() {
             return Ok(None);
         }
-        let Some((message, used)) = wire::decode(format, &self.buffer[self.offset..])? else {
+        let Some((message, used)) = self.decoder.decode(format, &self.buffer[self.offset..])?
+        else {
             return Ok(None);
         };
         self.offset += used;

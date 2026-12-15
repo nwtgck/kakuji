@@ -8,10 +8,10 @@ use std::time::Duration;
 use crate::image::sha256::Sha256;
 use anyhow::Context as _;
 use serde::Deserialize;
+use ureq::Agent;
 use ureq::config::RedirectAuthHeaders;
 use ureq::http::StatusCode;
 use ureq::tls::TlsConfig;
-use ureq::{Agent, ResponseExt};
 
 use super::super::archive::{
     Config, MAX_ARCHIVE_BYTES, MAX_JSON_BYTES, MAX_LAYERS, Manifest, PullOrigin, append,
@@ -19,6 +19,8 @@ use super::super::archive::{
 };
 use super::challenge::Bearer;
 use super::reference::{DOCKER_HUB, ImageReference, digest_hex};
+
+mod curl;
 
 const MANIFEST_TYPES: &str = concat!(
     "application/vnd.oci.image.index.v1+json, ",
@@ -82,27 +84,46 @@ impl Blob {
 }
 
 impl Registry {
-    #[allow(deprecated, reason = "Use ring to keep the TLS build small")]
-    pub(super) fn new(reference: &ImageReference) -> Self {
-        let tls = TlsConfig::builder()
-            .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .build();
-        let agent = Agent::config_builder()
+    pub(super) fn new(reference: &ImageReference) -> ImageResult<Self> {
+        Self::with_transport(
+            reference,
+            graviola::util::is_cpu_supported(),
+            crate::host::environment::use_curl(),
+        )
+    }
+
+    fn with_transport(
+        reference: &ImageReference,
+        cpu_supported: bool,
+        use_curl: bool,
+    ) -> ImageResult<Self> {
+        // Select once, before any network activity. A failed request or TLS
+        // verification must never cause a retry through a different client.
+        let builder = Agent::config_builder()
             .https_only(true)
             .redirect_auth_headers(RedirectAuthHeaders::Never)
             .timeout_connect(Some(Duration::from_secs(20)))
-            .timeout_global(Some(Duration::from_secs(600)))
-            .tls_config(tls)
-            .build()
-            .new_agent();
+            .timeout_global(Some(Duration::from_secs(600)));
+        let builder = if use_curl {
+            builder.middleware(curl::get)
+        } else if cpu_supported {
+            let tls = TlsConfig::builder()
+                .unversioned_rustls_crypto_provider(Arc::new(rustls_graviola::default_provider()))
+                .build();
+            builder.tls_config(tls)
+        } else {
+            bail!(
+                "This CPU does not support built-in registry TLS. Set KAKUJI_USE_CURL=1 to use the host curl command for image pulls."
+            );
+        };
         let host = match reference.registry.as_str() {
             DOCKER_HUB => "registry-1.docker.io",
             host => host,
         };
-        Self {
-            agent,
+        Ok(Self {
+            agent: builder.build().new_agent(),
             endpoint: format!("https://{host}"),
-        }
+        })
     }
 
     pub(super) fn download(
@@ -159,6 +180,11 @@ impl Registry {
             .call()
             .context("Requesting an anonymous registry token")
             .map_err(ImageError::Anyhow)?;
+        ensure!(
+            token.status().is_success(),
+            "Token request failed with HTTP {}",
+            token.status()
+        );
         let token: Token = serde_json::from_slice(&read_json(token.into_body().into_reader())?)
             .context("Reading the anonymous registry token")
             .map_err(ImageError::Anyhow)?;
@@ -215,7 +241,7 @@ impl Repository<'_> {
         let mut response = send(self.authorization.as_deref())?;
         // Some registries serve public content directly. Others challenge
         // anonymous clients. Retry once, and never act on a redirect's challenge.
-        if response.status() == StatusCode::UNAUTHORIZED && response.get_uri() == url.as_str() {
+        if response.status() == StatusCode::UNAUTHORIZED && curl::can_challenge(&response, &url) {
             let challenge = Bearer::from_headers(response.headers())?;
             drop(response);
             let token = self.registry.anonymous_token(challenge, self.name)?;
@@ -405,6 +431,24 @@ mod tests {
     use std::net::TcpListener;
 
     #[test]
+    fn curl_is_selected_only_by_explicit_request_on_any_cpu() -> anyhow::Result<()> {
+        let reference = "alpine".parse()?;
+        let Err(error) = Registry::with_transport(&reference, false, false) else {
+            panic!("Unsupported CPU silently selected a transport");
+        };
+        assert!(error.to_string().contains("KAKUJI_USE_CURL=1"));
+        for (cpu_supported, use_curl) in [(true, true), (true, false), (false, true)] {
+            let registry = Registry::with_transport(&reference, cpu_supported, use_curl)?;
+            let tls = registry.agent.config().tls_config();
+            assert_eq!(
+                tls.unversioned_rustls_crypto_provider().is_some(),
+                !use_curl
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn registry_endpoints_use_https_and_route_short_names_to_hub() -> anyhow::Result<()> {
         for (name, endpoint) in [
             ("alpine", "https://registry-1.docker.io"),
@@ -415,7 +459,7 @@ mod tests {
             ("registry.test:5000/org/app", "https://registry.test:5000"),
             ("[::1]:5000/app:2", "https://[::1]:5000"),
         ] {
-            let registry = Registry::new(&name.parse()?);
+            let registry = Registry::with_transport(&name.parse()?, true, false)?;
             assert_eq!(registry.endpoint, endpoint);
             assert!(registry.agent.config().https_only());
             assert!(matches!(

@@ -442,7 +442,7 @@ fn invalid_message_does_not_consume_the_next_one() -> anyhow::Result<()> {
                 frame.push(b'\n');
             } else {
                 let value: serde_json::Value = serde_json::from_str(raw)?;
-                ciborium::into_writer(&value, &mut frame)?;
+                cbor::write(&mut frame, &value)?;
             }
             let len = frame.len();
             let next = Message::Inspect { id: 1 };
@@ -468,7 +468,7 @@ fn malformed_cbor_map_waits_for_its_boundary() -> anyhow::Result<()> {
     // The first key is already unknown. The decoder must still wait for
     // the end of this map to avoid consuming part of the next message.
     let bad = serde_json::json!({"extra":0,"method":"inspect","params":{}});
-    ciborium::into_writer(&bad, &mut input)?;
+    cbor::write(&mut input, &bad)?;
     for n in 0..input.len() {
         assert!(decode(Format::Cbor, &input[..n])?.is_none());
     }
@@ -531,4 +531,64 @@ fn resource_calls_reject_ambiguous_or_unbounded_parameters() {
         let message = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
         assert!(json(&message.to_string()).is_err(), "{method}");
     }
+}
+
+#[test]
+fn fragmented_indefinite_cbor_sequence() -> anyhow::Result<()> {
+    let first = b"\xd9\xd9\xf7\xbf\x67jsonrpc\x632.0\x62id\x02\x66method\x7f\x63exe\x61c\xff\x66params\xa1\x64argv\x9f\x63cat\x5f\x41a\x41\xff\xff\xff\xff";
+    let second = b"\xa3\x67jsonrpc\x632.0\x62id\x07\x66method\x67inspect";
+    let mut decoder = Decoder::default();
+    for n in 0..first.len() {
+        assert_eq!(decoder.decode(Format::Cbor, &first[..n])?, None);
+    }
+    let both = [first.as_slice(), second].concat();
+    let (msg, used) = decoder.decode(Format::Cbor, &both)?.expect("exec");
+    assert_eq!(used, first.len());
+    assert_eq!(
+        msg,
+        Message::Exec {
+            id: 2,
+            argv: vec![b"cat".to_vec(), vec![b'a', 255]],
+            tty: None,
+            options: Default::default(),
+        }
+    );
+    assert_eq!(
+        decoder.decode(Format::Cbor, &both[used..])?,
+        Some((Message::Inspect { id: 7 }, second.len()))
+    );
+    Ok(())
+}
+
+#[test]
+fn duplicate_and_non_text_fields_do_not_consume_the_next_item() -> anyhow::Result<()> {
+    let valid = b"\xa3\x67jsonrpc\x632.0\x62id\x02\x66method\x67inspect";
+    let mut decoder = Decoder::default();
+    let exec = b"\xa4\x67jsonrpc\x632.0\x62id\x02\x66method\x64exec\x66params";
+    let duplicate_argv = b"\xa2\x64argv\x81\x61a\x64argv\x81\x61b";
+    let bytes_key = b"\xa1\x44argv\x81\x61a";
+    for (invalid, code) in [
+        (
+            b"\xa4\x67jsonrpc\x632.0\x62id\x02\x66method\x67inspect\x62id\x07".to_vec(),
+            -32600,
+        ),
+        (
+            b"\xa3\x67jsonrpc\x632.0\x42id\x02\x66method\x67inspect".to_vec(),
+            -32600,
+        ),
+        ([exec.as_slice(), duplicate_argv].concat(), -32602),
+        ([exec.as_slice(), bytes_key].concat(), -32602),
+    ] {
+        let both = [invalid.as_slice(), valid].concat();
+        let err = decoder
+            .decode_frame(Format::Cbor, &both)
+            .expect_err("Invalid field");
+        assert_eq!(err.code, code);
+        assert_eq!(err.consumed, Some(invalid.len()));
+        assert_eq!(
+            decoder.decode(Format::Cbor, &both[invalid.len()..])?,
+            Some((Message::Inspect { id: 2 }, valid.len()))
+        );
+    }
+    Ok(())
 }

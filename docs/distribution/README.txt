@@ -21,14 +21,20 @@ Installation
 
 Licenses and source
 
-    LICENSE covers Kakuji's original code. LICENSES/ contains notices and
-    license texts for Linux, musl, Rust, third-party crates and wland.
-    REVISIONS identifies the Kakuji and Linux sources used for this build.
+    The kakuji executable includes a modified Linux kernel. You may copy,
+    modify and redistribute the executable as a whole under the GNU General
+    Public License version 2 only (GPL-2.0-only). It comes without warranty.
+    See LICENSES/linux/LICENSES/preferred/GPL-2.0 for the full terms.
 
-    Download kakuji-source-with-linux.tar.gz from the same release or
-    Actions run. It includes the Kakuji and Linux sources, dependencies
-    and build instructions in docs/development.md. Keep the license
-    notices with any copies you share.
+    Kakuji's original source code is available under the MIT License in
+    LICENSE. The Linux kernel, overlay and patches are covered by GPLv2.
+    Third-party components retain their own licenses. See LICENSES/ for
+    their notices and LICENSES/wland/NOTICE for the viewer's source.
+
+    For the corresponding source, download kakuji-source-with-linux.tar.gz
+    from the same release or Actions run. REVISIONS identifies the Kakuji
+    and Linux revisions in both archives. Build instructions are in
+    docs/development.md in the source archive.
 
     https://github.com/nwtgck/kakuji/releases
     https://github.com/nwtgck/kakuji/actions/workflows/build.yml

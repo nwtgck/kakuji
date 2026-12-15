@@ -6,6 +6,8 @@ Start with run --control http://127.0.0.1:8080 or http+unix:./dev.sock. A bare p
 
 Send one HTTP/1.1 POST per connection. Use the listener address in Host or localhost for a Unix socket. No protocol upgrade or hello is needed. Use Content-Type application/json or application/cbor for a single parameter object without a JSON-RPC wrapper.
 
+See kakuji control spec hello for the CBOR types and limits.
+
 POST /exec takes the parameters of exec plus an optional boolean stdin (default false). The response starts with result.stream and continues with output, EOFs and exit or failed. Read the response while uploading input.
 
   curl -N -H 'Content-Type: application/json' -d '{"argv":["echo","hello"]}' http://127.0.0.1:8080/exec

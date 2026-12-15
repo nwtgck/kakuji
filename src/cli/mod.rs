@@ -18,7 +18,7 @@ use clap::{ArgAction, Args, Parser, Subcommand};
 use self::prepare::PrepareArgs;
 use self::run::{RunArgs, WorkerArgs};
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+use crate::artifacts::VERSION;
 
 #[derive(Parser)]
 #[command(

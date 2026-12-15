@@ -326,6 +326,7 @@ fn rejected_command_returns_its_http_slot_before_adapter_teardown() -> anyhow::R
         peer,
         number: 1,
         cancel: Arc::default(),
+        decoder: wire::Decoder::default(),
         buffer: vec![],
         registered: false,
     };

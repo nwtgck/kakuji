@@ -1,6 +1,6 @@
 use super::super::bridge::Snapshot;
+use super::cbor::Value;
 use super::{Fd, Format};
-use ciborium::Value;
 use serde::{Deserialize, Deserializer, Serialize};
 
 #[derive(Serialize)]

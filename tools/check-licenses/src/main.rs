@@ -41,6 +41,29 @@ struct Package {
     name_version: String,
     expression: String,
     features: String,
+    local_provider: bool,
+}
+
+impl Package {
+    fn reviewed(&self, build_only: bool) -> bool {
+        match self.name_version.split_once(" v") {
+            // CI checks that the CDLA text accompanies the trust anchors.
+            Some(("webpki-roots", version)) => {
+                version == "1.0.12"
+                    && self.expression == "CDLA-Permissive-2.0"
+                    && self.features.is_empty()
+            }
+            // Recheck file headers on upgrade. Only the local provider excludes
+            // the Apache-only Keccak routine from the x86-64 release link.
+            Some((name @ ("graviola" | "rustls-graviola"), version)) => {
+                version == "0.4.6"
+                    && self.expression == "Apache-2.0 OR ISC OR MIT-0"
+                    && self.features == "default"
+                    && (name == "graviola" || self.local_provider)
+            }
+            _ => reviewed(&self.expression, build_only),
+        }
+    }
 }
 
 type Tree = BTreeMap<Package, BTreeSet<String>>;
@@ -48,6 +71,7 @@ type Tree = BTreeMap<Package, BTreeSet<String>>;
 fn parse(text: &str) -> io::Result<Tree> {
     let mut tree = Tree::new();
     let mut path = Vec::new();
+    let mut provider = None;
     for line in text.lines() {
         let invalid = || io::Error::other(format!("Unexpected cargo tree entry {line:?}"));
         let fields: Vec<_> = line.split('|').collect();
@@ -59,12 +83,16 @@ fn parse(text: &str) -> io::Result<Tree> {
             return Err(invalid());
         }
         // Drop absolute checkout paths and the root's own release version.
-        let name_version = package.split(" (").next().ok_or_else(invalid)?;
+        let (name_version, source) = match package.split_once(" (") {
+            Some((id, location)) => (id, location.strip_suffix(')').map(Path::new)),
+            None => (package, None),
+        };
         let (name, version) = name_version.split_once(" v").ok_or_else(invalid)?;
         if name.is_empty() || version.is_empty() {
             return Err(invalid());
         }
         if depth == 0 {
+            provider = source.map(|root| root.join("third-party/rustls-graviola"));
             path.push(name);
             continue;
         }
@@ -74,6 +102,7 @@ fn parse(text: &str) -> io::Result<Tree> {
             name_version: name_version.into(),
             expression: expression.into(),
             features: features.into(),
+            local_provider: source.is_some() && source == provider.as_deref(),
         };
         tree.entry(key).or_default().insert(path.join(" -> "));
     }
@@ -113,7 +142,7 @@ fn findings(runtime: &Tree, all: &Tree) -> io::Result<String> {
     let mut report = String::new();
     for (package, paths) in all {
         let normal = runtime.get(package);
-        if reviewed(&package.expression, normal.is_none()) {
+        if package.reviewed(normal.is_none()) {
             continue;
         }
         let kind = if normal.is_some() { "runtime" } else { "build" };
@@ -121,6 +150,7 @@ fn findings(runtime: &Tree, all: &Tree) -> io::Result<String> {
             name_version,
             expression,
             features,
+            ..
         } = package;
         report.push_str(&format!(
             "  {kind} {name_version} | license={expression} | features={features}\n"

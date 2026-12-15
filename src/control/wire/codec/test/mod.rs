@@ -39,3 +39,57 @@ fn outgoing_data_reuses_the_payload_allocation() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn incoming_cbor_moves_payload_through_the_schema() -> anyhow::Result<()> {
+    fn field<'a>(value: &'a Value, name: &str) -> &'a Value {
+        let Value::Map(fields) = value else {
+            panic!("Expected an object");
+        };
+        &fields
+            .iter()
+            .find(|(k, _)| k.as_text() == Some(name))
+            .expect("Missing field")
+            .1
+    }
+
+    let input = encode(
+        Format::Cbor,
+        Message::Data {
+            stream: 7,
+            fd: Fd::Stdin,
+            bytes: vec![0xff; CHUNK],
+        },
+    )?;
+    let mut decoder = Decoder::default();
+    for n in 1..input.len() {
+        assert_eq!(decoder.next(&input[..n])?, None);
+    }
+    let (value, used) = decoder.next(&input)?.expect("Complete frame");
+    let Value::Bytes(blob) = field(field(&value, "params"), "data") else {
+        panic!("Expected a byte string");
+    };
+    let original = blob.as_ptr();
+    let Message::Data { bytes, .. } = Frame::deserialize(value)?.message(Format::Cbor, used)?
+    else {
+        panic!("Expected a data notification");
+    };
+    assert_eq!(bytes.as_ptr(), original);
+    assert_eq!(bytes.len(), CHUNK);
+    Ok(())
+}
+
+#[test]
+fn http_accepts_one_complete_parameter_map() -> anyhow::Result<()> {
+    assert_eq!(
+        http_call("/inspect", Format::Cbor, b"\xd9\xd9\xf7\xbf\xff")?,
+        (Message::Inspect { id: 1 }, false),
+    );
+    for input in [b"".as_slice(), b"\xbf", b"\xa0\xa0", b"\x80", b"\xff"] {
+        assert!(matches!(
+            http_call("/inspect", Format::Cbor, input),
+            Err(HttpCallError::Invalid)
+        ));
+    }
+    Ok(())
+}

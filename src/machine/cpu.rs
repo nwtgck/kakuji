@@ -15,7 +15,7 @@ mod virtio;
 // Boot and instruction validation share one immutable image. A const slice
 // can embed another complete copy in each Rust code generation unit.
 #[cfg(kernel_translation)]
-static LINUX_IMAGE: &[u8] = include_bytes!(concat!(env!("KAKUJI_ARTIFACTS_DIR"), "/linux.bin"));
+static LINUX_IMAGE: &[u8] = crate::artifacts::bytes!("linux.bin");
 
 #[derive(Default)]
 #[cfg_attr(test, derive(Clone, Debug, Eq, PartialEq))]

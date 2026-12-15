@@ -2,6 +2,12 @@ use super::*;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 
 #[test]
+fn namespace_key_uses_the_first_16_sha256_bytes_of_the_raw_path() {
+    let path = Path::new(std::ffi::OsStr::from_bytes(b"/home/test/\xff/kakuji"));
+    assert_eq!(namespace_key(path), "f4584df4bd5e00ed0a6426ec73a63bef");
+}
+
+#[test]
 fn refuse_symlinks_and_permissive_registry_directories() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("registry");

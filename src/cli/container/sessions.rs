@@ -9,8 +9,8 @@ use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use ring::digest::{SHA256, digest};
 use rustix::fs::{Mode, OFlags, open};
+use sha2::{Digest, Sha256};
 
 use crate::cli::CliResult;
 use crate::control::{Config, Endpoint};
@@ -38,16 +38,17 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn namespace_key(directory: &Path) -> String {
+    let hash = Sha256::digest(directory.as_os_str().as_bytes());
+    hex(&hash[..16])
+}
+
 fn directory() -> CliResult<PathBuf> {
     // Unix sockets have a short path limit, even if HOME or XDG_DATA_HOME is
     // very long. /tmp is local to this machine, including for a shared HOME.
-    let namespace = data_dir::persistent()?;
-    let hash = digest(&SHA256, namespace.as_os_str().as_bytes());
+    let key = namespace_key(&data_dir::persistent()?);
     let uid = rustix::process::geteuid().as_raw();
-    Ok(PathBuf::from(format!(
-        "/tmp/kakuji-{uid}-{}",
-        hex(&hash.as_ref()[..16])
-    )))
+    Ok(PathBuf::from(format!("/tmp/kakuji-{uid}-{key}")))
 }
 
 fn lock(dir: &Path) -> CliResult<File> {

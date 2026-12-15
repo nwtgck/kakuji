@@ -114,6 +114,7 @@ impl Service {
                     peer,
                     number,
                     cancel,
+                    decoder: wire::Decoder::default(),
                     buffer: vec![],
                     registered: false,
                 };
@@ -148,6 +149,7 @@ struct Adapter {
     peer: UnixStream,
     number: u64,
     cancel: Arc<AtomicBool>,
+    decoder: wire::Decoder,
     buffer: Vec<u8>,
     registered: bool,
 }
@@ -168,7 +170,7 @@ fn send(mut socket: &UnixStream, msg: Message) -> ControlResult<()> {
 impl Adapter {
     fn next(&mut self, disconnected: impl Fn() -> io::Result<bool>) -> ControlResult<Message> {
         loop {
-            if let Some((msg, n)) = wire::decode(Format::Cbor, &self.buffer)? {
+            if let Some((msg, n)) = self.decoder.decode(Format::Cbor, &self.buffer)? {
                 self.buffer.drain(..n);
                 return Ok(msg);
             }

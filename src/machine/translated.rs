@@ -6,7 +6,7 @@ use super::super::LINUX_IMAGE;
 use super::compact::Cursor;
 use super::*;
 
-include!(concat!(env!("KAKUJI_ARTIFACTS_DIR"), "/kernel.rs"));
+include!(crate::artifacts::artifact_path!("kernel.rs"));
 
 #[cfg(not(kakuji_probe))]
 type Dispatch = fn(&mut Interpreter, &mut Cursor) -> Result<u64, Stop>;
@@ -199,8 +199,8 @@ pub(super) enum Site {
 // Reconstruct the operation at a linked site only while the original Linux
 // word is still present. Patched text takes the instruction path.
 pub(super) fn site(word: u32, pa: u64) -> Site {
-    const SITES: &[u8] = include_bytes!(concat!(env!("KAKUJI_ARTIFACTS_DIR"), "/sites.bin"));
-    const OPERANDS: &[u8] = include_bytes!(concat!(env!("KAKUJI_ARTIFACTS_DIR"), "/operands.bin"));
+    const SITES: &[u8] = crate::artifacts::bytes!("sites.bin");
+    const OPERANDS: &[u8] = crate::artifacts::bytes!("operands.bin");
     let offset = pa.wrapping_sub(ENTRY) as usize;
     if let Some(site) = SITES.get(offset..).and_then(|s| s.first_chunk()) {
         let entry = u32::from_le_bytes(*site);

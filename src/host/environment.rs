@@ -93,6 +93,32 @@ pub(super) fn home_directory() -> Option<PathBuf> {
     env::home_dir()
 }
 
+pub(crate) fn use_curl() -> bool {
+    env::var_os("KAKUJI_USE_CURL").as_deref() == Some(OsStr::new("1"))
+}
+
+pub(super) fn for_curl(command: &mut Command) {
+    // Only inherit settings used to find curl, the host's trust store and
+    // HTTPS proxy. In particular, never inherit TLS session key logging.
+    command.env_clear();
+    for name in [
+        "PATH",
+        "CURL_CA_BUNDLE",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ] {
+        if let Some(value) = env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+}
+
 #[cfg(not(any(target_os = "macos", windows)))]
 pub(super) fn xdg_data_home() -> Option<PathBuf> {
     env::var_os(XDG_DATA_HOME).map(PathBuf::from)

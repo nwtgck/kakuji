@@ -151,10 +151,31 @@ printf 'hello\n' | kakuji exec ./dev.sock -- wc -c
 A single connection can carry multiple commands and live events.
 
 - `exec` starts a command with its own input and output streams, working directory and environment.
-- `fs.read`, `fs.write` and `fs.chmod` let you transfer files and run an uploaded program even in [a guest started without an image](docs/usage.md#start-a-guest-without-a-main-command).
-- `socket.connect` and `socket.listen` let a client [forward connections in either direction](docs/usage.md#forward-connections-through-a-control-client).
+- `fs.write` and `fs.read` let you [upload a program and retrieve its output files](docs/usage.md#start-a-guest-without-a-main-command) without mounting any host files. Use `fs.chmod` to make the program executable.
+- `socket.connect` and `socket.listen` let a client [forward connections in either direction](docs/usage.md#forward-connections-through-a-control-client) after the guest starts.
 - `inspect` lists processes and reports memory usage even if the image has no `ps` or `free`.
+- `process.inspect` and `process.signal` let you check the status of a guest process and send it a signal.
 - `events.subscribe` lets you see when a program tries to reach a blocked destination or calls an unsupported syscall.
+
+### Run BusyBox without a container image
+
+Place a statically linked BusyBox binary for Linux ARM64 at `./busybox`. Boot the guest with read-only access to just that file.
+
+```bash
+kakuji run --control 8080 --idle --mount ./busybox=/busybox
+```
+
+From another terminal, check the guest kernel and create a file. The next command can read it because all three commands run in the same guest.
+
+```bash
+kakuji exec 8080 -- /busybox uname -sm
+# Linux aarch64
+kakuji exec 8080 -- /busybox sh -c 'echo hello > /tmp/message'
+kakuji exec 8080 -- /busybox cat /tmp/message
+# hello
+```
+
+Anyone who can connect to `127.0.0.1:8080` can control this guest. Press Ctrl+C in the first terminal to stop it.
 
 ### How to connect
 
@@ -211,6 +232,7 @@ kakuji control spec
 kakuji control spec exec
 kakuji control spec inspect --json
 kakuji control spec events subscribe
+kakuji control spec --all --json
 ```
 
 [Control examples](docs/usage.md#run-another-command-in-a-guest) · [All operations](src/cli/test/resources/spec/overview.txt) · [Full specification](src/cli/test/resources/spec/all.txt)
@@ -321,18 +343,15 @@ Kakuji [translates Linux to safe Rust](tools/kernel-build/) at build time. A [so
 
 Kakuji allocates memory on demand and can return free pages to the host while the guest runs. Each guest has one virtual CPU. Some ARM64 instructions and devices are still unsupported.
 
-## Security
-
-Kakuji is under active development. Its isolation has not been independently audited. On Linux, Kakuji uses Landlock and seccomp as additional protections when available.
-
-TCP and HTTP control endpoints and the GUI have no authentication or encryption. Anyone who can connect can control the guest. Share only the files and services you intend to expose.
-
 ## Development
 
 [Build from source](docs/development.md#build) · [Run tests](docs/development.md#tests) · [CLI guide](docs/usage.md)
 
 ## Licenses
 
-Kakuji's original code is available under the [MIT License](LICENSE). The embedded Linux kernel, [kernel overlay](kernel/overlay/) and [kernel patches](kernel/patches/) are subject to [GPLv2](https://docs.kernel.org/process/license-rules.html). Other components retain their own licenses, including [musl](LICENSES/musl-COPYRIGHT) and the [viewer](assets/gui/NOTICE).
+Kakuji's source code and prebuilt binaries are both available for free under open source licenses.
 
-Each ZIP includes `LICENSE`, third-party notices in `LICENSES/` and the source revisions in `REVISIONS`. Download `kakuji-source-with-linux.tar.gz` from the same release or Actions run for the matching source, including the pinned Linux tree and build scripts. GitHub's automatic source downloads omit the Linux submodule.
+- **Source code** — Kakuji's original code uses the [MIT License](LICENSE).
+- **Prebuilt binaries** — Each executable includes Linux and is distributed as a whole under [GPLv2 only](https://opensource.org/license/gpl-2-0).
+
+For the corresponding source, download `kakuji-source-with-linux.tar.gz` from the same release or Actions run. GitHub's automatic source downloads omit the Linux submodule. [License details](docs/distribution/licenses.md)

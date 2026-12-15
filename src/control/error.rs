@@ -19,9 +19,7 @@ pub(crate) enum ControlError {
     #[error(transparent)]
     Format(#[from] std::fmt::Error),
     #[error(transparent)]
-    Value(#[from] ciborium::value::Error),
-    #[error(transparent)]
-    Encode(#[from] ciborium::ser::Error<std::io::Error>),
+    Encode(#[from] serde::de::value::Error),
     #[error(transparent)]
     Os(#[from] rustix::io::Errno),
     #[error(transparent)]
@@ -43,7 +41,6 @@ impl ControlError {
             | Self::UnknownMethod(_)
             | Self::Json(_)
             | Self::Format(_)
-            | Self::Value(_)
             | Self::Encode(_)
             | Self::Os(_)
             | Self::Request(_)

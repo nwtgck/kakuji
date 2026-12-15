@@ -3,10 +3,9 @@ use super::{FLAGS, HandleOp, Resource};
 use crate::control::ControlResult;
 use crate::diagnostic::{DiagnosticError, bail, ensure};
 use std::borrow::Cow;
-use std::io::{Cursor, ErrorKind};
 
+use super::cbor::{self, Decoder, Value};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use ciborium::Value;
 use serde::{Deserialize, Serialize};
 
 use super::super::bridge::{CHUNK, MAX_ARGS, Snapshot};
@@ -18,8 +17,11 @@ use super::{ExecOptions, FileAction, Format, MAX_FRAME, MAX_ID, Message, Request
 mod test;
 
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields, bound(deserialize = "T: Deserialize<'de>"))]
-struct Frame<T = Value> {
+#[serde(
+    deny_unknown_fields,
+    bound(deserialize = "T: Deserialize<'de>, R: Deserialize<'de>, E: Deserialize<'de>")
+)]
+struct Frame<T = Value, R = Value, E = Value> {
     jsonrpc: Cow<'static, str>,
     // A null ID is reserved for errors whose request could not be identified.
     #[serde(
@@ -45,13 +47,13 @@ struct Frame<T = Value> {
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
-    result: Option<Value>,
+    result: Option<R>,
     #[serde(
         default,
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
-    error: Option<Value>,
+    error: Option<E>,
 }
 
 fn safe(value: u64) -> Result<u64, DiagnosticError> {
@@ -76,7 +78,7 @@ enum CallError {
     #[error(transparent)]
     Invalid(#[from] DiagnosticError),
     #[error(transparent)]
-    Field(#[from] ciborium::value::Error),
+    Field(#[from] serde::de::value::Error),
     #[error(transparent)]
     Base64(#[from] base64::DecodeError),
 }
@@ -107,7 +109,26 @@ fn encode_arg(format: Format, arg: Vec<u8>) -> Value {
     }
 }
 
-impl Frame<Params> {
+// Typed replies avoid a second in-memory copy of snapshots and file data.
+macro_rules! replies {
+    ($($ty:ident),+ $(,)?) => {
+        #[derive(Serialize)]
+        #[serde(untagged)]
+        enum Reply { $($ty($ty),)+ }
+        $(impl From<$ty> for Reply {
+            fn from(value: $ty) -> Self { Self::$ty(value) }
+        })+
+    };
+}
+
+replies! {
+    SocketReady, Started, ShuttingDown, Subscription, Snapshot, Selected,
+    Status, Opened, ReadResult, WriteResult, Position, ProcessDetails, ProcessTable,
+}
+
+type Outgoing = Frame<Params, Reply, Fault>;
+
+impl Outgoing {
     fn new(id: Option<u64>) -> Self {
         Self {
             jsonrpc: "2.0".into(),
@@ -128,17 +149,17 @@ impl Frame<Params> {
         }
     }
 
-    fn reply(id: u64, result: impl Serialize) -> ControlResult<Self> {
-        Ok(Self {
-            result: Some(Value::serialized(&result)?),
+    fn reply(id: u64, result: impl Into<Reply>) -> Self {
+        Self {
+            result: Some(result.into()),
             ..Self::new(Some(id))
-        })
+        }
     }
 
     fn from_message(format: Format, message: Message) -> ControlResult<Self> {
         Ok(match message {
             Message::Resource { id, op } => resources::call(format, id, op),
-            Message::Outcome { id, value } => return resources::reply(format, id, value),
+            Message::Outcome { id, value } => resources::reply(format, id, value),
             Message::File { id, path, action } => resources::path_call(format, id, path, action),
             Message::SocketOpen {
                 id,
@@ -151,7 +172,7 @@ impl Frame<Params> {
                 SocketAction::Bind => Self::call(Some(id), SocketBind { kind, address }),
             },
             Message::SocketReady { id, stream, local } => {
-                return Self::reply(id, SocketReady { stream, local });
+                Self::reply(id, SocketReady { stream, local })
             }
             Message::SocketAccepted {
                 listener,
@@ -194,11 +215,9 @@ impl Frame<Params> {
                 },
             ),
             Message::Shutdown { id } => Self::call(Some(id), Shutdown {}),
-            Message::ShuttingDown { id } => {
-                return Self::reply(id, ShuttingDown { stopping: true });
-            }
+            Message::ShuttingDown { id } => Self::reply(id, ShuttingDown { stopping: true }),
             Message::Inspect { id } => Self::call(Some(id), Inspect {}),
-            Message::Snapshot { id, snapshot } => return Self::reply(id, snapshot),
+            Message::Snapshot { id, snapshot } => Self::reply(id, snapshot),
             Message::Subscribe { id, events } => Self::call(
                 Some(id),
                 Subscribe {
@@ -207,7 +226,7 @@ impl Frame<Params> {
             ),
             Message::Unsubscribe { id } => Self::call(Some(id), Unsubscribe {}),
             Message::Subscription { id, subscribed } => {
-                return Self::reply(id, Subscription { subscribed });
+                Self::reply(id, Subscription { subscribed })
             }
             Message::Event { record } => {
                 ensure!(record.is_object(), "Expected an event record object");
@@ -215,7 +234,7 @@ impl Frame<Params> {
             }
             Message::Dropped { count } => Self::call(None, Dropped { count }),
             Message::Hello { id, accept } => Self::call(Some(id), Hello { accept }),
-            Message::Selected { id, format } => return Self::reply(id, Selected { format }),
+            Message::Selected { id, format } => Self::reply(id, Selected { format }),
             Message::Exec {
                 id,
                 argv,
@@ -243,16 +262,16 @@ impl Frame<Params> {
             }
             Message::Started { id, stream } => {
                 ensure!(stream != 0, "Stream 0 is reserved for the main command");
-                return Self::reply(
+                Self::reply(
                     id,
                     Started {
                         stream: safe(stream)?,
                     },
-                );
+                )
             }
             Message::Error { id, code, message } => Self {
                 id: Some(id),
-                error: Some(Value::serialized(&Fault { code, message })?),
+                error: Some(Fault { code, message }),
                 ..Self::new(None)
             },
             Message::Data { stream, fd, bytes } => {
@@ -378,40 +397,8 @@ impl Frame {
                     ) => Err(err(-32602, &e.to_string())),
                 }
             }
-            (Some(Some(id)), None, None, Some(result), None) => {
-                if let Ok(SocketReady { stream, local }) = result.deserialized() {
-                    if !(1..=MAX_ID).contains(&stream) {
-                        return Err(err(-32600, "Invalid socket stream"));
-                    }
-                    Ok(Message::SocketReady { id, stream, local })
-                } else if let Ok(Started { stream }) = result.deserialized() {
-                    if !(1..=MAX_ID).contains(&stream) {
-                        return Err(err(-32600, "Invalid execution stream"));
-                    }
-                    Ok(Message::Started { id, stream })
-                } else if let Ok(ShuttingDown { stopping: true }) = result.deserialized() {
-                    Ok(Message::ShuttingDown { id })
-                } else if let Ok(Subscription { subscribed }) = result.deserialized() {
-                    Ok(Message::Subscription { id, subscribed })
-                } else if let Some(value) = resources::outcome(format, &result) {
-                    Ok(Message::Outcome { id, value })
-                } else if let Ok(snapshot) = result.deserialized() {
-                    // Both counters are required even when their value is null.
-                    // Serde alone also accepts omitted Option fields.
-                    if !result
-                        .as_map()
-                        .is_some_and(|fields| fields.len() == Snapshot::FIELDS.len())
-                    {
-                        return Err(err(-32600, "Incomplete inspection result"));
-                    }
-                    Ok(Message::Snapshot { id, snapshot })
-                } else {
-                    let Selected { format } = result
-                        .deserialized()
-                        .map_err(|_| err(-32600, "Invalid control result"))?;
-                    Ok(Message::Selected { id, format })
-                }
-            }
+            (Some(Some(id)), None, None, Some(result), None) => decode_reply(format, id, result)
+                .ok_or_else(|| err(-32600, "Invalid control result")),
             (Some(id), None, None, None, Some(error)) => {
                 let Fault { code, message } = error
                     .deserialized()
@@ -421,6 +408,50 @@ impl Frame {
             _ => Err(err(-32600, "Invalid control message")),
         }
     }
+}
+
+// Select one result shape before consuming its fields. Serde still checks
+// all keys, types and required fields, including contradictory combinations.
+fn decode_reply(format: Format, id: u64, result: Value) -> Option<Message> {
+    let Value::Map(fields) = &result else {
+        return None;
+    };
+    let has = |name| fields.iter().any(|(key, _)| key.as_text() == Some(name));
+    Some(if has("errno") {
+        Message::Outcome {
+            id,
+            value: resources::outcome(format, result)?,
+        }
+    } else if has("local") {
+        let SocketReady { stream, local } = result.deserialized().ok()?;
+        if !(1..=MAX_ID).contains(&stream) {
+            return None;
+        }
+        Message::SocketReady { id, stream, local }
+    } else if has("stream") {
+        let Started { stream } = result.deserialized().ok()?;
+        if !(1..=MAX_ID).contains(&stream) {
+            return None;
+        }
+        Message::Started { id, stream }
+    } else if has("stopping") {
+        let ShuttingDown { stopping: true } = result.deserialized().ok()? else {
+            return None;
+        };
+        Message::ShuttingDown { id }
+    } else if has("subscribed") {
+        let Subscription { subscribed } = result.deserialized().ok()?;
+        Message::Subscription { id, subscribed }
+    } else if has("processes") && fields.len() == Snapshot::FIELDS.len() {
+        // Both counters are required even when their value is null.
+        Message::Snapshot {
+            id,
+            snapshot: result.deserialized().ok()?,
+        }
+    } else {
+        let Selected { format } = result.deserialized().ok()?;
+        Message::Selected { id, format }
+    })
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -467,10 +498,13 @@ pub(in crate::control) fn http_call(
     let mut params: Value = match format {
         Format::Json => serde_json::from_slice(bytes).map_err(|_| HttpCallError::Invalid)?,
         Format::Cbor => {
-            let mut reader = Cursor::new(bytes);
-            let params = ciborium::de::from_reader_with_recursion_limit(&mut reader, 16)
-                .map_err(|_| HttpCallError::Invalid)?;
-            if reader.position() as usize != bytes.len() {
+            let Some((params, used)) = Decoder::default()
+                .next(bytes)
+                .map_err(|_| HttpCallError::Invalid)?
+            else {
+                return Err(HttpCallError::Invalid);
+            };
+            if used != bytes.len() {
                 return Err(HttpCallError::Invalid);
             }
             params
@@ -941,7 +975,7 @@ pub(crate) fn encode(format: Format, message: Message) -> ControlResult<Vec<u8>>
             serde_json::to_writer(&mut out, &frame)?;
             out.push(b'\n');
         }
-        Format::Cbor => ciborium::into_writer(&frame, &mut out)?,
+        Format::Cbor => cbor::write(&mut out, &frame)?,
     }
     ensure!(out.len() <= MAX_FRAME, "Control message too large");
     Ok(out)
@@ -949,85 +983,83 @@ pub(crate) fn encode(format: Format, message: Message) -> ControlResult<Vec<u8>>
 
 // Parse exactly one item. Use the same bounded slice for complete and partial
 // frames so a second item can follow the first in the same read.
+#[cfg(test)]
 pub(crate) fn decode(format: Format, bytes: &[u8]) -> ControlResult<Option<(Message, usize)>> {
-    decode_frame(format, bytes).map_err(crate::control::ControlError::Request)
+    Decoder::default().decode(format, bytes)
 }
 
-// A server must distinguish a bad complete frame from a lost frame boundary.
-// A client waiting for a specific response can propagate either failure.
-pub(in crate::control) fn decode_frame(
-    format: Format,
-    bytes: &[u8],
-) -> Result<Option<(Message, usize)>, RequestError> {
-    let bytes = &bytes[..bytes.len().min(MAX_FRAME)];
-    let parse_error = |consumed| RequestError {
-        consumed,
-        reply: true,
-        id: None,
-        code: -32700,
-        message: "Invalid control encoding".into(),
-    };
-    let invalid = |consumed| RequestError {
-        consumed: Some(consumed),
-        reply: true,
-        id: None,
-        code: -32600,
-        message: "Invalid control message structure".into(),
-    };
-    let incomplete = || {
-        if bytes.len() == MAX_FRAME {
-            Err(RequestError {
-                message: "Control message too large".into(),
-                ..parse_error(None)
-            })
-        } else {
-            Ok(None)
-        }
-    };
-    let (frame, consumed): (Frame, _) = match format {
-        Format::Json => {
-            let Some(end) = bytes.iter().position(|&b| b == b'\n') else {
-                return incomplete();
-            };
-            // Serde also accepts positional arrays for a struct. RPC frames
-            // must always be objects, including when fields are in order.
-            let line = &bytes[..end];
-            if line.trim_ascii_start().starts_with(b"[") {
-                return Err(invalid(end + 1));
+impl Decoder {
+    pub(crate) fn decode(
+        &mut self,
+        format: Format,
+        bytes: &[u8],
+    ) -> ControlResult<Option<(Message, usize)>> {
+        self.decode_frame(format, bytes)
+            .map_err(crate::control::ControlError::Request)
+    }
+
+    // A server must distinguish a bad complete frame from a lost frame boundary.
+    // A client waiting for a specific response can propagate either failure.
+    pub(in crate::control) fn decode_frame(
+        &mut self,
+        format: Format,
+        bytes: &[u8],
+    ) -> Result<Option<(Message, usize)>, RequestError> {
+        let bytes = &bytes[..bytes.len().min(MAX_FRAME)];
+        let parse_error = |consumed| RequestError {
+            consumed,
+            reply: true,
+            id: None,
+            code: -32700,
+            message: "Invalid control encoding".into(),
+        };
+        let invalid = |consumed| RequestError {
+            consumed: Some(consumed),
+            reply: true,
+            id: None,
+            code: -32600,
+            message: "Invalid control message structure".into(),
+        };
+        let incomplete = || {
+            if bytes.len() == MAX_FRAME {
+                Err(RequestError {
+                    message: "Control message too large".into(),
+                    ..parse_error(None)
+                })
+            } else {
+                Ok(None)
             }
-            let frame = serde_json::from_slice(line).map_err(|e| {
-                if e.is_data() {
-                    invalid(end + 1)
-                } else {
-                    parse_error(Some(end + 1))
-                }
-            })?;
-            (frame, end + 1)
-        }
-        Format::Cbor => {
-            let mut input = Cursor::new(bytes);
-            let frame = match ciborium::de::from_reader_with_recursion_limit(&mut input, 16) {
-                Ok(frame) => frame,
-                Err(ciborium::de::Error::Io(e)) if e.kind() == ErrorKind::UnexpectedEof => {
+        };
+        let (frame, consumed): (Frame, _) = match format {
+            Format::Json => {
+                let Some(end) = bytes.iter().position(|&b| b == b'\n') else {
                     return incomplete();
+                };
+                // Serde also accepts positional arrays for a struct. RPC frames
+                // must always be objects, including when fields are in order.
+                let line = &bytes[..end];
+                if line.trim_ascii_start().starts_with(b"[") {
+                    return Err(invalid(end + 1));
                 }
-                Err(ciborium::de::Error::Semantic(..)) => {
-                    // A type error can occur halfway through a map. Check
-                    // the boundary of the whole item before skipping it.
-                    input.set_position(0);
-                    match ciborium::de::from_reader_with_recursion_limit::<Value, _>(&mut input, 16)
-                    {
-                        Ok(_) => return Err(invalid(input.position() as usize)),
-                        Err(ciborium::de::Error::Io(e)) if e.kind() == ErrorKind::UnexpectedEof => {
-                            return incomplete();
-                        }
-                        Err(_) => return Err(parse_error(None)),
+                let frame = serde_json::from_slice(line).map_err(|e| {
+                    if e.is_data() {
+                        invalid(end + 1)
+                    } else {
+                        parse_error(Some(end + 1))
                     }
-                }
-                Err(_) => return Err(parse_error(None)),
-            };
-            (frame, input.position() as usize)
-        }
-    };
-    Ok(Some((frame.message(format, consumed)?, consumed)))
+                })?;
+                (frame, end + 1)
+            }
+            Format::Cbor => {
+                // Check the complete item before interpreting the schema. An
+                // invalid field must not discard the next item in the sequence.
+                let Some((value, used)) = self.next(bytes).map_err(|_| parse_error(None))? else {
+                    return incomplete();
+                };
+                let frame = Frame::deserialize(value).map_err(|_| invalid(used))?;
+                (frame, used)
+            }
+        };
+        Ok(Some((frame.message(format, consumed)?, consumed)))
+    }
 }

@@ -1,6 +1,7 @@
 mod error;
 pub(crate) use error::{HostError, HostResult};
 pub(crate) mod channel;
+pub(crate) mod curl;
 pub(crate) mod data_dir;
 pub(crate) mod egress;
 pub(crate) mod environment;

@@ -64,6 +64,14 @@ kakuji run ./ubuntu.kakuji -- ls -la
 
 Pulling an image uses the host network. Guest network access still requires explicit permission. Each run starts a fresh guest.
 
+Set `KAKUJI_USE_CURL=1` on the host to use `curl` from the host's `PATH` for registry downloads. This works even on CPUs that lack the instructions required for built-in TLS.
+
+```bash
+KAKUJI_USE_CURL=1 kakuji pull --image alpine:3
+```
+
+Only the value `1` selects the host command. Otherwise Kakuji uses built-in TLS and reports an error if the CPU is unsupported. Kakuji never switches clients after a connection or certificate error. Local archives, prepared files and previously pulled images used with `--pull never` work without `curl`.
+
 ### Docker-style commands
 
 Use `container` or its alias `cont` for Docker-style options. Images pulled through either interface are available to both.

@@ -188,17 +188,44 @@ fn unix_stream_shares_the_guest_and_separates_executions() -> anyhow::Result<()>
     Ok(())
 }
 
+#[path = "../../src/control/wire/cbor/decode.rs"]
+mod cbor;
+
 #[test]
 #[ignore = "requires a linux/arm64 Python image tar"]
 fn stdio_switches_to_cbor_and_drains_after_pipe_eof() -> anyhow::Result<()> {
-    use ciborium::Value as Cbor;
+    use cbor::Value as Cbor;
+
     fn field<'a>(map: &'a Cbor, key: &str) -> anyhow::Result<&'a Cbor> {
-        let map = map.as_map().context("Expected a map")?;
+        let Cbor::Map(map) = map else {
+            anyhow::bail!("Expected a map")
+        };
         let (_, value) = map
             .iter()
-            .find(|(k, _)| k.as_text() == Some(key))
+            .find(|(k, _)| matches!(k, Cbor::Text(s) if s == key))
             .with_context(|| format!("Missing {key}"))?;
         Ok(value)
+    }
+
+    fn text(value: &Cbor) -> anyhow::Result<&str> {
+        let Cbor::Text(s) = value else {
+            anyhow::bail!("Expected text")
+        };
+        Ok(s)
+    }
+
+    fn receive(reader: &mut impl std::io::Read, buf: &mut Vec<u8>) -> anyhow::Result<Cbor> {
+        let mut decoder = cbor::Decoder::default();
+        loop {
+            if let Some((value, n)) = decoder.next(buf)? {
+                buf.drain(..n);
+                return Ok(value);
+            }
+            let mut part = [0; 4096];
+            let n = reader.read(&mut part)?;
+            ensure!(n != 0, "Truncated CBOR");
+            buf.extend_from_slice(&part[..n]);
+        }
     }
 
     let mut run = Guest(
@@ -223,65 +250,53 @@ fn stdio_switches_to_cbor_and_drains_after_pipe_eof() -> anyhow::Result<()> {
         serde_json::from_str::<Value>(&hello)?["result"]["format"],
         "cbor-seq"
     );
-    let inspect = Cbor::Map(vec![
-        ("jsonrpc".into(), "2.0".into()),
-        ("method".into(), "inspect".into()),
-        ("id".into(), 2.into()),
-    ]);
-    ciborium::into_writer(&inspect, &mut input)?;
-    let snapshot: Cbor = ciborium::from_reader(&mut output)?;
-    assert_eq!(field(&snapshot, "id")?, &Cbor::from(2));
+    // Independent byte fixtures. The client sends an inspect request and
+    // then one 8192-byte data notification, split across multiple writes.
+    input.write_all(b"\xa3\x67jsonrpc\x632.0\x66method\x67inspect\x62id\x02")?;
+    let mut buffer = Vec::new();
+    let snapshot = receive(&mut output, &mut buffer)?;
+    assert_eq!(field(&snapshot, "id")?, &Cbor::Unsigned(2));
     let result = field(&snapshot, "result")?;
-    let tasks = field(result, "processes")?
-        .as_array()
-        .context("Guest processes")?;
+    let Cbor::Array(tasks) = field(result, "processes")? else {
+        anyhow::bail!("Expected guest processes")
+    };
     assert!(
         tasks
             .iter()
-            .any(|task| field(task, "name").is_ok_and(|name| name.as_text() == Some("cat")))
+            .any(|task| field(task, "name").and_then(text).ok() == Some("cat"))
     );
     let bytes: Vec<_> = (0u8..=255).cycle().take(8192).collect();
-    let frame = Cbor::Map(vec![
-        ("jsonrpc".into(), "2.0".into()),
-        ("method".into(), "data".into()),
-        (
-            "params".into(),
-            Cbor::Map(vec![
-                ("fd".into(), "stdin".into()),
-                ("stream".into(), 0.into()),
-                ("data".into(), Cbor::Bytes(bytes.clone())),
-            ]),
-        ),
-    ]);
-    ciborium::into_writer(&frame, &mut input)?;
+    input.write_all(b"\xa3\x67jsonrpc\x632.0\x66method\x64data\x66params\xa3\x62fd\x65stdin\x66stream\x00\x64data\x59\x20\x00")?;
+    for part in bytes.chunks(511) {
+        input.write_all(part)?;
+    }
     drop(input);
     let mut result = Vec::new();
     let mut closed = [false; 2];
     loop {
-        let event: Cbor = ciborium::from_reader(&mut output)?;
+        let event = receive(&mut output, &mut buffer)?;
         let params = field(&event, "params")?;
-        assert_eq!(field(params, "stream")?, &Cbor::from(0));
-        match field(&event, "method")?.as_text() {
-            Some("data") => {
-                assert_eq!(field(params, "fd")?.as_text(), Some("stdout"));
+        assert_eq!(field(params, "stream")?, &Cbor::Unsigned(0));
+        match text(field(&event, "method")?)? {
+            "data" => {
+                assert_eq!(text(field(params, "fd")?)?, "stdout");
                 assert!(!closed[0]);
-                result.extend_from_slice(
-                    field(params, "data")?
-                        .as_bytes()
-                        .context("Expected bytes")?,
-                );
+                let Cbor::Bytes(data) = field(params, "data")? else {
+                    anyhow::bail!("Expected bytes")
+                };
+                result.extend_from_slice(data);
             }
-            Some("eof") => {
-                let index = match field(params, "fd")?.as_text() {
-                    Some("stdout") => 0,
-                    Some("stderr") => 1,
+            "eof" => {
+                let index = match text(field(params, "fd")?)? {
+                    "stdout" => 0,
+                    "stderr" => 1,
                     _ => anyhow::bail!("Invalid EOF"),
                 };
                 assert!(!closed[index]);
                 closed[index] = true;
             }
-            Some("exit") => {
-                assert_eq!(field(params, "code")?, &Cbor::from(0));
+            "exit" => {
+                assert_eq!(field(params, "code")?, &Cbor::Unsigned(0));
                 break;
             }
             _ => anyhow::bail!("Unexpected frame {event:?}"),

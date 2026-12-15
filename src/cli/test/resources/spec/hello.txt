@@ -13,6 +13,8 @@ Start with one UTF-8 JSON-RPC 2.0 object per LF-terminated line. Batch arrays ar
 
 The optional hello must be first. Wait for its JSON reply before switching both directions. Without hello, keep using ndjson. With cbor-seq, send a sequence of individual CBOR maps with the same keys, including jsonrpc, without line delimiters.
 
+Use CBOR maps with text keys. Control accepts definite and indefinite lengths for maps, arrays, UTF-8 text and byte strings. Each text chunk must be valid UTF-8. Other values are booleans, null, integers from -2^63 to 2^64-1 and finite floats, subject to each field's type. Only the optional outer tag 55799 is supported. Limit each item to 16 nested containers (including indefinite strings) and 16384 values (including keys, containers and tags, excluding string chunks). Invalid encoding or exceeding these limits ends the direct connection.
+
 Requests carry a nonnegative integer id. Keep it unique until the result or error arrives. Notifications omit id and expect no reply. Stream numbers belong to one connection. Multiple executions can overlap.
 
 Limits

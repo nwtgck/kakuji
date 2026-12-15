@@ -31,6 +31,7 @@ const ENDPOINTS: &str = "For direct control use a Unix socket path, unix:PATH, a
 const STDIO: &str = "With run --control stdio: the controller uses stdin and stdout. Send a JSON request or notification first to enable output. When a main command is present, stream 0 carries its data without a terminal. Closing the input pipe ends input on all streams. Read until exit for a main command or EOF for an idle guest. Socket endpoints keep the main command on its original streams.";
 const FRAMING: &str = "Start with one UTF-8 JSON-RPC 2.0 object per LF-terminated line. Batch arrays are unsupported.";
 const HELLO: &str = "The optional hello must be first. Wait for its JSON reply before switching both directions. Without hello, keep using ndjson. With cbor-seq, send a sequence of individual CBOR maps with the same keys, including jsonrpc, without line delimiters.";
+const CBOR: &str = "Use CBOR maps with text keys. Control accepts definite and indefinite lengths for maps, arrays, UTF-8 text and byte strings. Each text chunk must be valid UTF-8. Other values are booleans, null, integers from -2^63 to 2^64-1 and finite floats, subject to each field's type. Only the optional outer tag 55799 is supported. Limit each item to 16 nested containers (including indefinite strings) and 16384 values (including keys, containers and tags, excluding string chunks). Invalid encoding or exceeding these limits ends the direct connection.";
 const IDS: &str = "Requests carry a nonnegative integer id. Keep it unique until the result or error arrives. Notifications omit id and expect no reply. Stream numbers belong to one connection. Multiple executions can overlap.";
 const ARGUMENTS: &str = "The command starts with the initial guest user, working directory and environment. Optional cwd and env apply only to this command. Each env entry adds or replaces a guest variable. No host variables are inherited. Default TERM=xterm applies only to terminal commands. Explicit settings take precedence. Arguments use text strings. For non-UTF-8 arguments use a JSON object with a single base64 key or a CBOR byte string. Arguments must contain no NUL bytes. The program name must be nonempty.";
 const INPUT: &str = "Wait for result.stream before sending input. Use data and eof for stdin. Send base64 with the standard alphabet and padding. The server can send output before stdin closes. On a terminal, eof sends the configured EOF character in canonical mode. It sends no bytes in raw mode.";
@@ -41,6 +42,7 @@ const CLOSE: &str = "Closing a connection cancels its commands and releases its 
 const HTTP: &[&str] = &[
     "Start with run --control http://127.0.0.1:8080 or http+unix:./dev.sock. A bare port uses direct TCP. The exec CLI uses direct endpoints. HTTP is local, unencrypted and unauthenticated. Anyone who can connect can run guest commands and access shared files.",
     "Send one HTTP/1.1 POST per connection. Use the listener address in Host or localhost for a Unix socket. No protocol upgrade or hello is needed. Use Content-Type application/json or application/cbor for a single parameter object without a JSON-RPC wrapper.",
+    "See kakuji control spec hello for the CBOR types and limits.",
     "POST /exec takes the parameters of exec plus an optional boolean stdin (default false). The response starts with result.stream and continues with output, EOFs and exit or failed. Read the response while uploading input.",
     r#"  curl -N -H 'Content-Type: application/json' -d '{"argv":["echo","hello"]}' http://127.0.0.1:8080/exec"#,
     "POST /exec/{stream}/stdin sends one application/octet-stream body when stdin was requested. Content-Length and chunked transfer are supported. A successful upload ends input. POST /exec/{stream}/cancel takes an empty body. Both return 204 on acceptance. Read completion on the original response.",
@@ -63,6 +65,7 @@ const RULES: &[&str] = &[
     STDIO,
     FRAMING,
     HELLO,
+    CBOR,
     IDS,
     ARGUMENTS,
     INPUT,
@@ -545,7 +548,7 @@ impl Method {
             | Self::SocketShutdown
             | Self::SocketClose
             | Self::SocketClosed => &[SOCKETS, CONNECTIONS],
-            Self::Hello => &[FRAMING, HELLO, IDS],
+            Self::Hello => &[FRAMING, HELLO, CBOR, IDS],
             Self::Stat
             | Self::List
             | Self::Mkdir

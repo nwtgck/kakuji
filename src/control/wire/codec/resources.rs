@@ -1,14 +1,7 @@
 use super::super::{FileAction, HandleOp, Outcome, Resource};
 use super::*;
 
-type FrameResult = ControlResult<Frame<Params>>;
-
-pub(super) fn path_call(
-    format: Format,
-    id: u64,
-    path: Vec<u8>,
-    action: FileAction,
-) -> Frame<Params> {
+pub(super) fn path_call(format: Format, id: u64, path: Vec<u8>, action: FileAction) -> Outgoing {
     let id = Some(id);
     let path = encode_arg(format, path);
     match action {
@@ -73,7 +66,7 @@ pub(super) fn path_call(
     }
 }
 
-pub(super) fn call(format: Format, id: u64, op: Resource) -> Frame<Params> {
+pub(super) fn call(format: Format, id: u64, op: Resource) -> Outgoing {
     let id = Some(id);
     match op {
         Resource::Open { path, flags, mode } => Frame::call(
@@ -119,7 +112,7 @@ pub(super) fn call(format: Format, id: u64, op: Resource) -> Frame<Params> {
     }
 }
 
-pub(super) fn reply(format: Format, id: u64, value: Outcome) -> FrameResult {
+pub(super) fn reply(format: Format, id: u64, value: Outcome) -> Outgoing {
     match value {
         Outcome::Status(errno) => Frame::reply(id, Status { errno }),
         Outcome::Opened(handle) => Frame::reply(
@@ -171,59 +164,94 @@ pub(super) fn reply(format: Format, id: u64, value: Outcome) -> FrameResult {
 
 // A resource result always has errno. Successful values have one payload
 // field. Decode that field only after rejecting any other combination.
-pub(super) fn outcome(format: Format, value: &Value) -> Option<Outcome> {
-    value.as_map()?;
-    if let Ok(Status { errno }) = value.deserialized() {
-        return Some(Outcome::Status(errno));
-    }
-    if let Ok(Opened {
-        errno: 0,
-        handle: Some(handle),
-    }) = value.deserialized()
-        && (1..=MAX_ID).contains(&handle)
-    {
-        return Some(Outcome::Opened(handle));
-    }
-    if let Ok(ReadResult {
-        errno: Some(0),
-        stream: None,
-        data: Some(data),
-    }) = value.deserialized()
-    {
-        let bytes = arg(format, data).ok()?;
-        return (bytes.len() <= CHUNK).then_some(Outcome::Read(bytes));
-    }
-    if let Ok(WriteResult {
-        errno: Some(0),
-        stream: None,
-        count: Some(count),
-    }) = value.deserialized()
-        && count as usize <= CHUNK
-    {
-        return Some(Outcome::Written(count));
-    }
-    if let Ok(Position {
-        errno: 0,
-        offset: Some(offset),
-    }) = value.deserialized()
-    {
-        return Some(Outcome::Position(offset));
-    }
-    if let Ok(ProcessDetails {
-        errno: 0,
-        status: Some(status),
-    }) = value.deserialized()
-    {
-        return Some(Outcome::Process(status));
-    }
-    if let Ok(ProcessTable {
-        errno: 0,
-        processes: Some(processes),
-    }) = value.deserialized()
-    {
-        return Some(Outcome::Processes(processes));
-    }
-    None
+pub(super) fn outcome(format: Format, value: Value) -> Option<Outcome> {
+    let Value::Map(fields) = &value else {
+        return None;
+    };
+    let payload = fields
+        .iter()
+        .find(|(key, _)| key.as_text() != Some("errno"));
+    Some(match payload {
+        None => {
+            let Status { errno } = value.deserialized().ok()?;
+            Outcome::Status(errno)
+        }
+        Some((key, _)) => match key.as_text()? {
+            "handle" => {
+                let Opened {
+                    errno: 0,
+                    handle: Some(handle),
+                } = value.deserialized().ok()?
+                else {
+                    return None;
+                };
+                if !(1..=MAX_ID).contains(&handle) {
+                    return None;
+                }
+                Outcome::Opened(handle)
+            }
+            "data" => {
+                let ReadResult {
+                    errno: Some(0),
+                    stream: None,
+                    data: Some(data),
+                } = value.deserialized().ok()?
+                else {
+                    return None;
+                };
+                let bytes = arg(format, data).ok()?;
+                if bytes.len() > CHUNK {
+                    return None;
+                }
+                Outcome::Read(bytes)
+            }
+            "count" => {
+                let WriteResult {
+                    errno: Some(0),
+                    stream: None,
+                    count: Some(count),
+                } = value.deserialized().ok()?
+                else {
+                    return None;
+                };
+                if count as usize > CHUNK {
+                    return None;
+                }
+                Outcome::Written(count)
+            }
+            "offset" => {
+                let Position {
+                    errno: 0,
+                    offset: Some(offset),
+                } = value.deserialized().ok()?
+                else {
+                    return None;
+                };
+                Outcome::Position(offset)
+            }
+            "status" => {
+                let ProcessDetails {
+                    errno: 0,
+                    status: Some(status),
+                } = value.deserialized().ok()?
+                else {
+                    return None;
+                };
+                Outcome::Process(status)
+            }
+            "processes" => {
+                let ProcessTable {
+                    errno: 0,
+                    processes: Some(processes),
+                } = value.deserialized().ok()?
+                else {
+                    return None;
+                };
+                Outcome::Processes(processes)
+            }
+            _ => return None,
+        },
+    })
 }
 
 pub(super) fn path(format: Format, value: Value) -> Result<Vec<u8>, CallError> {

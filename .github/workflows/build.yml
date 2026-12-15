@@ -61,9 +61,10 @@ jobs:
             -e CARGO_TARGET_DIR=/scratch/license-target -e CARGO_BUILD_BUILD_DIR=/scratch/license-build \
             ubuntu:24.04 bash -euo pipefail -s <<'OFFLINE'
 
-              # Compare the release dependency graphs with the reviewed baseline.
+              # Always require a clean review before publishing any artifacts.
               cargo test --manifest-path tools/check-licenses/Cargo.toml --frozen
-              cargo run --manifest-path tools/check-licenses/Cargo.toml --frozen
+              cargo run --manifest-path tools/check-licenses/Cargo.toml --frozen -- --strict
+              test ! -s tools/check-licenses/pending.txt
 
               # GitHub's generated source archive omits the Linux submodule.
               dir=/scratch/source/kakuji
@@ -79,6 +80,8 @@ jobs:
                 --sync tools/kernel-build/Cargo.toml --sync tools/check-licenses/Cargo.toml \
                 vendor > vendor-config.toml
               cat vendor-config.toml >> .cargo/config.toml
+              # The unmodified Graviola source includes an Apache-only x86-64 file.
+              test -s vendor/sha2-0.10.9/LICENSE-APACHE
               rust_docs="$(rustc --print sysroot)/share/doc/rust"
               cp -R "$rust_docs/licenses" LICENSES/rust
               cp "$rust_docs/COPYRIGHT-library.html" LICENSES/rust/
@@ -93,8 +96,17 @@ jobs:
               cp assets/gui/NOTICE assets/gui/node_modules/wland/LICENSE "$notices/LICENSES/wland/"
               find vendor -type f \( -iname 'LICENSE*' -o -iname 'COPYING*' -o -iname 'NOTICE*' \
                 -o -iname 'COPYRIGHT*' -o -name Cargo.toml \) -exec cp --parents -t "$notices" {} +
+              # The Graviola crates put their license choices in their READMEs.
+              # LICENSES/graviola-ISC.txt carries the matching copyright notices.
+              cp --parents -t "$notices" vendor/graviola-0.4.6/README.md
+              cp --parents -t "$notices/LICENSES" third-party/rustls-graviola/{Cargo.toml,README.md,KAKUJI.md}
               mv "$notices/vendor" "$notices/LICENSES/crates"
-              for file in musl-COPYRIGHT rust/COPYRIGHT-library.html linux/COPYING \
+              # CDLA-Permissive-2.0 section 2.1 requires the agreement with
+              # the certificate data. Check the source and binary notices.
+              roots=webpki-roots-1.0.12/LICENSE
+              test -s "vendor/$roots"
+              cmp "vendor/$roots" "$notices/LICENSES/crates/$roots"
+              for file in graviola-ISC.txt musl-COPYRIGHT rust/COPYRIGHT-library.html linux/COPYING \
                 linux/LICENSES/preferred/GPL-2.0 linux/LICENSES/exceptions/Linux-syscall-note \
                 wland/NOTICE wland/LICENSE; do
                 test -s "$notices/LICENSES/$file"
@@ -285,7 +297,7 @@ jobs:
             echo "$GITHUB_REF"
             echo "$ImageVersion"
             rustc -vV
-            git ls-tree HEAD -- .cargo .github/workflows/build.yml Cargo.toml Cargo.lock
+            git ls-tree HEAD -- .cargo .github/workflows/build.yml Cargo.toml Cargo.lock third-party
           } | shasum -a 256 | awk '{print "digest=" $1}' >> "$GITHUB_OUTPUT"
       # Cache only compiled dependencies. Rebuild Kakuji and its build script
       # every time to embed the guest and GUI from this run.
@@ -319,7 +331,22 @@ jobs:
             -e "CFLAGS_$triple=-idirafter /usr/include/$(gcc -dumpmachine) -idirafter /usr/include" \
             ubuntu:24.04 bash -eu -s <<'OFFLINE'
 
-              cargo build --release --frozen --target "$TARGET" --bin kakuji
+              if [[ "$TARGET" == x86_64-unknown-linux-musl ]]; then
+                # Inspect the actual link, including symbols stripped from the ZIP.
+                # The scalar x86-64 Keccak routine has file-specific terms.
+                cargo rustc --release --frozen --target "$TARGET" --bin kakuji -- -C link-arg=-Map=/scratch/kakuji.map
+                awk '
+                  /graviola::low::x86_64::/ { found = 1 }
+                  /sha3_keccak_f1600/ { print; blocked = 1 }
+                  END {
+                    if (!found) print "Missing Graviola symbols in link map"
+                    if (blocked) print "Unexpected Keccak routine in x86-64 release"
+                    exit (!found || blocked)
+                  }
+                ' /scratch/kakuji.map
+              else
+                cargo build --release --frozen --target "$TARGET" --bin kakuji
+              fi
 
           OFFLINE
       - name: '[OFFLINE] Build macOS executable'

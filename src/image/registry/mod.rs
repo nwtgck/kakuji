@@ -43,7 +43,7 @@ impl ImageStore {
         self.pull_from(
             executable,
             reference,
-            &client::Registry::new(reference),
+            &client::Registry::new(reference)?,
             progress,
         )
     }

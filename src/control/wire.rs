@@ -1,5 +1,6 @@
 // Control peers negotiate one representation per connection. The protocol and
 // the prepared image format can each change incompatibly and independently.
+mod cbor;
 mod codec;
 mod schema;
 mod spec;
@@ -7,8 +8,11 @@ mod spec;
 mod test;
 
 use super::bridge::{ExecOptions, Size};
-pub(super) use codec::{HttpCallError, decode_frame, http_call};
-pub(crate) use codec::{decode, encode};
+pub(crate) use cbor::Decoder;
+#[cfg(test)]
+pub(crate) use codec::decode;
+pub(crate) use codec::encode;
+pub(super) use codec::{HttpCallError, http_call};
 use serde::{Deserialize, Serialize};
 pub(crate) use spec::spec;
 

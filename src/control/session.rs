@@ -66,6 +66,7 @@ pub(super) struct Client {
     http_cancel: Option<Arc<AtomicBool>>,
     format: Format,
     next: u64,
+    decoder: wire::Decoder,
     input: Vec<u8>,
     output: VecDeque<Frame>,
     queued: usize,
@@ -101,6 +102,7 @@ impl Client {
             http_cancel: None,
             format: Format::Json,
             next: 1,
+            decoder: wire::Decoder::default(),
             input: Vec::new(),
             output: VecDeque::new(),
             queued: 0,
@@ -316,7 +318,7 @@ impl Client {
             if !self.can_process() {
                 return Ok(false);
             }
-            let (message, n) = match wire::decode_frame(self.format, &self.input) {
+            let (message, n) = match self.decoder.decode_frame(self.format, &self.input) {
                 Ok(Some(value)) => value,
                 Ok(None) if !self.read_done && self.input.len() < wire::MAX_FRAME => {
                     return Ok(false);
