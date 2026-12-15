@@ -8,9 +8,10 @@ Build the guest kernel on Linux ARM64. You need Git, tar, Rust and Cargo, Clang,
 
 Run the commands below from the repository root. Use a case-sensitive filesystem for the kernel build directory. The artifact output directory must not already exist.
 
-For a Git checkout, fetch the kernel and the locked GUI assets once. Skip this step if you extracted `kakuji-source-with-linux.tar.gz` on a case-sensitive filesystem. It includes Linux, the GUI assets and vendored Rust dependencies.
+For a Git checkout, sync the Linux submodule URL and fetch the pinned stable kernel and locked GUI assets. Skip this step if you extracted `kakuji-source-with-linux.tar.gz` on a case-sensitive filesystem. It includes Linux, the GUI assets and vendored Rust dependencies.
 
 ```bash
+git submodule sync -- kernel/linux
 git submodule update --init --depth 1 kernel/linux
 npm ci --prefix assets/gui --ignore-scripts
 ```
