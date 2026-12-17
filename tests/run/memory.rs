@@ -271,7 +271,13 @@ for name in [b'first ) worker', b'second']:
     fields = [None, None, None, *s.rsplit(b') ', 1)[1].split()]
     assert len(fields) == 53 and int(fields[4]) == os.getpid(), fields
     assert int(fields[23]) > 0 and int(fields[24]) > 0
-    assert fields[26:29] == [b'1', b'1', b'0'] and fields[45:52] == [b'0'] * 7
+    # The parent may read its dumpable child's address ranges. Linux
+    # masks these fields only when the reader lacks permission.
+    code, end_code, stack = map(int, fields[26:29])
+    data, end_data, brk, args, end_args, env, end_env = map(int, fields[45:52])
+    assert 0 < code < end_code and stack > 0
+    assert 0 < data <= end_data <= brk
+    assert 0 < args < end_args <= env <= end_env
     assert len(read(base + '/statm').split()) == 7
     info = dict(line.split(b':', 1) for line in read(base + '/status').splitlines())
     assert int(info[b'Pid']) == pid and int(info[b'PPid']) == os.getpid()
@@ -333,8 +339,8 @@ with mmap.mmap(fd, 4 * page, offset=page, trackfd=False) as m:
     sync(p, 1, ASYNC | SYNC, errno.EINVAL)
     sync(p, 1, 8, errno.EINVAL)
     sync(p, c.c_size_t(-page).value, SYNC, errno.ENOMEM)
-    # The pinned kernel rejects nonzero lengths that round up to zero.
-    sync(p, c.c_size_t(-1).value, SYNC, errno.ENOMEM)
+    # Linux rounds SIZE_MAX to zero before checking start + length.
+    sync(p, c.c_size_t(-1).value, SYNC)
     assert libc.mprotect(p + page, page, mmap.PROT_READ) == 0
     for flags in (0, ASYNC, SYNC, INVALIDATE, ASYNC | INVALIDATE, SYNC | INVALIDATE):
         sync(p, 3 * page + 1, flags)

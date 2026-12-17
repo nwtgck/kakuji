@@ -10,5 +10,6 @@ pub(crate) mod http;
 pub(crate) mod memory;
 pub(crate) mod mount;
 pub(crate) mod process;
+pub(crate) mod staged;
 mod tcp;
 pub(crate) mod terminal;

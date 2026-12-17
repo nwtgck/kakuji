@@ -231,7 +231,6 @@ pub(crate) fn run_worker(
         profile,
         network,
     } = options;
-    network.validate_forwards()?;
     let gui = gui.map(GuiListener::bind).transpose()?;
     let mut external = external
         .map(|config| config.bind(idle))
@@ -240,10 +239,6 @@ pub(crate) fn run_worker(
     ensure!(!idle || external.is_some(), "Idle guests require control");
     ensure!(image.is_some() || idle, "A guest command requires an image");
     let image = image.map(open_image).transpose()?;
-    ensure!(
-        event_log.is_none() || event_log != profile,
-        "Use separate paths for --event-log and --profile"
-    );
     let event_log = match event_log {
         // Duplicate the launcher's stream before PTY redirection. Reopening
         // /dev/stderr as a path can fail for pipes and Unix sockets.
@@ -616,9 +611,9 @@ pub(crate) fn prepare_worker(
                 .parent()
                 .filter(|path| !path.as_os_str().is_empty())
                 .unwrap_or(Path::new("."));
-            let staged = tempfile::NamedTempFile::new_in(parent)
+            let mut staged = super::staged::StagedFile::new_in(parent)
                 .map_err(|e| HostError::Io(e).context("Creating prepared image output"))?;
-            (staged.reopen()?, Some((staged, path)))
+            (staged.file().try_clone()?, Some((staged, path)))
         }
     };
     let mode = matches!(source, PrepareSource::Stored(_)).then_some("--stored");
@@ -640,9 +635,9 @@ pub(crate) fn prepare_worker(
     if code == 0
         && let Some((staged, path)) = staged
     {
-        staged.persist(&path).map_err(|e| {
-            HostError::Io(e.error).context(format!("Publishing {}", path.display()))
-        })?;
+        staged
+            .publish(&path)
+            .map_err(|e| HostError::Io(e).context(format!("Publishing {}", path.display())))?;
     }
     Ok(code)
 }
@@ -661,6 +656,43 @@ fn image_from_stdin() -> HostResult<File> {
     ensure!(size <= limit, "Expected an image tar of at most 1 GiB");
     file.rewind()?;
     Ok(file)
+}
+
+// Catch existing outputs and missing directories before pulling an image or
+// creating the other log. Never unlink a user path to roll back a failure.
+// The actual open must still use create_new even after this early check.
+pub(crate) fn validate_diagnostics(
+    event_log: Option<&Path>,
+    profile: Option<&Path>,
+) -> HostResult<()> {
+    let event_log = event_log.filter(|p| p.as_os_str() != "/dev/stderr");
+    let mut previous = None;
+    for (path, kind) in [(event_log, "event log"), (profile, "profile")] {
+        let Some(path) = path else { continue };
+        let diagnostic = |error| {
+            HostError::Io(error).context(format!("Creating guest {kind} {}", path.display()))
+        };
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => return Err(diagnostic(io::ErrorKind::AlreadyExists.into())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(diagnostic(error)),
+        }
+        // Compare a new file's destination even for spellings like "x" and "./x".
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let name = path
+            .file_name()
+            .ok_or_else(|| diagnostic(io::ErrorKind::InvalidInput.into()))?;
+        let output = parent.canonicalize().map_err(diagnostic)?.join(name);
+        ensure!(
+            previous.as_ref() != Some(&output),
+            "Use separate paths for --event-log and --profile"
+        );
+        previous = Some(output);
+    }
+    Ok(())
 }
 
 // Only the launcher resolves host paths. Never overwrite an image, follow

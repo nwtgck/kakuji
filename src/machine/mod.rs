@@ -4,7 +4,7 @@ mod boot;
 mod console;
 mod shares;
 
-use crate::host::memory::MIN_GUEST_MEMORY;
+use crate::host::memory::GUEST_MEMORY_RANGE;
 use crate::host::process::{ImageSource, OutputMode, WorkerFiles};
 use crate::image::disk::Disk;
 use crate::image::{self, Launch};
@@ -72,7 +72,7 @@ fn launch_image(
     diagnostics: &mut aarch64::Diagnostics,
 ) -> Result<u8, MachineError> {
     let memory = files.memory;
-    if !(MIN_GUEST_MEMORY..=64u64 << 30).contains(&memory) {
+    if !GUEST_MEMORY_RANGE.contains(&memory) {
         return Err(MachineError::Memory);
     }
     let (

@@ -308,9 +308,11 @@ fn exec_reuses_the_running_guest_and_preserves_stdio_and_status() -> anyhow::Res
 #[ignore = "requires a tagged linux/arm64 Docker image with a POSIX shell and Unix sockets"]
 fn stop_targets_the_primary_and_respects_the_grace_period() -> anyhow::Result<()> {
     let fixture = Fixture::new()?;
+    // The fixture keeps stdin open. Wait in a shell builtin so the first
+    // guest can handle TERM without continually forking while the second boots.
     let mut graceful = fixture.start(
         Some("graceful"),
-        "trap 'exit 17' TERM; echo ready; while :; do sleep 0.1; done",
+        "trap 'exit 17' TERM; echo ready; read -r line",
     )?;
     graceful.ready()?;
     let first = fixture.ids()?.remove(0);

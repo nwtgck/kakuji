@@ -15,6 +15,8 @@ function setStatus(state, message) {
 
 function renderWindows() {
   const list = viewer?.windows() ?? [];
+  // Keep guest window titles in the viewer. Browsers may save the page
+  // title in history even after the guest has exited.
   windows.replaceChildren(...list.map((window) => {
     const button = document.createElement("button");
     const title = window.title || window.appId || "Untitled";
@@ -31,8 +33,6 @@ function renderWindows() {
     });
     return button;
   }));
-  const title = list.find((window) => window.focused && !window.minimized)?.title;
-  document.title = title ? `${title} — Kakuji` : "Kakuji";
 }
 
 reconnect.addEventListener("click", () => location.reload());

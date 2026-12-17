@@ -58,11 +58,11 @@ impl ImageStore {
         fs::create_dir_all(&self.directory)
             .with_context(|| format!("Creating {}", self.directory.display()))
             .map_err(ImageError::Anyhow)?;
-        let mut staged = tempfile::NamedTempFile::new_in(&self.directory)
+        let mut staged = crate::host::staged::StagedFile::new_in(&self.directory)
             .context("Creating a temporary image archive")
             .map_err(ImageError::Anyhow)?;
         let _ = writeln!(progress, "Pulling {reference}");
-        let digest = registry.download(reference, staged.as_file_mut(), progress)?;
+        let digest = registry.download(reference, staged.file(), progress)?;
         // Prepare once on pull so later runs can read file ranges directly.
         let _ = writeln!(progress, "Preparing image {reference}");
         self.install(executable, reference, staged)?;

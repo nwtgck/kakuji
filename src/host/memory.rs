@@ -1,6 +1,7 @@
 const GIB: u64 = 1024 * 1024 * 1024;
 const PAGE_SIZE: u64 = 4096;
-pub(crate) const MIN_GUEST_MEMORY: u64 = 64 << 20;
+const MIN_GUEST_MEMORY: u64 = 64 << 20;
+pub(crate) const GUEST_MEMORY_RANGE: std::ops::RangeInclusive<u64> = MIN_GUEST_MEMORY..=64 * GIB;
 const FALLBACK_GUEST_MEMORY: u64 = GIB;
 
 pub(super) fn default_guest_memory() -> u64 {

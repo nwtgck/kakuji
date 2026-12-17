@@ -147,6 +147,41 @@ fn exfat_module() -> anyhow::Result<OsString> {
 }
 
 #[test]
+fn invalid_run_options_fail_before_image_lookup() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    for (options, message) in [
+        (&["--memory", "63M"][..], "64 MiB"),
+        (
+            &[
+                "--port",
+                "guest:9000=host:1000",
+                "--port",
+                "guest:9000=host:2000",
+            ][..],
+            "Duplicate guest port",
+        ),
+        (
+            &["--event-log", "same", "--profile", "same"][..],
+            "Use separate paths",
+        ),
+    ] {
+        let output = runner()
+            .current_dir(dir.path())
+            .env("XDG_DATA_HOME", dir.path())
+            .env("HOME", dir.path())
+            .args(options)
+            .args(["--image", "--pull", "never", "missing-image"])
+            .output()?;
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8(output.stderr)?;
+        assert!(error.contains(message), "{error}");
+    }
+    assert!(dir.path().read_dir()?.next().is_none());
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires a linux/arm64 Python image tar"]
 fn linux_realtime_is_seeded_at_launch_without_a_port_relay() -> anyhow::Result<()> {
     use std::time::SystemTime;

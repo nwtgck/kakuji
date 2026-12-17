@@ -27,22 +27,27 @@ fn diagnostic_paths_must_be_new_and_distinct() -> anyhow::Result<()> {
     let source = directory.path().join("source");
     fs::write(&source, b"original")?;
     let path = directory.path().join("both.jsonl");
-    let duplicate = runner()
-        .arg("--event-log")
-        .arg(&path)
-        .arg("--profile")
-        .arg(&path)
-        .arg(&source)
-        .output()?;
-    assert!(!duplicate.status.success());
-    assert!(!path.exists());
-    let existing = runner()
-        .arg("--profile")
-        .arg(&source)
-        .arg(&source)
-        .output()?;
-    assert!(!existing.status.success());
-    assert!(String::from_utf8(existing.stderr)?.contains("Creating guest profile"));
+    for profile in ["both.jsonl", "./both.jsonl"] {
+        let duplicate = runner()
+            .current_dir(directory.path())
+            .args(["--event-log", "both.jsonl", "--profile", profile])
+            .arg(&source)
+            .output()?;
+        assert!(!duplicate.status.success());
+        assert!(!path.exists());
+    }
+    for profile in [&source, &directory.path().join("missing/profile.jsonl")] {
+        let output = runner()
+            .arg("--event-log")
+            .arg(&path)
+            .arg("--profile")
+            .arg(profile)
+            .arg(&source)
+            .output()?;
+        assert!(!output.status.success());
+        assert!(String::from_utf8(output.stderr)?.contains("Creating guest profile"));
+        assert!(!path.exists());
+    }
     assert_eq!(fs::read(source)?, b"original");
     Ok(())
 }

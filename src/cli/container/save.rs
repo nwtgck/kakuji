@@ -27,9 +27,9 @@ pub(super) fn save(args: SaveArgs) -> CliResult<u8> {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-        ImageStore::open()?.save(&args.images, staged.as_file_mut())?;
-        staged.persist(path).map_err(|e| e.error)?;
+        let mut staged = crate::host::staged::StagedFile::new_in(parent)?;
+        ImageStore::open()?.save(&args.images, staged.file())?;
+        staged.publish(&path)?;
     } else {
         ensure!(
             !io::stdout().is_terminal(),

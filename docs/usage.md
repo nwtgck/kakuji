@@ -116,7 +116,9 @@ kakuji cont stop -t 5 box
 
 `cp` copies regular files and directories in either direction. End a source directory with `/.` to copy its contents. Container paths start at `/`, even without a leading slash. The destination's parent must exist. Symbolic links, special files and tar streams are unsupported.
 
-Only running `container run` guests appear in `ps`. Plain `kakuji run` stays private even with `--image` or `--control`. Each launcher uses private Unix sockets scoped to the same host user and Kakuji data directory. There is no daemon or container history. If the host prohibits Unix sockets, an unnamed foreground run can still start without registration. Using `--name` requires sockets.
+Only running `container run` guests appear in `ps`. Plain `kakuji run` never registers a container, even with `--image` or `--control`. Anyone who can connect to a [control endpoint](#run-another-command-in-a-guest) you enable can still access that guest.
+
+Each `container run` launcher uses private Unix sockets scoped to the same host user and Kakuji data directory. There is no daemon or container history. If the host prohibits Unix sockets, an unnamed foreground run can still start without registration. Using `--name` requires sockets.
 
 ### Save and load images
 
@@ -389,6 +391,8 @@ kakuji exec ./dev.sock -- python3
 
 Each additional command starts with the guest's initial user, working directory and environment. A later `cd` or `export` in the first shell applies only to that shell and its children. The usual terminal detection, `--tty` and `--no-tty` work with `exec`. You can run up to 16 additional commands at once in each guest. Disconnecting signals the process groups started through that connection. Exiting the original command ends the guest.
 
+Kakuji removes `./dev.sock` on normal exit. If the launcher is killed, the socket file can remain. Kakuji leaves existing paths alone, so use a new path or confirm the guest has stopped before removing its socket.
+
 You can also use a loopback port such as `--control 8080` and `kakuji exec 8080 -- ls`. Anyone who can connect can execute guest commands and access files shared with the guest. TCP and HTTP control endpoints have no authentication or encryption. Use them only if you trust other users and processes on the host.
 
 For HTTP clients, select `--control http://127.0.0.1:8080` or `--control http+unix:./dev.sock` explicitly. The GUI listener is independent.
@@ -473,6 +477,8 @@ A bare port binds to `127.0.0.1`. An explicit address such as
 Anyone who can reach the HTTP listener can view and control the guest.
 Kakuji serves the embedded viewer over plain HTTP without authentication. The [asset notice](../assets/gui/NOTICE) identifies the embedded npm package, its licenses and the corresponding sources.
 
+The viewer supports copying and pasting plain text between the browser and the guest. Copying in the guest can replace the browser's clipboard. On browsers that enforce the `clipboard-read` permissions policy, focusing the viewer alone does not share your clipboard with the guest.
+
 ## Guest event log
 
 Use `--event-log PATH` to diagnose a guest without mixing diagnostics into its output. Kakuji creates a new file on the host with owner-only permissions. Choose a fresh path for each run. You can read the JSON Lines file while the guest is running.
@@ -490,7 +496,7 @@ Each record includes the elapsed time in microseconds (`elapsed_us`) and one of 
 - `socket.unsupported_family` records the requested address family, socket type and protocol when `socket` returns `EAFNOSUPPORT`.
 - `socket.unsupported_option` records the operation, level and option number when `getsockopt` or `setsockopt` returns `ENOPROTOOPT`. The option value stays private.
 - `cpu.exception` records an undefined instruction, breakpoint or alignment fault. Linux decides how to handle the exception. The program may continue running.
-- `network.denied` records a DNS lookup or TCP connection rejected by an outbound permission rule. A connection that fails after authorization does not produce this event.
+- `network.denied` records a DNS lookup or TCP connection rejected by an outbound permission rule. With outbound access disabled, requests stay inside the guest and produce no such event. A connection that fails after authorization also produces no such event.
 
 The guest process and thread IDs (`pid` and `tid`) are available for syscall, socket and CPU events. Both are `null` for network denials and the host sandbox record.
 

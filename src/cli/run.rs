@@ -138,6 +138,9 @@ pub(super) fn run(args: RunArgs) -> CliResult<u8> {
         "Use a separate control socket with --tty"
     );
     let network = NetworkPolicy::from(args.network);
+    // Reject conflicting options before resolving (and possibly pulling) an image.
+    network.validate_forwards()?;
+    process::validate_diagnostics(args.event_log.as_deref(), args.profile.as_deref())?;
     let bindings = args.mounts.bindings()?;
     let env = crate::host::environment::GuestEnv::default().arguments(args.env)?;
     let mounts = crate::host::mount::Sources::prepare(bindings)?;
@@ -199,8 +202,12 @@ fn parse_memory(size: &str) -> Result<u64, &'static str> {
         .parse::<u64>()
         .ok()
         .and_then(|number| number.checked_mul(multiplier))
-        .filter(|&bytes| bytes != 0 && bytes.is_multiple_of(4096))
-        .ok_or("Specify a positive 4 KiB multiple in bytes or with a K, M, or G suffix")
+        .filter(|bytes| {
+            crate::host::memory::GUEST_MEMORY_RANGE.contains(bytes) && bytes.is_multiple_of(4096)
+        })
+        .ok_or(
+            "Specify a 4 KiB multiple from 64 MiB to 64 GiB in bytes or with a K, M, or G suffix",
+        )
 }
 
 #[cfg(test)]
@@ -220,6 +227,26 @@ mod tests {
             panic!("Expected run");
         };
         Ok(args)
+    }
+
+    #[test]
+    fn memory_is_checked_before_starting_the_worker() {
+        for (size, bytes) in [
+            ("64M", 64 << 20),
+            ("64g", 64u64 << 30),
+            ("65540K", 65540 << 10),
+        ] {
+            assert_eq!(parse_memory(size), Ok(bytes));
+        }
+        for size in [
+            "0",
+            "65532K",
+            "67108865",
+            "68719480832",
+            "18446744073709551615G",
+        ] {
+            assert!(parse_memory(size).is_err(), "{size}");
+        }
     }
 
     #[test]

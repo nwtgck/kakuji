@@ -155,14 +155,13 @@ impl ImageStore {
         &self,
         executable: &Path,
         name: &ImageReference,
-        tar: tempfile::NamedTempFile,
+        tar: crate::host::staged::StagedFile,
     ) -> ImageResult<()> {
         let staged = Pending {
             directory: tempfile::tempdir_in(&self.directory)?,
             names: vec![name.clone()],
         };
-        tar.persist(staged.directory.path().join("source.tar"))
-            .map_err(|e| e.error)?;
+        tar.publish(&staged.directory.path().join("source.tar"))?;
         staged.prepare(executable)?;
         let _lock = self.lock()?;
         staged.publish(self)

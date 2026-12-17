@@ -488,6 +488,9 @@ mod tests {
         assert!(headers.contains("Content-Security-Policy: default-src 'none';"));
         assert!(headers.contains(&format!("connect-src 'self' ws://{address};")));
         assert!(headers.contains("Referrer-Policy: no-referrer\r\n"));
+        assert!(headers.lines().any(|line| {
+            line.starts_with("Permissions-Policy: ") && line.contains("clipboard-read=()")
+        }));
 
         let upgrade = |stream: &mut TcpStream, origin: &str| -> io::Result<()> {
             write!(

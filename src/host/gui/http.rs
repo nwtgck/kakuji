@@ -44,9 +44,11 @@ impl Response {
                 header.push_str(" ws://");
                 header.push_str(host);
             }
+            // wland can read the clipboard on focus if this origin already
+            // has permission. Keep explicit paste events working instead.
             header.push_str(
                 "; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\
-                 Permissions-Policy: camera=(), microphone=(), geolocation=()\r\n",
+                 Permissions-Policy: camera=(), microphone=(), geolocation=(), clipboard-read=()\r\n",
             );
         }
         header.push_str("\r\n");
