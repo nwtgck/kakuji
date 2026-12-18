@@ -128,6 +128,7 @@ fn launch_image(
     let launch = crate::guest::launch(argv, env, working_dir, user, files.env, streams);
     let initrd = boot::initramfs(
         &launch,
+        files.disk_fs,
         gui,
         control,
         mappings.as_deref().unwrap_or_default(),
@@ -138,6 +139,8 @@ fn launch_image(
     let mut machine = aarch64::Interpreter::with_ram(LINUX_IMAGE, &board, &initrd, memory as usize)
         .map_err(|e| MachineError::InitialRam(e.to_string()))?;
     drop((launch, initrd, board));
+    machine.writable_disk =
+        Some(block::Block::scratch(files.writable_disk).map_err(MachineError::Disk)?);
     match disk {
         BootDisk::Ready(disk) => {
             machine.attach(block::Block::from_image(disk));

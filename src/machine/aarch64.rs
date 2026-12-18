@@ -139,6 +139,7 @@ pub(super) struct Interpreter {
     #[cfg(not(kakuji_probe))]
     pub(super) pending: Option<(crate::image::Stream, Option<std::fs::File>)>,
     disk: Option<super::block::Block>,
+    pub(super) writable_disk: Option<super::block::Block>,
     #[cfg(kernel_translation)]
     cache: cache::Cache,
 }
@@ -187,6 +188,7 @@ impl Interpreter {
             #[cfg(not(kakuji_probe))]
             pending: None,
             disk: None,
+            writable_disk: None,
             #[cfg(not(kakuji_probe))]
             console: None,
             #[cfg(not(kakuji_probe))]
@@ -475,7 +477,7 @@ impl Interpreter {
             self.executing_frame = batch::INVALID;
             // Boot may overlap archive extraction. No virtio device can
             // exchange data with the host before all layers are validated.
-            if self.pending.is_some() && matches!(pa, 0x0a00_0000..=0x0a00_3fff) {
+            if self.pending.is_some() && matches!(pa, 0x0a00_0000..=0x0a00_4fff) {
                 self.attach_pending()
                     .map_err(|e| Stop::Loading(Box::new(e)))?;
             }
@@ -495,12 +497,15 @@ impl Interpreter {
                     self.gic.set_line(super::shares::IRQ, shares.irq());
                     return result;
                 }
-                // An empty virtio-mmio slot has a zero device ID.
-                Ok(match pa & 0xfff {
-                    0 => 0x7472_6976,
-                    4 => 2,
-                    _ => 0,
-                })
+                Ok(super::virtio::empty_slot(pa))
+            }
+            0x0a00_4000..=0x0a00_4fff => {
+                let Some(disk) = &mut self.writable_disk else {
+                    return Ok(super::virtio::empty_slot(pa));
+                };
+                let result = disk.access(pa, count, write, RAM, &mut self.bytes);
+                self.gic.set_line(super::block::SCRATCH_IRQ, disk.irq());
+                result
             }
             0x0a00_2000..=0x0a00_2fff => {
                 let result = self.balloon.access(pa, count, write, RAM, &mut self.bytes);

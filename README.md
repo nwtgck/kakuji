@@ -336,7 +336,7 @@ This prints `42`. Run the same command without the pipe in a terminal to get a P
 
 - [Standard streams, exit status and automatic terminal detection](docs/usage.md#commands-and-terminals).
 - [Environment variables](docs/usage.md#guest-environment-variables) you choose to pass in.
-- A fresh filesystem on every run. The source image stays unchanged.
+- A fresh [temporary disk](docs/usage.md#temporary-disk) on every run. The source image stays unchanged.
 
 ### Memory on demand
 
@@ -348,6 +348,14 @@ For shells and small scripts, try `--memory 1g` if the default guest RAM limit i
 
 ```bash
 kakuji run --memory 1g --image python:3.14-slim bash
+```
+
+### Disk space on demand
+
+Each guest gets a 64 GiB temporary disk for its changes. A sparse file on the host grows as you write. Use [`--disk` and `--disk-fs`](docs/usage.md#temporary-disk) to choose the capacity and filesystem independently of guest RAM.
+
+```bash
+kakuji run --memory 1G --disk 8G --disk-fs btrfs --image alpine:3 df -h /
 ```
 
 ## Host access

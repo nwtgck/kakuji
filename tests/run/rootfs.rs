@@ -1,4 +1,63 @@
-use super::{Path, image, run};
+use super::{Path, image, run, runner};
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
+fn the_guest_disk_is_independent_of_ram_and_recovers_from_enospc() -> anyhow::Result<()> {
+    let image = image()?;
+    let script = r#"
+import errno, os, sys
+
+capacity = int(sys.argv[1])
+disks = ['/sys/block/vda', '/sys/block/vdb']
+rw, = [dev for dev in disks if open(dev + '/ro').read().strip() == '0']
+assert int(open(rw + '/size').read()) * 512 == capacity
+if capacity == 64 << 30:
+    # PID 1 may limit ext4 allocation prefetch while mounting OverlayFS.
+    # The application must see the normal multi-group policy again.
+    prefetch = '/sys/fs/ext4/' + os.path.basename(rw) + '/mb_prefetch'
+    if os.path.exists(prefetch):
+        assert int(open(prefetch).read()) > 1
+root = os.statvfs('/')
+assert capacity * 9 // 10 < root.f_blocks * root.f_frsize <= capacity
+assert root.f_fsid == os.statvfs('/tmp').f_fsid
+assert root.f_fsid != os.statvfs('/dev/shm').f_fsid
+path = '/tmp/test-guest-disk'
+with open(path, 'xb') as f:
+    f.truncate(1 << 30)
+    assert os.fstat(f.fileno()).st_blocks == 0
+    if capacity == 64 << 20:
+        # Limit only this guest volume. Do not fill the host filesystem.
+        try:
+            os.posix_fallocate(f.fileno(), 0, capacity)
+        except OSError as e:
+            assert e.errno == errno.ENOSPC, e
+        else:
+            raise AssertionError('allocated beyond the filesystem capacity')
+os.remove(path)
+with open(path, 'xb') as f:
+    f.write(b'usable')
+    f.flush()
+    os.fsync(f.fileno())
+assert open(path, 'rb').read() == b'usable'
+"#;
+    for (options, bytes) in [
+        (&[][..], 64u64 << 30),
+        (&["--disk", "64M"][..], 64 << 20),
+        (&["--disk", "65540K"][..], (64 << 20) + 4096),
+        (&["--disk", "64M", "--disk-fs", "btrfs"][..], 64 << 20),
+    ] {
+        let output = runner()
+            .args(["--memory", "1G"])
+            .args(options)
+            .arg(&image)
+            .args(["--", "python3", "-S", "-c", script, &bytes.to_string()])
+            .output()?;
+        assert!(output.status.success(), "{options:?} {output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+    }
+    Ok(())
+}
 
 #[test]
 #[ignore = "requires a linux/arm64 Python image tar"]
@@ -292,7 +351,12 @@ assert open('/tmp/data', 'rb').read() == b'persist for this guest'
 #[ignore = "requires a linux/arm64 Python image tar"]
 fn copying_an_image_file_to_its_hard_link_preserves_the_contents() -> anyhow::Result<()> {
     let script = r#"
-import os, shutil
+import os, shutil, sys
+kind = sys.argv[1]
+if kind == 'ext4':
+    assert any(name.startswith('vd') for name in os.listdir('/sys/fs/ext4'))
+else:
+    assert any(os.path.isdir(f'/sys/fs/btrfs/{name}/devices') for name in os.listdir('/sys/fs/btrfs'))
 source = shutil.__file__
 alias = '/tmp/image-alias'
 with open(source, 'rb') as f:
@@ -306,17 +370,30 @@ except shutil.SameFileError:
 else:
     raise AssertionError('copy to a hard link was not rejected')
 assert os.path.samefile(source, alias)
+os.setxattr(alias, 'user.test', b'value')
+assert os.getxattr(source, 'user.test') == b'value'
+if kind == 'btrfs':
+    # Both files now live on the writable layer. A reflink must be independent.
+    import fcntl
+    with open(alias, 'rb') as src, open('/tmp/clone', 'x+b') as dst:
+        fcntl.ioctl(dst, 0x40049409, src.fileno()) # FICLONE
+        assert dst.read() == original
+        dst.seek(0)
+        dst.write(b'changed')
 for name in (source, alias):
     with open(name, 'rb') as f:
         assert f.read() == original
 "#;
-    let output = run(
-        Path::new(&image()?),
-        &["--", "python3", "-S", "-c", script],
-        b"",
-    )?;
-    assert!(output.status.success(), "{output:?}");
-    assert!(output.stderr.is_empty(), "{output:?}");
+    let image = image()?;
+    for fs in ["ext4", "btrfs"] {
+        let output = runner()
+            .args(["--disk-fs", fs])
+            .arg(&image)
+            .args(["--", "python3", "-S", "-c", script, fs])
+            .output()?;
+        assert!(output.status.success(), "{fs} {output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+    }
     Ok(())
 }
 

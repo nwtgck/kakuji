@@ -34,6 +34,7 @@ pub(crate) struct StreamModes {
 }
 use crate::network::NetworkPolicy;
 
+use super::disk::DiskFs;
 use super::egress;
 use super::environment;
 use super::gui::{GuiAddress, GuiListener};
@@ -56,6 +57,8 @@ pub(crate) struct RunOptions {
     pub(crate) tty: bool,
     pub(crate) stdin: bool,
     pub(crate) memory: Option<u64>,
+    pub(crate) disk: Option<u64>,
+    pub(crate) disk_fs: DiskFs,
     pub(crate) gui: Option<GuiAddress>,
     pub(crate) event_log: Option<PathBuf>,
     pub(crate) profile: Option<PathBuf>,
@@ -76,6 +79,8 @@ pub(crate) struct WorkerFiles {
     pub(crate) image: ImageSource,
     pub(crate) validation: Option<File>,
     pub(crate) spool: File,
+    pub(crate) writable_disk: File,
+    pub(crate) disk_fs: &'static str,
     pub(crate) stdin: File,
     pub(crate) tty: bool,
     pub(crate) stream_modes: StreamModes,
@@ -226,6 +231,8 @@ pub(crate) fn run_worker(
         tty,
         stdin: attach_input,
         memory,
+        disk,
+        disk_fs,
         gui,
         event_log,
         profile,
@@ -239,6 +246,8 @@ pub(crate) fn run_worker(
     ensure!(!idle || external.is_some(), "Idle guests require control");
     ensure!(image.is_some() || idle, "A guest command requires an image");
     let image = image.map(open_image).transpose()?;
+    let writable_disk = super::disk::create(disk.unwrap_or(super::disk::DEFAULT_DISK), disk_fs)
+        .map_err(|e| HostError::Io(e).context("Creating the temporary guest disk"))?;
     let event_log = match event_log {
         // Duplicate the launcher's stream before PTY redirection. Reopening
         // /dev/stderr as a path can fail for pipes and Unix sockets.
@@ -331,8 +340,8 @@ pub(crate) fn run_worker(
     } else {
         None
     };
-    // Keep the descriptor packet fixed-size. An empty guest needs only
-    // the spool, so pass it in both slots and discard the duplicate.
+    // Keep the descriptor packet fixed-size. An empty guest has no image,
+    // so fill that slot with the spool and discard the duplicate.
     let (image, loader, source) = match loader {
         Some((channel, child)) => (Some(channel), Some(child), 1),
         None if idle && image.is_none() => (None, None, 3),
@@ -356,17 +365,23 @@ pub(crate) fn run_worker(
         &[
             image.as_ref().unwrap_or(&spool).as_fd(),
             spool.as_fd(),
+            writable_disk.as_fd(),
             input,
         ],
     )?;
+    drop(writable_disk);
     // Inspect descriptor flags here, before passing them to a worker that
     // may be unable to call F_GETFL under host restrictions.
     let readable = rustix::fs::fcntl_getfl(input)
         .is_ok_and(|flags| matches!(flags & OFlags::ACCMODE, OFlags::RDONLY | OFlags::RDWR));
     let [out, err] = outputs;
+    let fs = match disk_fs {
+        DiskFs::Ext4 => b'e',
+        DiskFs::Btrfs => b'b',
+    };
     io::Write::write_all(
         &mut control,
-        &[readable.into(), out as u8, err as u8, source],
+        &[readable.into(), out as u8, err as u8, source, fs],
     )?;
     let staged_spool = loader
         .as_ref()
@@ -908,10 +923,15 @@ pub(crate) fn receive_worker_files(
     announce_worker_ready()?;
     let marker = if tty { b'T' } else { b'F' };
     let memory = memory.or_invariant("Missing memory limit from the launcher")?;
-    let [image, spool, stdin] = receive_files(marker)?;
-    let mut modes = [0; 4];
+    let [image, spool, writable_disk, stdin] = receive_files(marker)?;
+    let mut modes = [0; 5];
     super::channel::Control.read_exact(&mut modes)?;
-    let [readable, out, err, loading] = modes;
+    let [readable, out, err, loading, fs] = modes;
+    let disk_fs = match fs {
+        b'e' => "ext4",
+        b'b' => "btrfs",
+        _ => crate::diagnostic::bail!("Invalid guest disk filesystem"),
+    };
     let image = match loading {
         0 => ImageSource::Local {
             file: Some(image),
@@ -973,6 +993,8 @@ pub(crate) fn receive_worker_files(
         image,
         validation,
         spool,
+        writable_disk,
+        disk_fs,
         stdin,
         tty,
         memory,

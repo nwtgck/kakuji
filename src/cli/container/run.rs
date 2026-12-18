@@ -132,6 +132,8 @@ pub(super) fn run(args: RunArgs) -> CliResult<u8> {
             idle: false,
             stdin: args.interactive,
             memory: None,
+            disk: None,
+            disk_fs: Default::default(),
             gui: None,
             control,
             event_log: None,

@@ -151,6 +151,7 @@ fn invalid_run_options_fail_before_image_lookup() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     for (options, message) in [
         (&["--memory", "63M"][..], "64 MiB"),
+        (&["--disk", "1025G"][..], "1 TiB"),
         (
             &[
                 "--port",
@@ -1847,9 +1848,14 @@ fn guest_exit_releases_only_the_exiting_process_file_handles() -> anyhow::Result
     let script = r#"
 import os, sys
 
+# Copy the parent directory up before measuring the file's lifetime.
+# Its inode and directory blocks stay allocated after the file is gone.
+os.mkdir('/tmp/lifetime')
+path = '/tmp/lifetime/held'
+
 def open_unlinked():
-    fd = os.open('/tmp/held', os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-    os.unlink('/tmp/held')
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    os.unlink(path)
     os.write(fd, b'x' * 8192)
     return fd
 
@@ -1901,7 +1907,7 @@ print('file lifetime ok')
 
 #[test]
 #[ignore = "requires a linux/arm64 Python image tar"]
-fn guest_tmpfs_supports_sqlite_and_open_file_lifetimes() -> anyhow::Result<()> {
+fn guest_tmp_supports_sqlite_and_open_file_lifetimes() -> anyhow::Result<()> {
     let image = image()?;
     let script = r#"
 import errno
@@ -2031,7 +2037,7 @@ print('sqlite file ok')
 
 #[test]
 #[ignore = "requires a linux/arm64 Python image tar"]
-fn guest_tmpfs_links_resolve_inside_the_guest() -> anyhow::Result<()> {
+fn guest_tmp_links_resolve_inside_the_guest() -> anyhow::Result<()> {
     let image = image()?;
     let script = r#"
 import errno
@@ -2183,7 +2189,7 @@ print('guest memory budget ok')
 
 #[test]
 #[ignore = "requires a linux/arm64 Python image tar"]
-fn guest_tmpfs_rejects_final_dot_entries_without_changing_the_tree() -> anyhow::Result<()> {
+fn guest_tmp_rejects_final_dot_entries_without_changing_the_tree() -> anyhow::Result<()> {
     let image = image()?;
     let script = r#"
 import ctypes, errno, os
@@ -2256,7 +2262,7 @@ print('final components ok')
 
 #[test]
 #[ignore = "requires a linux/arm64 Python image tar"]
-fn guest_tmpfs_renames_open_files_and_directory_trees() -> anyhow::Result<()> {
+fn guest_tmp_renames_open_files_and_directory_trees() -> anyhow::Result<()> {
     let image = image()?;
     let script = r#"
 import ctypes
@@ -2309,7 +2315,7 @@ for source, dest, expected in (
         raise AssertionError((source, dest))
 os.close(directory_fd)
 os.close(base_fd)
-print('tmpfs rename ok')
+print('tmp rename ok')
 "#;
     let output = run(Path::new(&image), &["--", "python3", "-c", script], b"")?;
     assert!(
@@ -2317,7 +2323,7 @@ print('tmpfs rename ok')
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(output.stdout, b"tmpfs rename ok\n");
+    assert_eq!(output.stdout, b"tmp rename ok\n");
     assert!(output.stderr.is_empty());
     Ok(())
 }

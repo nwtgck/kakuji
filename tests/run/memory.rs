@@ -475,17 +475,18 @@ m.close()
 #[ignore = "requires a linux/arm64 Python image tar"]
 fn first_shared_file_store_updates_mtime_and_ctime() -> anyhow::Result<()> {
     let script = r#"
-import mmap, os, time
+import mmap, os, sys, time
 
-fd = os.open('/tmp/mapped', os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-os.unlink('/tmp/mapped')
+path = sys.argv[1]
+fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+os.unlink(path)
 os.ftruncate(fd, mmap.PAGESIZE)
 def stamps():
     st = os.fstat(fd)
     return st.st_mtime_ns, st.st_ctime_ns
 
-# tmpfs updates the timestamps on a shared write fault. A prior load may
-# already install a writable PTE, so cover both kinds of first access.
+# On tmpfs a prior load can install a writable PTE. On ext4 the first
+# write still triggers page_mkwrite and updates both timestamps.
 for index, (prefault, readv) in enumerate(((False, False), (False, True),
                                           (True, False), (True, True))):
     previous = os.pread(fd, 1, 0)
@@ -509,20 +510,23 @@ for index, (prefault, readv) in enumerate(((False, False), (False, True),
             shared[0] = new[0]
         shared.flush()
         assert os.pread(fd, 1, 0) == new
-        if prefault:
+        if prefault and path.startswith('/dev/shm/'):
             assert stamps() == before
         else:
             modified, changed = stamps()
             assert modified > before[0] and changed > before[1], (readv, stamps(), before)
 os.close(fd)
 "#;
-    let output = run(
-        Path::new(&image()?),
-        &["--", "python3", "-S", "-c", script],
-        b"",
-    )?;
-    assert!(output.status.success(), "{output:?}");
-    assert!(output.stderr.is_empty(), "{output:?}");
+    let image = image()?;
+    for path in ["/tmp/mapped", "/dev/shm/mapped"] {
+        let output = run(
+            Path::new(&image),
+            &["--", "python3", "-S", "-c", script, path],
+            b"",
+        )?;
+        assert!(output.status.success(), "{path} {output:?}");
+        assert!(output.stderr.is_empty(), "{path} {output:?}");
+    }
     Ok(())
 }
 

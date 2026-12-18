@@ -453,7 +453,7 @@ fn initrd_fits_both_boot_layouts() {
 #[cfg(not(kakuji_probe))]
 #[test]
 fn linux_batches_match_single_steps_until_first_user_instruction() {
-    let initrd = super::super::boot::initramfs(&[], false, None, &[], &[], None).unwrap();
+    let initrd = super::super::boot::initramfs(&[], "ext4", false, None, &[], &[], None).unwrap();
     let dtb = super::super::boot::board(128 << 20, initrd.len()).unwrap();
     let new = || {
         let mut cpu = Interpreter::new(super::super::LINUX_IMAGE, &dtb, &initrd);
@@ -660,7 +660,13 @@ fn unverified_boot_cannot_reach_virtio_devices() -> anyhow::Result<()> {
     use crate::image::Stream;
     use std::io::{Seek as _, Write as _};
 
-    for address in [0x0a00_0000, 0x0a00_1000, 0x0a00_2000, 0x0a00_3000] {
+    for address in [
+        0x0a00_0000,
+        0x0a00_1000,
+        0x0a00_2000,
+        0x0a00_3000,
+        0x0a00_4000,
+    ] {
         let mut channel = tempfile::tempfile()?;
         let config = br#"{"Cmd":["sh"]}"#;
         channel.write_all(&(config.len() as u32).to_le_bytes())?;

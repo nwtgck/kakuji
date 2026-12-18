@@ -1,15 +1,14 @@
-//! Read-only virtio-mmio v2 block device with one split virtqueue.
+//! Virtio-mmio v2 block devices with one split virtqueue per disk.
 //! Only guest physical RAM can back descriptors and buffers.
 use super::Stop;
 use super::ram::Ram;
 use super::virtio::*;
-#[cfg(kakuji_probe)]
 use std::fs::File;
-#[cfg(kakuji_probe)]
+use std::ops::Range;
 use std::os::unix::fs::FileExt as _;
 
-pub(super) const BASE: u64 = 0x0a00_0000;
 pub(super) const IRQ: u32 = 48;
+pub(super) const SCRATCH_IRQ: u32 = 52;
 const MAX_QUEUE: u16 = 128;
 
 const SECTOR: u64 = 512;
@@ -17,38 +16,111 @@ const SECTOR: u64 = 512;
 const MAX_SEGMENT: usize = 64 * 1024;
 const MAX_SEGMENTS: usize = 16;
 const MAX_TRANSFER: usize = MAX_SEGMENT * MAX_SEGMENTS;
-// SIZE_MAX, SEG_MAX, RO, BLK_SIZE, TOPOLOGY and VERSION_1.
-const FEATURES: [u32; 2] = [(1 << 1) | (1 << 2) | (1 << 5) | (1 << 6) | (1 << 10), 1];
+const MAX_DISCARD_SECTORS: u32 = 256 * 1024;
+// SIZE_MAX, SEG_MAX, BLK_SIZE and TOPOLOGY. Both disks use VERSION_1.
+const FEATURES: u32 = (1 << 1) | (1 << 2) | (1 << 6) | (1 << 10);
+const READ_ONLY: u32 = 1 << 5;
+const DISCARD: u32 = 1 << 13;
+const T_IN: u32 = 0;
+const T_OUT: u32 = 1;
+const T_DISCARD: u32 = 11;
 
-// One EROFS block is 4 KiB. A single 64 KiB segment is the preferred
+// One filesystem block is 4 KiB. A single 64 KiB segment is the preferred
 // transfer. Without a topology Linux assumes a rotational disk and bases
 // readahead on its maximum request size, overfetching large executables.
 const PHYSICAL_EXP: u32 = 3;
 const MIN_SECTORS: u32 = 1 << PHYSICAL_EXP;
 const OPT_SECTORS: u32 = (MAX_SEGMENT as u64 / SECTOR) as u32;
 
-pub(super) struct Block {
+enum Storage {
     #[cfg(kakuji_probe)]
-    file: File,
+    Image(File),
     #[cfg(not(kakuji_probe))]
-    file: crate::image::disk::Disk,
+    Image(crate::image::disk::Disk),
+    #[cfg(not(kakuji_probe))]
+    Scratch { file: File, discard: bool },
+}
+
+impl Storage {
+    fn read_exact_at(&self, dst: &mut [u8], offset: u64) -> std::io::Result<()> {
+        match self {
+            Self::Image(image) => image.read_exact_at(dst, offset),
+            #[cfg(not(kakuji_probe))]
+            Self::Scratch { file, .. } => file.read_exact_at(dst, offset),
+        }
+    }
+
+    fn writable(&self) -> Option<&File> {
+        match self {
+            Self::Image(_) => None,
+            #[cfg(not(kakuji_probe))]
+            Self::Scratch { file, .. } => Some(file),
+        }
+    }
+
+    // The anonymous disk lasts only as long as this guest. Writes complete
+    // synchronously into the file. There is no device write cache to flush.
+    fn features(&self) -> u32 {
+        match self {
+            Self::Image(_) => FEATURES | READ_ONLY,
+            #[cfg(not(kakuji_probe))]
+            Self::Scratch { discard: true, .. } => FEATURES | DISCARD,
+            #[cfg(not(kakuji_probe))]
+            Self::Scratch { discard: false, .. } => FEATURES,
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", not(kakuji_probe)))]
+fn punch_hole(file: &File, offset: u64, len: u64) -> bool {
+    use rustix::fs::{FallocateFlags, fallocate};
+    fallocate(
+        file,
+        FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE,
+        offset,
+        len,
+    )
+    .is_ok()
+}
+
+#[cfg(any(not(target_os = "linux"), kakuji_probe))]
+fn punch_hole(_: &File, _: u64, _: u64) -> bool {
+    false
+}
+
+pub(super) struct Block {
+    file: Storage,
     sectors: u64,
     bus: Transport<1>,
     pub reads: u64,
     pub bytes: u64,
 }
 
+// Ordinary disk errors go back to Linux through the status descriptor.
+// Invalid DMA or queue structure is a machine error.
+enum Completion {
+    Ok(u32),
+    IoError,
+    Unsupported,
+}
+
 impl Block {
-    #[cfg(not(kakuji_probe))]
-    pub fn from_image(file: crate::image::disk::Disk) -> Self {
+    fn new(file: Storage, len: u64) -> Self {
         Self {
-            sectors: file.size() / SECTOR,
             file,
+            sectors: len / SECTOR,
             bus: Transport::default(),
             reads: 0,
             bytes: 0,
         }
     }
+
+    #[cfg(not(kakuji_probe))]
+    pub fn from_image(file: crate::image::disk::Disk) -> Self {
+        let len = file.size();
+        Self::new(Storage::Image(file), len)
+    }
+
     #[cfg(kakuji_probe)]
     pub fn open(file: File) -> std::io::Result<Self> {
         let len = file.metadata()?.len();
@@ -58,17 +130,28 @@ impl Block {
                 "Expected a whole number of disk sectors",
             ));
         }
-        Ok(Self {
-            file,
-            sectors: len / SECTOR,
-            bus: Default::default(),
-            reads: 0,
-            bytes: 0,
-        })
+        Ok(Self::new(Storage::Image(file), len))
     }
+
+    #[cfg(not(kakuji_probe))]
+    pub fn scratch(file: File) -> std::io::Result<Self> {
+        let len = rustix::fs::fstat(&file)?.st_size;
+        if len <= 0 || len % (SECTOR as i64 * i64::from(MIN_SECTORS)) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Expected a whole number of filesystem blocks",
+            ));
+        }
+        let len = len as u64;
+        // Probe past EOF so that the formatted filesystem is untouched.
+        let discard = punch_hole(&file, len, SECTOR * u64::from(MIN_SECTORS));
+        Ok(Self::new(Storage::Scratch { file, discard }, len))
+    }
+
     pub fn irq(&self) -> bool {
         self.bus.irq
     }
+
     fn request(&mut self, mem: &mut Memory<'_>, head: u16) -> Result<u32, Stop> {
         let chain = self.bus.queues[0].chain(mem, head)?;
         let [(header, false), buffers @ .., (status, true)] = chain.as_slice() else {
@@ -80,13 +163,38 @@ impl Block {
         let raw = mem.data.read(header.clone());
         let kind = u32::from_le_bytes(raw[0..4].try_into().expect("opcode"));
         let sector = u64::from_le_bytes(raw[8..16].try_into().expect("sector"));
-        if kind != 0 {
-            mem.data.write(status.start, &[2])?; // VIRTIO_BLK_S_UNSUPP
-            return Ok(1);
-        }
+        let completion = match kind {
+            T_IN | T_OUT => self.transfer(mem.data, kind, sector, buffers)?,
+            T_DISCARD => self.discard(mem.data, buffers),
+            _ => Completion::Unsupported,
+        };
+        let (result, written) = match completion {
+            Completion::Ok(bytes) => (0, bytes),
+            Completion::IoError => (1, 0),
+            Completion::Unsupported => (2, 0),
+        };
+        mem.data.write(status.start, &[result])?;
+        Ok(written + 1)
+    }
+
+    fn transfer(
+        &mut self,
+        ram: &mut Ram,
+        kind: u32,
+        sector: u64,
+        buffers: &[(Range<usize>, bool)],
+    ) -> Result<Completion, Stop> {
+        let dest = if kind == T_OUT {
+            let Some(file) = self.file.writable() else {
+                return Ok(Completion::Unsupported);
+            };
+            Some(file)
+        } else {
+            None
+        };
         let mut total = 0;
         for (range, writable) in buffers {
-            if !writable {
+            if *writable != (kind == T_IN) {
                 return Err(Stop::Queue(QueueError::DescriptorDirection));
             }
             if range.len() > MAX_SEGMENT
@@ -101,31 +209,79 @@ impl Block {
             || sector > self.sectors
             || total as u64 / SECTOR > self.sectors - sector
         {
-            mem.data.write(status.start, &[1])?;
-            return Ok(1);
+            return Ok(Completion::IoError);
         }
         let mut offset = sector * SECTOR;
         for (range, _) in buffers {
             let mut start = range.start;
             while start < range.end {
-                let window = mem.data.window_mut(start)?;
-                let count = window.len().min(range.end - start);
-                if self
-                    .file
-                    .read_exact_at(&mut window[..count], offset)
-                    .is_err()
-                {
-                    mem.data.write(status.start, &[1])?; // VIRTIO_BLK_S_IOERR
-                    return Ok(1);
-                }
+                let count = if let Some(file) = dest {
+                    let window = ram.window(start).expect("validated DMA range");
+                    let count = window.len().min(range.end - start);
+                    if file.write_all_at(&window[..count], offset).is_err() {
+                        return Ok(Completion::IoError);
+                    }
+                    count
+                } else {
+                    let window = ram.window_mut(start)?;
+                    let count = window.len().min(range.end - start);
+                    if self
+                        .file
+                        .read_exact_at(&mut window[..count], offset)
+                        .is_err()
+                    {
+                        return Ok(Completion::IoError);
+                    }
+                    count
+                };
                 start += count;
                 offset += count as u64;
             }
         }
-        self.reads += 1;
-        self.bytes += total as u64;
-        mem.data.write(status.start, &[0])?;
-        Ok(total as u32 + 1)
+        if kind == T_IN {
+            self.reads += 1;
+            self.bytes += total as u64;
+            Ok(Completion::Ok(total as u32))
+        } else {
+            Ok(Completion::Ok(0))
+        }
+    }
+
+    fn discard(&self, ram: &Ram, buffers: &[(Range<usize>, bool)]) -> Completion {
+        let Some(file) = self.file.writable() else {
+            return Completion::Unsupported;
+        };
+        if self.file.features() & DISCARD == 0 {
+            return Completion::Unsupported;
+        }
+        // Advertise a single contiguous range, described in the payload
+        // rather than by the sector in the common request header.
+        let [(range, false)] = buffers else {
+            return Completion::IoError;
+        };
+        if range.len() != 16 {
+            return Completion::IoError;
+        }
+        let raw = ram.read(range.clone());
+        let sector = u64::from_le_bytes(raw[0..8].try_into().expect("sector"));
+        let count = u32::from_le_bytes(raw[8..12].try_into().expect("sector count"));
+        if raw[12..] != [0; 4] {
+            return Completion::Unsupported;
+        }
+        if count == 0
+            || count > MAX_DISCARD_SECTORS
+            || !count.is_multiple_of(MIN_SECTORS)
+            || !sector.is_multiple_of(u64::from(MIN_SECTORS))
+            || sector > self.sectors
+            || u64::from(count) > self.sectors - sector
+        {
+            return Completion::IoError;
+        }
+        if punch_hole(file, sector * SECTOR, u64::from(count) * SECTOR) {
+            Completion::Ok(0)
+        } else {
+            Completion::IoError
+        }
     }
 
     pub fn access(
@@ -136,8 +292,10 @@ impl Block {
         base: u64,
         data: &mut Ram,
     ) -> Result<u32, Stop> {
-        if write.is_none() && addr >= BASE + 0x100 {
-            return match (addr - BASE, bytes) {
+        let offset = addr & 0xfff;
+        let features = self.file.features();
+        if write.is_none() && offset >= 0x100 {
+            return match (offset, bytes) {
                 (0x100, 4) => Ok(self.sectors as u32),
                 (0x104, 4) => Ok((self.sectors >> 32) as u32),
                 (0x108, 4) => Ok(MAX_SEGMENT as u32),
@@ -147,13 +305,16 @@ impl Block {
                 (0x119, 1) => Ok(0),
                 (0x11a, 2) => Ok(MIN_SECTORS),
                 (0x11c, 4) => Ok(OPT_SECTORS),
+                (0x124, 4) if features & DISCARD != 0 => Ok(MAX_DISCARD_SECTORS),
+                (0x128, 4) if features & DISCARD != 0 => Ok(1),
+                (0x12c, 4) if features & DISCARD != 0 => Ok(MIN_SECTORS),
                 (_, 4) => Ok(0),
                 _ => Err(Stop::Device(addr)),
             };
         }
         match self
             .bus
-            .access(addr, bytes, write, 2, FEATURES, MAX_QUEUE)?
+            .access(addr, bytes, write, 2, [features, 1], MAX_QUEUE)?
         {
             Action::Value(v) => Ok(v),
             Action::Notify(queue) => {

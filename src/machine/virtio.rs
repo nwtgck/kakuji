@@ -4,6 +4,16 @@ use super::ram::Ram;
 use std::ops::Range;
 pub(super) const NEXT: u16 = 1;
 pub(super) const WRITE: u16 = 2;
+
+// An empty virtio-mmio slot still reports the transport with device ID 0.
+pub(super) fn empty_slot(addr: u64) -> u32 {
+    match addr & 0xfff {
+        0 => 0x7472_6976,
+        4 => 2,
+        _ => 0,
+    }
+}
+
 #[derive(Debug)]
 pub(super) enum QueueError {
     UnsupportedFlags,
@@ -207,8 +217,6 @@ impl<const N: usize> Transport<N> {
             return Ok(Action::Value(0));
         }
         Ok(Action::Value(match off {
-            0 => 0x7472_6976,
-            4 => 2,
             8 => device,
             12 => 0,
             0x10 => features
@@ -219,7 +227,7 @@ impl<const N: usize> Transport<N> {
             0x44 => u32::from(queue.is_some_and(|q| q.ready)),
             0x60 => u32::from(b.irq),
             0x70 => b.status,
-            _ => 0,
+            _ => empty_slot(addr),
         }))
     }
 }

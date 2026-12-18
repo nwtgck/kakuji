@@ -3,7 +3,7 @@
 [Back to Kakuji](../README.md) · [Build and test](development.md)
 
 - [Local images](#local-images), [prepared images](#prepared-images) and [registries](#use-a-named-image)
-- [Commands and terminals](#commands-and-terminals), [environment variables](#guest-environment-variables) and [memory and CPUs](#memory-and-cpus)
+- [Commands and terminals](#commands-and-terminals), [environment variables](#guest-environment-variables), [memory and CPUs](#memory-and-cpus) and [temporary disk](#temporary-disk)
 - [Host files](#share-host-files), [outbound access](#outbound-network-access) and [port forwarding](#port-forwarding)
 - [Guest mounts and FUSE](#mount-a-directory-inside-the-guest), [disk images](#mount-a-disk-image), [namespaces and cgroups](#use-namespaces-and-cgroups) and [TUN/TAP](#create-a-virtual-network-interface-inside-a-guest)
 - [Control and exec](#run-another-command-in-a-guest), [stdio](#control-a-guest-over-standard-input-and-output) and [the browser GUI](#browser-gui)
@@ -192,6 +192,21 @@ Use `kakuji run --memory 1g ./app.tar bash` to set the guest's RAM to 1 GiB. You
 Kakuji allocates host memory on demand and can return free pages while the guest is running. Linux still needs memory to track the pages available to each guest. Reducing the guest's RAM can shrink that overhead even before you start an application.
 
 Each guest has one virtual CPU. `--host-cpus` sets an upper limit on the host CPUs that can execute guest instructions at once. The default is 1. Raising the limit does not yet enable parallel execution. Host I/O threads are outside this limit.
+
+## Temporary disk
+
+Each guest writes its changes to a temporary disk. The default is 64 GiB with ext4. Choose `--disk` and `--disk-fs` independently of `--memory` on `kakuji run`. The Docker-style `container run` uses the defaults.
+
+```bash
+kakuji run --memory 1G --disk 8G ./app.tar df -h /
+kakuji run --disk 32G --disk-fs btrfs ./app.tar bash
+```
+
+Specify 64 MiB to 1 TiB in multiples of 4 KiB, using bytes or a `K`, `M`, `G` or `T` suffix. Linux uses OverlayFS to combine the read-only image with the writable ext4 or Btrfs filesystem. The guest's `/` and `/tmp` share this space. Filesystem metadata uses part of the capacity. `/dev/shm` uses guest memory separately.
+
+With Btrfs, you can use reflinks between files on the writable layer. A file that still lives in the read-only image cannot share its blocks with a file on the temporary disk.
+
+The host temporary directory must support sparse files. Kakuji allocates space as the disk fills, so writes can fail if the host runs out of space first. On Linux, when the host filesystem supports hole punching, the guest can return freed blocks to the host while running. On macOS and other hosts without this support, the guest can reuse the space and the host reclaims it when the guest exits. To keep your work, use a [writable host share](#share-host-files).
 
 ## Share host files
 

@@ -31,6 +31,13 @@
         interrupts = <0 19 4>;
         dma-coherent;
     };
+    // Keep the writable scratch disk after the read-only image disk.
+    virtio@a004000 {
+        compatible = "virtio,mmio";
+        reg = <0 0xa004000 0 0x1000>;
+        interrupts = <0 20 4>;
+        dma-coherent;
+    };
     chosen {
         linux,initrd-start = <0 0x46000000>;
         linux,initrd-end = <0 0x46abcdef>;

@@ -21,6 +21,10 @@ Options:
           Limit guest RAM (64 MiB to 64 GiB in bytes, K, M, or G)
       --host-cpus <COUNT>
           Max host CPUs executing guest instructions at once. The runtime currently uses one [default: 1]
+      --disk <SIZE>
+          Set the temporary disk size for guest changes (64 MiB to 1 TiB in bytes, K, M, G, or T). Defaults to 64 GiB
+      --disk-fs <TYPE>
+          Choose the filesystem for the temporary disk [default: ext4] [possible values: ext4, btrfs]
       --control <ENDPOINT>
           Accept guest commands at a Unix path, loopback PORT or IP:PORT, stdio:, http://IP:PORT or http+unix:PATH. Anyone who can connect can run commands and access shared files
       --idle

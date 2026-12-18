@@ -7,10 +7,24 @@ use std::path::PathBuf;
 use clap::Args;
 
 use super::named_image::PullPolicy;
+use crate::host::disk::DiskFs;
 use crate::host::gui::GuiAddress;
 use crate::host::process;
 use crate::machine::run_image;
 use crate::network::{Forward, NetworkPolicy, NetworkRule};
+
+impl clap::ValueEnum for DiskFs {
+    fn value_variants<'a>() -> &'a [Self] {
+        &[Self::Ext4, Self::Btrfs]
+    }
+
+    fn to_possible_value(&self) -> Option<clap::builder::PossibleValue> {
+        Some(match self {
+            Self::Ext4 => "ext4".into(),
+            Self::Btrfs => "btrfs".into(),
+        })
+    }
+}
 
 #[derive(Args)]
 struct NetworkArgs {
@@ -71,6 +85,12 @@ pub(super) struct RunArgs {
     no_tty: bool,
     #[command(flatten)]
     cpu: CpuArgs,
+    /// Set the temporary disk size for guest changes (64 MiB to 1 TiB in bytes, K, M, G, or T). Defaults to 64 GiB.
+    #[arg(long, value_name = "SIZE", value_parser = parse_disk)]
+    disk: Option<u64>,
+    /// Choose the filesystem for the temporary disk.
+    #[arg(long, value_name = "TYPE", value_enum, default_value_t = DiskFs::default())]
+    disk_fs: DiskFs,
     /// Accept guest commands at a Unix path, loopback PORT or IP:PORT, stdio:, http://IP:PORT or http+unix:PATH.
     /// Anyone who can connect can run commands and access shared files.
     #[arg(long, value_name = "ENDPOINT")]
@@ -164,6 +184,8 @@ pub(super) fn run(args: RunArgs) -> CliResult<u8> {
             stdin: !args.idle && !stdio,
             control,
             memory: args.cpu.memory,
+            disk: args.disk,
+            disk_fs: args.disk_fs,
             gui: args.gui,
             event_log: args.event_log,
             profile: args.profile,
@@ -191,22 +213,34 @@ pub(super) fn worker(args: WorkerArgs) -> CliResult<u8> {
     .map_err(CliError::Machine)
 }
 
-fn parse_memory(size: &str) -> Result<u64, &'static str> {
+fn parse_size(size: &str) -> Option<u64> {
     let (number, multiplier) = match size.as_bytes().last() {
         Some(b'k' | b'K') => (&size[..size.len() - 1], 1 << 10),
         Some(b'm' | b'M') => (&size[..size.len() - 1], 1 << 20),
         Some(b'g' | b'G') => (&size[..size.len() - 1], 1 << 30),
+        Some(b't' | b'T') => (&size[..size.len() - 1], 1 << 40),
         _ => (size, 1),
     };
     number
         .parse::<u64>()
         .ok()
         .and_then(|number| number.checked_mul(multiplier))
-        .filter(|bytes| {
-            crate::host::memory::GUEST_MEMORY_RANGE.contains(bytes) && bytes.is_multiple_of(4096)
-        })
+        .filter(|bytes| bytes.is_multiple_of(4096))
+}
+
+fn parse_memory(size: &str) -> Result<u64, &'static str> {
+    parse_size(size)
+        .filter(|bytes| crate::host::memory::GUEST_MEMORY_RANGE.contains(bytes))
         .ok_or(
             "Specify a 4 KiB multiple from 64 MiB to 64 GiB in bytes or with a K, M, or G suffix",
+        )
+}
+
+fn parse_disk(size: &str) -> Result<u64, &'static str> {
+    parse_size(size)
+        .filter(|bytes| crate::host::disk::DISK_RANGE.contains(bytes))
+        .ok_or(
+            "Specify a 4 KiB multiple from 64 MiB to 1 TiB in bytes or with a K, M, G, or T suffix",
         )
 }
 
@@ -227,6 +261,35 @@ mod tests {
             panic!("Expected run");
         };
         Ok(args)
+    }
+
+    #[test]
+    fn disk_size_is_independent_of_memory() -> anyhow::Result<()> {
+        assert_eq!(parse(&["app.tar"])?.disk, None);
+        assert_eq!(parse(&["app.tar"])?.disk_fs, DiskFs::Ext4);
+        assert_eq!(
+            parse(&["--disk-fs", "btrfs", "app.tar"])?.disk_fs,
+            DiskFs::Btrfs
+        );
+        assert!(parse(&["--disk-fs", "unknown", "app.tar"]).is_err());
+        for (flag, value) in [("--disk", "8G"), ("--disk-fs", "ext4")] {
+            assert!(Cli::try_parse_from(["kakuji", "cont", "run", flag, value, "image"]).is_err());
+        }
+        let args = parse(&["--disk", "64G", "--memory", "1g", "app.tar"])?;
+        assert_eq!(args.disk, Some(crate::host::disk::DEFAULT_DISK));
+        assert_eq!(args.cpu.memory, Some(1 << 30));
+        for (size, bytes) in [
+            ("64M", 64 << 20),
+            ("65540k", 65540 << 10),
+            ("67112960", 67112960),
+            ("1t", 1u64 << 40),
+        ] {
+            assert_eq!(parse_disk(size), Ok(bytes));
+        }
+        for size in ["0", "63M", "67108865", "1025G", "18446744073709551615T"] {
+            assert!(parse_disk(size).is_err(), "{size}");
+        }
+        Ok(())
     }
 
     #[test]

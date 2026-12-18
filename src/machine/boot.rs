@@ -6,6 +6,7 @@ use std::io::Write as _;
 // files, including a possible /init, are on the separate root disk.
 pub(super) fn initramfs(
     launch: &[u8],
+    disk_fs: &str,
     gui: bool,
     control: Option<&[u8]>,
     ports: &[u8],
@@ -22,6 +23,7 @@ pub(super) fn initramfs(
         ("dev/console", 0o20600, 5, 1, &[][..]),
         ("init", 0o100755, 0, 0, init.as_slice()),
         ("launch", 0o100400, 0, 0, launch),
+        ("disk-fs", 0o100400, 0, 0, disk_fs.as_bytes()),
         ("gui", 0o100400, 0, 0, &[][..]),
         ("control", 0o100400, 0, 0, control.unwrap_or_default()),
         ("shares", 0o100400, 0, 0, shares),

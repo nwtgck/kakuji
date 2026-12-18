@@ -2,13 +2,14 @@
 
 //! PID 1 in the guest initramfs. Mount and execute entirely inside Linux.
 //! The application never has to provide a shell or an init program.
-use rustix::mount::{MountFlags as Flags, mount};
+use rustix::mount::{MountFlags as Flags, UnmountFlags, mount, unmount};
 use rustix::system::{RebootCommand, reboot};
 use rustix::time::{ClockId, Timespec, clock_settime};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::FileExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{self, Command, ExitCode};
 use std::time::Duration;
@@ -52,6 +53,92 @@ fn device(name: &str, read: bool, write: bool) -> io::Result<File> {
     ))
 }
 
+// no_prefetch_block_bitmaps controls lazy init. Limit allocator prefetch
+// until OverlayFS creates its own directories too. This hint is optional.
+// Keep the attribute open to restore Linux's value before launching the app.
+fn limit_ext4_prefetch(disk: &str) -> Option<(File, String)> {
+    let mut setting = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(format!("/sys/fs/ext4/{disk}/mb_prefetch"))
+        .ok()?;
+    let mut original = String::new();
+    setting.read_to_string(&mut original).ok()?;
+    if original.trim().parse::<u32>().ok()? <= 1 {
+        return None;
+    }
+    setting.write_all_at(b"1", 0).ok()?;
+    Some((setting, original))
+}
+
+fn mount_disks() -> io::Result<()> {
+    // Probe order is not part of the virtio ABI. Ask Linux which disk
+    // holds the read-only image and whether the other supports discard.
+    mount("sysfs", "/sys", "sysfs", Flags::empty(), None)?;
+    for name in ["/dev/vda", "/dev/vdb"] {
+        device(name, true, false)?;
+    }
+    let (image, scratch) = match fs::read_to_string("/sys/block/vda/ro")?.trim() {
+        "1" => ("vda", "vdb"),
+        "0" => ("vdb", "vda"),
+        _ => return Err(io::ErrorKind::InvalidData.into()),
+    };
+    let discard = fs::read_to_string(format!("/sys/block/{scratch}/queue/discard_max_bytes"))?;
+    mount(
+        format!("/dev/{image}"),
+        "/lower",
+        "erofs",
+        Flags::RDONLY,
+        None,
+    )?;
+    let filesystem = fs::read_to_string("/disk-fs")?;
+    let options = match (filesystem.as_str(), discard.trim() != "0") {
+        // The empty disk can have thousands of unused groups. Let Linux
+        // load their allocation bitmaps on demand, even on an idle guest.
+        ("ext4", true) => c"discard,no_prefetch_block_bitmaps",
+        ("ext4", false) => c"no_prefetch_block_bitmaps",
+        ("btrfs", true) => c"discard=sync",
+        ("btrfs", false) => c"nodiscard",
+        _ => return Err(io::ErrorKind::InvalidData.into()),
+    };
+    mount(
+        format!("/dev/{scratch}"),
+        "/changes",
+        filesystem.as_str(),
+        Flags::empty(),
+        options,
+    )?;
+    let prefetch = if filesystem == "ext4" {
+        limit_ext4_prefetch(scratch)
+    } else {
+        None
+    };
+    let mounted = mount_overlay();
+    if let Some((setting, original)) = prefetch {
+        setting.write_all_at(original.as_bytes(), 0)?;
+    }
+    mounted?;
+    unmount("/sys", UnmountFlags::empty())?;
+    Ok(())
+}
+
+fn mount_overlay() -> io::Result<()> {
+    fs::create_dir("/changes/upper")?;
+    fs::create_dir("/changes/work")?;
+    // Preserve hard links when copying image files to the upper layer. Without a
+    // common device and inode identity, copying a file onto another name
+    // for itself can silently truncate both names. Directory redirects let
+    // Linux rename image directories without copying entire trees.
+    mount(
+        "overlay",
+        "/merged",
+        "overlay",
+        Flags::empty(),
+        c"lowerdir=/lower,upperdir=/changes/upper,workdir=/changes/work,index=on,redirect_dir=on",
+    )?;
+    Ok(())
+}
+
 fn prepare(status: &mut File, input: Option<&File>) -> io::Result<u8> {
     // Seed CLOCK_REALTIME once, before creating the writable filesystem.
     // Linux maintains both clocks independently from here on.
@@ -63,24 +150,10 @@ fn prepare(status: &mut File, input: Option<&File>) -> io::Result<u8> {
     clock_settime(ClockId::Realtime, time)?;
     rustix::system::sethostname(b"kakuji")?;
     loopback::bring_up()?;
-    for dir in ["/lower", "/changes", "/merged"] {
+    for dir in ["/lower", "/changes", "/merged", "/sys"] {
         fs::create_dir(dir)?;
     }
-    mount("/dev/vda", "/lower", "erofs", Flags::RDONLY, None)?;
-    mount("tmpfs", "/changes", "tmpfs", Flags::empty(), None)?;
-    fs::create_dir("/changes/upper")?;
-    fs::create_dir("/changes/work")?;
-    // Preserve hard links when copying image files up to tmpfs. Without a
-    // common device and inode identity, copying a file onto another name
-    // for itself can silently truncate both names. Directory redirects let
-    // Linux rename image directories without copying entire trees.
-    mount(
-        "overlay",
-        "/merged",
-        "overlay",
-        Flags::empty(),
-        c"lowerdir=/lower,upperdir=/changes/upper,workdir=/changes/work,index=on,redirect_dir=on",
-    )?;
+    mount_disks()?;
     let display = if std::path::Path::new("/gui").try_exists()? {
         let stream = device("/dev/vport0p4", true, true)?;
         rustix::fs::fcntl_setfl(&stream, rustix::fs::OFlags::NONBLOCK)?;

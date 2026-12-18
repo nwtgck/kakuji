@@ -67,7 +67,7 @@ impl Rootfs {
     }
 
     pub(super) fn empty_guest(spool: File) -> ImageResult<ImageRootfs> {
-        // Use the same read-only base and private tmpfs upper as an image.
+        // Use the same read-only base and private writable disk as an image.
         let mut base = Self::new(spool);
         for (path, permissions) in [("tmp", 0o1777), ("root", 0o700), ("etc", 0o755)] {
             let inode = base.inode()?;

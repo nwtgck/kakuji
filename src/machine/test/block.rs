@@ -1,6 +1,7 @@
 use super::*;
 
 const RAM: u64 = 0x4000_0000;
+const BASE: u64 = 0x0a00_0000;
 const AVAIL: usize = 80;
 const USED: usize = 112;
 const HEADER: usize = 160;
@@ -15,7 +16,7 @@ fn descriptor(memory: &mut [u8], idx: usize, addr: u64, len: u32, flags: u16, ne
     d[14..].copy_from_slice(&next.to_le_bytes());
 }
 
-fn fixture() -> (Block, Ram) {
+fn queue() -> (Transport<1>, Ram) {
     let mut data = vec![0; 1024];
     descriptor(&mut data, 0, RAM + HEADER as u64, 16, NEXT, 1);
     descriptor(&mut data, 1, RAM + DATA as u64, 512, NEXT | WRITE, 2);
@@ -35,18 +36,23 @@ fn fixture() -> (Block, Ram) {
         queues: [q],
         ..Default::default()
     };
+    let mut ram = Ram::new(data.len());
+    ram.write(0, &data).unwrap();
+    (bus, ram)
+}
+
+fn fixture() -> (Block, Ram) {
+    let (bus, ram) = queue();
     let block = Block {
         #[cfg(kakuji_probe)]
-        file: File::open("linux.bin").unwrap(),
+        file: Storage::Image(File::open("linux.bin").unwrap()),
         #[cfg(not(kakuji_probe))]
-        file: crate::image::disk::test_disk(),
+        file: Storage::Image(crate::image::disk::test_disk()),
         sectors: 1,
         bus,
         reads: 0,
         bytes: 0,
     };
-    let mut ram = Ram::new(data.len());
-    ram.write(0, &data).unwrap();
     (block, ram)
 }
 
@@ -160,4 +166,115 @@ fn topology_reports_physical_blocks_and_a_single_segment_as_optimal() {
     assert!(matches!(read(0x11c, 1), Err(Stop::Device(_))));
     assert_eq!(disk.reads, 0);
     assert!(!disk.irq());
+}
+
+#[cfg(not(kakuji_probe))]
+mod scratch {
+    use super::*;
+
+    const SCRATCH: u64 = 0x0a00_4000;
+    const SIZE: usize = 3 * 4096;
+
+    fn setup() -> (Block, Ram, File) {
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(SIZE as u64).unwrap();
+        let mut disk = Block::scratch(file.try_clone().unwrap()).unwrap();
+        let (bus, ram) = queue();
+        disk.bus = bus;
+        (disk, ram, file)
+    }
+
+    #[test]
+    fn scratch_writes_and_reads_across_ram_regions() {
+        use super::super::super::ram::REGION;
+        let (mut disk, initial, file) = setup();
+        let mut ram = Ram::new(2 * REGION);
+        ram.write(0, initial.window(0).unwrap()).unwrap();
+        assert_eq!(
+            disk.access(SCRATCH + 0x10, 4, None, RAM, &mut ram).unwrap() & READ_ONLY,
+            0
+        );
+        assert_eq!(
+            disk.access(SCRATCH + 0x100, 4, None, RAM, &mut ram)
+                .unwrap(),
+            SIZE as u32 / 512
+        );
+
+        let start = REGION - 123;
+        let source = [0xa5; 512];
+        ram.write(start, &source).unwrap();
+        let data = ram.window_mut(0).unwrap();
+        data[HEADER] = T_OUT as u8;
+        data[HEADER + 8] = 8;
+        descriptor(data, 1, RAM + start as u64, 512, NEXT, 2);
+        kick(&mut disk, &mut ram).unwrap();
+        assert_eq!(ram.window(STATUS).unwrap()[0], 0);
+        assert_eq!(ram.read(USED + 8..USED + 12).as_ref(), 1u32.to_le_bytes());
+        let mut sector = [0; 512];
+        file.read_exact_at(&mut sector, 4096).unwrap();
+        assert_eq!(sector, source);
+
+        ram.write(start, &[0; 512]).unwrap();
+        let data = ram.window_mut(0).unwrap();
+        data[AVAIL + 2] = 2;
+        data[HEADER] = T_IN as u8;
+        descriptor(data, 1, RAM + start as u64, 512, NEXT | WRITE, 2);
+        kick(&mut disk, &mut ram).unwrap();
+        assert_eq!(ram.window(STATUS).unwrap()[0], 0);
+        assert_eq!(ram.read(start..start + 512).as_ref(), source);
+    }
+
+    #[test]
+    fn invalid_writes_never_extend_the_host_file() {
+        for sector in [SIZE as u64 / SECTOR, u64::MAX] {
+            let (mut disk, mut ram, file) = setup();
+            let data = ram.window_mut(0).unwrap();
+            data[HEADER] = T_OUT as u8;
+            data[HEADER + 8..HEADER + 16].copy_from_slice(&sector.to_le_bytes());
+            descriptor(data, 1, RAM + DATA as u64, 512, NEXT, 2);
+            kick(&mut disk, &mut ram).unwrap();
+            assert_eq!(ram.window(STATUS).unwrap()[0], 1);
+            assert_eq!(file.metadata().unwrap().len(), SIZE as u64);
+        }
+    }
+
+    #[test]
+    fn discard_obeys_the_advertised_granularity_and_capacity() {
+        for (start, count, expected) in [(8, 8, 0), (7, 8, 1), (16, 16, 1), (u64::MAX, 8, 1)] {
+            let (mut disk, mut ram, file) = setup();
+            file.write_all_at(&[0x5a; SIZE], 0).unwrap();
+            let supported =
+                disk.access(SCRATCH + 0x10, 4, None, RAM, &mut ram).unwrap() & DISCARD != 0;
+            if supported {
+                assert_eq!(
+                    disk.access(SCRATCH + 0x128, 4, None, RAM, &mut ram)
+                        .unwrap(),
+                    1
+                );
+                assert_eq!(
+                    disk.access(SCRATCH + 0x12c, 4, None, RAM, &mut ram)
+                        .unwrap(),
+                    8
+                );
+            }
+            let data = ram.window_mut(0).unwrap();
+            data[HEADER] = T_DISCARD as u8;
+            descriptor(data, 1, RAM + DATA as u64, 16, NEXT, 2);
+            data[DATA..DATA + 8].copy_from_slice(&start.to_le_bytes());
+            data[DATA + 8..DATA + 12].copy_from_slice(&u32::to_le_bytes(count));
+            kick(&mut disk, &mut ram).unwrap();
+            assert_eq!(
+                ram.window(STATUS).unwrap()[0],
+                if supported { expected } else { 2 }
+            );
+            assert_eq!(file.metadata().unwrap().len(), SIZE as u64);
+            let mut bytes = [0; SIZE];
+            file.read_exact_at(&mut bytes, 0).unwrap();
+            let mut want = [0x5a; SIZE];
+            if supported && expected == 0 {
+                want[4096..8192].fill(0);
+            }
+            assert_eq!(bytes, want);
+        }
+    }
 }

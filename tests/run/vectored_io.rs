@@ -236,7 +236,7 @@ for append in (False, True):
     before = os.pread(fd, 8, 0)
     pos = os.lseek(fd, 0, os.SEEK_CUR)
     data = bytearray(8)
-    # The guest's tmpfs-backed regular files lack FMODE_NOWAIT. A rejected
+    # The guest's OverlayFS regular files lack FMODE_NOWAIT. A rejected
     # read must leave the destination and the shared file position intact.
     try:
         os.preadv(fd, [data], 0, os.RWF_NOWAIT)
