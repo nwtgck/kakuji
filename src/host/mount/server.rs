@@ -12,8 +12,15 @@ use super::*;
 #[cfg(target_os = "linux")]
 mod watch;
 
-const MAX_HANDLES: usize = 1024;
 const MAX_MOUNTS: usize = 64;
+
+// A writable open pins one descriptor in each process. Budget for both
+// before handing descriptors across the socket, leaving room for the rest
+// of the guest (including its network relay) under a low RLIMIT_NOFILE.
+fn handle_limit(nofile: Option<u64>) -> usize {
+    const MAX_HANDLES: u64 = 8192;
+    nofile.map_or(MAX_HANDLES, |soft| (soft - soft / 4).min(MAX_HANDLES)) as usize
+}
 
 struct Source {
     root: File,
@@ -78,6 +85,16 @@ impl Sources {
     pub(crate) fn enabled(&self) -> bool {
         !self.0.is_empty()
     }
+
+    // Every source also pins its root descriptor for the guest's lifetime.
+    pub(in crate::host) fn remaining_descriptors(&self) -> Option<u64> {
+        use rustix::process::{Resource, getrlimit};
+        if !self.enabled() {
+            return None;
+        }
+        let soft = getrlimit(Resource::Nofile).current?;
+        Some(soft.saturating_sub((handle_limit(Some(soft)) + self.0.len()) as u64))
+    }
 }
 
 pub(in crate::host) fn serve(mut socket: UnixStream, sources: Sources) -> HostResult<()> {
@@ -93,7 +110,9 @@ pub(in crate::host) fn serve(mut socket: UnixStream, sources: Sources) -> HostRe
             ))
         })
         .collect::<io::Result<Vec<_>>>()?;
-    let data = serde_json::to_vec(&destinations)?;
+    use rustix::process::{Resource, getrlimit};
+    let limit = handle_limit(getrlimit(Resource::Nofile).current);
+    let data = serde_json::to_vec(&(limit, destinations))?;
     // Send the table from the serving thread. A long table can exceed the
     // socket buffer before the worker is ready to read it.
     std::thread::Builder::new()
@@ -101,6 +120,7 @@ pub(in crate::host) fn serve(mut socket: UnixStream, sources: Sources) -> HostRe
         .spawn(move || {
             let mut server = Server {
                 sources,
+                limit,
                 next: 1,
                 open: BTreeMap::new(),
                 directories: BTreeMap::new(),
@@ -155,6 +175,7 @@ struct Server {
     #[cfg(target_os = "linux")]
     watches: watch::Watches,
     sources: Sources,
+    limit: usize,
     next: u64,
     // Keep operations on an open file tied to its inode across renames.
     open: BTreeMap<u64, (u8, File)>,
@@ -221,7 +242,7 @@ impl Server {
             return Err(Errno::ROFS.into());
         }
         if (op == OPEN_DIR || (source.writable && matches!(op, OPEN | CREATE)))
-            && self.open.len() + self.directories.len() >= MAX_HANDLES
+            && self.open.len() + self.directories.len() >= self.limit
         {
             return Err(Errno::MFILE.into());
         }
@@ -564,4 +585,55 @@ impl Listing {
         self.furthest = self.furthest.max(self.position);
         Ok(result)
     }
+}
+
+#[test]
+fn handle_budget_reserves_descriptors_and_reuses_released_slots() -> anyhow::Result<()> {
+    assert_eq!(handle_limit(Some(256)), 192);
+    assert_eq!(handle_limit(Some(4096)), 3072);
+    assert_eq!(handle_limit(Some(1 << 20)), 8192);
+    assert_eq!(handle_limit(None), 8192);
+
+    let root = tempfile::tempdir()?;
+    std::fs::write(root.path().join("input"), b"file")?;
+    let sources = Sources::prepare(vec![Binding {
+        source: root.path().into(),
+        destination: b"/project".to_vec(),
+        writable: true,
+    }])?;
+    let inode = fs::fstat(&sources.0[0].root)?.st_ino as u64 & INODE_MASK;
+    let mut server = Server {
+        sources,
+        limit: 1,
+        next: 1,
+        open: BTreeMap::new(),
+        directories: BTreeMap::new(),
+        #[cfg(target_os = "linux")]
+        watches: watch::Watches::default(),
+    };
+    let (handle, _) = server.dispatch(0, OPEN, READ, b"input", &[])?;
+    let error = server.dispatch(0, OPEN_DIR, inode, b"", &[]).unwrap_err();
+    assert_eq!(errno(error), 24);
+    server.dispatch(
+        0,
+        CLOSE,
+        u64::from_le_bytes(handle.try_into().unwrap()),
+        b"",
+        &[],
+    )?;
+    let (dir, _) = server.dispatch(0, OPEN_DIR, inode, b"", &[])?;
+    let error = server
+        .dispatch(0, CREATE, WRITE, b"unopened", &[])
+        .unwrap_err();
+    assert_eq!(errno(error), 24);
+    assert!(!root.path().join("unopened").exists());
+    server.dispatch(
+        0,
+        CLOSE_DIR,
+        u64::from_le_bytes(dir.try_into().unwrap()),
+        b"",
+        &[],
+    )?;
+    server.dispatch(0, OPEN, READ, b"input", &[])?;
+    Ok(())
 }

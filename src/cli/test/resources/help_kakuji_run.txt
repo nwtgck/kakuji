@@ -3,8 +3,8 @@ Run a command from a local file or a named image
 Usage: kakuji run [OPTIONS] [SOURCE] [COMMAND]...
 
 Arguments:
-  [SOURCE]      Local tar, prepared image or image name with --image. Required unless --idle is set
-  [COMMAND]...  Replace the image's Cmd
+  [SOURCE]      Docker tar (plain, gzip or zstd), prepared image, raw ext4 or Btrfs filesystem, or image name with --image. Required unless --idle is set
+  [COMMAND]...  Replace the image's Cmd. Raw filesystems default to /bin/sh
 
 Options:
       --image
@@ -22,9 +22,13 @@ Options:
       --host-cpus <COUNT>
           Max host CPUs executing guest instructions at once. The runtime currently uses one [default: 1]
       --disk <SIZE>
-          Set the temporary disk size for guest changes (64 MiB to 1 TiB in bytes, K, M, G, or T). Defaults to 64 GiB
+          Set the disk size for guest changes (64 MiB to 1 TiB in bytes, K, M, G, or T). New disks default to 64 GiB
       --disk-fs <TYPE>
-          Choose the filesystem for the temporary disk [default: ext4] [possible values: ext4, btrfs]
+          Choose the filesystem for guest changes. New disks default to ext4 [possible values: ext4, btrfs]
+      --disk-file <PATH>
+          Keep guest changes in a raw disk file. Create it if absent or reuse it as is
+      --in-place
+          Write directly to an existing raw ext4 or Btrfs SOURCE. This modifies the original file
       --control <ENDPOINT>
           Accept guest commands at a Unix path, loopback PORT or IP:PORT, stdio:, http://IP:PORT or http+unix:PATH. Anyone who can connect can run commands and access shared files
       --idle

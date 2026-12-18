@@ -45,7 +45,7 @@ fn fixture() -> (Block, Ram) {
     let (bus, ram) = queue();
     let block = Block {
         #[cfg(kakuji_probe)]
-        file: Storage::Image(File::open("linux.bin").unwrap()),
+        file: Storage::Raw(File::open("linux.bin").unwrap()),
         #[cfg(not(kakuji_probe))]
         file: Storage::Image(crate::image::disk::test_disk()),
         sectors: 1,
@@ -178,10 +178,50 @@ mod scratch {
     fn setup() -> (Block, Ram, File) {
         let file = tempfile::tempfile().unwrap();
         file.set_len(SIZE as u64).unwrap();
-        let mut disk = Block::scratch(file.try_clone().unwrap()).unwrap();
+        let mut disk = Block::writable(file.try_clone().unwrap(), false).unwrap();
         let (bus, ram) = queue();
         disk.bus = bus;
         (disk, ram, file)
+    }
+
+    #[test]
+    fn only_persisted_writable_disks_offer_flush() -> anyhow::Result<()> {
+        let file = tempfile::tempfile()?;
+        file.set_len(SIZE as u64)?;
+        for (mut disk, flush) in [
+            (Block::open(file.try_clone()?)?, false),
+            (Block::writable(file.try_clone()?, false)?, false),
+            (Block::writable(file, true)?, true),
+        ] {
+            let (bus, mut ram) = queue();
+            disk.bus = bus;
+            assert_eq!(disk.file.features() & FLUSH != 0, flush);
+            let data = ram.window_mut(0).unwrap();
+            data[HEADER] = T_FLUSH as u8;
+            descriptor(data, 0, RAM + HEADER as u64, 16, NEXT, 2);
+            kick(&mut disk, &mut ram).unwrap();
+            assert_eq!(ram.window(STATUS).unwrap()[0], if flush { 0 } else { 2 });
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn raw_sources_reject_writes_even_with_a_writable_descriptor() -> anyhow::Result<()> {
+        let file = tempfile::tempfile()?;
+        file.write_all_at(&[42; 512], 0)?;
+        let mut disk = Block::open(file.try_clone()?)?;
+        let (bus, mut ram) = queue();
+        disk.bus = bus;
+        assert_eq!(disk.file.features(), FEATURES | READ_ONLY);
+        let data = ram.window_mut(0).unwrap();
+        data[HEADER] = T_OUT as u8;
+        descriptor(data, 1, RAM + DATA as u64, 512, NEXT, 2);
+        kick(&mut disk, &mut ram).unwrap();
+        assert_eq!(ram.window(STATUS).unwrap()[0], 2);
+        let mut sector = [0; 512];
+        file.read_exact_at(&mut sector, 0)?;
+        assert_eq!(sector, [42; 512]);
+        Ok(())
     }
 
     #[test]

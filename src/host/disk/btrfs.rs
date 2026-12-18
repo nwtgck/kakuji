@@ -14,6 +14,23 @@ const DATA: u64 = 13 << 20;
 const FIRST_CHUNK: u64 = 256;
 const ROOT_DIR: u64 = 6;
 const DIR_INODE: u64 = 256;
+const PRIMARY: u64 = 64 << 10;
+const MAGIC: &[u8; 8] = b"_BHRfS_M";
+
+pub(super) fn matches(file: &File, bytes: u64) -> io::Result<bool> {
+    if bytes < PRIMARY + u64::from(BLOCK) {
+        return Ok(false);
+    }
+    let mut sb = [0; 144];
+    file.read_exact_at(&mut sb, PRIMARY)?;
+    if &sb[64..72] != MAGIC {
+        return Ok(false);
+    }
+    let word = |i| u64::from_le_bytes(sb[i..i + 8].try_into().expect("superblock field"));
+    let total = word(112);
+    // Only a single-device filesystem fits in one raw image.
+    Ok(word(48) == PRIMARY && word(136) == 1 && total > 0 && total <= bytes)
+}
 
 // The chunk tree lives in the system chunk. The remaining leaves start
 // at the beginning of the metadata chunk in the order listed here.
@@ -103,7 +120,7 @@ pub(super) fn format(file: &File, bytes: u64) -> io::Result<()> {
         chunks: uuid()?,
         subvol: uuid()?,
     };
-    for position in [64 << 10, 64 << 20, 256 << 30] {
+    for position in [PRIMARY, 64 << 20, 256 << 30] {
         if position + u64::from(BLOCK) <= bytes {
             file.write_all_at(&volume.superblock(position), position)?;
         }
@@ -174,7 +191,7 @@ impl Volume {
         sb[32..48].copy_from_slice(&self.fsid);
         put64(&mut sb, 48, position);
         put64(&mut sb, 56, 1); // Written.
-        sb[64..72].copy_from_slice(b"_BHRfS_M");
+        sb[64..72].copy_from_slice(MAGIC);
         put64(&mut sb, 72, 1); // Initial generation.
         put64(&mut sb, 80, METADATA);
         put64(&mut sb, 88, SYSTEM);

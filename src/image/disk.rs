@@ -150,7 +150,16 @@ impl Disk {
                 dirs[parent].push(Entry { name, nid, kind });
             }
         }
-        // Rootfs bounds entry count, total file bytes, and symlink length.
+        // Distinct prepared inodes may reference overlapping file data, so
+        // the EROFS block count still needs an independent bound.
+        let blocks = |size: u64| {
+            u32::try_from(size / BLOCK as u64).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Image exceeds the EROFS block limit",
+                )
+            })
+        };
         let mut header = vec![0; (BLOCK + nodes.len() * INODE).next_multiple_of(BLOCK)];
         let mut size = header.len() as u64;
         let mut extents = Vec::with_capacity(nodes.len() + 1);
@@ -167,7 +176,7 @@ impl Disk {
             inode(
                 &mut header[BLOCK + i * INODE..],
                 node,
-                (size / BLOCK as u64) as u32,
+                blocks(size)?,
                 len,
                 links[i],
             );
@@ -183,7 +192,7 @@ impl Disk {
         sb[..4].copy_from_slice(&0xe0f5_e1e2u32.to_le_bytes());
         sb[12] = BLOCK.trailing_zeros() as u8;
         sb[16..24].copy_from_slice(&(nodes.len() as u64).to_le_bytes());
-        sb[36..40].copy_from_slice(&((size / BLOCK as u64) as u32).to_le_bytes());
+        sb[36..40].copy_from_slice(&blocks(size)?.to_le_bytes());
         sb[40..44].copy_from_slice(&1u32.to_le_bytes());
         extents.insert(
             0,

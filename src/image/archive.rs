@@ -1,11 +1,12 @@
 mod ahead;
-mod transfer;
+pub(in crate::image) mod transfer;
 use crate::diagnostic::ensure;
 use crate::image::{ImageError, ImageResult};
 pub(crate) use ahead::inflate;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Take};
+use std::os::unix::fs::FileExt as _;
 pub(super) use transfer::Writer;
 
 use crate::image::sha256::Sha256;
@@ -15,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use super::launch::ImageConfig;
 use super::rootfs::{ImageRootfs, guest_path};
 
-pub(crate) const MAX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
+pub(super) const MAX_ARCHIVE_BYTES: u64 = 8 << 30;
 const MAX_ARCHIVE_MEMBERS: usize = 8192;
 pub(super) const MAX_JSON_BYTES: u64 = 1024 * 1024;
 pub(super) const MAX_LAYERS: usize = 64;
@@ -72,27 +73,34 @@ pub(crate) struct Image {
     members: BTreeMap<Vec<u8>, Member>,
 }
 
+pub(super) fn check_signature(archive: &File) -> io::Result<()> {
+    let mut magic = [0; 6];
+    archive.read_exact_at(&mut magic, 257)?;
+    if matches!(&magic, b"ustar\0" | b"ustar ") {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Expected a Docker image tar",
+        ))
+    }
+}
+
 impl Image {
     pub(crate) fn open(mut archive: File) -> ImageResult<Self> {
         let size = super::regular_file_size(&archive)?;
         ensure!(
             size <= MAX_ARCHIVE_BYTES,
-            "Expected an image tar of at most 1 GiB"
+            "Expected an image tar of at most 8 GiB"
         );
-        archive.seek(SeekFrom::Start(257))?;
-        let mut magic = [0; 6];
-        archive
-            .read_exact(&mut magic)
+        check_signature(&archive)
             .context("Reading Docker tar signature")
             .map_err(ImageError::Anyhow)?;
-        ensure!(
-            matches!(&magic, b"ustar\0" | b"ustar "),
-            "Expected a Docker image tar"
-        );
         archive.rewind()?;
-        let mut tar = tar::Archive::new(&mut archive);
+        let headers = super::headers::Headers::default();
+        let mut tar = tar::Archive::new(headers.reader(&mut archive));
         let mut members = BTreeMap::new();
-        for (index, entry) in tar.entries_with_seek()?.enumerate() {
+        for (index, entry) in headers.entries(tar.entries_with_seek()?).enumerate() {
             ensure!(
                 index < MAX_ARCHIVE_MEMBERS,
                 "Image tar contains too many members"

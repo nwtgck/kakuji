@@ -114,11 +114,45 @@ fn a_full_queue_ends_the_watch_and_releases_the_descriptor() -> anyhow::Result<(
     fs::write(root.join("new"), b"abc")?;
     watches.harvest(&sources, None);
     assert!(watches.queue.upgrade().is_none());
+    assert_eq!(watches.path_storage, 0);
+    assert!(watches.by_node.is_empty());
     assert_eq!(watches.pending.len(), 1);
     assert_eq!(
         watches.pending[0][16..20],
         ReadFlags::IGNORED.bits().to_le_bytes()
     );
+    Ok(())
+}
+
+#[test]
+fn path_storage_tracks_shared_descriptors_and_releases_on_close() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("dir/file");
+    fs::create_dir(path.parent().unwrap())?;
+    fs::write(&path, b"")?;
+    let src = sources(tmp.path())?;
+    let mut watches = Watches::default();
+    let id = node(&path)?;
+    let other = id | 1 << 56;
+    watches.add(&src.0[0], 0, id, 1, b"dir/file")?;
+    let first = watches.path_storage;
+    assert!(first > 255);
+    watches.add(&src.0[0], 1, other, 2, b"dir/file")?;
+    assert_eq!(watches.path_storage, first * 2);
+    assert_eq!(watches.marks.len(), 1);
+    watches.remove(0, id, 1);
+    assert_eq!(watches.path_storage, first);
+    assert!(watches.by_node.contains_key(&other));
+    watches.remove(1, other, 2);
+    assert_eq!(watches.path_storage, 0);
+    assert!(watches.by_node.is_empty());
+    assert!(watches.queue.upgrade().is_none());
+
+    watches.path_storage = MAX_PATH_STORAGE;
+    let error = watches.add(&src.0[0], 0, id, 3, b"dir/file").unwrap_err();
+    assert_eq!(errno(error), Errno::NOSPC.raw_os_error());
+    assert!(watches.by_node.is_empty());
+    assert!(watches.queue.upgrade().is_none());
     Ok(())
 }
 
@@ -141,7 +175,7 @@ fn ancestor_move_out_and_back_retires_only_the_dependent_marks() -> anyhow::Resu
     fs::rename(&outside, root.join("a"))?;
     fs::write(other.join("visible"), b"")?;
     watches.harvest(&sources, None);
-    assert_eq!(watches.count, 1);
+    assert_eq!(watches.by_node.len(), 1);
     assert!(
         watches
             .pending

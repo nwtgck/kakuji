@@ -21,10 +21,14 @@ use std::io;
 use std::net::{SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::Receiver;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use stream::Stream;
 
-const MAX_STREAMS: usize = 64;
+// Idle streams keep a socket, but no payload buffers. With 256 busy
+// streams the two outstanding frames per stream cost at most 8 MiB on
+// each side. Leave room for shares and other services on low-fd hosts.
+const MAX_STREAMS: usize = 256;
+const MAX_DIALS: usize = 16;
 const BATCH: usize = 64;
 const HOST_BIT: u32 = 1 << 31;
 
@@ -68,11 +72,37 @@ pub(crate) struct Pending {
     pub(crate) result: Receiver<io::Result<TcpStream>>,
 }
 
+// A queued connection keeps a listener readable when accept runs out of
+// descriptors. Leave it in the kernel backlog and poll only existing streams
+// until the next retry. Another thread (e.g. a share) can release a descriptor
+// without waking this relay.
+#[derive(Default)]
+struct Acceptor {
+    retry: Option<Instant>,
+}
+
+impl Acceptor {
+    fn accept(&mut self, listener: &TcpListener) -> io::Result<Option<TcpStream>> {
+        if self.retry.is_some() {
+            return Ok(None);
+        }
+        match super::tcp::accept(listener) {
+            Err(e) if matches!(Errno::from_io_error(&e), Some(Errno::MFILE | Errno::NFILE)) => {
+                self.retry = Some(Instant::now() + Duration::from_millis(100));
+                Ok(None)
+            }
+            result => result,
+        }
+    }
+}
+
 pub(crate) struct Relay {
     pub(crate) redirect: Option<Handshake>,
     pub(crate) gateway: Option<Box<dyn Gateway>>,
     dialing: BTreeMap<u32, (Pending, bool)>,
     side: Side,
+    pub(super) stream_limit: usize,
+    acceptor: Acceptor,
     next: u32,
     listeners: Vec<(TcpListener, u16)>,
     targets: BTreeMap<u16, SocketAddr>,
@@ -83,8 +113,16 @@ pub(crate) struct Relay {
 
 impl Relay {
     pub(crate) fn new(side: Side) -> Self {
+        use rustix::process::{Resource, getrlimit};
+        let stream_limit = getrlimit(Resource::Nofile)
+            .current
+            .map_or(MAX_STREAMS, |soft| {
+                (soft / 4).clamp(64, MAX_STREAMS as u64) as usize
+            });
         Self {
             side,
+            stream_limit,
+            acceptor: Acceptor::default(),
             redirect: None,
             gateway: None,
             dialing: BTreeMap::new(),
@@ -132,8 +170,11 @@ impl Relay {
 
     fn accept(&mut self, index: usize) -> io::Result<()> {
         let (listener, port) = &self.listeners[index];
-        while self.can_accept() {
-            let Some(peer) = super::tcp::accept(listener)? else {
+        for _ in 0..BATCH {
+            if !self.can_accept() {
+                break;
+            }
+            let Some(peer) = self.acceptor.accept(listener)? else {
                 break;
             };
             let id = self.next;
@@ -144,7 +185,7 @@ impl Relay {
     }
 
     fn capacity(&self) -> usize {
-        MAX_STREAMS.saturating_sub(
+        self.stream_limit.saturating_sub(
             self.streams.len()
                 + self.dialing.len()
                 + self.redirect.as_ref().map_or(0, Handshake::len),
@@ -180,7 +221,7 @@ impl Relay {
                     return;
                 }
                 if self.side == Side::Host
-                    && self.dialing.len() < 16
+                    && self.dialing.len() < MAX_DIALS
                     && self.capacity() > 0
                     && let Some(gateway) = &self.gateway
                     && let Ok(job) = gateway.start(target)
@@ -238,6 +279,9 @@ impl Relay {
                 }
                 self.receive(id, packet);
             }
+            if self.acceptor.retry.is_some_and(|t| Instant::now() >= t) {
+                self.acceptor.retry = None;
+            }
             let capacity = self.capacity();
             if let Some(handshake) = &mut self.redirect {
                 handshake.service(
@@ -246,6 +290,7 @@ impl Relay {
                     &mut self.next,
                     capacity,
                     &mut self.refused,
+                    &mut self.acceptor,
                 )?;
             }
             while let Some(&id) = self.refused.front() {
@@ -282,7 +327,7 @@ impl Relay {
             interest |= PollFlags::OUT;
         }
         let mut fds = vec![PollFd::new(channel, interest)];
-        if self.can_accept() {
+        if self.acceptor.retry.is_none() && self.can_accept() {
             fds.extend(
                 self.listeners
                     .iter()
@@ -302,9 +347,11 @@ impl Relay {
             }
         }
         self.datagrams.poll_fds(&mut fds);
-        if let Some(handshake) = &self.redirect {
+        if let Some(handshake) = &self.redirect
+            && self.acceptor.retry.is_none()
+        {
             fds.push(PollFd::new(handshake.redirect.listener(), PollFlags::IN));
-            if self.can_accept() {
+            if self.can_accept() && handshake.dial_slots() > 0 {
                 fds.push(PollFd::from_borrowed_fd(
                     handshake.redirect.queue(),
                     PollFlags::IN,
@@ -317,6 +364,7 @@ impl Relay {
             .filter_map(Stream::deadline)
             .chain(self.datagrams.deadline())
             .chain(self.redirect.as_ref().and_then(Handshake::deadline))
+            .chain(self.acceptor.retry)
             .min()
             .map(|deadline| {
                 let left = deadline.saturating_duration_since(Instant::now());
@@ -397,3 +445,7 @@ fn only_declared_tcp_destinations_can_be_opened() -> io::Result<()> {
     assert!(host.streams.is_empty());
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "relay/test.rs"]
+mod test;

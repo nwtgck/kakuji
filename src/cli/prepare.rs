@@ -16,7 +16,7 @@ pub(super) struct PrepareArgs {
     /// Control when to pull a named image. Requires --image.
     #[arg(long, value_enum, requires = "image", default_value = "missing")]
     pull: PullPolicy,
-    /// Local Docker tar or an image name with --image. Omit or use '-' to read a tar from stdin.
+    /// Docker tar (plain, gzip or zstd) or an image name with --image. Omit or use '-' to read a tar from stdin.
     #[arg(value_name = "SOURCE")]
     source: Option<PathBuf>,
     /// Write to this file. The default is standard output.
@@ -50,23 +50,43 @@ pub(super) fn prepare(args: PrepareArgs) -> CliResult<u8> {
     process::prepare_worker(&executable, source, output).map_err(CliError::Host)
 }
 
-pub(super) fn worker(stored: bool, stream: bool, ahead: bool, inflate: bool) -> CliResult<u8> {
-    if inflate {
+#[derive(Args)]
+#[group(multiple = false)]
+pub(super) struct WorkerArgs {
+    #[arg(long)]
+    stored: bool,
+    #[arg(long)]
+    stream: bool,
+    #[arg(long)]
+    ahead: bool,
+    #[arg(long)]
+    inflate: bool,
+    #[arg(long)]
+    unpack: bool,
+}
+
+pub(super) fn worker(args: WorkerArgs) -> CliResult<u8> {
+    if args.unpack {
+        let [image, output] = process::receive_prepare_files()?;
+        crate::image::compression::unpack(image, output)
+            .context("Reading Docker archive")
+            .map_err(CliError::Anyhow)?;
+    } else if args.inflate {
         let [image, scratch, reply] = process::receive_prepare_files()?;
         crate::image::inflate(image, scratch, reply)
             .context("Inflating the next layer")
             .map_err(CliError::Anyhow)?;
-    } else if ahead {
+    } else if args.ahead {
         let [image, spool, channel, scratch, ask] = process::receive_prepare_files()?;
         crate::image::stream_with_ahead(image, spool, channel, Some([scratch, ask]))
             .context("Streaming image metadata")
             .map_err(CliError::Anyhow)?;
-    } else if stream {
+    } else if args.stream {
         let [image, spool, channel] = process::receive_prepare_files()?;
         crate::image::stream_image(image, spool, channel)
             .context("Streaming image metadata")
             .map_err(CliError::Anyhow)?;
-    } else if stored {
+    } else if args.stored {
         let [image, output] = process::receive_prepare_files()?;
         crate::image::copy_prepared(image, output)
             .context("Writing the stored Kakuji image")

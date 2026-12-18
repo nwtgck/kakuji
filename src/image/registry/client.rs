@@ -326,7 +326,7 @@ impl Repository<'_> {
             ensure!(blob.size <= MAX_ARCHIVE_BYTES, "Image blob is too large");
             size += member_size(blob.size);
         }
-        ensure!(size <= MAX_ARCHIVE_BYTES, "Image archive exceeds 1 GiB");
+        ensure!(size <= MAX_ARCHIVE_BYTES, "Image archive exceeds 8 GiB");
 
         let mut config_body = self.blob(config)?;
         let mut config_bytes = Vec::new();

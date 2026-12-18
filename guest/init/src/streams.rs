@@ -99,7 +99,7 @@ fn reap_until_exit(launcher: Pid) -> io::Result<ExitStatus> {
     }
 }
 
-pub(super) fn wait(mut app: Child) -> io::Result<ExitStatus> {
+pub(super) fn wait(mut app: Child, build: bool) -> io::Result<ExitStatus> {
     let launcher = Pid::from_child(&app);
     if app.stdin.is_none() && app.stdout.is_none() && app.stderr.is_none() {
         return reap_until_exit(launcher);
@@ -127,7 +127,13 @@ pub(super) fn wait(mut app: Child) -> io::Result<ExitStatus> {
             None
         };
         let output = if let Some(pipe) = app.stdout.take() {
-            let stdout = device("/dev/vport0p1", false, true)?;
+            // The builder reserves the stdout port for a binary layer. RUN
+            // still sees independent stdout/stderr pipes, both sent to logs.
+            let stdout = if build {
+                File::from(rustix::io::dup(rustix::stdio::stderr())?)
+            } else {
+                device("/dev/vport0p1", false, true)?
+            };
             Some(
                 thread::Builder::new()
                     .name("stdout".into())

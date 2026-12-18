@@ -1,4 +1,5 @@
 use crate::cli::CliResult;
+mod build;
 mod cp;
 mod env_file;
 mod exec;
@@ -22,6 +23,8 @@ pub(super) struct ContainerArgs {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Build and tag a local image from a Dockerfile.
+    Build(build::BuildArgs),
     /// Download a public image from a registry.
     Pull(pull::PullArgs),
     /// Run a command from a named image.
@@ -46,6 +49,7 @@ enum Command {
 
 pub(super) fn dispatch(args: ContainerArgs) -> CliResult<u8> {
     match args.command {
+        Command::Build(args) => build::build(args),
         Command::Pull(args) => pull::pull(args),
         Command::Run(args) => run::run(args),
         Command::Ps(args) => ps::ps(args),
@@ -167,7 +171,7 @@ mod tests {
     fn container_rejects_every_other_prefix() {
         for name in ["c", "co", "con", "conta", "contai", "contain", "containe"] {
             for command in [
-                "pull", "run", "ps", "exec", "cp", "stop", "save", "load", "images", "rmi",
+                "build", "pull", "run", "ps", "exec", "cp", "stop", "save", "load", "images", "rmi",
             ] {
                 let Err(error) = Cli::try_parse_from(["kakuji", name, command, "alpine:3"]) else {
                     panic!("Unexpectedly accepted {name} {command}");

@@ -26,10 +26,35 @@ pub(super) fn configure(relay: &mut Relay) -> io::Result<()> {
 }
 
 // The image has already become the root but no host share is mounted yet.
-// Replace a symlink in the writable upper layer without following its target.
-pub(super) fn install_resolver() -> io::Result<()> {
-    fs::create_dir_all("/etc")?;
+pub(super) fn install_resolver(persistent: bool) -> io::Result<()> {
     let path = "/etc/resolv.conf";
+    if persistent {
+        // Cover the existing file for this boot only. Follow a symlink
+        // only inside the guest root and never write through it.
+        match fs::metadata(path) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => {
+                return Err(io::Error::other(
+                    "Guest /etc/resolv.conf must be a regular file or link to one",
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(io::Error::other(
+                    "Guest /etc/resolv.conf points to a missing file. Repair the link before using outbound networking with a persistent disk",
+                ));
+            }
+            Err(e) => {
+                return Err(io::Error::other(format!(
+                    "Inspecting guest /etc/resolv.conf: {e}"
+                )));
+            }
+        }
+        let source = "/dev/.kakuji-resolver";
+        writeln!(File::create_new(source)?, "nameserver {GATEWAY}")?;
+        rustix::mount::mount_bind(source, path)?;
+        return fs::remove_file(source);
+    }
+    fs::create_dir_all("/etc")?;
     match fs::remove_file(path) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         Ok(()) | Err(_) => {}

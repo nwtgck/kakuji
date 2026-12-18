@@ -6,7 +6,7 @@ use anyhow::Context as _;
 
 use super::KAKUJI_BIN;
 
-fn archive() -> anyhow::Result<Vec<u8>> {
+pub(super) fn archive() -> anyhow::Result<Vec<u8>> {
     let mut tar = tar::Builder::new(Vec::new());
     for (path, bytes) in [
         (
@@ -24,6 +24,42 @@ fn archive() -> anyhow::Result<Vec<u8>> {
         tar.append_data(&mut header, path, bytes)?;
     }
     Ok(tar.into_inner()?)
+}
+
+#[test]
+fn in_place_never_creates_or_replaces_an_image() -> anyhow::Result<()> {
+    use std::io::Write;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("image.img");
+    let output = dir.path().join("events");
+    let attempt = || {
+        Command::new(KAKUJI_BIN)
+            .args(["run", "--in-place", "--event-log"])
+            .arg(&output)
+            .arg(&path)
+            .output()
+    };
+    assert!(!attempt()?.status.success());
+    assert!(!path.try_exists()?);
+    let tar = archive()?;
+    fs::write(&path, &tar)?;
+    let prepared = Command::new(KAKUJI_BIN)
+        .arg("prepare")
+        .arg(&path)
+        .output()?;
+    assert!(prepared.status.success());
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gzip.write_all(&tar)?;
+    let zstd = zstd::stream::encode_all(tar.as_slice(), 1)?;
+    for source in [tar, gzip.finish()?, zstd, prepared.stdout, vec![0; 4096]] {
+        fs::write(&path, &source)?;
+        let result = attempt()?;
+        assert!(!result.status.success());
+        assert!(String::from_utf8(result.stderr)?.contains("--in-place requires a raw"));
+        assert_eq!(fs::read(&path)?, source);
+        assert!(!output.try_exists()?);
+    }
+    Ok(())
 }
 
 #[test]

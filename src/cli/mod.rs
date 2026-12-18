@@ -60,16 +60,7 @@ enum Command {
     #[command(name = crate::host::process::RUN_WORKER_COMMAND, hide = true)]
     RunWorker(WorkerArgs),
     #[command(name = crate::host::process::PREPARE_WORKER_COMMAND, hide = true)]
-    PrepareWorker {
-        #[arg(long)]
-        stored: bool,
-        #[arg(long, conflicts_with = "stored")]
-        stream: bool,
-        #[arg(long, conflicts_with_all = ["stream", "stored"])]
-        ahead: bool,
-        #[arg(long, conflicts_with_all = ["stream", "stored", "ahead"])]
-        inflate: bool,
-    },
+    PrepareWorker(prepare::WorkerArgs),
 }
 
 pub(crate) fn run_cli() -> CliResult<u8> {
@@ -85,11 +76,6 @@ pub(crate) fn run_cli() -> CliResult<u8> {
         Command::Container(args) => container::dispatch(args),
         Command::Prepare(args) => prepare::prepare(args),
         Command::RunWorker(args) => run::worker(args),
-        Command::PrepareWorker {
-            stored,
-            stream,
-            ahead,
-            inflate,
-        } => prepare::worker(stored, stream, ahead, inflate),
+        Command::PrepareWorker(args) => prepare::worker(args),
     }
 }

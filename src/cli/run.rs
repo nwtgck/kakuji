@@ -85,12 +85,18 @@ pub(super) struct RunArgs {
     no_tty: bool,
     #[command(flatten)]
     cpu: CpuArgs,
-    /// Set the temporary disk size for guest changes (64 MiB to 1 TiB in bytes, K, M, G, or T). Defaults to 64 GiB.
+    /// Set the disk size for guest changes (64 MiB to 1 TiB in bytes, K, M, G, or T). New disks default to 64 GiB.
     #[arg(long, value_name = "SIZE", value_parser = parse_disk)]
     disk: Option<u64>,
-    /// Choose the filesystem for the temporary disk.
-    #[arg(long, value_name = "TYPE", value_enum, default_value_t = DiskFs::default())]
-    disk_fs: DiskFs,
+    /// Choose the filesystem for guest changes. New disks default to ext4.
+    #[arg(long, value_name = "TYPE", value_enum)]
+    disk_fs: Option<DiskFs>,
+    /// Keep guest changes in a raw disk file. Create it if absent or reuse it as is.
+    #[arg(long, value_name = "PATH")]
+    disk_file: Option<PathBuf>,
+    /// Write directly to an existing raw ext4 or Btrfs SOURCE. This modifies the original file.
+    #[arg(long, requires = "source", conflicts_with_all = ["image", "disk", "disk_fs", "disk_file"])]
+    in_place: bool,
     /// Accept guest commands at a Unix path, loopback PORT or IP:PORT, stdio:, http://IP:PORT or http+unix:PATH.
     /// Anyone who can connect can run commands and access shared files.
     #[arg(long, value_name = "ENDPOINT")]
@@ -111,10 +117,10 @@ pub(super) struct RunArgs {
     network: NetworkArgs,
     #[command(flatten)]
     mounts: super::mount::MountArgs,
-    /// Local tar, prepared image or image name with --image. Required unless --idle is set.
+    /// Docker tar (plain, gzip or zstd), prepared image, raw ext4 or Btrfs filesystem, or image name with --image. Required unless --idle is set.
     #[arg(value_name = "SOURCE", required_unless_present = "idle")]
     source: Option<OsString>,
-    /// Replace the image's Cmd.
+    /// Replace the image's Cmd. Raw filesystems default to /bin/sh.
     #[arg(trailing_var_arg = true, value_name = "COMMAND", num_args = 1..)]
     pub(super) command: Vec<OsString>,
 }
@@ -160,7 +166,11 @@ pub(super) fn run(args: RunArgs) -> CliResult<u8> {
     let network = NetworkPolicy::from(args.network);
     // Reject conflicting options before resolving (and possibly pulling) an image.
     network.validate_forwards()?;
-    process::validate_diagnostics(args.event_log.as_deref(), args.profile.as_deref())?;
+    process::validate_diagnostics(
+        args.event_log.as_deref(),
+        args.profile.as_deref(),
+        args.disk_file.as_deref(),
+    )?;
     let bindings = args.mounts.bindings()?;
     let env = crate::host::environment::GuestEnv::default().arguments(args.env)?;
     let mounts = crate::host::mount::Sources::prepare(bindings)?;
@@ -186,6 +196,8 @@ pub(super) fn run(args: RunArgs) -> CliResult<u8> {
             memory: args.cpu.memory,
             disk: args.disk,
             disk_fs: args.disk_fs,
+            disk_file: args.disk_file,
+            in_place: args.in_place,
             gui: args.gui,
             event_log: args.event_log,
             profile: args.profile,
@@ -266,13 +278,17 @@ mod tests {
     #[test]
     fn disk_size_is_independent_of_memory() -> anyhow::Result<()> {
         assert_eq!(parse(&["app.tar"])?.disk, None);
-        assert_eq!(parse(&["app.tar"])?.disk_fs, DiskFs::Ext4);
+        assert_eq!(parse(&["app.tar"])?.disk_fs, None);
         assert_eq!(
             parse(&["--disk-fs", "btrfs", "app.tar"])?.disk_fs,
-            DiskFs::Btrfs
+            Some(DiskFs::Btrfs)
         );
         assert!(parse(&["--disk-fs", "unknown", "app.tar"]).is_err());
-        for (flag, value) in [("--disk", "8G"), ("--disk-fs", "ext4")] {
+        for (flag, value) in [
+            ("--disk", "8G"),
+            ("--disk-fs", "ext4"),
+            ("--disk-file", "work.img"),
+        ] {
             assert!(Cli::try_parse_from(["kakuji", "cont", "run", flag, value, "image"]).is_err());
         }
         let args = parse(&["--disk", "64G", "--memory", "1g", "app.tar"])?;
@@ -289,6 +305,52 @@ mod tests {
         for size in ["0", "63M", "67108865", "1025G", "18446744073709551615T"] {
             assert!(parse_disk(size).is_err(), "{size}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn in_place_needs_an_explicit_local_source_and_no_other_disk() -> anyhow::Result<()> {
+        assert!(parse(&["--in-place", "rootfs"])?.in_place);
+        assert!(!parse(&["rootfs"])?.in_place);
+        let idle = ["--control", "stdio:", "--idle", "--in-place"];
+        assert!(parse(&idle).is_err());
+        assert!(parse(&[idle.as_slice(), &["rootfs"]].concat())?.in_place);
+        for other in [
+            &["--image"][..],
+            &["--disk", "1G"],
+            &["--disk-fs", "ext4"],
+            &["--disk-file", "delta"],
+        ] {
+            assert!(parse(&[&["--in-place"], other, &["rootfs"]].concat()).is_err());
+        }
+        assert!(Cli::try_parse_from(["kakuji", "cont", "run", "--in-place", "image"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn disk_file_preserves_explicit_options() -> anyhow::Result<()> {
+        let args = parse(&["--disk-file", "work.img", "--image", "alpine:3"])?;
+        assert_eq!(
+            args.disk_file.as_deref(),
+            Some(std::path::Path::new("work.img"))
+        );
+        assert_eq!((args.disk, args.disk_fs), (None, None));
+        let args = parse(&[
+            "--disk-file",
+            "work.img",
+            "--disk",
+            "64G",
+            "--disk-fs",
+            "ext4",
+            "--control",
+            "stdio:",
+            "--idle",
+        ])?;
+        assert_eq!(args.source, None);
+        assert_eq!(
+            (args.disk, args.disk_fs),
+            (Some(64 << 30), Some(DiskFs::Ext4))
+        );
         Ok(())
     }
 

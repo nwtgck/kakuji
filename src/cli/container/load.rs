@@ -12,7 +12,7 @@ use crate::image::registry::ImageStore;
 
 #[derive(Args)]
 pub(super) struct LoadArgs {
-    /// Read the tar from FILE instead of standard input.
+    /// Read the Docker tar (plain, gzip or zstd) from FILE instead of standard input.
     #[arg(short, long, value_name = "FILE")]
     input: Option<PathBuf>,
     /// Suppress progress output.

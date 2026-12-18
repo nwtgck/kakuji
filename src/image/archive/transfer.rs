@@ -1,5 +1,6 @@
 //! Copy the original config and layer bytes. A prepared rootfs has already
 //! applied whiteouts and discarded information needed by Docker.
+pub(in crate::image) mod build;
 use super::{
     Image, MAX_ARCHIVE_BYTES, MAX_IMAGES, MAX_JSON_BYTES, MAX_LAYERS, Manifest, append, member_size,
 };
@@ -79,7 +80,7 @@ impl<W: Write> Writer<W> {
             self.size += member_size(size);
             ensure!(
                 self.size <= MAX_ARCHIVE_BYTES,
-                "Image archive exceeds 1 GiB"
+                "Image archive exceeds 8 GiB"
             );
             source.with_member(name, |body| {
                 append(&mut self.tar, &path, size, body)?;
@@ -125,7 +126,7 @@ impl<W: Write> Writer<W> {
         ensure!(size <= MAX_JSON_BYTES, "Image JSON is too large");
         ensure!(
             self.size + member_size(size) <= MAX_ARCHIVE_BYTES,
-            "Image archive exceeds 1 GiB"
+            "Image archive exceeds 8 GiB"
         );
         append(&mut self.tar, "manifest.json", size, manifest.as_slice())?;
         self.tar.into_inner()?.flush()?;

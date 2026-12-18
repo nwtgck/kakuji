@@ -336,7 +336,7 @@ This prints `42`. Run the same command without the pipe in a terminal to get a P
 
 - [Standard streams, exit status and automatic terminal detection](docs/usage.md#commands-and-terminals).
 - [Environment variables](docs/usage.md#guest-environment-variables) you choose to pass in.
-- A fresh [temporary disk](docs/usage.md#temporary-disk) on every run. The source image stays unchanged.
+- A fresh [temporary disk](docs/usage.md#temporary-disk) by default. Only `--in-place` writes back to the source image.
 
 ### Memory on demand
 
@@ -352,10 +352,25 @@ kakuji run --memory 1g --image python:3.14-slim bash
 
 ### Disk space on demand
 
-Each guest gets a 64 GiB temporary disk for its changes. A sparse file on the host grows as you write. Use [`--disk` and `--disk-fs`](docs/usage.md#temporary-disk) to choose the capacity and filesystem independently of guest RAM.
+By default, each guest gets a 64 GiB temporary disk for its changes. A sparse file on the host grows as you write. Use [`--disk` and `--disk-fs`](docs/usage.md#temporary-disk) to choose the capacity and filesystem independently of guest RAM.
 
 ```bash
 kakuji run --memory 1G --disk 8G --disk-fs btrfs --image alpine:3 df -h /
+```
+
+Use [`--disk-file`](docs/usage.md#keep-changes-between-runs) to keep changes in a separate file between runs.
+
+```bash
+kakuji run --disk-file ./work.img --image alpine:3 sh -c 'echo hello > /message'
+kakuji run --disk-file ./work.img --image alpine:3 cat /message
+```
+
+With a [raw ext4 or Btrfs filesystem](docs/usage.md#raw-filesystems), you can also write directly to the image. With `--in-place`, changes persist even if the command fails.
+
+```bash
+kakuji run ./debian.img                          # Discard changes on exit
+kakuji run --disk-file ./delta.img ./debian.img  # Keep changes in delta.img
+kakuji run --in-place ./debian.img               # Write directly to debian.img
 ```
 
 ## Host access
@@ -515,6 +530,8 @@ kakuji run ./python.tar bash
 kakuji run ./python.tar -- ls -la
 ```
 
+`run`, `prepare` and `cont load` also accept Docker archives compressed with gzip or Zstandard. Kakuji detects the format from the file contents.
+
 ### Prepare once, run repeatedly
 
 A prepared image skips layer decompression at startup. Use the same Kakuji version to prepare and run it.
@@ -574,7 +591,7 @@ The CLI and the `.kakuji` format may change between versions. Keep the original 
 
 `kakuji run` is the native interface. Its options evolve around Kakuji's own way of running Linux.
 
-`kakuji container` (alias `kakuji cont`) supports the [Docker-style commands](docs/usage.md#docker-style-commands) `run`, `ps`, `exec`, `cp`, `stop`, `pull`, `images`, `rmi`, `save` and `load`.
+`kakuji container` (alias `kakuji cont`) supports the [Docker-style commands](docs/usage.md#docker-style-commands) `run`, `ps`, `exec`, `cp`, `stop`, `build`, `pull`, `images`, `rmi`, `save` and `load`.
 
 ```bash
 kakuji run --image python:3.14-slim bash

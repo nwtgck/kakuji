@@ -29,6 +29,10 @@ cargo run --manifest-path tools/check-licenses/Cargo.toml --frozen -- --strict
 
 The [pending report](../../tools/check-licenses/pending.txt) records unresolved questions. The development check compares the output with this file, including versions, targets, enabled features, license expressions and dependency paths. A resolved finding also changes the report. Review each difference before editing the file. The strict check ignores the recorded report. CI requires both a successful strict check and an empty report before packaging.
 
+## Zstandard
+
+`zstd` and `zstd-safe` use BSD-3-Clause. We build the C library bundled with `zstd-sys` under its BSD option. The source archive also contains the legacy decoders, which include BSD-2-Clause code. The binaries omit legacy support. CI checks that the notices for the bindings and library accompany the binaries, including both BSD licenses.
+
 ## Registry cryptography
 
 The registry client uses the [patched rustls-graviola provider](../../third-party/rustls-graviola/KAKUJI.md) from the [Graviola submodule](../../third-party/graviola) with the Graviola 0.4.6 cryptography library from crates.io. The source archive contains the pinned provider's library sources, manifest, README and upstream license. It also includes Kakuji's patch and build script. Building from either a checkout or this archive requires Git to apply the patch offline.

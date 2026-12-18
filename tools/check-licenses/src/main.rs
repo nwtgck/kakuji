@@ -47,6 +47,13 @@ struct Package {
 impl Package {
     fn reviewed(&self, build_only: bool) -> bool {
         match self.name_version.split_once(" v") {
+            // The source archive includes the C library and legacy decoders.
+            // Keep their notices even though we build without legacy formats.
+            Some(("zstd-sys", version)) => {
+                version == "2.2.0+zstd.1.6.0"
+                    && self.expression == "BSD-3-Clause AND BSD-2-Clause"
+                    && self.features == "std"
+            }
             // CI checks that the CDLA text accompanies the trust anchors.
             Some(("webpki-roots", version)) => {
                 version == "1.0.12"

@@ -73,6 +73,7 @@ fn reply() -> Result<Vec<u8>, i32> {
 
 pub(crate) struct Mount {
     index: u8,
+    pub(crate) handle_limit: usize,
     pub(crate) target: Vec<u8>,
     pub(crate) writable: bool,
     pub(crate) directory: bool,
@@ -81,13 +82,15 @@ pub(crate) struct Mount {
 
 pub(crate) fn receive() -> HostResult<Vec<Rc<Mount>>> {
     let data = reply().map_err(io::Error::from_raw_os_error)?;
-    let targets: Vec<(Vec<u8>, bool, bool, u64)> = serde_json::from_slice(&data)?;
+    let (handle_limit, targets): (usize, Vec<(Vec<u8>, bool, bool, u64)>) =
+        serde_json::from_slice(&data)?;
     targets
         .into_iter()
         .enumerate()
         .map(|(i, (target, writable, directory, root_inode))| {
             Ok(Rc::new(Mount {
                 index: i.try_into()?,
+                handle_limit,
                 target,
                 writable,
                 directory,
@@ -375,6 +378,7 @@ fn mounted_file_reports_the_first_host_write_count() -> anyhow::Result<()> {
     let entry = Entry {
         mount: Rc::new(Mount {
             index: 0,
+            handle_limit: 1,
             target: b"/test".to_vec(),
             writable: true,
             directory: false,

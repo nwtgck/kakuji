@@ -19,10 +19,9 @@ use crate::diagnostic::ensure;
 // This is a scheduling hint. The workers still validate all input.
 pub(crate) fn can_overlap(input: &File) -> bool {
     let mut prefix = [0; 7];
-    input
-        .metadata()
-        .is_ok_and(|m| m.is_file() && (8 << 20..=super::MAX_ARCHIVE_BYTES).contains(&m.len()))
-        && input.read_exact_at(&mut prefix, 0).is_ok()
+    input.metadata().is_ok_and(|m| {
+        m.is_file() && (8 << 20..=super::archive::MAX_ARCHIVE_BYTES).contains(&m.len())
+    }) && input.read_exact_at(&mut prefix, 0).is_ok()
         && prefix != prepared::MAGIC[..7]
         && std::thread::available_parallelism().is_ok_and(|cpus| cpus.get() > 1)
 }

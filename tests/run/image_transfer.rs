@@ -62,6 +62,66 @@ fn manifest(tar: &[u8]) -> anyhow::Result<Value> {
 }
 
 #[test]
+fn compressed_archives_work_with_files_and_stdin_and_fail_before_publication() -> anyhow::Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let path = home.join("no-extension");
+    let bytes = archive(&[("arm64", &["demo:1"], "first")])?;
+    fs::write(&path, &bytes)?;
+    let expected = success(cli(home).arg("prepare").arg(&path).output()?)?;
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gzip.write_all(&bytes)?;
+    let zstd = zstd::stream::encode_all(bytes.as_slice(), 1)?;
+    for encoded in [gzip.finish()?, zstd] {
+        fs::write(&path, &encoded)?;
+        assert_eq!(
+            success(cli(home).arg("prepare").arg(&path).output()?)?,
+            expected
+        );
+        assert_eq!(
+            success(
+                cli(home)
+                    .args(["prepare", "-"])
+                    .stdin(File::open(&path)?)
+                    .output()?
+            )?,
+            expected
+        );
+        let load = || cli(home).args(["cont", "load", "-qi"]).arg(&path).output();
+        assert_eq!(success(load()?)?, b"Loaded image: demo:1\n");
+        assert_eq!(
+            success(
+                cli(home)
+                    .args(["cont", "load", "-q"])
+                    .stdin(File::open(&path)?)
+                    .output()?
+            )?,
+            b"Loaded image: demo:1\n"
+        );
+        fs::write(&path, &encoded[..encoded.len() - 1])?;
+        for failed in [
+            load()?,
+            cli(home).arg("prepare").arg(&path).output()?,
+            cli(home).arg("run").arg(&path).output()?,
+        ] {
+            assert!(!failed.status.success());
+            assert!(failed.stdout.is_empty());
+            assert!(!failed.stderr.is_empty());
+        }
+        assert_eq!(
+            success(
+                cli(home)
+                    .args(["prepare", "--image", "demo:1", "--pull=never"])
+                    .output()?
+            )?,
+            expected
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn transfer_restores_arm64_tags_and_keeps_the_original_config() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let home = dir.path();

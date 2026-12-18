@@ -21,6 +21,16 @@ pub(crate) struct ImageStore {
 }
 
 impl ImageStore {
+    pub(crate) fn build_base(&self, name: &ImageReference) -> ImageResult<super::BuildImage> {
+        let (source, manifest, prepared) = {
+            // Snapshot both descriptors under the normal tag publication lock.
+            let _lock = self.lock()?;
+            let (source, manifest) = transfer::open_archive(&self.archive(name))?;
+            (source, manifest, fs::File::open(self.path(name))?)
+        };
+        super::BuildImage::from_base(source, manifest, prepared)
+    }
+
     pub(crate) fn open() -> ImageResult<Self> {
         Ok(Self {
             directory: crate::host::data_dir::persistent()

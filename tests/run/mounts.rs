@@ -197,6 +197,95 @@ os.rmdir('out')
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar and host loopback sockets"]
+fn a_full_descriptor_table_only_pauses_new_tcp_connections() -> anyhow::Result<()> {
+    use rustix::process::{Pid, Resource, getrlimit, prlimit};
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let data = tempfile::tempdir()?;
+    fs::write(data.path().join("held"), b"x")?;
+    let script = r#"
+import socket
+held = [open('/data/held', 'rb') for _ in range(64)]
+with socket.socket() as listener:
+    listener.bind(('127.0.0.1', 9400))
+    listener.listen()
+    print('ready', flush=True)
+    first, _ = listener.accept()
+    with first:
+        first.sendall(b'1')
+        assert first.recv(1) == b'a'
+        first.sendall(b'b')
+        for file in held:
+            file.close()
+        second, _ = listener.accept()
+        with second:
+            second.sendall(b'2')
+            assert first.recv(1) == b'c'
+"#;
+    let mut child = runner()
+        .args(["--port", "0=9400", "--mount-rw"])
+        .arg(format!("{}=/data", data.path().display()))
+        .arg(image()?)
+        .args(["--", "python3", "-S", "-c", script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let exchange = (|| -> anyhow::Result<()> {
+        let mut line = String::new();
+        BufReader::new(child.stderr.as_mut().context("Missing stderr")?).read_line(&mut line)?;
+        let addr = line
+            .split_whitespace()
+            .nth(1)
+            .context("Missing port")?
+            .parse()?;
+        let mut ready = [0; 6];
+        child
+            .stdout
+            .as_mut()
+            .context("Missing stdout")?
+            .read_exact(&mut ready)?;
+        anyhow::ensure!(&ready == b"ready\n");
+        let timeout = Duration::from_secs(10);
+        let mut first = TcpStream::connect_timeout(&addr, timeout)?;
+        first.set_read_timeout(Some(timeout))?;
+        let mut byte = [0];
+        first.read_exact(&mut byte)?;
+        anyhow::ensure!(&byte == b"1");
+
+        // Change only this child's soft limit after the first connection.
+        // Closing the share handles in the guest frees room for the second.
+        let pid = Pid::from_raw(child.id().try_into()?).context("Missing launcher PID")?;
+        let mut limit = getrlimit(Resource::Nofile);
+        limit.current = Some(32);
+        prlimit(Some(pid), Resource::Nofile, limit)?;
+        let mut second = TcpStream::connect_timeout(&addr, timeout)?;
+        second.set_read_timeout(Some(timeout))?;
+        first.write_all(b"a")?;
+        first.read_exact(&mut byte)?;
+        anyhow::ensure!(&byte == b"b");
+        second.read_exact(&mut byte)?;
+        anyhow::ensure!(&byte == b"2");
+        first.write_all(b"c")?;
+        Ok(())
+    })();
+    if exchange.is_err() {
+        let _ = child.kill();
+    }
+    let output = child.wait_with_output()?;
+    exchange.with_context(|| format!("Guest output {output:?}"))?;
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "{output:?}"
+    );
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires a linux/arm64 Python image tar"]
 fn shared_directories_resume_and_rewind_independent_streams() -> anyhow::Result<()> {

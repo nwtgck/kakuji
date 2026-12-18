@@ -8,6 +8,8 @@ use std::time::Duration;
 use anyhow::Context as _;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
+#[path = "run/container_build.rs"]
+mod container_build;
 #[path = "run/container_cp.rs"]
 mod container_cp;
 #[path = "run/container_sessions.rs"]
@@ -163,6 +165,10 @@ fn invalid_run_options_fail_before_image_lookup() -> anyhow::Result<()> {
         ),
         (
             &["--event-log", "same", "--profile", "same"][..],
+            "Use separate paths",
+        ),
+        (
+            &["--event-log", "same", "--disk-file", "./same"][..],
             "Use separate paths",
         ),
     ] {

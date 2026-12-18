@@ -212,3 +212,17 @@ fn kakuji_cont_stop() {
     assert_eq!(help(&["kakuji", "cont", "stop", "--help"]), expected);
     assert_eq!(help(&["kakuji", "cont", "stop", "-h"]), expected);
 }
+
+#[test]
+fn kakuji_container_build() {
+    let expected = include_str!("resources/help_kakuji_container_build.txt");
+    assert_eq!(help(&["kakuji", "container", "build", "--help"]), expected);
+    assert_eq!(help(&["kakuji", "container", "build", "-h"]), expected);
+}
+
+#[test]
+fn kakuji_cont_build() {
+    let expected = include_str!("resources/help_kakuji_container_build.txt");
+    assert_eq!(help(&["kakuji", "cont", "build", "--help"]), expected);
+    assert_eq!(help(&["kakuji", "cont", "build", "-h"]), expected);
+}

@@ -1,6 +1,6 @@
 //! Do not acknowledge the application's SYN until the launcher has established
 //! the intended connection. The two TCP streams retain independent buffers.
-use super::{BATCH, Channel, Packet, Stream};
+use super::{BATCH, Channel, MAX_DIALS, Packet, Stream};
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::net::{SocketAddrV4, TcpListener, TcpStream};
@@ -54,6 +54,18 @@ impl Handshake {
         self.requests.len()
     }
 
+    pub(super) fn dial_slots(&self) -> usize {
+        // A granted connection still occupies a stream until guest
+        // accept or timeout, but its host dialer has already finished.
+        // An application closing during connect must not stall new dials.
+        let busy = self
+            .requests
+            .values()
+            .filter(|r| matches!(r.phase, Phase::Submit(_) | Phase::Dialing(_)))
+            .count();
+        MAX_DIALS.saturating_sub(busy)
+    }
+
     pub(super) fn has_output(&self) -> bool {
         self.requests
             .values()
@@ -91,10 +103,11 @@ impl Handshake {
         next: &mut u32,
         capacity: usize,
         close: &mut VecDeque<u32>,
+        acceptor: &mut super::Acceptor,
     ) -> io::Result<()> {
         let now = Instant::now();
         for _ in 0..BATCH {
-            let Some(peer) = super::super::tcp::accept(self.redirect.listener())? else {
+            let Some(peer) = acceptor.accept(self.redirect.listener())? else {
                 break;
             };
             let Some(flow) = self.redirect.original(&peer) else {
@@ -110,7 +123,15 @@ impl Handshake {
             self.requests.remove(&id);
             streams.insert(id, Stream::connected(peer));
         }
-        for _ in 0..capacity.min(BATCH) {
+        // Leave excess SYNs in Linux's bounded NFQUEUE. Submitting more
+        // simultaneous requests than the launcher can dial would cause
+        // spurious connection refusals during bursts of parallel downloads.
+        let slots = if acceptor.retry.is_some() {
+            0
+        } else {
+            capacity.min(self.dial_slots())
+        };
+        for _ in 0..slots {
             if !super::Side::Guest.owns(*next) {
                 break;
             }

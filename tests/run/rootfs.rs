@@ -2,6 +2,69 @@ use super::{Path, image, run, runner};
 
 #[test]
 #[ignore = "requires a linux/arm64 Python image tar"]
+fn disk_file_reuses_overlay_state_with_a_tar_or_prepared_copy() -> anyhow::Result<()> {
+    let image = image()?;
+    let dir = tempfile::tempdir()?;
+    let copy = dir.path().join("copy");
+    let out = std::process::Command::new(super::KAKUJI_BIN)
+        .arg("prepare")
+        .arg(&image)
+        .arg("-o")
+        .arg(&copy)
+        .output()?;
+    assert!(out.status.success(), "{out:?}");
+    for fs in ["ext4", "btrfs"] {
+        let disk = dir.path().join(fs);
+        let first = runner()
+            .args(["--disk-file"])
+            .arg(&disk)
+            .args(["--disk", "256M", "--disk-fs", fs])
+            .arg(&image)
+            .args([
+                "sh",
+                "-ec",
+                r#"
+                test -f /etc/issue
+                rm /etc/issue
+                mv /etc/profile.d /tmp/moved
+                rm -r /etc/skel
+                mkdir /etc/skel
+                echo kept >/tmp/value
+                ln /tmp/value /tmp/link
+                sleep 30 &
+                exit 23
+            "#,
+            ])
+            .output()?;
+        assert_eq!(first.status.code(), Some(23), "{first:?}");
+        for source in [Path::new(&image), &copy] {
+            let output = runner()
+                .arg("--disk-file")
+                .arg(&disk)
+                .arg(source)
+                .args([
+                    "sh",
+                    "-ec",
+                    r#"
+                    test ! -e /etc/issue
+                    test ! -e /etc/profile.d
+                    test -d /tmp/moved
+                    test -d /etc/skel
+                    test -z "$(ls -A /etc/skel)"
+                    test /tmp/link -ef /tmp/value
+                    cat /tmp/value
+                "#,
+                ])
+                .output()?;
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(output.stdout, b"kept\n");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 Python image tar"]
 fn the_guest_disk_is_independent_of_ram_and_recovers_from_enospc() -> anyhow::Result<()> {
     let image = image()?;
     let script = r#"
@@ -834,5 +897,55 @@ with tempfile.TemporaryDirectory(dir='/tmp') as top:
     assert!(output.status.success(), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 image with sh, cat, ln, readlink and rm"]
+fn persistent_disk_only_uses_kakuji_dns_while_networking_is_enabled() -> anyhow::Result<()> {
+    let image = image()?;
+    let directory = tempfile::tempdir()?;
+    for fs in ["ext4", "btrfs"] {
+        let disk = directory.path().join(fs);
+        let run = |network: bool, script: &str| -> anyhow::Result<()> {
+            let mut cmd = runner();
+            cmd.args(["--disk", "256M", "--disk-fs", fs, "--disk-file"])
+                .arg(&disk);
+            if network {
+                cmd.args(["--allow-net", "127.0.0.1:443"]);
+            }
+            let out = cmd.arg(&image).args(["sh", "-ec", script]).output()?;
+            assert!(out.status.success(), "{fs} {script}: {out:?}");
+            Ok(())
+        };
+        let check = r#"test "$(cat /etc/resolv.conf)" = 'nameserver 198.18.0.1'"#;
+        run(
+            false,
+            "rm -f /etc/resolv.conf; echo project > /etc/resolv.conf",
+        )?;
+        run(true, check)?;
+        run(
+            false,
+            r#"
+            test "$(cat /etc/resolv.conf)" = project
+            echo linked > /etc/real
+            ln -sf real /etc/resolv.conf
+        "#,
+        )?;
+        run(true, check)?;
+        run(
+            false,
+            r#"
+            test "$(readlink /etc/resolv.conf)" = real
+            test "$(cat /etc/resolv.conf)" = linked
+            rm /etc/resolv.conf
+        "#,
+        )?;
+        run(true, check)?;
+        run(
+            false,
+            "test ! -e /etc/resolv.conf && test ! -L /etc/resolv.conf",
+        )?;
+    }
     Ok(())
 }

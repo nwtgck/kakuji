@@ -3,17 +3,17 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use flate2::read::MultiGzDecoder;
 use tempfile::TempDir;
 
 use super::{ImageReference, ImageStore};
 use crate::diagnostic::{bail, ensure};
-use crate::host::process::{PrepareOutput, PrepareSource, prepare_worker};
-use crate::image::archive::{Image, MAX_ARCHIVE_BYTES, MAX_IMAGES, Manifest, Writer};
+use crate::host::process::{PrepareOutput, PrepareSource, prepare_worker, stage_archive};
+use crate::image::archive::{Image, MAX_IMAGES, Manifest, Writer};
 use crate::image::rootfs::MAX_CONTENT_BYTES;
 use crate::image::{ImageError, ImageResult, prepared, sha256::Sha256};
 
@@ -103,27 +103,6 @@ fn prepare(executable: &Path, source: &Path, output: &Path) -> ImageResult<()> {
     .map_err(ImageError::Host)?;
     ensure!(status == 0, "Image preparation failed with status {status}");
     Ok(())
-}
-
-fn read_archive(input: impl Read, directory: &Path) -> ImageResult<Image> {
-    let mut prefix = [0; 2];
-    let mut input = input.take(MAX_ARCHIVE_BYTES + 1);
-    input.read_exact(&mut prefix)?;
-    let mut input = prefix.as_slice().chain(input);
-    let mut staged = tempfile::tempfile_in(directory)?;
-    let size = if prefix == [0x1f, 0x8b] {
-        io::copy(
-            &mut MultiGzDecoder::new(input).take(MAX_ARCHIVE_BYTES + 1),
-            &mut staged,
-        )?
-    } else {
-        io::copy(&mut input, &mut staged)?
-    };
-    ensure!(
-        size <= MAX_ARCHIVE_BYTES,
-        "Expected an image tar of at most 1 GiB"
-    );
-    Image::open(staged)
 }
 
 pub(super) fn open_archive(path: &Path) -> ImageResult<(Image, Manifest)> {
@@ -216,11 +195,13 @@ impl ImageStore {
     pub(crate) fn load(
         &self,
         executable: &Path,
-        input: impl Read,
+        input: impl AsFd,
         progress: &mut dyn Write,
     ) -> ImageResult<Vec<String>> {
         fs::create_dir_all(&self.directory)?;
-        let mut source = read_archive(input, &self.directory)?;
+        let staged = tempfile::tempfile_in(&self.directory)?;
+        let archive = stage_archive(executable, input, staged).map_err(ImageError::Host)?;
+        let mut source = Image::open(archive)?;
         let mut pending = Vec::new();
         let mut staged_bytes = 0;
         let mut tags = Vec::new();
@@ -263,7 +244,7 @@ impl ImageStore {
             staged_bytes += staged.prepare(executable)?;
             ensure!(
                 staged_bytes <= MAX_STAGED_BYTES,
-                "Staged images exceed 4 GiB"
+                "Staged images exceed 32 GiB"
             );
             pending.push(staged);
         }
@@ -337,22 +318,6 @@ impl ImageStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::image::archive::append;
-    use flate2::{Compression, write::GzEncoder};
-
-    #[test]
-    fn gzip_magic_can_arrive_in_separate_reads() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let gzip = GzEncoder::new(Vec::new(), Compression::fast());
-        let mut tar = tar::Builder::new(gzip);
-        append(&mut tar, "manifest.json", 2, b"[]".as_slice())?;
-        let bytes = tar.into_inner()?.finish()?;
-        let input = bytes[..1].chain(&bytes[1..]);
-        let mut image = read_archive(input, dir.path())?;
-        assert!(image.manifests()?.is_empty());
-        Ok(())
-    }
-
     #[test]
     fn selection_distinguishes_tags_from_registry_ports() -> anyhow::Result<()> {
         for name in ["alpine", "localhost:5000/team/a", "[::1]:1234/app"] {

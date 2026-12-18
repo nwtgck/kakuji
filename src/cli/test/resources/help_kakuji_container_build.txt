@@ -1,0 +1,14 @@
+Build and tag a local image from a Dockerfile
+
+Usage: kakuji container build [OPTIONS] --tag <NAME[:TAG]> <CONTEXT>
+
+Arguments:
+  <CONTEXT>  Context directory, or - for a Dockerfile on stdin without a context
+
+Options:
+  -t, --tag <NAME[:TAG]>        Tag the resulting image. Repeat for additional tags
+  -f, --file <FILE>             Read the Dockerfile from FILE or - for standard input
+      --build-arg <NAME=VALUE>  Set a build argument. Repeat for additional arguments
+      --pull                    Always pull the base image
+      --platform <PLATFORM>     Select the image platform [default: linux/arm64] [possible values: linux/arm64]
+  -h, --help                    Print help

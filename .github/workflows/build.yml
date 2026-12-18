@@ -110,6 +110,12 @@ jobs:
               roots=webpki-roots-1.0.12/LICENSE
               test -s "vendor/$roots"
               cmp "vendor/$roots" "$notices/LICENSES/crates/$roots"
+              zstd=zstd-sys-2.2.0+zstd.1.6.0
+              test -s "vendor/$zstd/zstd/lib/decompress/zstd_decompress.c"
+              for file in LICENSE LICENSE.BSD-2-Clause LICENSE.BSD-3-Clause zstd/LICENSE zstd/COPYING; do
+                test -s "vendor/$zstd/$file"
+                cmp "vendor/$zstd/$file" "$notices/LICENSES/crates/$zstd/$file"
+              done
               for file in graviola-ISC.txt musl-COPYRIGHT rust/COPYRIGHT-library.html linux/COPYING \
                 linux/LICENSES/preferred/GPL-2.0 linux/LICENSES/exceptions/Linux-syscall-note \
                 wland/NOTICE wland/LICENSE; do

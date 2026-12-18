@@ -59,6 +59,9 @@ static struct sock_filter filter[] = {
     ALLOW(writev),
     ALLOW(pread64),
     ALLOW(pwrite64),
+    /* Virtio FLUSH on a saved guest disk. The worker can only sync
+     * descriptors it already holds, never open a path. */
+    ALLOW(fdatasync),
     ALLOW(lseek),
     ALLOW(getrandom),
     ALLOW(clock_gettime),

@@ -3,6 +3,7 @@ Manage and run container images
 Usage: kakuji container <COMMAND>
 
 Commands:
+  build   Build and tag a local image from a Dockerfile
   pull    Download a public image from a registry
   run     Run a command from a named image
   ps      List running containers

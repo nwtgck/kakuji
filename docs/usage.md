@@ -2,8 +2,8 @@
 
 [Back to Kakuji](../README.md) · [Build and test](development.md)
 
-- [Local images](#local-images), [prepared images](#prepared-images) and [registries](#use-a-named-image)
-- [Commands and terminals](#commands-and-terminals), [environment variables](#guest-environment-variables), [memory and CPUs](#memory-and-cpus) and [temporary disk](#temporary-disk)
+- [Local images](#local-images), [raw filesystems](#raw-filesystems), [prepared images](#prepared-images) and [registries](#use-a-named-image)
+- [Commands and terminals](#commands-and-terminals), [environment variables](#guest-environment-variables), [memory and CPUs](#memory-and-cpus), [temporary disks](#temporary-disk) and [keeping changes](#keep-changes-between-runs)
 - [Host files](#share-host-files), [outbound access](#outbound-network-access) and [port forwarding](#port-forwarding)
 - [Guest mounts and FUSE](#mount-a-directory-inside-the-guest), [disk images](#mount-a-disk-image), [namespaces and cgroups](#use-namespaces-and-cgroups) and [TUN/TAP](#create-a-virtual-network-interface-inside-a-guest)
 - [Control and exec](#run-another-command-in-a-guest), [stdio](#control-a-guest-over-standard-input-and-output) and [the browser GUI](#browser-gui)
@@ -12,7 +12,7 @@
 
 ## Local images
 
-Each `kakuji run` starts a fresh Linux guest from a `linux/arm64` image. Changes inside the guest disappear when it exits. The original image stays unchanged. Use a [writable host share](#share-host-files) to keep files between runs.
+Each `kakuji run` starts a fresh Linux guest from a `linux/arm64` image. By default, the image stays unchanged and guest changes disappear on exit. Use [`--disk-file`](#keep-changes-between-runs) or a [writable host share](#share-host-files) to keep files between runs. For a raw filesystem you can also [write directly to the image](#raw-filesystems).
 
 For offline use, save the image as `app.tar` and pass its path to Kakuji. The export command requires [Docker API 1.48 or later](https://docs.docker.com/reference/cli/docker/image/save/#save-a-specific-platform---platform).
 
@@ -26,6 +26,39 @@ kakuji run ./app.tar -- ls -la
 ```
 
 The examples below use this `app.tar` unless they specify another image. You can also use a prepared file or select a [named image](#use-a-named-image) with `--image`.
+
+`run`, `prepare` and `container load` recognize plain, gzip and Zstandard Docker tar archives by their contents. Kakuji expands compressed archives into a temporary file on each use. For repeated runs, [prepare the image](#prepared-images) once.
+
+```bash
+kakuji run ./app.tar.zst python3
+kakuji prepare < app.tar.gz > app.kakuji
+```
+
+Both the input and the decoded tar can be up to 8 GiB. The maximum Zstandard window is 128 MiB. Each unpacked layer can be up to 8 GiB, with up to 16 GiB of file contents across layers. Each layer and the resulting filesystem can contain up to 250,000 entries and 128 MiB of paths and link targets.
+
+## Raw filesystems
+
+You can run a Linux root filesystem stored in a single raw ext4 or Btrfs file. Kakuji detects the filesystem from its contents. Use an unpartitioned image with ARM64 executables. The default command is `/bin/sh`.
+
+```bash
+kakuji run ./debian.img
+kakuji run --disk-file ./work.img ./debian.img /bin/bash
+```
+
+Start with a cleanly unmounted filesystem. By default, Linux mounts the image read-only and skips journal or log replay. The guest writes changes to a separate disk.
+
+Use `--in-place` to mount the original filesystem read-write as the guest's root. The guest has one disk and writes directly to it. Use an existing regular file and make a backup first.
+
+```bash
+kakuji run --in-place ./debian.img sh -c 'echo hello > /message'
+kakuji run ./debian.img cat /message
+```
+
+Changes persist even when the command fails. Let the guest shut down cleanly. Forced termination can lose writes or damage the filesystem. Keep other writers and mounts away from the image while it is in use. Kakuji takes an exclusive lock for `--in-place` and rejects symbolic links to the image.
+
+`--in-place` requires a raw ext4 or Btrfs file, including with `--idle`. It cannot be combined with `--image`, `--disk`, `--disk-fs` or `--disk-file`. Kakuji never creates or resizes the source file.
+
+With outbound networking enabled, Kakuji temporarily mounts its DNS settings over the guest's `/etc/resolv.conf`. If that path is a symbolic link, its target must already exist as a regular file. Repair a broken link before using `--in-place` or `--disk-file` with `--allow-net` or `--allow-net-all`.
 
 ## Prepared images
 
@@ -93,6 +126,31 @@ kakuji cont run -p 5353:53/udp example
 
 Pull progress goes to standard error. With `container pull -q`, standard output contains only the resolved image name.
 
+### Build a local image
+
+Use `kakuji cont build -t my-app .` to build from `./Dockerfile` with the current directory as the context. Use `-f - .` to read the Dockerfile from standard input with the same context, or `-` alone for a Dockerfile without a local context.
+
+```bash
+kakuji cont build -t greeting - <<'DOCKERFILE'
+FROM alpine:3
+WORKDIR /app
+ENV NAME=world
+RUN echo "Hello, $NAME" > message
+CMD ["cat", "message"]
+DOCKERFILE
+kakuji cont run greeting
+```
+
+Kakuji pulls a missing base image. Use `--pull` to refresh it. Each `RUN` executes inside a separate Linux guest with outbound networking disabled. Its filesystem changes become a new image layer. A successful build stores the tagged result for `cont run` and `cont save`.
+
+Use one stage with `FROM` (including `scratch`), `ARG` (`--build-arg NAME=VALUE`), `ENV NAME=VALUE`, `WORKDIR`, `USER`, `SHELL`, `RUN`, `COPY`, `ENTRYPOINT` and `CMD`. Commands accept shell and JSON forms. `COPY` accepts literal paths, octal `--chmod` and inline files. `RUN` and `COPY` support a single heredoc per instruction.
+
+`WORKDIR` and `COPY` resolve destination symlinks inside the image. `WORKDIR` creates missing directories as the current image user and preserves the ownership and permissions of existing directories.
+
+Build layers omit extended attributes, including file capabilities. Hard links created together in one `RUN` are preserved. If a later `RUN` writes to one of them, OverlayFS can copy that file into the new layer while the other name still refers to the earlier version.
+
+Keep only intended build inputs in the context. Kakuji applies `.dockerignore` rules for paths, `*`, `?`, `**` directory components and `!` exceptions. An adjacent `Dockerfile.dockerignore` inside the context takes precedence. Directory copies preserve symbolic links without following them. An explicit `COPY` source cannot be a symbolic link.
+
 ### Work with running containers
 
 Start a container in one terminal. The name is optional.
@@ -134,7 +192,7 @@ kakuji cont run --pull=never alpine:3 ls -la
 
 Both commands work offline. They support tagged `linux/arm64` images and accept `--platform linux/arm64`. Use a tag when pulling images for transfer. Digest-only references and untagged image IDs are unsupported. Loading a tag replaces the previous local image for that tag. With `load -q`, only the loaded names are printed.
 
-`load` accepts plain or gzip-compressed Docker archives with `manifest.json`. Decompress other formats first. A tar may contain up to 64 images and 256 tags within the 1 GiB archive limit. Loading stages up to 4 GiB of source archives and prepared images before replacing local tags.
+`load` accepts the same [Docker tar formats](#local-images) with `manifest.json`. A tar may contain up to 64 images and 256 tags. Loading stages up to 32 GiB of source archives and prepared images before replacing local tags.
 
 ### List and remove local images
 
@@ -195,7 +253,7 @@ Each guest has one virtual CPU. `--host-cpus` sets an upper limit on the host CP
 
 ## Temporary disk
 
-Each guest writes its changes to a temporary disk. The default is 64 GiB with ext4. Choose `--disk` and `--disk-fs` independently of `--memory` on `kakuji run`. The Docker-style `container run` uses the defaults.
+By default, each guest writes its changes to a temporary 64 GiB ext4 disk. Choose `--disk` and `--disk-fs` independently of `--memory` on `kakuji run`. The Docker-style `container run` uses the defaults.
 
 ```bash
 kakuji run --memory 1G --disk 8G ./app.tar df -h /
@@ -206,7 +264,24 @@ Specify 64 MiB to 1 TiB in multiples of 4 KiB, using bytes or a `K`, `M`, `G` or
 
 With Btrfs, you can use reflinks between files on the writable layer. A file that still lives in the read-only image cannot share its blocks with a file on the temporary disk.
 
-The host temporary directory must support sparse files. Kakuji allocates space as the disk fills, so writes can fail if the host runs out of space first. On Linux, when the host filesystem supports hole punching, the guest can return freed blocks to the host while running. On macOS and other hosts without this support, the guest can reuse the space and the host reclaims it when the guest exits. To keep your work, use a [writable host share](#share-host-files).
+The host temporary directory must support sparse files. Kakuji allocates space as the disk fills, so writes can fail if the host runs out of space first. On Linux, when the host filesystem supports hole punching, the guest can return freed blocks to the host while running. On macOS and other hosts without this support, the guest can reuse the space and the host reclaims it when the guest exits.
+
+## Keep changes between runs
+
+Use `--disk-file PATH` to save guest changes in a sparse ext4 or Btrfs file on the host. The first run creates the file. Later runs reuse its existing size and filesystem. If you specify `--disk` or `--disk-fs`, the value must match the existing disk.
+
+```bash
+kakuji run --disk 8G --disk-file ./dev.img ./app.tar sh -c 'echo hello > /message'
+kakuji run --disk-file ./dev.img ./app.tar cat /message
+```
+
+You can also use this option with prepared images, named images, raw filesystems and `--idle`. The file contains OverlayFS changes in `upper/` and an internal `work/` directory. It normally lacks the programs needed to run on its own. Keep the original image. Kakuji does not record or check which image you use, so switching images can leave stale files, hide files or cause Linux to reject the mount.
+
+Use a dedicated file for each running guest. Let the guest exit normally so Linux can finish writing and unmount the disk. Forced termination can lose changes or damage the filesystem. On hosts without hole punching, deleting a guest file frees space for reuse within the disk, but the disk file may retain its allocated host space.
+
+Kakuji detaches loop devices when saving a disk. If another guest service such as device mapper still holds a loop open, Linux may be unable to finish unmounting the disk. Remove those mappings before exit. If Kakuji reports a disk still in use, check the filesystem before reusing it.
+
+With [outbound access](#outbound-network-access), Kakuji mounts temporary DNS settings over `/etc/resolv.conf` for this run. Existing settings remain on disk. A symbolic link must point to a regular file.
 
 ## Share host files
 
@@ -225,6 +300,8 @@ Kakuji opens shared files on demand. Symlinks inside a share resolve in the gues
 
 Share the containing directory if your editor replaces files when saving. A single-file mount stays attached to the original file. On Linux hosts, guest programs can use inotify to detect host edits, even on read-only shares. On macOS hosts, use polling to detect host edits.
 
+All shares in one guest use a common budget of up to 8,192 open files and directories, capped at three quarters of the host process's file descriptor limit. Linux hosts can monitor up to 16,384 shared files or directories per guest. Deep paths, host inotify limits and guest resource limits can lower these counts.
+
 Shared files appear to belong to guest root, so a non-root user may be unable to reopen a file they created with private permissions.
 
 ## Outbound network access
@@ -237,6 +314,8 @@ kakuji run --allow-net 192.168.1.10 --allow-net 192.168.2.0/24:8080 ./app.tar
 ```
 
 A wildcard matches subdomains at any depth and excludes the domain itself. Kakuji resolves permitted names on the host when connecting. Allowing a name such as `localhost` can give the guest access to host services. Rules apply to the TCP destination and port. Use an explicit port forward to reach a host UDP endpoint.
+
+Port forwarding and outbound TCP share up to 256 simultaneous TCP connections per guest. Low file descriptor limits can reduce this number. Connections between programs inside the guest do not use the relay.
 
 ## Port forwarding
 
@@ -543,6 +622,7 @@ Choose a command to read its full help text. For your installed version, append 
   - [`kakuji control`](../src/cli/test/resources/help_kakuji_control.txt)
     - [`kakuji control spec`](../src/cli/test/resources/help_kakuji_control_spec.txt)
   - [`kakuji container`](../src/cli/test/resources/help_kakuji_container.txt) (alias `kakuji cont`)
+    - [`kakuji container build`](../src/cli/test/resources/help_kakuji_container_build.txt)
     - [`kakuji container run`](../src/cli/test/resources/help_kakuji_container_run.txt)
     - [`kakuji container ps`](../src/cli/test/resources/help_kakuji_container_ps.txt)
     - [`kakuji container exec`](../src/cli/test/resources/help_kakuji_container_exec.txt)

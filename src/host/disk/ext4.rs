@@ -10,6 +10,28 @@ const INODES: u32 = 8192; // One inode per 16 KiB in a full group.
 const RESERVED: u32 = 10; // Includes the root (inode 2).
 const METADATA: u32 = 2 + INODES * INODE_SIZE / BLOCK; // Both bitmaps and the inode table.
 const DESCRIPTOR: u32 = 32;
+const MAGIC: u16 = 0xef53;
+
+pub(super) fn matches(file: &File, bytes: u64) -> io::Result<bool> {
+    if bytes < 2048 {
+        return Ok(false);
+    }
+    let mut sb = [0; 340];
+    file.read_exact_at(&mut sb, 1024)?;
+    // The ext family shares a 16-bit magic. Check the block count and
+    // size too, so arbitrary data in a tar member won't select ext4.
+    if sb[56..58] != MAGIC.to_le_bytes() {
+        return Ok(false);
+    }
+    let word = |i| u32::from_le_bytes(sb[i..i + 4].try_into().expect("superblock field"));
+    let log_size = word(24);
+    let mut blocks = u64::from(word(4));
+    if word(96) & 0x80 != 0 {
+        // EXT4_FEATURE_INCOMPAT_64BIT
+        blocks |= u64::from(word(336)) << 32;
+    }
+    Ok(log_size <= 6 && blocks > 0 && blocks <= bytes / (1024 << log_size))
+}
 
 pub(super) fn format(file: &File, bytes: u64) -> io::Result<()> {
     // As in mke2fs, omit a trailing fragment too small for a block group.
@@ -64,14 +86,14 @@ fn superblock(sb: &mut [u8], uuid: &[u8; 16], blocks: u32, groups: u32, header: 
     put32(sb, 36, GROUP);
     put32(sb, 40, INODES);
     put16(sb, 54, u16::MAX); // No periodic check.
-    put16(sb, 56, 0xef53);
+    put16(sb, 56, MAGIC);
     put16(sb, 58, 1); // Clean.
     put16(sb, 60, 2); // Remount read-only on error.
     put32(sb, 76, 1); // Dynamic revision.
     put32(sb, 84, RESERVED + 1);
     put16(sb, 88, INODE_SIZE as u16);
-    // ext_attr, dir_index, sparse_super2. No journal or backup copies
-    // are needed because the disk never survives a guest restart.
+    // ext_attr, dir_index, sparse_super2. New disks have no journal
+    // or backup copies, so their metadata allocation stays small.
     put32(sb, 92, 0x0008 | 0x0020 | 0x0200);
     put32(sb, 96, 0x0002 | 0x0040); // filetype, extents
     // large_file, huge_file, uninit_bg, dir_nlink, extra_isize

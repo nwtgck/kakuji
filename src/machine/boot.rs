@@ -1,12 +1,13 @@
 use super::aarch64::{ENTRY, RAM, initrd_offset};
 use super::{LINUX_IMAGE, MachineError};
+use crate::host::process::DiskMode;
 use std::io::Write as _;
 
 // Only the init program and its input live in the initramfs. The image's
 // files, including a possible /init, are on the separate root disk.
 pub(super) fn initramfs(
     launch: &[u8],
-    disk_fs: &str,
+    disks: &crate::host::process::Disks,
     gui: bool,
     control: Option<&[u8]>,
     ports: &[u8],
@@ -23,7 +24,17 @@ pub(super) fn initramfs(
         ("dev/console", 0o20600, 5, 1, &[][..]),
         ("init", 0o100755, 0, 0, init.as_slice()),
         ("launch", 0o100400, 0, 0, launch),
-        ("disk-fs", 0o100400, 0, 0, disk_fs.as_bytes()),
+        ("disk-fs", 0o100400, 0, 0, disks.upper.as_bytes()),
+        (
+            "lower-fs",
+            0o100400,
+            0,
+            0,
+            disks.raw.unwrap_or("erofs").as_bytes(),
+        ),
+        ("persistent", 0o100400, 0, 0, &[][..]),
+        ("in-place", 0o100400, 0, 0, &[][..]),
+        ("build-layer", 0o100400, 0, 0, &[][..]),
         ("gui", 0o100400, 0, 0, &[][..]),
         ("control", 0o100400, 0, 0, control.unwrap_or_default()),
         ("shares", 0o100400, 0, 0, shares),
@@ -32,6 +43,9 @@ pub(super) fn initramfs(
         ("TRAILER!!!", 0, 0, 0, &[][..]),
     ]
     .into_iter()
+    .filter(|(name, ..)| disks.mode == DiskMode::Persistent || *name != "persistent")
+    .filter(|(name, ..)| disks.mode == DiskMode::InPlace || *name != "in-place")
+    .filter(|(name, ..)| disks.mode == DiskMode::Build || *name != "build-layer")
     .filter(|(name, ..)| gui || *name != "gui")
     .filter(|(name, ..)| control.is_some() || *name != "control")
     .filter(|(name, ..)| !shares.is_empty() || *name != "shares")

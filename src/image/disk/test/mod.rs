@@ -112,3 +112,21 @@ fn invalid_names_and_missing_parents_are_rejected() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn overlapping_file_ranges_must_still_fit_in_erofs() -> io::Result<()> {
+    let mut tree = root()?;
+    for id in 2..=1025 {
+        let data = Content::File {
+            offset: 0,
+            len: 16 << 30,
+        };
+        tree.entries
+            .insert(id.to_string().into_bytes(), node(id, data));
+    }
+    assert_eq!(
+        Disk::new(tree).err().unwrap().kind(),
+        io::ErrorKind::InvalidData
+    );
+    Ok(())
+}

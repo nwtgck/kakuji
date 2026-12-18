@@ -178,6 +178,13 @@ fn source_package_patches_only_its_own_build_tree_once() -> anyhow::Result<()> {
         "--- a/Kconfig\n+++ b/Kconfig\n@@ -1 +1 @@\n-hardware\n+software\n",
     )?;
 
+    let loop_driver = repo.join("kernel/linux/loop.c");
+    std::fs::write(&loop_driver, "loop driver\n")?;
+    std::fs::write(
+        repo.join("kernel/patches/loop-shutdown.patch"),
+        "--- a/loop.c\n+++ b/loop.c\n@@ -1 +1 @@\n-loop driver\n+with shutdown\n",
+    )?;
+
     let work = tempfile::tempdir()?;
     let source = linux_source(repo, work.path())?;
     let stamp = work.path().join("source-id");
@@ -191,6 +198,10 @@ fn source_package_patches_only_its_own_build_tree_once() -> anyhow::Result<()> {
         assert_eq!(std::fs::read_to_string(copy.join("Makefile"))?, "patched\n");
         assert_eq!(std::fs::read_to_string(copy.join("Kconfig"))?, "software\n");
         assert_eq!(std::fs::read_to_string(copy.join("NOTICE"))?, "updated\n");
+        assert_eq!(
+            std::fs::read_to_string(copy.join("loop.c"))?,
+            "with shutdown\n"
+        );
     }
     // Reuse a build tree that predates the separate notice patch.
     std::fs::copy(&notice, source.join("NOTICE"))?;
@@ -202,6 +213,7 @@ fn source_package_patches_only_its_own_build_tree_once() -> anyhow::Result<()> {
     );
     assert_eq!(std::fs::read_to_string(input)?, "original\n");
     assert_eq!(std::fs::read_to_string(config)?, "hardware\n");
+    assert_eq!(std::fs::read_to_string(loop_driver)?, "loop driver\n");
     assert_eq!(std::fs::read_to_string(notice)?, "original\n");
     Ok(())
 }
@@ -213,6 +225,7 @@ pub(crate) fn apply_kernel_patches(repo: &Path, source: &Path) -> BuildResult<()
         "share-watch.patch",
         "share-watch-notices.patch",
         "software-perf.patch",
+        "loop-shutdown.patch",
     ] {
         apply_patch_once(source, &patches.join(name))?;
     }

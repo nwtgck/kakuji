@@ -453,7 +453,12 @@ fn initrd_fits_both_boot_layouts() {
 #[cfg(not(kakuji_probe))]
 #[test]
 fn linux_batches_match_single_steps_until_first_user_instruction() {
-    let initrd = super::super::boot::initramfs(&[], "ext4", false, None, &[], &[], None).unwrap();
+    let disks = crate::host::process::Disks {
+        upper: "ext4",
+        raw: None,
+        mode: crate::host::process::DiskMode::Temporary,
+    };
+    let initrd = super::super::boot::initramfs(&[], &disks, false, None, &[], &[], None).unwrap();
     let dtb = super::super::boot::board(128 << 20, initrd.len()).unwrap();
     let new = || {
         let mut cpu = Interpreter::new(super::super::LINUX_IMAGE, &dtb, &initrd);

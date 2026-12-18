@@ -58,7 +58,9 @@ pub(crate) struct RunOptions {
     pub(crate) stdin: bool,
     pub(crate) memory: Option<u64>,
     pub(crate) disk: Option<u64>,
-    pub(crate) disk_fs: DiskFs,
+    pub(crate) disk_fs: Option<DiskFs>,
+    pub(crate) disk_file: Option<PathBuf>,
+    pub(crate) in_place: bool,
     pub(crate) gui: Option<GuiAddress>,
     pub(crate) event_log: Option<PathBuf>,
     pub(crate) profile: Option<PathBuf>,
@@ -68,6 +70,21 @@ pub(crate) struct RunOptions {
 pub(crate) enum ImageSource {
     Local { file: Option<File>, idle: bool },
     Streaming(File),
+}
+
+pub(crate) struct Disks {
+    pub(crate) raw: Option<&'static str>,
+    pub(crate) upper: &'static str,
+    pub(crate) mode: DiskMode,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum DiskMode {
+    Temporary,
+    Persistent,
+    Build,
+    InPlace,
 }
 
 pub(crate) struct WorkerFiles {
@@ -80,7 +97,7 @@ pub(crate) struct WorkerFiles {
     pub(crate) validation: Option<File>,
     pub(crate) spool: File,
     pub(crate) writable_disk: File,
-    pub(crate) disk_fs: &'static str,
+    pub(crate) disks: Disks,
     pub(crate) stdin: File,
     pub(crate) tty: bool,
     pub(crate) stream_modes: StreamModes,
@@ -223,6 +240,44 @@ pub(crate) fn run_worker(
     argv: &[OsString],
     options: RunOptions,
 ) -> HostResult<u8> {
+    launch_worker(executable, image, argv, options, None)
+}
+
+// One RUN instruction, isolated like a noninteractive command. Only the
+// private worker gets the builder's layer descriptor as its stdout.
+pub(crate) fn build_layer(
+    executable: &Path,
+    image: &Path,
+    command: &[OsString],
+    layer: File,
+) -> HostResult<u8> {
+    let options = RunOptions {
+        idle: false,
+        control: None,
+        env: environment::GuestEnv::default(),
+        mounts: super::mount::Sources::default(),
+        tty: false,
+        stdin: false,
+        memory: None,
+        disk: None,
+        disk_fs: None,
+        disk_file: None,
+        in_place: false,
+        gui: None,
+        event_log: None,
+        profile: None,
+        network: NetworkPolicy::default(),
+    };
+    launch_worker(executable, Some(image), command, options, Some(layer))
+}
+
+fn launch_worker(
+    executable: &Path,
+    image: Option<&Path>,
+    argv: &[OsString],
+    options: RunOptions,
+    layer: Option<File>,
+) -> HostResult<u8> {
     let RunOptions {
         idle,
         control: external,
@@ -233,21 +288,58 @@ pub(crate) fn run_worker(
         memory,
         disk,
         disk_fs,
+        disk_file,
+        in_place,
         gui,
         event_log,
         profile,
         network,
     } = options;
+    ensure!(!idle || external.is_some(), "Idle guests require control");
+    ensure!(image.is_some() || idle, "A guest command requires an image");
+    // Reject non-raw in-place inputs before starting a decompressor,
+    // publishing a socket, or creating any output files.
+    let (image, raw) = if in_place {
+        let path = image.or_invariant("Missing source for --in-place")?;
+        let (file, fs) = super::disk::in_place(path)
+            .map_err(|e| HostError::Io(e).context(format!("Opening {}", path.display())))?;
+        (Some(file), Some(fs))
+    } else {
+        let image = image.map(open_image).transpose()?;
+        let raw = match &image {
+            Some(file) => super::disk::probe(file)
+                .map_err(|e| HostError::Io(e).context("Inspecting the guest image"))?,
+            None => None,
+        };
+        (image, raw)
+    };
     let gui = gui.map(GuiListener::bind).transpose()?;
     let mut external = external
         .map(|config| config.bind(idle))
         .transpose()
         .map_err(HostError::Control)?;
-    ensure!(!idle || external.is_some(), "Idle guests require control");
-    ensure!(image.is_some() || idle, "A guest command requires an image");
-    let image = image.map(open_image).transpose()?;
-    let writable_disk = super::disk::create(disk.unwrap_or(super::disk::DEFAULT_DISK), disk_fs)
-        .map_err(|e| HostError::Io(e).context("Creating the temporary guest disk"))?;
+    let image = match image {
+        Some(file) if raw.is_none() => Some(local_archive(executable, file)?),
+        other => other,
+    };
+    // Never bind a saved upper to an image name or digest. Choosing the
+    // same lower on later runs is the caller's responsibility. Linux
+    // decides whether the selected pair can be mounted together.
+    let (writable_disk, disk_fs) = match (in_place, &disk_file) {
+        (true, _) => (None, raw.or_invariant("Missing in-place filesystem")?),
+        (false, Some(path)) => {
+            let (file, fs) = super::disk::open(path, disk, disk_fs).map_err(|e| {
+                HostError::Io(e).context(format!("Opening guest disk {}", path.display()))
+            })?;
+            (Some(file), fs)
+        }
+        (false, None) => {
+            let fs = disk_fs.unwrap_or_default();
+            let file = super::disk::create(disk.unwrap_or(super::disk::DEFAULT_DISK), fs)
+                .map_err(|e| HostError::Io(e).context("Creating the temporary guest disk"))?;
+            (Some(file), fs)
+        }
+    };
     let event_log = match event_log {
         // Duplicate the launcher's stream before PTY redirection. Reopening
         // /dev/stderr as a path can fail for pipes and Unix sockets.
@@ -260,8 +352,13 @@ pub(crate) fn run_worker(
         path => diagnostic_file(path, "event log")?,
     };
     let profile = diagnostic_file(profile, "profile")?;
-    let spool =
-        tempfile::tempfile().map_err(|e| HostError::Io(e).context("Creating rootfs spool"))?;
+    // Keep the worker's descriptor packet fixed-size. Raw disks use no
+    // spool, and in-place mounts have no separate changes disk either.
+    let spool = if raw.is_some() {
+        File::open("/dev/null")?
+    } else {
+        tempfile::tempfile().map_err(|e| HostError::Io(e).context("Creating rootfs spool"))?
+    };
     let memory = memory.unwrap_or_else(super::memory::default_guest_memory);
     let terminal = tty
         .then(Terminal::open)
@@ -305,7 +402,20 @@ pub(crate) fn run_worker(
     if !argv.is_empty() {
         worker.arg("--").args(argv);
     }
-    let outputs = if let Some(terminal) = &terminal {
+    let mode = if in_place {
+        DiskMode::InPlace
+    } else if disk_file.is_some() {
+        DiskMode::Persistent
+    } else if layer.is_some() {
+        DiskMode::Build
+    } else {
+        DiskMode::Temporary
+    };
+    let outputs = if let Some(layer) = layer {
+        let (stderr, err) = worker_output(rustix::stdio::stderr());
+        worker.stdout(layer).stderr(stderr);
+        [OutputMode::Blocking, err]
+    } else if let Some(terminal) = &terminal {
         terminal.redirect_output(&mut worker)?;
         [OutputMode::Blocking; 2]
     } else if external.as_ref().is_some_and(|setup| setup.stdio()) {
@@ -331,6 +441,7 @@ pub(crate) fn run_worker(
     let loader = if profile.is_none()
         && event_log.is_none()
         && external.is_none()
+        && raw.is_none()
         && let Some(image) = &image
         && crate::image::can_overlap(image)
     {
@@ -342,7 +453,7 @@ pub(crate) fn run_worker(
     };
     // Keep the descriptor packet fixed-size. An empty guest has no image,
     // so fill that slot with the spool and discard the duplicate.
-    let (image, loader, source) = match loader {
+    let (mut image, loader, source) = match loader {
         Some((channel, child)) => (Some(channel), Some(child), 1),
         None if idle && image.is_none() => (None, None, 3),
         None if idle => (image, None, 2),
@@ -365,23 +476,40 @@ pub(crate) fn run_worker(
         &[
             image.as_ref().unwrap_or(&spool).as_fd(),
             spool.as_fd(),
-            writable_disk.as_fd(),
+            writable_disk.as_ref().unwrap_or(&spool).as_fd(),
             input,
         ],
     )?;
-    drop(writable_disk);
+    // The worker and launcher share an open file description. Keep the
+    // exclusive lock through the final host sync, even if the worker exits.
+    let saved_disk = match mode {
+        DiskMode::InPlace => image.take(),
+        DiskMode::Persistent => writable_disk,
+        DiskMode::Build | DiskMode::Temporary => {
+            drop(writable_disk);
+            None
+        }
+    };
     // Inspect descriptor flags here, before passing them to a worker that
     // may be unable to call F_GETFL under host restrictions.
     let readable = rustix::fs::fcntl_getfl(input)
         .is_ok_and(|flags| matches!(flags & OFlags::ACCMODE, OFlags::RDONLY | OFlags::RDWR));
     let [out, err] = outputs;
-    let fs = match disk_fs {
+    let encode = |fs| match fs {
         DiskFs::Ext4 => b'e',
         DiskFs::Btrfs => b'b',
     };
     io::Write::write_all(
         &mut control,
-        &[readable.into(), out as u8, err as u8, source, fs],
+        &[
+            readable.into(),
+            out as u8,
+            err as u8,
+            source,
+            encode(disk_fs),
+            raw.map_or(0, encode),
+            mode as u8,
+        ],
     )?;
     let staged_spool = loader
         .as_ref()
@@ -440,8 +568,8 @@ pub(crate) fn run_worker(
         None
     };
     if network.enabled() {
-        let worker =
-            egress::open(network, denials).map_err(|e| e.context("Starting the network broker"))?;
+        let worker = egress::open(network, denials, mounts.remaining_descriptors())
+            .map_err(|e| e.context("Starting the network broker"))?;
         send_files(&control, b'N', &[worker.as_fd()])?;
     }
     if mounts.enabled() {
@@ -463,7 +591,15 @@ pub(crate) fn run_worker(
             None => Ok(()),
         },
     };
-    let status = relay.and_then(|()| worker_status(&mut child));
+    let status = relay
+        .and_then(|()| worker_status(&mut child))
+        .and_then(|code| {
+            if let Some(file) = saved_disk {
+                file.sync_all()
+                    .map_err(|e| HostError::Io(e).context("Saving guest disk"))?;
+            }
+            Ok(code)
+        });
     let Some(server) = server else {
         return status;
     };
@@ -612,11 +748,20 @@ pub(crate) fn prepare_worker(
         PrepareSource::Tar(path) | PrepareSource::Stored(path) => {
             let image = open_image(path)?;
             output.check_input(&image)?;
-            image
+            if matches!(source, PrepareSource::Tar(_)) {
+                local_archive(executable, image)?
+            } else {
+                image
+            }
         }
         PrepareSource::Stdin => {
             output.check_input(io::stdin())?;
-            image_from_stdin()?
+            let stdin = io::stdin().lock();
+            ensure!(
+                !stdin.is_terminal(),
+                "Specify an image tar or pipe it to standard input"
+            );
+            stage_archive(executable, stdin, tempfile::tempfile()?)?
         }
     };
     let (output, staged) = match output {
@@ -657,20 +802,45 @@ pub(crate) fn prepare_worker(
     Ok(code)
 }
 
-fn image_from_stdin() -> HostResult<File> {
-    let stdin = io::stdin().lock();
+fn local_archive(executable: &Path, image: File) -> HostResult<File> {
+    if crate::image::compression::compressed(&image)? {
+        stage_archive(executable, image, tempfile::tempfile()?)
+    } else {
+        Ok(image)
+    }
+}
+
+// Give the decoder only the input and an anonymous, seekable output. Once
+// the worker exits the existing loader can validate and seek the same tar
+// for both layer extraction and lookahead, without decoding it twice.
+pub(crate) fn stage_archive(
+    executable: &Path,
+    input: impl AsFd,
+    mut output: File,
+) -> HostResult<File> {
+    let (control, mut worker) = spawn_prepare(executable, Some("--unpack"))?;
+    send_files(&control, b'P', &[input.as_fd(), output.as_fd()])?;
+    drop((input, control));
+    let code = worker_status(&mut worker)?;
     ensure!(
-        !stdin.is_terminal(),
-        "Specify an image tar or pipe it to standard input"
+        code == 0,
+        "Reading the image archive failed with status {code}"
     );
-    let limit = crate::image::MAX_ARCHIVE_BYTES;
-    let mut file = tempfile::tempfile()
-        .map_err(|e| HostError::Io(e).context("Creating temporary image input"))?;
-    let size = io::copy(&mut stdin.take(limit + 1), &mut file)
-        .map_err(|e| HostError::Io(e).context("Reading image tar from standard input"))?;
-    ensure!(size <= limit, "Expected an image tar of at most 1 GiB");
-    file.rewind()?;
-    Ok(file)
+    output.rewind()?;
+    Ok(output)
+}
+
+// Compare destinations for spellings like "x" and "./x" before creating
+// either output. Resolve only the parent, since the file may not exist.
+fn destination(path: &Path) -> io::Result<PathBuf> {
+    let Some(name) = path.file_name() else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    parent.canonicalize().map(|dir| dir.join(name))
 }
 
 // Catch existing outputs and missing directories before pulling an image or
@@ -679,9 +849,10 @@ fn image_from_stdin() -> HostResult<File> {
 pub(crate) fn validate_diagnostics(
     event_log: Option<&Path>,
     profile: Option<&Path>,
+    disk_file: Option<&Path>,
 ) -> HostResult<()> {
     let event_log = event_log.filter(|p| p.as_os_str() != "/dev/stderr");
-    let mut previous = None;
+    let mut outputs = Vec::new();
     for (path, kind) in [(event_log, "event log"), (profile, "profile")] {
         let Some(path) = path else { continue };
         let diagnostic = |error| {
@@ -692,20 +863,20 @@ pub(crate) fn validate_diagnostics(
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(diagnostic(error)),
         }
-        // Compare a new file's destination even for spellings like "x" and "./x".
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let name = path
-            .file_name()
-            .ok_or_else(|| diagnostic(io::ErrorKind::InvalidInput.into()))?;
-        let output = parent.canonicalize().map_err(diagnostic)?.join(name);
+        let output = destination(path).map_err(diagnostic)?;
         ensure!(
-            previous.as_ref() != Some(&output),
+            !outputs.contains(&output),
             "Use separate paths for --event-log and --profile"
         );
-        previous = Some(output);
+        outputs.push(output);
+    }
+    if let Some(path) = disk_file
+        && !outputs.is_empty()
+    {
+        ensure!(
+            !outputs.contains(&destination(path)?),
+            "Use separate paths for --disk-file and diagnostics"
+        );
     }
     Ok(())
 }
@@ -924,13 +1095,30 @@ pub(crate) fn receive_worker_files(
     let marker = if tty { b'T' } else { b'F' };
     let memory = memory.or_invariant("Missing memory limit from the launcher")?;
     let [image, spool, writable_disk, stdin] = receive_files(marker)?;
-    let mut modes = [0; 5];
+    let mut modes = [0; 7];
     super::channel::Control.read_exact(&mut modes)?;
-    let [readable, out, err, loading, fs] = modes;
-    let disk_fs = match fs {
-        b'e' => "ext4",
-        b'b' => "btrfs",
-        _ => crate::diagnostic::bail!("Invalid guest disk filesystem"),
+    let [readable, out, err, loading, fs, raw, mode] = modes;
+    let decode = |fs| match fs {
+        b'e' => Some("ext4"),
+        b'b' => Some("btrfs"),
+        _ => None,
+    };
+    let disks = Disks {
+        upper: decode(fs).or_invariant("Invalid guest disk filesystem")?,
+        raw: match raw {
+            0 => None,
+            _ if matches!(loading, 0 | 2) => {
+                Some(decode(raw).or_invariant("Invalid raw filesystem")?)
+            }
+            _ => crate::diagnostic::bail!("Invalid raw image source mode"),
+        },
+        mode: match mode {
+            0 => DiskMode::Temporary,
+            1 => DiskMode::Persistent,
+            2 if !tty && !control && raw == 0 && loading <= 1 => DiskMode::Build,
+            3 if raw != 0 && raw == fs => DiskMode::InPlace,
+            _ => crate::diagnostic::bail!("Invalid guest disk mode"),
+        },
     };
     let image = match loading {
         0 => ImageSource::Local {
@@ -994,7 +1182,7 @@ pub(crate) fn receive_worker_files(
         validation,
         spool,
         writable_disk,
-        disk_fs,
+        disks,
         stdin,
         tty,
         memory,

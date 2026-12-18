@@ -11,8 +11,8 @@ use rustix::fs::Timespec;
 use super::archive::MAX_JSON_BYTES;
 use super::launch::ImageConfig;
 use super::rootfs::{
-    Content, DIRECTORY, ImageNode, ImageRootfs, MAX_CONTENT_BYTES, MAX_ENTRIES, MAX_PATH, REGULAR,
-    SYMLINK, TYPE_MASK, guest_path, parent_and_name,
+    Content, DIRECTORY, ImageNode, ImageRootfs, MAX_CONTENT_BYTES, MAX_ENTRIES, MAX_PATH,
+    NameBytes, REGULAR, SYMLINK, TYPE_MASK, guest_path, parent_and_name,
 };
 
 // Prepared images are tied to the Kakuji build that produced them. Until a
@@ -145,6 +145,7 @@ pub(super) fn read_entries(
 ) -> ImageResult<BTreeMap<Vec<u8>, ImageNode>> {
     ensure!(count <= MAX_ENTRIES, "Prepared rootfs has too many entries");
     let mut entries = BTreeMap::new();
+    let mut names = NameBytes::default();
     for _ in 0..count {
         let inode = u32::from_le_bytes(read_array(input)?);
         let mode = u16::from_le_bytes(read_array(input)?);
@@ -168,6 +169,7 @@ pub(super) fn read_entries(
             }
             _ => crate::diagnostic::bail!("Unsupported prepared rootfs entry type"),
         };
+        names.add(path.len() + content.link_bytes())?;
         let node = ImageNode {
             inode,
             mode,

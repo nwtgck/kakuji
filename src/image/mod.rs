@@ -2,6 +2,8 @@ mod error;
 use crate::diagnostic::ensure;
 pub(crate) use error::{ImageError, ImageResult};
 mod archive;
+pub(crate) mod compression;
+mod headers;
 mod sha256;
 
 pub(crate) mod disk;
@@ -11,6 +13,7 @@ mod prepared;
 pub(crate) mod registry;
 mod rootfs;
 pub(crate) use archive::inflate;
+pub(crate) use archive::transfer::build::BuildImage;
 pub(crate) use pipeline::{Stream, can_overlap, stream_image, stream_with_ahead};
 
 use std::ffi::OsString;
@@ -20,7 +23,6 @@ use std::io::{self, Read as _, Seek as _, Write};
 use anyhow::Context as _;
 
 use archive::Image;
-pub(crate) use archive::MAX_ARCHIVE_BYTES;
 
 pub(crate) use launch::Launch;
 use rootfs::{Content, ImageNode, ImageRootfs};
@@ -48,6 +50,11 @@ fn has_prepared_signature(file: &mut File) -> ImageResult<bool> {
         "Unsupported Kakuji image format. Prepare or pull the image again with this version of Kakuji."
     );
     Ok(true)
+}
+
+pub(crate) fn raw_launch(command: Option<Vec<OsString>>, idle: bool) -> ImageResult<Launch> {
+    let command = command.or_else(|| Some(vec!["/bin/sh".into()]));
+    launch::ImageConfig::default().launch(command, idle)
 }
 
 pub(crate) fn load(

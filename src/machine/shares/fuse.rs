@@ -23,7 +23,6 @@ const ESTALE: i32 = 116;
 const ENOSYS: i32 = 38;
 const EMFILE: i32 = 24;
 const MAX_NODES: usize = 65536;
-const MAX_HANDLES: usize = 1024;
 
 struct Node {
     entry: Entry,
@@ -31,7 +30,6 @@ struct Node {
 }
 
 struct Handle {
-    node: u64,
     file: Opened,
     read: bool,
     write: bool,
@@ -41,8 +39,10 @@ pub(super) struct Export {
     roots: Vec<Rc<Mount>>,
     stdin: Option<RegularInput>,
     nodes: BTreeMap<u64, Node>,
-    handles: BTreeMap<u64, Handle>,
-    directories: BTreeMap<u64, (u64, Directory)>,
+    // GETATTR may omit the handle. Index by (node, handle) so finding
+    // an open descriptor for a given node never scans other files.
+    handles: BTreeMap<(u64, u64), Handle>,
+    directories: BTreeMap<(u64, u64), Directory>,
     next: u64,
     watches: usize,
     pub(super) signal: Option<std::fs::File>,
@@ -131,10 +131,7 @@ impl Export {
     }
 
     fn handle(&self, node: u64, id: u64) -> Reply<&Handle> {
-        self.handles
-            .get(&id)
-            .filter(|h| h.node == node)
-            .ok_or(EBADF)
+        self.handles.get(&(node, id)).ok_or(EBADF)
     }
 
     fn attributes(&self, node: u64, file: Option<&Opened>) -> Reply<Vec<u8>> {
@@ -156,13 +153,13 @@ impl Export {
         // rename must not redirect the open inode to a replacement file.
         let pinned = file.or_else(|| {
             self.handles
-                .values()
-                .find(|h| h.node == node)
-                .map(|h| &h.file)
+                .range((node, 0)..=(node, u64::MAX))
+                .next()
+                .map(|(_, h)| &h.file)
         });
         let meta = match pinned {
             Some(file) => file.metadata()?,
-            None => match self.directories.values().find(|(owner, _)| *owner == node) {
+            None => match self.directories.range((node, 0)..=(node, u64::MAX)).next() {
                 Some((_, dir)) => dir.metadata()?,
                 None => entry.metadata()?,
             },
@@ -225,7 +222,10 @@ impl Export {
     }
 
     fn reserve_handle(&mut self) -> Reply<u64> {
-        if self.handles.len() + self.directories.len() >= MAX_HANDLES {
+        // The launcher's budget covers all shares, including read-only
+        // files held only by this worker.
+        let limit = self.roots.first().ok_or(ESTALE)?.handle_limit;
+        if self.handles.len() + self.directories.len() >= limit {
             return Err(EMFILE);
         }
         let handle = self.next;
@@ -267,25 +267,14 @@ impl Export {
             }
             file.truncate(0)?;
         }
-        self.handles.insert(
-            handle,
-            Handle {
-                node,
-                file,
-                read,
-                write,
-            },
-        );
+        self.handles
+            .insert((node, handle), Handle { file, read, write });
         data.extend(wire::opened(handle, true));
         Ok(data)
     }
 
     fn directory_handle(&mut self, node: u64, handle: u64) -> Reply<&mut Directory> {
-        self.directories
-            .get_mut(&handle)
-            .filter(|(owner, _)| *owner == node)
-            .map(|(_, dir)| dir)
-            .ok_or(EBADF)
+        self.directories.get_mut(&(node, handle)).ok_or(EBADF)
     }
 
     fn directory(&mut self, node: u64, handle: u64, offset: u64, size: usize) -> Reply<Vec<u8>> {
@@ -487,7 +476,7 @@ impl Export {
             RELEASE => {
                 let id = input.long(0)?;
                 self.handle(node, id)?;
-                self.handles.remove(&id);
+                self.handles.remove(&(node, id));
             }
             FSYNC => self.handle(node, input.long(0)?)?.file.sync()?,
             OPENDIR => {
@@ -496,7 +485,7 @@ impl Export {
                 }
                 let handle = self.reserve_handle()?;
                 let dir = self.entry(node)?.open_dir(node)?;
-                self.directories.insert(handle, (node, dir));
+                self.directories.insert((node, handle), dir);
                 return Ok(wire::opened(handle, false));
             }
             FSYNCDIR | RELEASEDIR => {
@@ -506,7 +495,7 @@ impl Export {
                     if op == FSYNCDIR {
                         dir.sync()?;
                     } else {
-                        self.directories.remove(&handle);
+                        self.directories.remove(&(node, handle));
                     }
                 }
             }

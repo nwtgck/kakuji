@@ -13,8 +13,22 @@ mod test;
 
 use relay::{Channel, Protocol, Relay, Side};
 
-pub(super) fn open(policy: NetworkPolicy, denials: Option<Denials>) -> HostResult<Channel> {
-    let relay = configure(&policy, denials)?;
+pub(super) fn open(
+    policy: NetworkPolicy,
+    denials: Option<Denials>,
+    remaining_after_shares: Option<u64>,
+) -> HostResult<Channel> {
+    let mut relay = configure(&policy, denials)?;
+    if let Some(remaining) = remaining_after_shares {
+        // A dial may temporarily need two notification descriptors in
+        // addition to its socket. Leave space for those, the listeners
+        // and the rest of the launcher even with every share handle open.
+        let reserve = (remaining / 2).min(64);
+        relay.stream_limit = relay
+            .stream_limit
+            .min((remaining - reserve) as usize)
+            .max(1);
+    }
     let (launcher, worker) = Channel::pair()?;
     std::thread::Builder::new()
         .name("kakuji-ports".into())

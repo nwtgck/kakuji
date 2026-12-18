@@ -8,7 +8,10 @@ use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::rc::Weak;
 
-const LIMIT: usize = 4096;
+const LIMIT: usize = 16 * 1024;
+// Deep trees also pin ancestors. Bound their cost independently so that
+// raising the direct watch count does not multiply worst-case storage.
+const MAX_PATH_STORAGE: usize = 32 << 20;
 const RECORD: usize = 280;
 const BATCH: usize = 28;
 
@@ -54,6 +57,17 @@ fn pin(
 }
 
 impl Mark {
+    fn storage(&self) -> usize {
+        // A rename within the same directory may replace the final name
+        // without a fresh registration. Budget the maximum name up front.
+        let parent = self
+            .path
+            .iter()
+            .rposition(|&b| b == b'/')
+            .map_or(0, |n| n + 1);
+        parent + 255 + self.ancestors.capacity() * size_of::<Rc<Descriptor>>()
+    }
+
     fn reachable(&self, sources: &Sources) -> bool {
         if self.path.is_empty() {
             return true; // The source descriptor pins the root itself.
@@ -83,7 +97,10 @@ pub(super) struct Watches {
     notified: bool,
     descriptors: BTreeMap<i32, Weak<Descriptor>>,
     marks: BTreeMap<i32, Vec<Mark>>,
-    count: usize,
+    // Most development servers close the whole tree at once. Find each
+    // descriptor by guest node instead of searching the remaining tree.
+    by_node: BTreeMap<u64, i32>,
+    path_storage: usize,
     pending: VecDeque<[u8; RECORD]>,
 }
 
@@ -208,7 +225,7 @@ impl Watches {
                     }
                 } else {
                     self.remove(index, node, param);
-                    if self.count == 0 && self.pending.is_empty() {
+                    if self.by_node.is_empty() && self.pending.is_empty() {
                         *self = Self::default();
                     }
                 }
@@ -257,7 +274,7 @@ impl Watches {
         token: u64,
         path: &[u8],
     ) -> io::Result<()> {
-        if self.count >= LIMIT {
+        if self.by_node.len() >= LIMIT {
             return Err(Errno::NOSPC.into());
         }
         let mut ancestors = Vec::new();
@@ -282,11 +299,11 @@ impl Watches {
                 | WatchFlags::MOVE
                 | WatchFlags::EXCL_UNLINK,
         )?;
-        let marks = self.marks.entry(direct.wd).or_default();
-        if marks.iter().any(|m| m.node == node) {
+        if self.by_node.contains_key(&node) {
             return Err(Errno::EXIST.into());
         }
-        marks.push(Mark {
+        let wd = direct.wd;
+        let mark = Mark {
             _direct: direct,
             ancestors,
             node,
@@ -295,8 +312,14 @@ impl Watches {
             path: path.to_vec(),
             inode: st.st_ino,
             device: st.st_dev,
-        });
-        self.count += 1;
+        };
+        let storage = mark.storage();
+        if self.path_storage + storage > MAX_PATH_STORAGE {
+            return Err(Errno::NOSPC.into());
+        }
+        self.path_storage += storage;
+        self.by_node.insert(node, wd);
+        self.marks.entry(wd).or_default().push(mark);
         Ok(())
     }
 
@@ -304,17 +327,21 @@ impl Watches {
         self.pending.retain(|record| {
             record[..8] != node.to_le_bytes() || record[8..16] != token.to_le_bytes()
         });
-        let Some(wd) = self.marks.iter_mut().find_map(|(&wd, marks)| {
-            let i = marks
-                .iter()
-                .position(|m| m.index == index && m.node == node && m.token == token)?;
-            marks.swap_remove(i);
-            Some(wd)
-        }) else {
+        let Some(&wd) = self.by_node.get(&node) else {
             return;
         };
-        self.count -= 1;
-        if self.marks[&wd].is_empty() {
+        let Some(marks) = self.marks.get_mut(&wd) else {
+            return;
+        };
+        let Some(i) = marks
+            .iter()
+            .position(|m| m.index == index && m.node == node && m.token == token)
+        else {
+            return;
+        };
+        self.path_storage -= marks.swap_remove(i).storage();
+        self.by_node.remove(&node);
+        if marks.is_empty() {
             self.marks.remove(&wd);
         }
     }
@@ -323,7 +350,8 @@ impl Watches {
     // End all affected registrations rather than delivering stale names.
     fn invalidate(&mut self) {
         self.descriptors.clear();
-        self.count = 0;
+        self.by_node.clear();
+        self.path_storage = 0;
         // A retired descriptor can still have its final record in flight.
         self.pending.retain(|record| {
             record[16..20] == ReadFlags::IGNORED.bits().to_le_bytes()
@@ -366,17 +394,22 @@ impl Watches {
         let moved: BTreeSet<_> = events
             .iter()
             .filter(|e| {
-                e.flags.intersects(
-                    ReadFlags::MOVE_SELF
-                        | ReadFlags::DELETE_SELF
-                        | ReadFlags::UNMOUNT
-                        | ReadFlags::IGNORED,
-                )
+                // IN_IGNORED for a descriptor we just released cannot
+                // affect any existing ancestry chain.
+                self.descriptors
+                    .get(&e.wd)
+                    .is_some_and(|d| d.strong_count() > 0)
+                    && e.flags.intersects(
+                        ReadFlags::MOVE_SELF
+                            | ReadFlags::DELETE_SELF
+                            | ReadFlags::UNMOUNT
+                            | ReadFlags::IGNORED,
+                    )
             })
             .map(|e| e.wd)
             .collect();
         if !moved.is_empty() {
-            if self.pending.len() + self.count > LIMIT * 2 {
+            if self.pending.len() + self.by_node.len() > LIMIT * 2 {
                 self.invalidate();
                 return;
             }
@@ -385,7 +418,8 @@ impl Watches {
                     if mark.ancestors.iter().any(|guard| moved.contains(&guard.wd)) {
                         self.pending
                             .push_back(mark.record(ReadFlags::IGNORED, 0, &[]));
-                        self.count -= 1;
+                        self.by_node.remove(&mark.node);
+                        self.path_storage -= mark.storage();
                         return false;
                     }
                     true
@@ -415,7 +449,6 @@ impl Watches {
                 self.invalidate();
                 return;
             }
-            let before = marks.len();
             marks.retain(|mark| {
                 let local = mutation.is_some_and(|m| m.matches(mark, &name, flags));
                 let final_attr =
@@ -442,9 +475,12 @@ impl Watches {
                     self.pending
                         .push_back(mark.record(ReadFlags::IGNORED, 0, &[]));
                 }
+                if invalid {
+                    self.by_node.remove(&mark.node);
+                    self.path_storage -= mark.storage();
+                }
                 !invalid
             });
-            self.count -= before - marks.len();
             if marks.is_empty() {
                 self.marks.remove(&wd);
             }

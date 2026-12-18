@@ -20,9 +20,11 @@ const MAX_DISCARD_SECTORS: u32 = 256 * 1024;
 // SIZE_MAX, SEG_MAX, BLK_SIZE and TOPOLOGY. Both disks use VERSION_1.
 const FEATURES: u32 = (1 << 1) | (1 << 2) | (1 << 6) | (1 << 10);
 const READ_ONLY: u32 = 1 << 5;
+const FLUSH: u32 = 1 << 9;
 const DISCARD: u32 = 1 << 13;
 const T_IN: u32 = 0;
 const T_OUT: u32 = 1;
+const T_FLUSH: u32 = 4;
 const T_DISCARD: u32 = 11;
 
 // One filesystem block is 4 KiB. A single 64 KiB segment is the preferred
@@ -33,40 +35,45 @@ const MIN_SECTORS: u32 = 1 << PHYSICAL_EXP;
 const OPT_SECTORS: u32 = (MAX_SEGMENT as u64 / SECTOR) as u32;
 
 enum Storage {
-    #[cfg(kakuji_probe)]
-    Image(File),
+    Raw(File),
     #[cfg(not(kakuji_probe))]
     Image(crate::image::disk::Disk),
     #[cfg(not(kakuji_probe))]
-    Scratch { file: File, discard: bool },
+    Writable {
+        file: File,
+        features: u32,
+    },
 }
 
 impl Storage {
     fn read_exact_at(&self, dst: &mut [u8], offset: u64) -> std::io::Result<()> {
         match self {
+            Self::Raw(file) => file.read_exact_at(dst, offset),
+            #[cfg(not(kakuji_probe))]
             Self::Image(image) => image.read_exact_at(dst, offset),
             #[cfg(not(kakuji_probe))]
-            Self::Scratch { file, .. } => file.read_exact_at(dst, offset),
+            Self::Writable { file, .. } => file.read_exact_at(dst, offset),
         }
     }
 
     fn writable(&self) -> Option<&File> {
         match self {
+            Self::Raw(_) => None,
+            #[cfg(not(kakuji_probe))]
             Self::Image(_) => None,
             #[cfg(not(kakuji_probe))]
-            Self::Scratch { file, .. } => Some(file),
+            Self::Writable { file, .. } => Some(file),
         }
     }
 
-    // The anonymous disk lasts only as long as this guest. Writes complete
-    // synchronously into the file. There is no device write cache to flush.
+    // Raw and synthesized lower layers are read-only at the device level.
     fn features(&self) -> u32 {
         match self {
+            Self::Raw(_) => FEATURES | READ_ONLY,
+            #[cfg(not(kakuji_probe))]
             Self::Image(_) => FEATURES | READ_ONLY,
             #[cfg(not(kakuji_probe))]
-            Self::Scratch { discard: true, .. } => FEATURES | DISCARD,
-            #[cfg(not(kakuji_probe))]
-            Self::Scratch { discard: false, .. } => FEATURES,
+            Self::Writable { features, .. } => *features,
         }
     }
 }
@@ -121,31 +128,41 @@ impl Block {
         Self::new(Storage::Image(file), len)
     }
 
-    #[cfg(kakuji_probe)]
     pub fn open(file: File) -> std::io::Result<Self> {
+        #[cfg(kakuji_probe)]
         let len = file.metadata()?.len();
+        #[cfg(not(kakuji_probe))]
+        let len = rustix::fs::fstat(&file)?.st_size as u64;
         if len == 0 || len % SECTOR != 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "Expected a whole number of disk sectors",
             ));
         }
-        Ok(Self::new(Storage::Image(file), len))
+        Ok(Self::new(Storage::Raw(file), len))
     }
 
     #[cfg(not(kakuji_probe))]
-    pub fn scratch(file: File) -> std::io::Result<Self> {
+    pub fn writable(file: File, persistent: bool) -> std::io::Result<Self> {
         let len = rustix::fs::fstat(&file)?.st_size;
-        if len <= 0 || len % (SECTOR as i64 * i64::from(MIN_SECTORS)) != 0 {
+        if len <= 0 || len % SECTOR as i64 != 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "Expected a whole number of filesystem blocks",
+                "Expected a whole number of disk sectors",
             ));
         }
         let len = len as u64;
         // Probe past EOF so that the formatted filesystem is untouched.
-        let discard = punch_hole(&file, len, SECTOR * u64::from(MIN_SECTORS));
-        Ok(Self::new(Storage::Scratch { file, discard }, len))
+        let mut features = FEATURES;
+        if punch_hole(&file, len, SECTOR * u64::from(MIN_SECTORS)) {
+            features |= DISCARD;
+        }
+        // A persisted disk has a host write cache. Let Linux order its
+        // commits and fsync requests. Never flush a disposable disk.
+        if persistent {
+            features |= FLUSH;
+        }
+        Ok(Self::new(Storage::Writable { file, features }, len))
     }
 
     pub fn irq(&self) -> bool {
@@ -165,6 +182,10 @@ impl Block {
         let sector = u64::from_le_bytes(raw[8..16].try_into().expect("sector"));
         let completion = match kind {
             T_IN | T_OUT => self.transfer(mem.data, kind, sector, buffers)?,
+            T_FLUSH if self.file.features() & FLUSH != 0 => match self.file.writable() {
+                Some(file) if buffers.is_empty() && file.sync_data().is_ok() => Completion::Ok(0),
+                _ => Completion::IoError,
+            },
             T_DISCARD => self.discard(mem.data, buffers),
             _ => Completion::Unsupported,
         };

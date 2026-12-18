@@ -15,7 +15,6 @@ static DEFINE_MUTEX(kakuji_watch_lock);
 #define KAKUJI_WATCH_ADD   0x4b570001
 #define KAKUJI_WATCH_DEL   0x4b570002
 #define KAKUJI_WATCH_READ  0x4b570003
-#define KAKUJI_WATCH_LIMIT 4096
 #define KAKUJI_BATCH       28
 
 struct kakuji_change {
@@ -43,13 +42,21 @@ struct kakuji_watch_set {
  */
 static DEFINE_SPINLOCK(kakuji_wake_lock);
 
-static void kakuji_wake(struct virtio_fs *fs)
+static void kakuji_wake(struct virtio_fs *fs, struct inode *released)
 {
 	unsigned long flags;
+	struct kakuji_watch_set *set;
 
 	spin_lock_irqsave(&kakuji_wake_lock, flags);
-	if (fs->watch_set)
-		schedule_delayed_work(&fs->watch_set->work, 0);
+	set = fs->watch_set;
+	if (set) {
+		/* Queue only the affected node. A host event or a close should
+		 * not walk every inode in a large development tree.
+		 */
+		if (released)
+			xa_set_mark(&set->nodes, get_node_id(released), XA_MARK_0);
+		schedule_delayed_work(&set->work, 0);
+	}
 	spin_unlock_irqrestore(&kakuji_wake_lock, flags);
 }
 
@@ -58,7 +65,7 @@ static void kakuji_watch_changed(struct virtio_device *vdev)
 	struct virtio_fs *fs = vdev->priv;
 
 	if (fs)
-		kakuji_wake(fs);
+		kakuji_wake(fs, NULL);
 }
 
 void kakuji_release_share_mark(struct inode *inode);
@@ -66,7 +73,7 @@ void kakuji_release_share_mark(struct inode *inode);
 void kakuji_release_share_mark(struct inode *inode)
 {
 	if (inode->i_sb->s_type == &virtio_fs_type)
-		kakuji_wake(get_fuse_conn(inode)->chan->iq.priv);
+		kakuji_wake(get_fuse_conn(inode)->chan->iq.priv, inode);
 }
 
 static int kakuji_watch_request(struct fuse_mount *fm, u32 op, u64 node,
@@ -183,9 +190,11 @@ static void kakuji_watch_work(struct work_struct *work)
 	/* rm_watch, close and implicit removal all clear the aggregate mask.
 	 * The extra inode reference prevents reuse until the device is told.
 	 */
-	xa_for_each(&set->nodes, node, watch)
+	xa_for_each_marked(&set->nodes, node, watch, XA_MARK_0) {
+		xa_clear_mark(&set->nodes, node, XA_MARK_0);
 		if (!READ_ONCE(watch->inode->i_fsnotify_mask))
 			kakuji_watch_drop(set, watch);
+	}
 	if (!set->count) {
 		mutex_unlock(&kakuji_watch_lock);
 		return;
@@ -245,8 +254,9 @@ int kakuji_add_share_mark(struct fsnotify_mark *mark, struct inode *inode)
 			return fsnotify_add_inode_mark_locked(mark, inode, 0);
 		kakuji_watch_drop(set, watch);
 	}
-	if (set->count >= KAKUJI_WATCH_LIMIT)
-		return -ENOSPC;
+	/* Linux charges inotify registrations, and WATCH_ADD checks the
+	 * launcher's separate budget for shared inodes and their ancestors.
+	 */
 	watch = kzalloc_obj(*watch);
 	if (!watch)
 		return -ENOMEM;

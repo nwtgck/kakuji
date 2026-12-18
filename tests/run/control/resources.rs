@@ -93,6 +93,149 @@ impl Client {
 }
 
 #[test]
+fn disk_file_survives_idle_shutdown_and_is_a_raw_filesystem() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let empty = dir.path().join("empty.tar");
+    std::fs::write(&empty, crate::prepare::archive()?)?;
+    for fs in ["ext4", "btrfs"] {
+        let disk = dir.path().join(format!("{fs}.tar"));
+        let mut command = runner();
+        command
+            .args(["--control", "stdio:", "--idle", "--disk-file"])
+            .arg(&disk);
+        let mut c = Client::start(command.args(["--disk", "128M", "--disk-fs", fs]))?;
+        let path = "/tmp/saved";
+        let file = c.result(
+            "fs.open",
+            json!({"path":path,"flags":["write","exclusive"]}),
+        )?;
+        assert_eq!(file["errno"], 0);
+        let handle = &file["handle"];
+        assert_eq!(
+            c.result("fs.write", json!({"handle":handle,"data":"abc"}))?,
+            json!({"errno":0,"count":3})
+        );
+        assert_eq!(c.result("fs.fsync", json!({"handle":handle}))?["errno"], 0);
+        // The first guest owns the file for its lifetime, even for raw readers.
+        let conflict = runner().arg(&disk).output()?;
+        assert!(!conflict.status.success());
+        assert!(
+            String::from_utf8_lossy(&conflict.stderr).contains("already in use"),
+            "{conflict:?}"
+        );
+        c.shutdown()?;
+
+        // The image and the writable disk must be distinct even through aliases.
+        let alias = disk.with_extension("alias");
+        std::fs::hard_link(&disk, &alias)?;
+        let conflict = runner()
+            .arg("--disk-file")
+            .arg(&alias)
+            .arg(&disk)
+            .output()?;
+        assert!(!conflict.status.success());
+        assert!(
+            String::from_utf8_lossy(&conflict.stderr).contains("already in use"),
+            "{conflict:?}"
+        );
+
+        let mut c = Client::start(
+            runner()
+                .args(["--control", "stdio:", "--idle", "--disk-file"])
+                .arg(&disk),
+        )?;
+        assert_eq!(c.stream("fs.read", json!({"path":path}))?, b"abc");
+        c.shutdown()?;
+
+        // SOURCE selects the filesystem itself, with no extension or
+        // purpose check. A file of changes need not contain /bin/sh.
+        let mut raw = Client::start(runner().args(["--control", "stdio:", "--idle"]).arg(&disk))?;
+        assert_eq!(
+            raw.stream("fs.read", json!({"path":"/upper/tmp/saved"}))?,
+            b"abc"
+        );
+        raw.stream("fs.unlink", json!({"path":"/upper/tmp/saved"}))?;
+        raw.shutdown()?;
+        // Switch from no image to an empty Docker archive. Kakuji leaves
+        // compatibility of a different lower layer up to Linux and the caller.
+        let mut c = Client::start(
+            runner()
+                .args(["--control", "stdio:", "--idle", "--disk-file"])
+                .arg(&disk)
+                .arg(&empty),
+        )?;
+        assert_eq!(c.stream("fs.read", json!({"path":path}))?, b"abc");
+        c.shutdown()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn in_place_uses_the_source_without_an_overlay_or_a_second_disk() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    for fs in ["ext4", "btrfs"] {
+        let path = dir.path().join(format!("{fs}.tar"));
+        let args = ["--control", "stdio:", "--idle"];
+        // A disk of changes is also a raw filesystem. Treat its root
+        // literally, without looking for a shell or interpreting upper/.
+        Client::start(
+            runner()
+                .args(args)
+                .args(["--disk", "128M", "--disk-fs", fs, "--disk-file"])
+                .arg(&path),
+        )?
+        .shutdown()?;
+        let alias = path.with_extension("alias");
+        std::fs::hard_link(&path, &alias)?;
+        for diagnostic in ["--event-log", "--profile"] {
+            let rejected = runner()
+                .args(["--in-place", diagnostic])
+                .arg(&alias)
+                .arg(&path)
+                .output()?;
+            assert!(!rejected.status.success());
+        }
+        let mut c = Client::start(runner().args(args).arg("--in-place").arg(&path))?;
+        let mounts = String::from_utf8(c.stream("fs.read", json!({"path":"/proc/mounts"}))?)?;
+        let root = format!("/dev/vda / {fs} rw,");
+        assert!(
+            mounts.lines().any(|line| line.starts_with(&root)),
+            "{mounts}"
+        );
+        assert_eq!(
+            c.result(
+                "fs.open",
+                json!({"path":"/sys/block/vdb/ro","flags":["read"]})
+            )?["errno"],
+            2
+        );
+        for flag in ["--disk-file", "--in-place"] {
+            let rejected = runner().args(args).arg(flag).arg(&alias).output()?;
+            assert!(!rejected.status.success());
+            assert!(
+                String::from_utf8_lossy(&rejected.stderr).contains("already in use"),
+                "{rejected:?}"
+            );
+        }
+        let file = c.result(
+            "fs.open",
+            json!({"path":"/direct","flags":["write","exclusive"]}),
+        )?;
+        assert_eq!(file["errno"], 0);
+        assert_eq!(
+            c.result("fs.write", json!({"handle":file["handle"],"data":"kept"}))?,
+            json!({"errno":0,"count":4})
+        );
+        c.shutdown()?;
+        assert_eq!(std::fs::metadata(&path)?.len(), 128 << 20);
+        let mut c = Client::start(runner().args(args).arg(&path))?;
+        assert_eq!(c.stream("fs.read", json!({"path":"/direct"}))?, b"kept");
+        c.shutdown()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn an_unlinked_file_stays_open_until_close() -> anyhow::Result<()> {
     let mut c = Client::start(runner().args(["--control", "stdio:", "--idle"]))?;
     let path = "/tmp/test/data";

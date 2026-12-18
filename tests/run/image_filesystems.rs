@@ -318,3 +318,82 @@ echo released
     assert_eq!(output.stdout, b"released\n");
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a linux/arm64 image with util-linux, coreutils and e2fsprogs"]
+fn persistent_disk_releases_loop_backing_files_before_shutdown() -> anyhow::Result<()> {
+    let image = image()?;
+    let dir = tempfile::tempdir()?;
+    let disk = dir.path().join("upper.img");
+    let output = runner()
+        .args(["--disk", "128M", "--disk-file"])
+        .arg(&disk)
+        .arg(&image)
+        .args([
+            "sh",
+            "-euc",
+            r#"
+truncate -s 16M /loop.img
+losetup /dev/loop0 /loop.img
+rm /loop.img
+# Only the initramfs supervisor may use the shutdown interface. This
+# includes denying a process that is PID 1 in its own PID namespace.
+endpoint=/sys/class/misc/loop-control/detach
+test -e "$endpoint"
+if echo 0 > "$endpoint"; then exit 1; fi
+unshare --pid --fork --mount-proc sh -ec '
+    test "$$" = 1
+    if echo 0 > "$1"; then exit 1; fi
+' sh "$endpoint"
+test -e /sys/block/loop0/loop
+echo saved > /message
+exit 23
+"#,
+        ])
+        .output()?;
+    assert_eq!(output.status.code(), Some(23), "{output:?}");
+
+    // Inspect the saved filesystem before a remount can perform recovery.
+    // Use the guest's e2fsck against a read-only share, even on macOS.
+    let check = runner()
+        .arg("--mount")
+        .arg(format!("{}=/check", dir.path().display()))
+        .arg(&image)
+        .args(["e2fsck", "-fn", "/check/upper.img"])
+        .output()?;
+    assert!(check.status.success(), "{check:?}");
+    let again = runner()
+        .arg("--disk-file")
+        .arg(disk)
+        .arg(image)
+        .args(["cat", "/message"])
+        .output()?;
+    assert!(again.status.success(), "{again:?}");
+    assert_eq!(again.stdout, b"saved\n");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a linux/arm64 image with util-linux, coreutils and dmsetup"]
+fn persistent_disk_rejects_an_unfinished_unmount() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let result = runner()
+        .args(["--disk", "128M", "--disk-file"])
+        .arg(dir.path().join("disk.img"))
+        .arg(image()?)
+        .args([
+            "sh",
+            "-euc",
+            r#"
+truncate -s 16M /loop.img
+losetup /dev/loop0 /loop.img
+dmsetup create hold --table '0 32768 linear /dev/loop0 0'
+echo attached
+"#,
+        ])
+        .output()?;
+    assert_eq!(result.stdout, b"attached\n", "{result:?}");
+    assert_eq!(result.status.code(), Some(125), "{result:?}");
+    assert!(String::from_utf8(result.stderr)?.contains("Guest disk is still in use"));
+    Ok(())
+}

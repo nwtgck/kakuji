@@ -13,11 +13,29 @@ pub(super) const DIRECTORY: u16 = 0o040000;
 pub(super) const SYMLINK: u16 = 0o120000;
 pub(super) const TYPE_MASK: u16 = 0o170000;
 pub(super) const MAX_PATH: usize = 4096;
-pub(super) const MAX_ENTRIES: usize = 100_000;
+pub(super) const MAX_ENTRIES: usize = 250_000;
+// Path and link bytes live in RAM, unlike regular file contents. Bound the
+// temporary layer map and the merged tree separately, including implicit dirs.
+const MAX_NAME_BYTES: usize = 128 << 20;
+
+#[derive(Default)]
+pub(super) struct NameBytes(usize);
+
+impl NameBytes {
+    pub(super) fn add(&mut self, count: usize) -> ImageResult<()> {
+        ensure!(
+            count <= MAX_NAME_BYTES - self.0,
+            "Image paths and links exceed 128 MiB"
+        );
+        self.0 += count;
+        Ok(())
+    }
+}
+
 // Keep speculative storage within the existing content limit.
 pub(super) const AHEAD_BYTES: u64 = 160 << 20;
 const MAX_STAGED_PADDING: u64 = 8 << 20;
-const MAX_LAYER_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_LAYER_BYTES: u64 = 8 << 30;
 pub(super) const MAX_CONTENT_BYTES: u64 = 2 * MAX_LAYER_BYTES;
 const IO_BUFFER_SIZE: usize = 128 * 1024;
 
@@ -26,6 +44,15 @@ pub(crate) enum Content {
     Empty,
     File { offset: u64, len: u64 },
     Symlink(Vec<u8>),
+}
+
+impl Content {
+    pub(super) fn link_bytes(&self) -> usize {
+        match self {
+            Self::Symlink(target) => target.len(),
+            Self::File { .. } | Self::Empty => 0,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -48,6 +75,7 @@ enum Update {
 }
 
 pub(super) struct Rootfs {
+    names: NameBytes,
     entries: BTreeMap<Vec<u8>, ImageNode>,
     spool: BufWriter<File>,
     written: u64,
@@ -58,6 +86,7 @@ pub(super) struct Rootfs {
 impl Rootfs {
     pub(super) fn new(spool: File) -> Self {
         Self {
+            names: NameBytes::default(),
             entries: BTreeMap::new(),
             spool: BufWriter::with_capacity(IO_BUFFER_SIZE, spool),
             written: 0,
@@ -71,6 +100,7 @@ impl Rootfs {
         let mut base = Self::new(spool);
         for (path, permissions) in [("tmp", 0o1777), ("root", 0o700), ("etc", 0o755)] {
             let inode = base.inode()?;
+            base.names.add(path.len())?;
             base.entries.insert(
                 path.as_bytes().to_vec(),
                 ImageNode {
@@ -114,16 +144,18 @@ impl Rootfs {
     }
 
     pub(super) fn apply_tar(&mut self, source: impl Read, staged: Option<u64>) -> ImageResult<()> {
-        let mut archive = tar::Archive::new(source.take(MAX_LAYER_BYTES + 1));
+        let headers = super::headers::Headers::default();
+        let mut archive = tar::Archive::new(headers.reader(source.take(MAX_LAYER_BYTES + 1)));
         let mut updates = BTreeMap::new();
+        let mut names = NameBytes::default();
         let mut payload = 0_u64;
-        for (index, entry) in archive.entries()?.enumerate() {
+        for (index, entry) in headers.entries(archive.entries()?).enumerate() {
             ensure!(index < MAX_ENTRIES, "Layer has too many entries");
             let mut entry = entry?;
             let path = guest_path(&entry.path_bytes())?;
             let (parent, name) = parent_and_name(&path);
             if name == b".wh..wh..opq" {
-                remove_tree(&mut self.entries, parent, true);
+                self.remove_tree(parent, true);
                 continue;
             }
             if let Some(removed) = name.strip_prefix(b".wh.") {
@@ -132,9 +164,10 @@ impl Rootfs {
                     "Invalid layer whiteout"
                 );
                 let removed = joined(parent, removed);
-                remove_tree(&mut self.entries, &removed, false);
+                self.remove_tree(&removed, false);
                 continue;
             }
+            names.add(path.len())?;
             let header = entry.header();
             let kind = header.entry_type();
             if kind.is_hard_link() {
@@ -142,6 +175,7 @@ impl Rootfs {
                     .link_name_bytes()
                     .context("Hard link has no target")
                     .map_err(ImageError::Anyhow)?;
+                names.add(target.len())?;
                 updates.insert(path, Update::Link(guest_path(&target)?));
                 continue;
             }
@@ -158,6 +192,7 @@ impl Rootfs {
                     target.len() <= MAX_PATH && !target.contains(&0),
                     "Invalid symbolic link"
                 );
+                names.add(target.len())?;
                 (SYMLINK, Content::Symlink(target.into_owned()))
             } else if kind.is_file() {
                 let len = entry.size();
@@ -172,6 +207,9 @@ impl Rootfs {
                         .checked_add(len)
                         .context("Layer size overflow")
                         .map_err(ImageError::Anyhow)?;
+                    // Consume the body here so advancing to the next header
+                    // never charges the previous file against its budget.
+                    io::copy(&mut entry, &mut io::sink())?;
                     Content::File { offset, len }
                 } else {
                     self.spool_file(&mut entry, len)?
@@ -194,7 +232,7 @@ impl Rootfs {
                 }),
             );
         }
-        let mut source = archive.into_inner();
+        let mut source = archive.into_inner().source;
         io::copy(&mut source, &mut io::sink())?;
         ensure!(source.limit() > 0, "Inflated layer exceeds its size limit");
 
@@ -220,15 +258,51 @@ impl Rootfs {
                 crate::diagnostic::bail!("Unresolved layer hard link");
             };
             if node.mode & TYPE_MASK != DIRECTORY {
-                remove_tree(&mut self.entries, &path, true);
+                self.remove_tree(&path, true);
             }
-            self.entries.insert(path, node);
+            let name_bytes = path.len();
+            let link_bytes = node.content.link_bytes();
+            if let Some(old) = self.entries.insert(path, node) {
+                self.names.0 -= old.content.link_bytes();
+            } else {
+                self.names.add(name_bytes)?;
+            }
+            self.names.add(link_bytes)?;
             ensure!(
                 self.entries.len() <= MAX_ENTRIES,
                 "Rootfs has too many entries"
             );
         }
         Ok(())
+    }
+
+    fn remove_entry(&mut self, key: &[u8]) {
+        if let Some(node) = self.entries.remove(key) {
+            self.names.0 -= key.len() + node.content.link_bytes();
+        }
+    }
+
+    fn remove_tree(&mut self, path: &[u8], children_only: bool) {
+        let prefix = if path == b"." {
+            Vec::new()
+        } else {
+            [path, b"/"].concat()
+        };
+        let mut descendants = Vec::new();
+        for (key, _) in self.entries.range(prefix.clone()..) {
+            if !key.starts_with(&prefix) {
+                break;
+            }
+            if key != path {
+                descendants.push(key.clone());
+            }
+        }
+        for key in descendants {
+            self.remove_entry(&key);
+        }
+        if !children_only {
+            self.remove_entry(path);
+        }
     }
 
     fn spool_file(&mut self, input: impl Read, len: u64) -> ImageResult<Content> {
@@ -266,6 +340,11 @@ impl Rootfs {
                 "Expected a root directory"
             );
         } else {
+            ensure!(
+                self.entries.len() < MAX_ENTRIES,
+                "Rootfs has too many entries"
+            );
+            self.names.add(1)?;
             missing.insert(b".".to_vec());
         }
         for path in self.entries.keys().filter(|path| path.as_slice() != b".") {
@@ -276,8 +355,8 @@ impl Rootfs {
                         node.mode & TYPE_MASK == DIRECTORY,
                         "Rootfs entry has a parent that is not a directory"
                     );
-                } else {
-                    missing.insert(parent.to_vec());
+                } else if missing.insert(parent.to_vec()) {
+                    self.names.add(parent.len())?;
                     ensure!(
                         self.entries.len() + missing.len() <= MAX_ENTRIES,
                         "Rootfs has too many entries"
@@ -412,29 +491,6 @@ fn resolve_hard_link<'a>(
     Ok(node)
 }
 
-fn remove_tree(entries: &mut BTreeMap<Vec<u8>, ImageNode>, path: &[u8], children_only: bool) {
-    let prefix = if path == b"." {
-        Vec::new()
-    } else {
-        [path, b"/"].concat()
-    };
-    let mut descendants = Vec::new();
-    for (key, _) in entries.range(prefix.clone()..) {
-        if !key.starts_with(&prefix) {
-            break;
-        }
-        if key != path {
-            descendants.push(key.clone());
-        }
-    }
-    for key in descendants {
-        entries.remove(&key);
-    }
-    if !children_only {
-        entries.remove(path);
-    }
-}
-
 pub(super) fn guest_path(path: &[u8]) -> ImageResult<Vec<u8>> {
     ensure!(
         path.len() <= MAX_PATH && !path.starts_with(b"/") && !path.contains(&0),
@@ -457,6 +513,7 @@ pub(super) fn guest_path(path: &[u8]) -> ImageResult<Vec<u8>> {
     if normalized.is_empty() {
         normalized.push(b'.');
     }
+    normalized.shrink_to_fit();
     Ok(normalized)
 }
 
@@ -479,6 +536,67 @@ fn joined(parent: &[u8], name: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod staging_tests {
     use super::*;
+
+    #[test]
+    fn an_implicit_root_counts_toward_the_entry_limit() -> anyhow::Result<()> {
+        let mut root = Rootfs::new(tempfile::tempfile()?);
+        // There are no other missing parents to trigger the limit check.
+        for i in 0..MAX_ENTRIES {
+            let name = i.to_string().into_bytes();
+            root.names.add(name.len())?;
+            let node = ImageNode {
+                inode: root.inode()?,
+                mode: REGULAR | 0o644,
+                owner: (0, 0),
+                modified: Timespec::default(),
+                content: Content::File { offset: 0, len: 0 },
+            };
+            root.entries.insert(name, node);
+        }
+        let Err(error) = root.finish() else {
+            panic!("Published a rootfs with one extra entry");
+        };
+        assert!(error.to_string().contains("too many entries"));
+        Ok(())
+    }
+
+    #[test]
+    fn names_include_link_targets_and_merged_layers_release_replaced_entries() -> anyhow::Result<()>
+    {
+        let mut root = Rootfs::new(tempfile::tempfile()?);
+        root.names.add(MAX_NAME_BYTES - 6)?;
+        let mut layer = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        header.set_mode(0o777);
+        header.set_uid(0);
+        header.set_gid(0);
+        layer.append_link(&mut header, "abc", "def")?;
+        let bytes = layer.into_inner()?;
+        root.apply_layer(&bytes[..])?;
+        root.apply_layer(&bytes[..])?;
+        assert_eq!(root.names.0, MAX_NAME_BYTES);
+        assert!(root.names.add(1).is_err());
+        root.remove_tree(b"abc", false);
+        assert_eq!(root.names.0, MAX_NAME_BYTES - 6);
+        root.names.add(6)?;
+        assert!(root.finish().is_err()); // No room for the implicit root path.
+        Ok(())
+    }
+
+    #[test]
+    fn layer_and_spool_offsets_can_cross_the_old_limits() -> anyhow::Result<()> {
+        let mut root = Rootfs::new(tempfile::tempfile()?);
+        root.apply_tar(io::repeat(0).take((1 << 30) + 1), None)?;
+        root.written = (1 << 32) + 1;
+        root.spool.seek(SeekFrom::Start(root.written))?;
+        let item = root.spool_file(&b"ok"[..], 2)?;
+        assert!(matches!(item, Content::File { offset, len: 2 } if offset == (1 << 32) + 1));
+        let files = root.finish()?.files;
+        assert_eq!(files.metadata()?.len(), (1 << 32) + 3);
+        Ok(())
+    }
 
     #[test]
     fn retry_discards_pending_bytes_and_keeps_the_full_content_budget() -> anyhow::Result<()> {

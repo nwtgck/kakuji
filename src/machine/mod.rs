@@ -5,7 +5,7 @@ mod console;
 mod shares;
 
 use crate::host::memory::GUEST_MEMORY_RANGE;
-use crate::host::process::{ImageSource, OutputMode, WorkerFiles};
+use crate::host::process::{DiskMode, ImageSource, OutputMode, WorkerFiles};
 use crate::image::disk::Disk;
 use crate::image::{self, Launch};
 use std::ffi::OsString;
@@ -62,7 +62,7 @@ fn validated(notice: Option<std::fs::File>) -> Result<(), MachineError> {
 }
 
 enum BootDisk {
-    Ready(Disk),
+    Ready(block::Block),
     Pending(image::Stream),
 }
 
@@ -89,12 +89,30 @@ fn launch_image(
                 image::Stream::start(file, files.spool, command).map_err(MachineError::Image)?;
             (launch, BootDisk::Pending(stream))
         }
+        ImageSource::Local {
+            file: Some(file),
+            idle,
+        } if files.disks.raw.is_some() => {
+            // A raw filesystem has no OCI configuration. Its contents need
+            // neither extraction nor inspection here, even if it was
+            // previously the writable disk of another guest.
+            let launch = image::raw_launch(command, idle).map_err(MachineError::Image)?;
+            let disk = if files.disks.mode == DiskMode::InPlace {
+                block::Block::writable(file, true)
+            } else {
+                block::Block::open(file)
+            }
+            .map_err(MachineError::Disk)?;
+            (launch, BootDisk::Ready(disk))
+        }
         ImageSource::Local { file, idle } => {
             let (launch, root) =
                 image::load(file, files.spool, command, idle).map_err(MachineError::Image)?;
             (
                 launch,
-                BootDisk::Ready(Disk::new(root).map_err(MachineError::Disk)?),
+                BootDisk::Ready(block::Block::from_image(
+                    Disk::new(root).map_err(MachineError::Disk)?,
+                )),
             )
         }
     };
@@ -128,7 +146,7 @@ fn launch_image(
     let launch = crate::guest::launch(argv, env, working_dir, user, files.env, streams);
     let initrd = boot::initramfs(
         &launch,
-        files.disk_fs,
+        &files.disks,
         gui,
         control,
         mappings.as_deref().unwrap_or_default(),
@@ -139,11 +157,18 @@ fn launch_image(
     let mut machine = aarch64::Interpreter::with_ram(LINUX_IMAGE, &board, &initrd, memory as usize)
         .map_err(|e| MachineError::InitialRam(e.to_string()))?;
     drop((launch, initrd, board));
-    machine.writable_disk =
-        Some(block::Block::scratch(files.writable_disk).map_err(MachineError::Disk)?);
+    if files.disks.mode != DiskMode::InPlace {
+        machine.writable_disk = Some(
+            block::Block::writable(
+                files.writable_disk,
+                files.disks.mode == DiskMode::Persistent,
+            )
+            .map_err(MachineError::Disk)?,
+        );
+    }
     match disk {
         BootDisk::Ready(disk) => {
-            machine.attach(block::Block::from_image(disk));
+            machine.attach(disk);
             validated(files.validation)?;
         }
         BootDisk::Pending(stream) => machine.pending = Some((stream, files.validation)),
