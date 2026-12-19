@@ -132,7 +132,8 @@ jobs:
                 | sort | diff -u "/tmp/shard-$SHARD" -
 
               if [[ "$SHARD" == 0 ]]; then
-                CARGO_BUILD_BUILD_DIR=/scratch/kernel-cache \
+                # Docker mounts /tmp with noexec. These tests compile and run a C helper.
+                TMPDIR=/scratch CARGO_BUILD_BUILD_DIR=/scratch/kernel-cache \
                   cargo test --release --frozen --manifest-path tools/kernel-build/Cargo.toml
               fi
 
