@@ -323,7 +323,8 @@ jobs:
       - name: Install build dependencies
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET" --no-self-update
-          CARGO_HOME="$RUNNER_TEMP/kakuji/cargo" cargo fetch --locked --target "$TARGET"
+          # Cargo also resolves host dependencies during the frozen cross-build.
+          CARGO_HOME="$RUNNER_TEMP/kakuji/cargo" cargo fetch --locked --target "$TARGET" --target host-tuple
       - name: Fetch the browser GUI
         if: ${{ !matrix.windows }}
         run: npm ci --prefix assets/gui --ignore-scripts --no-audit --no-fund --cache "$RUNNER_TEMP/kakuji/npm" --prefer-offline
