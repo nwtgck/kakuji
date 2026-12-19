@@ -1,0 +1,108 @@
+--- a/fs/notify/inotify/inotify_user.c
++++ b/fs/notify/inotify/inotify_user.c
+@@ -14,6 +14,7 @@
+  */
+ 
+ #include <linux/file.h>
++#include <linux/magic.h>
+ #include <linux/fs.h> /* struct inode */
+ #include <linux/fsnotify_backend.h>
+ #include <linux/idr.h>
+@@ -36,6 +37,8 @@
+ #include "../fdinfo.h"
+ 
+ #include <asm/ioctls.h>
++
++int kakuji_add_share_mark(struct fsnotify_mark *mark, struct inode *inode);
+ 
+ /*
+  * An inotify watch requires allocating an inotify_inode_mark structure as
+@@ -604,7 +607,10 @@
+ 	}
+ 
+ 	/* we are on the idr, now get on the inode */
+-	ret = fsnotify_add_inode_mark_locked(&tmp_i_mark->fsn_mark, inode, 0);
++	if (unlikely(inode->i_sb->s_magic == FUSE_SUPER_MAGIC))
++		ret = kakuji_add_share_mark(&tmp_i_mark->fsn_mark, inode);
++	else
++		ret = fsnotify_add_inode_mark_locked(&tmp_i_mark->fsn_mark, inode, 0);
+ 	if (ret) {
+ 		/* we failed to get on the inode, get off the idr */
+ 		inotify_remove_from_idr(group, tmp_i_mark);
+--- a/fs/fuse/virtio_fs.c
++++ b/fs/fuse/virtio_fs.c
+@@ -63,6 +63,7 @@
+ 
+ /* A virtio-fs device instance */
+ struct virtio_fs {
++	struct kakuji_watch_set *watch_set;
+ 	struct kobject kobj;
+ 	struct kobject *mqs_kobj;
+ 	struct list_head list;    /* on virtio_fs_instances */
+@@ -79,6 +80,8 @@
+ 	phys_addr_t window_phys_addr;
+ 	size_t window_len;
+ };
++
++#include "kakuji_watch.c"
+ 
+ struct virtio_fs_forget_req {
+ 	struct fuse_in_header ih;
+@@ -1295,6 +1298,7 @@
+ 	.feature_table_size	= ARRAY_SIZE(feature_table),
+ 	.probe			= virtio_fs_probe,
+ 	.remove			= virtio_fs_remove,
++	.config_changed		= kakuji_watch_changed,
+ #ifdef CONFIG_PM_SLEEP
+ 	.freeze			= virtio_fs_freeze,
+ 	.restore		= virtio_fs_restore,
+@@ -1712,6 +1716,7 @@
+ 
+ 	/* If mount failed, we can still be called without any fc */
+ 	if (sb->s_root) {
++		kakuji_watch_stop(fm);
+ 		last = fuse_mount_remove(fm);
+ 		if (last)
+ 			virtio_fs_conn_destroy(fm);
+--- a/fs/notify/fsnotify.c
++++ b/fs/notify/fsnotify.c
+@@ -512,7 +512,11 @@
+ 	if (path)
+ 		mnt = real_mount(path->mnt);
+ 
+-	if (!inode) {
++	/* A remote child event can outlive the name or refer to a child
++	 * with its own independent watch. Report to the parent alone when
++	 * the filesystem supplies FS_EVENT_ON_CHILD without a child inode.
++	 */
++	if (!inode && !(mask & FS_EVENT_ON_CHILD)) {
+ 		/* Dirent event - report on TYPE_INODE to dir */
+ 		inode = dir;
+ 		/* For FS_RENAME, inode is old_dir and inode2 is new_dir */
+--- a/fs/notify/mark.c
++++ b/fs/notify/mark.c
+@@ -61,6 +61,7 @@
+  */
+ 
+ #include <linux/fs.h>
++#include <linux/magic.h>
+ #include <linux/init.h>
+ #include <linux/kernel.h>
+ #include <linux/kthread.h>
+@@ -156,11 +157,16 @@
+ 	fsnotify_get_sb_watched_objects(inode->i_sb);
+ }
+ 
++void kakuji_release_share_mark(struct inode *inode);
++
+ static void fsnotify_put_inode_ref(struct inode *inode)
+ {
+ 	/* read ->i_sb before the inode can go away */
+ 	struct super_block *sb = inode->i_sb;
+ 
++	/* Covers rm_watch, close, and implicit removal without a timer. */
++	if (unlikely(sb->s_magic == FUSE_SUPER_MAGIC))
++		kakuji_release_share_mark(inode);
+ 	iput(inode);
+ 	fsnotify_put_sb_watched_objects(sb);
+ }

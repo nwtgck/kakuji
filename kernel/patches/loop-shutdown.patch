@@ -1,0 +1,61 @@
+--- a/drivers/block/loop.c
++++ b/drivers/block/loop.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+  * Copyright 1993 by Theodore Ts'o.
++ * Modified by Kakuji on 2026-12-18 to detach loops at guest shutdown.
+  */
+ #include <linux/module.h>
+ #include <linux/moduleparam.h>
+@@ -2260,10 +2261,50 @@
+ 	.llseek		= noop_llseek,
+ };
+ 
++/*
++ * Let the guest init request LOOP_CLR_FD at shutdown without depending on
++ * a losetup binary in the image. Keep the control attribute separate from
++ * the per-disk attributes that can disappear on last close.
++ */
++static ssize_t detach_store(struct device *dev, struct device_attribute *attr,
++			    const char *buf, size_t count)
++{
++	struct file *file;
++	unsigned int index;
++	int err;
++
++	if (!is_global_init(current) || !capable(CAP_SYS_ADMIN))
++		return -EPERM;
++	if (kstrtouint(buf, 10, &index) || index > (MINORMASK >> part_shift))
++		return -EINVAL;
++
++	/* Open the whole loop device by number, never by a userspace path.
++	 * The open reference pins the disk through the normal ioctl path.
++	 */
++	file = bdev_file_open_by_dev(MKDEV(LOOP_MAJOR, index << part_shift),
++				     BLK_OPEN_READ, NULL, NULL);
++	if (IS_ERR(file))
++		return PTR_ERR(file);
++
++	err = lo_ioctl(file_bdev(file), BLK_OPEN_READ, LOOP_CLR_FD, 0);
++	fput(file);
++	if (err)
++		return err;
++	return count;
++}
++static DEVICE_ATTR_WO(detach);
++
++static struct attribute *loop_ctl_attrs[] = {
++	&dev_attr_detach.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(loop_ctl);
++
+ static struct miscdevice loop_misc = {
+ 	.minor		= LOOP_CTRL_MINOR,
+ 	.name		= "loop-control",
+ 	.fops		= &loop_ctl_fops,
++	.groups		= loop_ctl_groups,
+ };
+ 
+ MODULE_ALIAS_MISCDEV(LOOP_CTRL_MINOR);

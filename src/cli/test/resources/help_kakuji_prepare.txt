@@ -1,0 +1,12 @@
+Write a prepared Kakuji image from a local Docker tar or a named image
+
+Usage: kakuji prepare [OPTIONS] [SOURCE]
+
+Arguments:
+  [SOURCE]  Docker tar (plain, gzip or zstd) or an image name with --image. Omit or use '-' to read a tar from stdin
+
+Options:
+      --image          Interpret SOURCE as an image name. The registry defaults to Docker Hub
+      --pull <PULL>    Control when to pull a named image. Requires --image [default: missing] [possible values: missing, always, never]
+  -o, --output <FILE>  Write to this file. The default is standard output
+  -h, --help           Print help

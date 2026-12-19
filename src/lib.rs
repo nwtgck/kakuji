@@ -1,0 +1,23 @@
+#![forbid(unsafe_code)]
+
+mod artifacts;
+mod cli;
+mod control;
+mod diagnostic;
+mod framed;
+mod guest;
+mod host;
+mod image;
+mod machine;
+mod network;
+
+#[doc(hidden)]
+pub use cli::CliFailure;
+
+#[doc(hidden)]
+pub fn run_cli() -> Result<u8, CliFailure> {
+    cli::run_cli().map_err(CliFailure::from)
+}
+
+#[cfg(test)]
+mod test;

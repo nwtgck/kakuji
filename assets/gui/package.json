@@ -1,0 +1,7 @@
+{
+  "name": "kakuji-gui-assets",
+  "private": true,
+  "dependencies": {
+    "wland": "0.1.0-261124-100fbf2"
+  }
+}

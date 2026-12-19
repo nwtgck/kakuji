@@ -1,0 +1,12 @@
+Run another command inside a running guest
+
+Usage: kakuji exec [OPTIONS] <ENDPOINT> <COMMAND>...
+
+Arguments:
+  <ENDPOINT>    Use a direct Unix socket or loopback TCP endpoint from run --control
+  <COMMAND>...  Run this command and its arguments directly in the guest
+
+Options:
+      --tty     Force a guest pseudoterminal
+      --no-tty  Keep guest streams separate even when all three use the same terminal
+  -h, --help    Print help

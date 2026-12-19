@@ -1,0 +1,27 @@
+fs.open (client request)
+  Open a file and retain its guest file description on this connection.
+  params.path  Guest path, absolute or relative to the initial working directory. Use 1 to 4095 bytes without NUL, encoded like an exec argument.
+  params.flags (optional)  Array of read, write, append, create, exclusive, truncate and nonblock. Defaults to [read]. Write or append enables creation with create or exclusive.
+  params.mode (optional)  Creation permissions before umask. Defaults to 384 (0600).
+  result.errno  Zero on success, otherwise the guest Linux errno.
+  result.handle (optional)  File handle returned by fs.open on this connection.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"fs.open","params":{"flags":["read","write","create"],"mode":384,"path":"/tmp/hello"}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"errno":0,"handle":3}}
+
+This runtime supports up to 16 simultaneous additional commands per guest over direct sockets, HTTP or stdio. Available resources may allow fewer commands. Inspect reads guest Linux state on demand. Event subscriptions report unsupported Linux system calls, outbound network policy denials and selected guest CPU exceptions.
+
+On direct connections fs.open keeps a Linux file open in the guest, using one command slot. Wait for errno 0 and use the returned handle on the same connection. Use fs.read with handle and count or fs.write with handle and data. These return one result with errno instead of a stream. They share the current file offset. Send one operation at a time per handle. Closing a busy handle interrupts that request. Disconnecting closes all handles.
+
+Limits
+  327680 bytes per message including any LF
+  16384 decoded bytes per data notification
+  256 arguments, 49152 bytes total counting 4 extra bytes per argument
+  9007199254740991 maximum ID or stream number
+  32 active executions and pending inspections per connection
+
+Errors
+  error.code  Signed integer error code.
+  error.message  Description of the error.
+  {"error":{"code":-32602,"message":"Invalid arguments"},"id":1,"jsonrpc":"2.0"}

@@ -1,0 +1,151 @@
+//! One CPU interface, 64 interrupt IDs and the two EL1 architected timers.
+use super::Stop;
+
+#[derive(Default)]
+#[cfg_attr(test, derive(Debug, Eq, PartialEq))]
+pub(super) struct Timer {
+    pub ctrl: u64,
+    pub compare: u64,
+}
+
+impl Timer {
+    pub fn status(&self, now: u64) -> u64 {
+        self.ctrl & 3 | (u64::from(self.ctrl & 1 != 0 && now >= self.compare) << 2)
+    }
+}
+
+#[cfg_attr(test, derive(Debug, Eq, PartialEq))]
+pub(super) struct Distributor {
+    regs: [u32; 1024],
+    cpu: [u32; 64],
+    active: Option<u32>,
+    lines: u32,
+    pub timers: [Timer; 2],
+}
+
+impl Distributor {
+    pub fn new() -> Self {
+        let mut g = Self {
+            regs: [0; 1024],
+            cpu: [0; 64],
+            active: None,
+            lines: 0,
+            timers: Default::default(),
+        };
+        g.regs[1] = 1;
+        g.regs[2] = 0x0200043b;
+        g.regs[0x100 / 4] = 0xffff;
+        g.regs[0x800 / 4..0x820 / 4].fill(0x01010101);
+        g.cpu[0xfc / 4] = 0x0202043b;
+        g
+    }
+
+    pub fn set_line(&mut self, id: u32, high: bool) {
+        let bit = 1 << (id - 32);
+        if high {
+            self.lines |= bit;
+        } else {
+            self.lines &= !bit;
+        }
+    }
+
+    pub fn pending(&self, now: u64) -> Option<u32> {
+        if self.active.is_some() || self.regs[0] & self.cpu[0] & 1 == 0 {
+            return None;
+        }
+        let mask = self.regs[0x100 / 4];
+        let software = mask & self.regs[0x200 / 4] & 0xffff;
+        if software != 0 {
+            return Some(software.trailing_zeros());
+        }
+        let external = self.lines & self.regs[0x104 / 4];
+        if external != 0 {
+            let id = 32 + external.trailing_zeros();
+            let prio = (self.regs[0x400 / 4 + (id / 4) as usize] >> ((id % 4) * 8)) & 255;
+            if prio < self.cpu[1] {
+                return Some(id);
+            }
+        }
+        for (n, id) in [30u32, 27].into_iter().enumerate() {
+            let prio = (self.regs[0x400 / 4 + (id / 4) as usize] >> ((id % 4) * 8)) & 255;
+            if mask & (1 << id) != 0 && self.timers[n].status(now) == 5 && prio < self.cpu[1] {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    pub fn access(
+        &mut self,
+        pa: u64,
+        bytes: usize,
+        write: Option<u32>,
+        now: u64,
+    ) -> Result<u32, Stop> {
+        let offset = (pa & 0xffff) as usize;
+        let index = offset / 4;
+        // GICD_IPRIORITYR and GICD_ITARGETSR allow byte lane accesses.
+        if pa < 0x0801_0000 && matches!(offset,0x400..=0x43f|0x800..=0x83f) && bytes == 1 {
+            let shift = (offset & 3) * 8;
+            let reg = &mut self.regs[index];
+            if let Some(v) = write
+                && !(0x800..0x820).contains(&offset)
+            {
+                *reg = (*reg & !(0xff << shift)) | ((v & 0xff) << shift);
+            }
+            return Ok(*reg >> shift & 255);
+        }
+        if offset & 3 != 0 || bytes != 4 {
+            return Err(Stop::Device(pa));
+        }
+        if pa < 0x0801_0000 && index < 1024 {
+            if let Some(v) = write {
+                match offset {
+                    0xf00 => {
+                        let route = (v >> 24) & 3;
+                        if route == 2 || (route == 0 && v & (1 << 16) != 0) {
+                            self.regs[0x200 / 4] |= 1 << (v & 15);
+                        }
+                    }
+                    0x100 | 0x104 => self.regs[index] |= v,
+                    0x180 | 0x184 => self.regs[index - 0x80 / 4] &= !v,
+                    0x280 | 0x284 | 0x380 | 0x384 => self.regs[index - 0x80 / 4] &= !v,
+                    0x800..=0x81f => {}
+                    _ => self.regs[index] = v,
+                }
+            }
+            return Ok(self.regs[match offset {
+                0x180 | 0x184 | 0x280 | 0x284 | 0x380 | 0x384 => index - 0x80 / 4,
+                _ => index,
+            }]);
+        }
+        if pa < 0x0801_0000 {
+            return Err(Stop::Device(pa));
+        }
+        match (offset, write) {
+            (0x0c, None) => {
+                let id = self.pending(now);
+                if let Some(id) = id {
+                    if id < 16 {
+                        self.regs[0x200 / 4] &= !(1 << id);
+                    }
+                    self.active = Some(id);
+                }
+                Ok(id.unwrap_or(1023))
+            }
+            (0x10 | 0x1000, Some(id)) => {
+                if (offset == 0x1000 || self.cpu[0] & 512 == 0) && self.active == Some(id & 1023) {
+                    self.active = None;
+                }
+                Ok(0)
+            }
+            _ if index < 64 => {
+                if let Some(v) = write {
+                    self.cpu[index] = v;
+                }
+                Ok(self.cpu[index])
+            }
+            _ => Err(Stop::Device(pa)),
+        }
+    }
+}

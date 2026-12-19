@@ -1,0 +1,55 @@
+Run a command from a local file or a named image
+
+Usage: kakuji run [OPTIONS] [SOURCE] [COMMAND]...
+
+Arguments:
+  [SOURCE]      Docker tar (plain, gzip or zstd), prepared image, raw ext4 or Btrfs filesystem, or image name with --image. Required unless --idle is set
+  [COMMAND]...  Replace the image's Cmd. Raw filesystems default to /bin/sh
+
+Options:
+      --image
+          Interpret SOURCE as an image name. The registry defaults to Docker Hub. Reuse images from pull and container pull
+      --pull <PULL>
+          Control when to pull a named image. Requires --image [default: missing] [possible values: missing, always, never]
+  -e, --env <NAME[=VALUE]>
+          Set a guest variable, or inherit it from the host by name. Repeatable
+      --tty
+          Force a guest pseudoterminal
+      --no-tty
+          Keep guest streams separate even when all three use the same terminal
+      --memory <SIZE>
+          Limit guest RAM (64 MiB to 64 GiB in bytes, K, M, or G)
+      --host-cpus <COUNT>
+          Max host CPUs executing guest instructions at once. The runtime currently uses one [default: 1]
+      --disk <SIZE>
+          Set the disk size for guest changes (64 MiB to 1 TiB in bytes, K, M, G, or T). New disks default to 64 GiB
+      --disk-fs <TYPE>
+          Choose the filesystem for guest changes. New disks default to ext4 [possible values: ext4, btrfs]
+      --disk-file <PATH>
+          Keep guest changes in a raw disk file. Create it if absent or reuse it as is
+      --in-place
+          Write directly to an existing raw ext4 or Btrfs SOURCE. This modifies the original file
+      --control <ENDPOINT>
+          Accept guest commands at a Unix path, loopback PORT or IP:PORT, stdio:, http://IP:PORT or http+unix:PATH. Anyone who can connect can run commands and access shared files
+      --idle
+          Wait for control requests without a main command. Omit SOURCE for an empty guest
+      --gui <PORT_OR_ADDRESS>
+          Serve the guest GUI over HTTP. Anyone who can connect can control it
+      --event-log <PATH>
+          Write guest events as JSON Lines to a new file or /dev/stderr
+      --profile <PATH>
+          Write guest timing and syscall statistics to a new JSON Lines file
+      --allow-net <DESTINATION>
+          Allow outbound TCP to a name, IPv4 address, or CIDR, optionally with a port
+      --allow-net-all
+          Allow outbound TCP to any destination supported by the guest network
+      --port <SOURCE=DESTINATION[/PROTOCOL]>
+          Forward a TCP or UDP port between host and guest
+      --mount <SOURCE=DESTINATION>
+          Share a host path with the guest as read-only. Repeat for more paths
+      --mount-rw <SOURCE=DESTINATION>
+          Share a host path with the guest and allow changes to the host
+  -h, --help
+          Print help
+
+With --control stdio: the controller owns stdin and stdout. A main command uses stream 0 without a terminal. With --idle there is no stream 0.

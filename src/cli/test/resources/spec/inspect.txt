@@ -1,0 +1,27 @@
+inspect (client request)
+  Read memory usage and processes from guest procfs. An oversized snapshot or a two-second timeout returns an error.
+  result.memory_limit  Guest Linux MemTotal in bytes.
+  result.memory_used  Guest Linux MemTotal minus MemAvailable in bytes.
+  result.processes  Up to 512 guest processes. Each has pid (guest integer PID), name (comm, up to 64 bytes before UTF-8 conversion) and state (one character).
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"inspect","params":{}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"memory_limit":1073741824,"memory_used":2097152,"processes":[{"name":"init","pid":1,"state":"S"},{"name":"bash","pid":2,"state":"S"}]}}
+
+This runtime supports up to 16 simultaneous additional commands per guest over direct sockets, HTTP or stdio. Available resources may allow fewer commands. Inspect reads guest Linux state on demand. Event subscriptions report unsupported Linux system calls, outbound network policy denials and selected guest CPU exceptions.
+
+Start with one UTF-8 JSON-RPC 2.0 object per LF-terminated line. Batch arrays are unsupported.
+
+Omit params or send an empty object for machine.shutdown, inspect, fs.sync, process.list, events.subscribe (all events) and events.unsubscribe.
+
+Limits
+  327680 bytes per message including any LF
+  16384 decoded bytes per data notification
+  256 arguments, 49152 bytes total counting 4 extra bytes per argument
+  9007199254740991 maximum ID or stream number
+  32 active executions and pending inspections per connection
+
+Errors
+  error.code  Signed integer error code.
+  error.message  Description of the error.
+  {"error":{"code":-32602,"message":"Invalid arguments"},"id":1,"jsonrpc":"2.0"}

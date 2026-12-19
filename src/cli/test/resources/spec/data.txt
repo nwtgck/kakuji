@@ -1,0 +1,26 @@
+data (client or server notification)
+  Send a chunk of input or output.
+  params.stream  Stream number on this connection.
+  params.fd  stdin from the client, stdout or stderr from the server.
+  params.data  Always a string in JSON. Use a byte string in CBOR.
+  params.encoding (optional)  For binary data in JSON, set "encoding":"base64" alongside "data". Omit for UTF-8 text and CBOR.
+  Client
+    {"jsonrpc":"2.0","method":"data","params":{"data":"hello\n","fd":"stdin","stream":7}}
+    {"jsonrpc":"2.0","method":"data","params":{"data":"AP8=","encoding":"base64","fd":"stdin","stream":7}}
+  Server
+    {"jsonrpc":"2.0","method":"data","params":{"data":"AP8=","encoding":"base64","fd":"stdout","stream":7}}
+
+This runtime supports up to 16 simultaneous additional commands per guest over direct sockets, HTTP or stdio. Available resources may allow fewer commands. Inspect reads guest Linux state on demand. Event subscriptions report unsupported Linux system calls, outbound network policy denials and selected guest CPU exceptions.
+
+In a JSON data notification, "data":"AP8=" with "encoding":"base64" sends the bytes 00 ff. Without encoding it sends the literal text AP8=. Use standard padded Base64 and decode each chunk independently. The base64 object used for exec arguments, paths and handle writes is invalid here. Malformed data notifications can be silently discarded. In CBOR use a byte string and omit encoding.
+
+For exec and path-based fs.write, wait for result.stream and use that number in each stdin notification. Send data, then eof when finished. Notifications omit id and receive no reply. The server can send output before stdin closes. On a terminal, eof sends the configured EOF character in canonical mode. It sends no bytes in raw mode.
+
+Read stdout and stderr concurrently. Each preserves its own byte order. A terminal merges both into stdout. After both output EOFs expect exit for a command or fs.done for a file operation. A failed notification ends the execution abnormally. A disconnect before completion leaves the result unknown.
+
+Limits
+  327680 bytes per message including any LF
+  16384 decoded bytes per data notification
+  256 arguments, 49152 bytes total counting 4 extra bytes per argument
+  9007199254740991 maximum ID or stream number
+  32 active executions and pending inspections per connection

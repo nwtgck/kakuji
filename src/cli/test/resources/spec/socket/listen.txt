@@ -1,0 +1,30 @@
+socket.listen (client request)
+  Listen in the guest for incoming streams.
+  params.kind  tcp or unix for byte streams.
+  params.address  Guest numeric IP:port (bracket IPv6), or a guest Unix socket path.
+  result.stream  Stream number on this connection.
+  result.local  Bound address in the guest, including any assigned port. Empty for unnamed sockets.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"socket.listen","params":{"address":"127.0.0.1:0","kind":"tcp"}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"local":"127.0.0.1:42001","stream":7}}
+
+This runtime supports up to 16 simultaneous additional commands per guest over direct sockets, HTTP or stdio. Available resources may allow fewer commands. Inspect reads guest Linux state on demand. Event subscriptions report unsupported Linux system calls, outbound network policy denials and selected guest CPU exceptions.
+
+Use stdio, TCP or a Unix control connection for guest sockets. Keep it open. Wait for result.stream and result.local before use. Each connect, listen or bind uses one guest command slot until closed. A listener can have up to 16 accepted streams. Port 0 requests a guest-assigned port. A Unix socket path remains after close. The guest's network permissions apply. Forward only to destinations chosen by the controller.
+
+On a connected or accepted stream send data with fd stdin, receive data with fd stdout. End writes with eof on stdin and keep receiving until eof on stdout. A socket.closed notification ends the stream. socket.close closes both directions. Closing a listener ends its accepted streams. A failed notification indicates an interrupted operation.
+
+In a JSON data notification, "data":"AP8=" with "encoding":"base64" sends the bytes 00 ff. Without encoding it sends the literal text AP8=. Use standard padded Base64 and decode each chunk independently. The base64 object used for exec arguments, paths and handle writes is invalid here. Malformed data notifications can be silently discarded. In CBOR use a byte string and omit encoding.
+
+Limits
+  327680 bytes per message including any LF
+  16384 decoded bytes per data notification
+  256 arguments, 49152 bytes total counting 4 extra bytes per argument
+  9007199254740991 maximum ID or stream number
+  32 active executions and pending inspections per connection
+
+Errors
+  error.code  Signed integer error code.
+  error.message  Description of the error.
+  {"error":{"code":-32602,"message":"Invalid arguments"},"id":1,"jsonrpc":"2.0"}

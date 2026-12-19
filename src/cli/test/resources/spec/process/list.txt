@@ -1,0 +1,24 @@
+process.list (client request)
+  List guest processes on demand.
+  result.errno  Zero on success, otherwise the guest Linux errno.
+  result.processes (optional)  Guest pid, name and state for up to 512 processes.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"process.list","params":{}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"errno":0,"processes":[{"name":"init","pid":1,"state":"S"}]}}
+
+This runtime supports up to 16 simultaneous additional commands per guest over direct sockets, HTTP or stdio. Available resources may allow fewer commands. Inspect reads guest Linux state on demand. Event subscriptions report unsupported Linux system calls, outbound network policy denials and selected guest CPU exceptions.
+
+Use guest Linux PIDs from process.list or inspect. PIDs can be reused. The guest user must have permission for each operation. Check result.errno for the guest Linux error number or 0 on success.
+
+Limits
+  327680 bytes per message including any LF
+  16384 decoded bytes per data notification
+  256 arguments, 49152 bytes total counting 4 extra bytes per argument
+  9007199254740991 maximum ID or stream number
+  32 active executions and pending inspections per connection
+
+Errors
+  error.code  Signed integer error code.
+  error.message  Description of the error.
+  {"error":{"code":-32602,"message":"Invalid arguments"},"id":1,"jsonrpc":"2.0"}

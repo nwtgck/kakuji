@@ -1,0 +1,45 @@
+fs.write (client request)
+  Supply path to create or truncate and write stdin, or handle and data for one bounded write.
+  params.path (optional)  Guest path, absolute or relative to the initial working directory. Use 1 to 4095 bytes without NUL, encoded like an exec argument.
+  params.handle (optional)  File handle returned by fs.open on this connection.
+  params.data (optional)  With handle only, up to 16384 bytes. In JSON use text or an object such as {"base64":"AP8="}. In CBOR use bytes.
+  result.stream (optional)  With path only. Send data notifications to this stream, then eof.
+  result.errno (optional)  Zero on success, otherwise the guest Linux errno.
+  result.count (optional)  Bytes written for a successful handle write. This can be a short write.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"fs.write","params":{"path":"/tmp/hello"}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"stream":7}}
+  Client
+    {"jsonrpc":"2.0","method":"data","params":{"data":"AP8=","encoding":"base64","fd":"stdin","stream":7}}
+    {"jsonrpc":"2.0","method":"eof","params":{"fd":"stdin","stream":7}}
+  Server
+    {"jsonrpc":"2.0","method":"eof","params":{"fd":"stdout","stream":7}}
+    {"jsonrpc":"2.0","method":"eof","params":{"fd":"stderr","stream":7}}
+    {"jsonrpc":"2.0","method":"fs.done","params":{"errno":0,"stream":7}}
+  Client
+    {"id":2,"jsonrpc":"2.0","method":"fs.write","params":{"data":{"base64":"AP8="},"handle":3}}
+  Server
+    {"id":2,"jsonrpc":"2.0","result":{"count":2,"errno":0}}
+
+This runtime supports up to 16 simultaneous additional commands per guest over direct sockets, HTTP or stdio. Available resources may allow fewer commands. Inspect reads guest Linux state on demand. Event subscriptions report unsupported Linux system calls, outbound network policy denials and selected guest CPU exceptions.
+
+The two fs.write examples are alternatives. Each writes the bytes 00 ff. With path, wait for result.stream, send data on stdin, then send eof. Wait for fs.done and check params.errno. If the server discards a malformed data notification, fs.done can still report errno 0 for an empty or incomplete file. Read the file back to verify its contents. New files start with mode 0600. Cancellation or an error can leave a partial file. With a handle from fs.open, include data in the fs.write request itself and check result.errno and result.count. A short write requires another request for the remaining bytes.
+
+In a JSON data notification, "data":"AP8=" with "encoding":"base64" sends the bytes 00 ff. Without encoding it sends the literal text AP8=. Use standard padded Base64 and decode each chunk independently. The base64 object used for exec arguments, paths and handle writes is invalid here. Malformed data notifications can be silently discarded. In CBOR use a byte string and omit encoding.
+
+Paths resolve under the original guest user and working directory. Path operations return result.stream except fs.open. Read data on stdout and stderr until both EOFs, then check fs.done for errno 0 or a guest Linux error. A failed notification ends an interrupted operation. Use cancel to stop an operation. File operations share the concurrent execution limit.
+
+On direct connections fs.open keeps a Linux file open in the guest, using one command slot. Wait for errno 0 and use the returned handle on the same connection. Use fs.read with handle and count or fs.write with handle and data. These return one result with errno instead of a stream. They share the current file offset. Send one operation at a time per handle. Closing a busy handle interrupts that request. Disconnecting closes all handles.
+
+Limits
+  327680 bytes per message including any LF
+  16384 decoded bytes per data notification
+  256 arguments, 49152 bytes total counting 4 extra bytes per argument
+  9007199254740991 maximum ID or stream number
+  32 active executions and pending inspections per connection
+
+Errors
+  error.code  Signed integer error code.
+  error.message  Description of the error.
+  {"error":{"code":-32602,"message":"Invalid arguments"},"id":1,"jsonrpc":"2.0"}

@@ -1,0 +1,401 @@
+//! Bind mounts use a private launcher/worker channel. Only the launcher
+//! resolves host names. Open regular files are transferred once, so reads
+//! and writes do not copy their payloads through the launcher.
+use crate::host::HostResult;
+mod server;
+
+use super::channel::Control;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::FileExt as _;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use rustix::fs::Timespec;
+
+pub(crate) use server::Sources;
+pub(super) use server::serve;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Binding {
+    pub(crate) source: PathBuf,
+    pub(crate) destination: Vec<u8>,
+    pub(crate) writable: bool,
+}
+
+const INODE_MASK: u64 = (1 << 56) - 1;
+const MAX_PATH: usize = 4096;
+const MAX_REPLY: usize = 8 << 20;
+const DIRECTORY_BATCH: usize = 256;
+const LOOKUP: u8 = 1;
+const OPEN_DIR: u8 = 2;
+const OPEN: u8 = 3;
+const CREATE: u8 = 4;
+const MKDIR: u8 = 5;
+const REMOVE: u8 = 6;
+const RMDIR: u8 = 7;
+const RENAME: u8 = 8;
+const TRUNCATE: u8 = 9;
+const CLOSE: u8 = 10;
+const SYMLINK: u8 = 11;
+const CHMOD: u8 = 12;
+const TIMES: u8 = 13;
+const SYNC: u8 = 14;
+const STATFS: u8 = 15;
+const READ_DIR: u8 = 16;
+const CLOSE_DIR: u8 = 17;
+const SYNC_DIR: u8 = 18;
+const STAT_DIR: u8 = 19;
+const WATCH_ADD: u8 = 20;
+const WATCH_DEL: u8 = 21;
+const WATCH_READ: u8 = 22;
+const WATCH_BARRIER: u8 = 23;
+const WATCH_RESET: u8 = 24;
+const READ: u64 = 1;
+const WRITE: u64 = 2;
+const EIO: i32 = 5;
+const EROFS: i32 = 30;
+
+fn reply() -> Result<Vec<u8>, i32> {
+    let mut header = [0; 4];
+    Control.read_exact(&mut header).map_err(|_| EIO)?;
+    let len = i32::from_le_bytes(header);
+    if len < 0 {
+        return Err(len.checked_neg().unwrap_or(EIO));
+    }
+    if len as usize > MAX_REPLY {
+        return Err(EIO);
+    }
+    let mut data = vec![0; len as usize];
+    Control.read_exact(&mut data).map_err(|_| EIO)?;
+    Ok(data)
+}
+
+pub(crate) struct Mount {
+    index: u8,
+    pub(crate) handle_limit: usize,
+    pub(crate) target: Vec<u8>,
+    pub(crate) writable: bool,
+    pub(crate) directory: bool,
+    pub(crate) root_inode: u64,
+}
+
+pub(crate) fn receive() -> HostResult<Vec<Rc<Mount>>> {
+    let data = reply().map_err(io::Error::from_raw_os_error)?;
+    let (handle_limit, targets): (usize, Vec<(Vec<u8>, bool, bool, u64)>) =
+        serde_json::from_slice(&data)?;
+    targets
+        .into_iter()
+        .enumerate()
+        .map(|(i, (target, writable, directory, root_inode))| {
+            Ok(Rc::new(Mount {
+                index: i.try_into()?,
+                handle_limit,
+                target,
+                writable,
+                directory,
+                root_inode,
+            }))
+        })
+        .collect()
+}
+
+#[derive(Clone)]
+pub(crate) struct Entry {
+    pub(crate) mount: Rc<Mount>,
+    pub(crate) path: Vec<u8>,
+}
+
+pub(crate) struct Metadata {
+    pub(crate) inode: u64,
+    pub(crate) mode: u16,
+    pub(crate) size: u64,
+    pub(crate) modified: Timespec,
+    pub(crate) link: Option<Vec<u8>>,
+}
+
+type WireMetadata = (u64, u16, u64, i64, i64, Option<Vec<u8>>);
+pub(crate) type Child = (Vec<u8>, u64, u16);
+
+impl From<WireMetadata> for Metadata {
+    fn from((inode, mode, size, tv_sec, tv_nsec, link): WireMetadata) -> Self {
+        Self {
+            inode,
+            mode,
+            size,
+            modified: Timespec { tv_sec, tv_nsec },
+            link,
+        }
+    }
+}
+
+impl Mount {
+    pub(crate) fn changes(self: &Rc<Self>, reset: bool) -> Result<Vec<u8>, i32> {
+        Entry {
+            mount: self.clone(),
+            path: Vec::new(),
+        }
+        .request(if reset { WATCH_RESET } else { WATCH_READ }, 0, &[])
+    }
+
+    pub(crate) fn statfs(self: &Rc<Self>) -> Result<[u64; 8], i32> {
+        let root = Entry {
+            mount: self.clone(),
+            path: Vec::new(),
+        };
+        serde_json::from_slice(&root.request(STATFS, 0, &[])?).map_err(|_| EIO)
+    }
+
+    pub(crate) fn inode(&self, local: u64) -> u64 {
+        (1 << 62) | (u64::from(self.index) << 56) | (local & INODE_MASK)
+    }
+}
+
+impl Entry {
+    pub(crate) fn watch(&self, node: u64, token: u64, add: bool) -> Result<Option<File>, i32> {
+        let response = self.request(
+            if add { WATCH_ADD } else { WATCH_DEL },
+            token,
+            &node.to_le_bytes(),
+        )?;
+        match response.as_slice() {
+            [] => Ok(None),
+            [1] if add => {
+                let [file] = super::process::receive_files(b'M').map_err(|_| EIO)?;
+                Ok(Some(file))
+            }
+            _ => Err(EIO),
+        }
+    }
+
+    pub(crate) fn watch_barrier(&self, mask: u32, dest: &[u8]) {
+        // Observation failure cannot turn a committed write into a failed one.
+        let _ = self.request(WATCH_BARRIER, u64::from(mask), dest);
+    }
+
+    pub(crate) fn check_write(&self) -> Result<(), i32> {
+        if self.mount.writable {
+            Ok(())
+        } else {
+            Err(EROFS)
+        }
+    }
+
+    fn request(&self, op: u8, parameter: u64, extra: &[u8]) -> Result<Vec<u8>, i32> {
+        if self.path.len() > MAX_PATH || extra.len() > MAX_PATH {
+            return Err(36);
+        }
+        let mut frame = Vec::with_capacity(14 + self.path.len() + extra.len());
+        frame.extend([op, self.mount.index]);
+        frame.extend(parameter.to_le_bytes());
+        frame.extend((self.path.len() as u16).to_le_bytes());
+        frame.extend((extra.len() as u16).to_le_bytes());
+        frame.extend(&self.path);
+        frame.extend(extra);
+        Control.write_all(&frame).map_err(|_| EIO)?;
+        reply()
+    }
+
+    pub(crate) fn metadata(&self) -> Result<Metadata, i32> {
+        let bytes = self.request(LOOKUP, 0, &[])?;
+        serde_json::from_slice::<WireMetadata>(&bytes)
+            .map(Into::into)
+            .map_err(|_| EIO)
+    }
+
+    pub(crate) fn open_dir(&self, inode: u64) -> Result<Directory, i32> {
+        let bytes = self.request(OPEN_DIR, inode & INODE_MASK, &[])?;
+        Ok(Directory {
+            entry: Self {
+                mount: self.mount.clone(),
+                path: Vec::new(),
+            },
+            id: u64::from_le_bytes(bytes.try_into().map_err(|_| EIO)?),
+            first: 0,
+            children: Vec::new(),
+        })
+    }
+
+    pub(crate) fn open(&self, read: bool, write: bool, create: Option<u16>) -> Result<Opened, i32> {
+        if (write || create.is_some()) && !self.mount.writable {
+            return Err(EROFS);
+        }
+        let flags = u64::from(read) * READ | u64::from(write) * WRITE;
+        let op = if create.is_some() { CREATE } else { OPEN };
+        let bytes = self.request(op, flags | u64::from(create.unwrap_or_default()) << 16, &[])?;
+        let id = u64::from_le_bytes(bytes.try_into().map_err(|_| EIO)?);
+        let [file] = super::process::receive_files(b'M').map_err(|_| EIO)?;
+        Ok(Opened {
+            entry: self.clone(),
+            file,
+            id,
+        })
+    }
+
+    pub(crate) fn chmod(&self, file: Option<&Opened>, mode: u16) -> Result<(), i32> {
+        self.check_write()?;
+        self.attributes(file, CHMOD, &mode.to_le_bytes())
+    }
+
+    pub(crate) fn times(
+        &self,
+        file: Option<&Opened>,
+        times: [Option<Timespec>; 2],
+    ) -> Result<(), i32> {
+        self.check_write()?;
+        let values = times.map(|t| t.map(|t| (t.tv_sec, t.tv_nsec)));
+        self.attributes(file, TIMES, &serde_json::to_vec(&values).map_err(|_| EIO)?)
+    }
+
+    fn attributes(&self, file: Option<&Opened>, op: u8, data: &[u8]) -> Result<(), i32> {
+        self.request(op, file.map_or(0, |file| file.id), data)
+            .map(drop)
+    }
+
+    pub(crate) fn mkdir(&self, mode: u16) -> Result<(), i32> {
+        self.request(MKDIR, u64::from(mode), &[]).map(drop)
+    }
+    pub(crate) fn symlink(&self, target: &[u8]) -> Result<(), i32> {
+        self.request(SYMLINK, 0, target).map(drop)
+    }
+    pub(crate) fn remove(&self, directory: bool) -> Result<(), i32> {
+        self.request(if directory { RMDIR } else { REMOVE }, 0, &[])
+            .map(drop)
+    }
+    pub(crate) fn rename(&self, to: &Self) -> Result<(), i32> {
+        if self.mount.index != to.mount.index {
+            return Err(18);
+        }
+        self.request(RENAME, 0, &to.path).map(drop)
+    }
+}
+
+// Keep at most one batch per stream. A FUSE response can end partway
+// through the batch, and the guest may seek back to a previous cookie.
+pub(crate) struct Directory {
+    entry: Entry,
+    id: u64,
+    first: u64,
+    children: Vec<Child>,
+}
+
+impl Directory {
+    pub(crate) fn metadata(&self) -> Result<Metadata, i32> {
+        let bytes = self.entry.request(STAT_DIR, self.id, &[])?;
+        serde_json::from_slice::<WireMetadata>(&bytes)
+            .map(Into::into)
+            .map_err(|_| EIO)
+    }
+
+    pub(crate) fn entries(&mut self, offset: u64) -> Result<&[Child], i32> {
+        if offset != 0 && offset >= self.first {
+            let index = offset - self.first;
+            if index < self.children.len() as u64 {
+                return Ok(&self.children[index as usize..]);
+            }
+        }
+        let bytes = self
+            .entry
+            .request(READ_DIR, self.id, &offset.to_le_bytes())?;
+        self.children = serde_json::from_slice(&bytes).map_err(|_| EIO)?;
+        for (_, ino, _) in &mut self.children {
+            *ino = self.entry.mount.inode(*ino);
+        }
+        self.first = offset;
+        Ok(&self.children)
+    }
+
+    pub(crate) fn sync(&self) -> Result<(), i32> {
+        if self.entry.mount.writable {
+            self.entry.request(SYNC_DIR, self.id, &[])?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        let _ = self.entry.request(CLOSE_DIR, self.id, &[]);
+    }
+}
+
+pub(crate) struct Opened {
+    entry: Entry,
+    file: File,
+    id: u64,
+}
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        if self.id != 0 {
+            let _ = self.entry.request(CLOSE, self.id, &[]);
+        }
+    }
+}
+
+impl Opened {
+    pub(crate) fn read(&self, offset: u64, out: &mut [u8]) -> Result<usize, i32> {
+        self.file.read_at(out, offset).map_err(server::errno)
+    }
+    pub(crate) fn write(&self, offset: u64, data: &[u8]) -> Result<usize, i32> {
+        // A second write may fail after the first one reached a host limit.
+        // Return the first count so the guest advances its file position.
+        self.file.write_at(data, offset).map_err(server::errno)
+    }
+    pub(crate) fn sync(&self) -> Result<(), i32> {
+        if self.id != 0 {
+            self.entry.request(SYNC, self.id, &[])?;
+        }
+        Ok(())
+    }
+    pub(crate) fn metadata(&self) -> Result<Metadata, i32> {
+        server::file_metadata(&self.file)
+            .map(Into::into)
+            .map_err(server::errno)
+    }
+    pub(crate) fn truncate(&self, size: u64) -> Result<(), i32> {
+        if self.id == 0 {
+            return Err(9);
+        }
+        self.entry
+            .request(TRUNCATE, self.id, &size.to_le_bytes())
+            .map(drop)
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn mounted_file_reports_the_first_host_write_count() -> anyhow::Result<()> {
+    use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
+
+    let file = File::from(memfd_create(
+        c"kakuji-mounted-write",
+        MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+    )?);
+    let size = 64 * 1024;
+    file.set_len(size)?;
+    fcntl_add_seals(&file, SealFlags::GROW)?;
+    let entry = Entry {
+        mount: Rc::new(Mount {
+            index: 0,
+            handle_limit: 1,
+            target: b"/test".to_vec(),
+            writable: true,
+            directory: false,
+            root_inode: 1,
+        }),
+        path: Vec::new(),
+    };
+    let opened = Opened { entry, file, id: 0 };
+    // Use the same kernel's pwrite as the oracle. A growing write may
+    // transfer the part before the seal or reject the request outright.
+    let data = vec![1; 2 * size as usize];
+    let expected = opened.file.write_at(&data, 0).map_err(server::errno);
+    assert_eq!(opened.write(0, &data), expected);
+    assert_eq!(opened.write(size, b"x"), Err(1)); // EPERM
+    assert_eq!(opened.write(0, b"x"), Ok(1));
+    let mut byte = [0];
+    assert_eq!(opened.read(0, &mut byte), Ok(1));
+    assert_eq!(byte, [b'x']);
+    Ok(())
+}

@@ -1,0 +1,27 @@
+fs.seek (client request)
+  Move the shared position of an open guest file.
+  params.handle  File handle returned by fs.open on this connection.
+  params.offset  Signed byte displacement.
+  params.whence (optional)  start, current or end. Defaults to start.
+  result.errno  Zero on success, otherwise the guest Linux errno.
+  result.offset (optional)  New absolute file offset on success.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"fs.seek","params":{"handle":3,"offset":0,"whence":"start"}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"errno":0,"offset":0}}
+
+This runtime supports up to 16 simultaneous additional commands per guest over direct sockets, HTTP or stdio. Available resources may allow fewer commands. Inspect reads guest Linux state on demand. Event subscriptions report unsupported Linux system calls, outbound network policy denials and selected guest CPU exceptions.
+
+On direct connections fs.open keeps a Linux file open in the guest, using one command slot. Wait for errno 0 and use the returned handle on the same connection. Use fs.read with handle and count or fs.write with handle and data. These return one result with errno instead of a stream. They share the current file offset. Send one operation at a time per handle. Closing a busy handle interrupts that request. Disconnecting closes all handles.
+
+Limits
+  327680 bytes per message including any LF
+  16384 decoded bytes per data notification
+  256 arguments, 49152 bytes total counting 4 extra bytes per argument
+  9007199254740991 maximum ID or stream number
+  32 active executions and pending inspections per connection
+
+Errors
+  error.code  Signed integer error code.
+  error.message  Description of the error.
+  {"error":{"code":-32602,"message":"Invalid arguments"},"id":1,"jsonrpc":"2.0"}

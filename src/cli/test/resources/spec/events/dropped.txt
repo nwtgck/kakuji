@@ -1,0 +1,21 @@
+events.dropped (server notification)
+  Report missing events for a slow reader.
+  params.count  Number of diagnostic records omitted because of backpressure.
+  Server
+    {"jsonrpc":"2.0","method":"events.dropped","params":{"count":3}}
+
+This runtime supports up to 16 simultaneous additional commands per guest over direct sockets, HTTP or stdio. Available resources may allow fewer commands. Inspect reads guest Linux state on demand. Event subscriptions report unsupported Linux system calls, outbound network policy denials and selected guest CPU exceptions.
+
+Event subscriptions observe the whole guest, including additional commands, independently of --event-log. A successful subscribe or unsubscribe reply confirms that the guest has applied the change. Wait for the reply before triggering the action you want to observe. There is no replay. A slow subscriber can lose observations without affecting guest execution. cpu.exception reports entry into Linux from user space for undefined_instruction, breakpoint, pc_alignment or data_alignment. The record includes pid, tid, kind, pc and instruction (null if unavailable). For alignment faults it also gives address and access (execute, read or write). Linux decides how to handle the exception. A record does not imply an unhandled signal. With outbound TCP enabled, network.denied reports a DNS question or TCP destination rejected by policy. The record includes protocol, host, reason (policy) and the TCP port when applicable. Guest pid and tid are null because the relay cannot identify the task. Connection failures after authorization and guest routing errors are excluded.
+
+Limits
+  327680 bytes per message including any LF
+  16384 decoded bytes per data notification
+  256 arguments, 49152 bytes total counting 4 extra bytes per argument
+  9007199254740991 maximum ID or stream number
+  32 active executions and pending inspections per connection
+
+Event names
+  syscall.unsupported
+  network.denied
+  cpu.exception

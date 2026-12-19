@@ -1,0 +1,33 @@
+Kakuji control files
+
+This runtime supports up to 16 simultaneous additional commands per guest over direct sockets, HTTP or stdio. Available resources may allow fewer commands. Inspect reads guest Linux state on demand. Event subscriptions report unsupported Linux system calls, outbound network policy denials and selected guest CPU exceptions.
+
+Paths resolve under the original guest user and working directory. Path operations return result.stream except fs.open. Read data on stdout and stderr until both EOFs, then check fs.done for errno 0 or a guest Linux error. A failed notification ends an interrupted operation. Use cancel to stop an operation. File operations share the concurrent execution limit.
+
+Methods
+  fs.read             Supply path to stream to stdout, or handle for one bounded read.
+  fs.write            Supply path to create or truncate and write stdin, or handle and data for one bounded write.
+  fs.stat             Stream one JSON line of Linux metadata to stdout. Mode includes the file type.
+  fs.list             Stream NUL-terminated entry names to stdout, excluding dot and dot-dot.
+  fs.mkdir            Create one guest directory.
+  fs.rename           Rename a guest file or directory.
+  fs.unlink           Unlink a guest file or symbolic link.
+  fs.rmdir            Remove an empty guest directory.
+  fs.chown            Set the guest owner, group or both. Follows symbolic links.
+  fs.link             Make a hard link to a guest file.
+  fs.symlink          Create a symbolic link at path.
+  fs.readlink         Stream the raw link target to stdout without a trailing newline.
+  fs.truncate         Change the length of an existing guest file.
+  fs.open             Open a file and retain its guest file description on this connection.
+  fs.close            Release an open guest file.
+  fs.seek             Move the shared position of an open guest file.
+  fs.fsync            Ask guest Linux to synchronize an open file.
+  fs.sync             Ask guest Linux to synchronize its filesystems.
+  fs.chmod            Change permissions on a guest path.
+  fs.done             Report the file operation result after both output EOFs.
+
+Explore
+  kakuji control spec fs write
+  kakuji control spec --all
+
+Add --json for machine-readable output.

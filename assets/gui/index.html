@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kakuji</title>
+  <link rel="stylesheet" href="/desktop.css">
+</head>
+<body>
+  <header>
+    <strong>Kakuji</strong>
+    <nav id="windows" aria-label="Guest windows"></nav>
+    <span id="status" role="status" data-state="connecting">Connecting</span>
+    <button id="reconnect" type="button" hidden>Reconnect</button>
+  </header>
+  <main id="desktop" aria-label="Guest desktop"></main>
+  <script type="module" src="/desktop.mjs"></script>
+</body>
+</html>

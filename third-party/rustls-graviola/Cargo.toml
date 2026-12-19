@@ -1,0 +1,18 @@
+[package]
+name = "rustls-graviola"
+version = "0.4.6"
+edition = "2024"
+publish = false
+repository = "https://github.com/ctz/graviola/"
+license = "Apache-2.0 OR ISC OR MIT-0"
+description = "graviola is a modern, fast cryptography library"
+categories = ["network-programming", "cryptography"]
+rust-version = "1.85"
+readme = "KAKUJI.md"
+
+[dependencies]
+graviola = "=0.4.6"
+rustls = { version = "0.23.18", default-features = false, features = ["std", "tls12"] }
+
+[features]
+default = []

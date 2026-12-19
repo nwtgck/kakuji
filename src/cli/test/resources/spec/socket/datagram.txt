@@ -1,0 +1,20 @@
+socket.datagram (client or server notification)
+  Send or receive one datagram.
+  params.stream  Stream number on this connection.
+  params.peer  Destination on send, source on receive. Use the address format of the bound socket.
+  params.data  One datagram, possibly empty. Use text or a base64 object in JSON, bytes in CBOR.
+  Client or server
+    {"jsonrpc":"2.0","method":"socket.datagram","params":{"data":{"base64":"dGVzdA=="},"peer":"127.0.0.1:42002","stream":7}}
+
+This runtime supports up to 16 simultaneous additional commands per guest over direct sockets, HTTP or stdio. Available resources may allow fewer commands. Inspect reads guest Linux state on demand. Event subscriptions report unsupported Linux system calls, outbound network policy denials and selected guest CPU exceptions.
+
+Use stdio, TCP or a Unix control connection for guest sockets. Keep it open. Wait for result.stream and result.local before use. Each connect, listen or bind uses one guest command slot until closed. A listener can have up to 16 accepted streams. Port 0 requests a guest-assigned port. A Unix socket path remains after close. The guest's network permissions apply. Forward only to destinations chosen by the controller.
+
+Use socket.bind for UDP or Unix datagrams. Send one socket.datagram notification per packet and read the same notifications for incoming packets. The peer is the destination on send and the source on receive. Use up to 65535 bytes subject to guest Linux limits. In JSON send text or an object with a base64 key. Receive a base64 object. In CBOR use bytes.
+
+Limits
+  327680 bytes per message including any LF
+  16384 decoded bytes per data notification
+  256 arguments, 49152 bytes total counting 4 extra bytes per argument
+  9007199254740991 maximum ID or stream number
+  32 active executions and pending inspections per connection

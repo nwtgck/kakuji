@@ -1,0 +1,8 @@
+[submodule "linux"]
+	path = kernel/linux
+	url = https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git
+	shallow = true
+[submodule "graviola"]
+	path = third-party/graviola
+	url = https://github.com/ctz/graviola.git
+	shallow = true

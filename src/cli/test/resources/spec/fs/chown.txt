@@ -1,0 +1,26 @@
+fs.chown (client request)
+  Set the guest owner, group or both. Follows symbolic links.
+  params.path  Guest path, absolute or relative to the initial working directory. Use 1 to 4095 bytes without NUL, encoded like an exec argument.
+  params.uid (optional)  New guest user ID. Omit to keep the owner.
+  params.gid (optional)  New guest group ID. Omit to keep the group.
+  result.stream  Positive stream number assigned to this operation.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"fs.chown","params":{"gid":1000,"path":"/tmp/hello","uid":1000}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"stream":7}}
+
+This runtime supports up to 16 simultaneous additional commands per guest over direct sockets, HTTP or stdio. Available resources may allow fewer commands. Inspect reads guest Linux state on demand. Event subscriptions report unsupported Linux system calls, outbound network policy denials and selected guest CPU exceptions.
+
+Paths resolve under the original guest user and working directory. Path operations return result.stream except fs.open. Read data on stdout and stderr until both EOFs, then check fs.done for errno 0 or a guest Linux error. A failed notification ends an interrupted operation. Use cancel to stop an operation. File operations share the concurrent execution limit.
+
+Limits
+  327680 bytes per message including any LF
+  16384 decoded bytes per data notification
+  256 arguments, 49152 bytes total counting 4 extra bytes per argument
+  9007199254740991 maximum ID or stream number
+  32 active executions and pending inspections per connection
+
+Errors
+  error.code  Signed integer error code.
+  error.message  Description of the error.
+  {"error":{"code":-32602,"message":"Invalid arguments"},"id":1,"jsonrpc":"2.0"}

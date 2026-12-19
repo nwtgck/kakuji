@@ -1,0 +1,8 @@
+[package]
+name = "kakuji-init"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+rustix = { version = "1", features = ["event", "fs", "mount", "net", "process", "pty", "stdio", "system", "termios", "thread", "time"] }

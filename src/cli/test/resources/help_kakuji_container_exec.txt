@@ -1,0 +1,12 @@
+Run a command in a running container
+
+Usage: kakuji container exec [OPTIONS] <CONTAINER> <COMMAND>...
+
+Arguments:
+  <CONTAINER>   Container name or ID
+  <COMMAND>...  Run this command and its arguments directly in the container
+
+Options:
+  -i, --interactive  Keep standard input open
+  -t, --tty          Allocate a pseudoterminal
+  -h, --help         Print help

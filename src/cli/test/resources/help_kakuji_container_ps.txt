@@ -1,0 +1,8 @@
+List running containers
+
+Usage: kakuji container ps [OPTIONS]
+
+Options:
+  -q, --quiet     Only show container IDs
+      --no-trunc  Show full container IDs
+  -h, --help      Print help

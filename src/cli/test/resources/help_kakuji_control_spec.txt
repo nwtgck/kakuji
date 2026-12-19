@@ -1,0 +1,11 @@
+Print the control protocol or the details of one operation offline
+
+Usage: kakuji control spec [OPTIONS] [TOPIC]...
+
+Arguments:
+  [TOPIC]...  Follow a topic or operation, such as exec or events subscribe
+
+Options:
+      --all   Print the complete protocol specification
+      --json  Emit a machine-readable specification
+  -h, --help  Print help

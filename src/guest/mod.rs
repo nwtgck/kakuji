@@ -1,0 +1,145 @@
+pub(crate) mod account;
+pub(crate) mod diagnostic;
+pub(crate) mod layer;
+pub(crate) mod streams;
+#[cfg(test)]
+mod test;
+use std::ffi::OsString;
+pub(crate) struct EnvironmentConfig {
+    configured: Vec<String>,
+    overrides: crate::host::environment::GuestEnv,
+}
+
+impl EnvironmentConfig {
+    pub(crate) fn resolve(&mut self, home: &str, tty: bool, control: bool) -> Environments<'_> {
+        // Supply guest defaults before applying overrides. An explicit empty
+        // value or a request to remove a variable must survive this step.
+        for (prefix, value) in [
+            ("HOME=", home),
+            ("HOSTNAME=", "kakuji"),
+            (
+                "PATH=",
+                "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            ),
+        ] {
+            if !self.configured.iter().any(|s| s.starts_with(prefix)) {
+                self.configured.push(format!("{prefix}{value}"));
+            }
+        }
+        let build = |tty| guest_environment(&self.configured, tty, self.overrides.entries());
+        Environments {
+            primary: build(tty),
+            primary_tty: tty,
+            alternate: control.then(|| build(!tty)),
+        }
+    }
+}
+
+// The image and explicit overrides are identical for every command. Only
+// the default TERM depends on whether this particular command has a PTY.
+pub(crate) struct Environments<'a> {
+    pub primary: Vec<&'a [u8]>,
+    pub primary_tty: bool,
+    alternate: Option<Vec<&'a [u8]>>,
+}
+
+impl<'a> Environments<'a> {
+    pub(crate) fn for_tty(&self, tty: bool) -> &[&'a [u8]] {
+        if tty != self.primary_tty
+            && let Some(env) = &self.alternate
+        {
+            return env;
+        }
+        &self.primary
+    }
+}
+
+fn guest_environment<'a>(
+    configured: &'a [String],
+    tty: bool,
+    overrides: impl IntoIterator<Item = &'a [u8]>,
+) -> Vec<&'a [u8]> {
+    let mut env = Vec::with_capacity(configured.len() + usize::from(tty));
+    let mut positions = std::collections::HashMap::with_capacity(configured.len());
+    // Resolve duplicate names the same way whether or not the command line
+    // supplied overrides. Keep the first position and the last value.
+    for entry in configured.iter().map(String::as_bytes).chain(overrides) {
+        let name = entry.split(|&b| b == b'=').next().unwrap_or_default();
+        let index = *positions.entry(name).or_insert_with(|| {
+            env.push(entry);
+            env.len() - 1
+        });
+        env[index] = entry;
+    }
+    // Describe the guest PTY without forwarding the host's environment. Keep
+    // explicit image settings, including TERM=dumb and an empty TERM.
+    if tty && !positions.contains_key(b"TERM".as_slice()) {
+        env.push(b"TERM=xterm");
+    }
+    // A bare override removes the variable, while NAME= is an empty value.
+    env.retain(|entry| entry.contains(&b'='));
+    env
+}
+
+// A terminal command can have the opposite TTY mode from the main process.
+// Preserve the difference between an implicit TERM and an explicit value
+// (including TERM=xterm, an empty value or a request to remove it).
+pub(crate) fn control_settings(
+    image: &[String],
+    overrides: &crate::host::environment::GuestEnv,
+    stdio: bool,
+) -> &'static [u8] {
+    let explicit_term = image.iter().any(|entry| entry.starts_with("TERM="))
+        || overrides
+            .entries()
+            .any(|entry| entry == b"TERM" || entry.starts_with(b"TERM="));
+    match (stdio, explicit_term) {
+        (false, true) => b"",
+        (false, false) => b"default-term",
+        (true, true) => b"stdio",
+        (true, false) => b"stdio-default-term",
+    }
+}
+
+// NUL-delimited byte strings preserve Unix arguments without shell quoting.
+// HOME without '=' requests guest-side account lookup. A bare host override
+// has already removed the variable and must not be defaulted again.
+pub(crate) fn launch(
+    argv: Vec<OsString>,
+    env: Vec<String>,
+    cwd: String,
+    user: String,
+    overrides: crate::host::environment::GuestEnv,
+    streams: [u8; 3],
+) -> Vec<u8> {
+    let tty = streams == streams::TTY;
+    let default_home = !env.iter().any(|x| x.starts_with("HOME="))
+        && !overrides
+            .entries()
+            .any(|x| x == b"HOME" || x.starts_with(b"HOME="));
+    let mut config = EnvironmentConfig {
+        configured: env,
+        overrides,
+    };
+    let env = config.resolve("", tty, false);
+    let mut data = Vec::new();
+    let mut push = |s: &[u8]| {
+        data.extend_from_slice(s);
+        data.push(0);
+    };
+    push(&streams);
+    push(cwd.as_bytes());
+    push(user.as_bytes());
+    push(argv.len().to_string().as_bytes());
+    for arg in argv {
+        push(arg.as_encoded_bytes());
+    }
+    for &entry in env.for_tty(tty) {
+        push(if default_home && entry == b"HOME=" {
+            b"HOME"
+        } else {
+            entry
+        });
+    }
+    data
+}
