@@ -2,10 +2,10 @@
 //! metadata lives here. File contents stay in the image or extraction spool.
 use super::rootfs::parent_and_name;
 use super::{Content, ImageNode, ImageRootfs};
+use crate::host::FileExt as _;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::FileExt as _;
 
 const BLOCK: usize = 4096;
 const INODE: usize = 64;

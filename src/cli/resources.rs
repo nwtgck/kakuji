@@ -1,0 +1,59 @@
+use crate::host::disk::DiskFs;
+use clap::Args;
+use std::num::NonZeroUsize;
+
+impl clap::ValueEnum for DiskFs {
+    fn value_variants<'a>() -> &'a [Self] {
+        &[Self::Ext4, Self::Btrfs]
+    }
+
+    fn to_possible_value(&self) -> Option<clap::builder::PossibleValue> {
+        Some(match self {
+            Self::Ext4 => "ext4".into(),
+            Self::Btrfs => "btrfs".into(),
+        })
+    }
+}
+
+#[derive(Args)]
+pub(super) struct CpuArgs {
+    /// Limit guest RAM (64 MiB to 64 GiB in bytes, K, M, or G).
+    #[arg(long, value_name = "SIZE", value_parser = parse_memory)]
+    pub(super) memory: Option<u64>,
+    // One execution thread satisfies any positive ceiling. It does not
+    // change the guest topology or require a worker pool.
+    /// Max host CPUs executing guest instructions at once. The runtime currently uses one.
+    #[arg(long, value_name = "COUNT", default_value = "1")]
+    pub(super) host_cpus: NonZeroUsize,
+}
+
+fn parse_size(size: &str) -> Option<u64> {
+    let (number, multiplier) = match size.as_bytes().last() {
+        Some(b'k' | b'K') => (&size[..size.len() - 1], 1 << 10),
+        Some(b'm' | b'M') => (&size[..size.len() - 1], 1 << 20),
+        Some(b'g' | b'G') => (&size[..size.len() - 1], 1 << 30),
+        Some(b't' | b'T') => (&size[..size.len() - 1], 1 << 40),
+        _ => (size, 1),
+    };
+    number
+        .parse::<u64>()
+        .ok()
+        .and_then(|number| number.checked_mul(multiplier))
+        .filter(|bytes| bytes.is_multiple_of(4096))
+}
+
+pub(super) fn parse_memory(size: &str) -> Result<u64, &'static str> {
+    parse_size(size)
+        .filter(|bytes| crate::host::memory::GUEST_MEMORY_RANGE.contains(bytes))
+        .ok_or(
+            "Specify a 4 KiB multiple from 64 MiB to 64 GiB in bytes or with a K, M, or G suffix",
+        )
+}
+
+pub(super) fn parse_disk(size: &str) -> Result<u64, &'static str> {
+    parse_size(size)
+        .filter(|bytes| crate::host::disk::DISK_RANGE.contains(bytes))
+        .ok_or(
+            "Specify a 4 KiB multiple from 64 MiB to 1 TiB in bytes or with a K, M, G, or T suffix",
+        )
+}

@@ -1,5 +1,9 @@
+#[cfg(unix)]
 mod help;
+#[cfg(unix)]
 mod spec;
+#[cfg(windows)]
+mod windows;
 
 use clap::{Parser as _, error::ErrorKind};
 

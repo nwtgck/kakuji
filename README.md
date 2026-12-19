@@ -33,6 +33,8 @@ kakuji run --image alpine:3 tunctl -t tap0
 kakuji run --image alpine:3 -- sh -ec 'ip link add wg0 type wireguard; ip link set wg0 up; ip link show wg0'
 ```
 
+On Windows, use a local image with `kakuji.exe`. See [Windows downloads, examples and limitations](docs/usage.md#windows).
+
 Run Kakuji as a regular user on the host. Each example below runs as root in a fresh guest. For `./linux.tar`, use a `linux/arm64` Docker image archive with the listed tools and root as the default user.
 
 <details>

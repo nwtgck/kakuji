@@ -1,19 +1,31 @@
 use super::aarch64::{ENTRY, RAM, initrd_offset};
 use super::{LINUX_IMAGE, MachineError};
-use crate::host::process::DiskMode;
+use crate::host::volume::DiskMode;
 use std::io::Write as _;
+
+#[derive(Default)]
+pub(super) struct HostServices {
+    pub gui: bool,
+    pub control: Option<&'static [u8]>,
+    pub ports: Vec<u8>,
+    pub shares: Vec<u8>,
+    pub stdin: Option<[u8; 9]>,
+}
 
 // Only the init program and its input live in the initramfs. The image's
 // files, including a possible /init, are on the separate root disk.
 pub(super) fn initramfs(
     launch: &[u8],
-    disks: &crate::host::process::Disks,
-    gui: bool,
-    control: Option<&[u8]>,
-    ports: &[u8],
-    shares: &[u8],
-    stdin: Option<&[u8; 9]>,
+    disks: &crate::host::volume::Disks,
+    services: HostServices,
 ) -> Result<Vec<u8>, MachineError> {
+    let HostServices {
+        gui,
+        control,
+        ports,
+        shares,
+        stdin,
+    } = &services;
     let init = crate::artifacts::bytes!("guest-init");
     if init.len() + launch.len() + ports.len() + shares.len() > 24 * 1024 * 1024 {
         return Err(MachineError::Boot("initramfs too large"));
@@ -39,14 +51,20 @@ pub(super) fn initramfs(
         ("control", 0o100400, 0, 0, control.unwrap_or_default()),
         ("shares", 0o100400, 0, 0, shares),
         ("ports", 0o100400, 0, 0, ports),
-        ("stdin", 0o100400, 0, 0, stdin.map_or(&[][..], |v| &v[..])),
+        (
+            "stdin",
+            0o100400,
+            0,
+            0,
+            stdin.as_ref().map_or(&[][..], |v| &v[..]),
+        ),
         ("TRAILER!!!", 0, 0, 0, &[][..]),
     ]
     .into_iter()
     .filter(|(name, ..)| disks.mode == DiskMode::Persistent || *name != "persistent")
     .filter(|(name, ..)| disks.mode == DiskMode::InPlace || *name != "in-place")
     .filter(|(name, ..)| disks.mode == DiskMode::Build || *name != "build-layer")
-    .filter(|(name, ..)| gui || *name != "gui")
+    .filter(|(name, ..)| *gui || *name != "gui")
     .filter(|(name, ..)| control.is_some() || *name != "control")
     .filter(|(name, ..)| !shares.is_empty() || *name != "shares")
     .filter(|(name, ..)| stdin.is_some() || *name != "stdin")

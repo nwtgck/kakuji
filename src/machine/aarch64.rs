@@ -134,9 +134,9 @@ pub(super) struct Interpreter {
     wake_at: Option<u64>,
     #[cfg(not(kakuji_probe))]
     executing_frame: u64,
-    #[cfg(not(kakuji_probe))]
+    #[cfg(all(unix, not(kakuji_probe)))]
     pub(super) shares: Option<Box<super::shares::Device>>,
-    #[cfg(not(kakuji_probe))]
+    #[cfg(all(unix, not(kakuji_probe)))]
     pub(super) pending: Option<(crate::image::Stream, Option<std::fs::File>)>,
     disk: Option<super::block::Block>,
     pub(super) writable_disk: Option<super::block::Block>,
@@ -183,9 +183,9 @@ impl Interpreter {
             reservation: None,
             gic: super::interrupt::Distributor::new(),
             uart: [0; 64],
-            #[cfg(not(kakuji_probe))]
+            #[cfg(all(unix, not(kakuji_probe)))]
             shares: None,
-            #[cfg(not(kakuji_probe))]
+            #[cfg(all(unix, not(kakuji_probe)))]
             pending: None,
             disk: None,
             writable_disk: None,
@@ -459,7 +459,7 @@ impl Interpreter {
         Ok(())
     }
 
-    #[cfg(not(kakuji_probe))]
+    #[cfg(all(unix, not(kakuji_probe)))]
     pub(super) fn attach_pending(&mut self) -> Result<(), super::MachineError> {
         if let Some((stream, notice)) = self.pending.take() {
             let root = stream.finish().map_err(super::MachineError::Image)?;
@@ -477,6 +477,7 @@ impl Interpreter {
             self.executing_frame = batch::INVALID;
             // Boot may overlap archive extraction. No virtio device can
             // exchange data with the host before all layers are validated.
+            #[cfg(unix)]
             if self.pending.is_some() && matches!(pa, 0x0a00_0000..=0x0a00_4fff) {
                 self.attach_pending()
                     .map_err(|e| Stop::Loading(Box::new(e)))?;
@@ -491,7 +492,7 @@ impl Interpreter {
                 result
             }
             0x0a00_3000..=0x0a00_3fff => {
-                #[cfg(not(kakuji_probe))]
+                #[cfg(all(unix, not(kakuji_probe)))]
                 if let Some(shares) = &mut self.shares {
                     let result = shares.access(pa, count, write, RAM, &mut self.bytes);
                     self.gic.set_line(super::shares::IRQ, shares.irq());
@@ -963,6 +964,7 @@ impl Interpreter {
                 .map(|end| idle_timeout(end.saturating_sub(self.counter().saturating_mul(16))));
             // The console cannot have any queues before its first MMIO.
             // Do not poll host input or wait for I/O while validation runs.
+            #[cfg(unix)]
             if self.pending.is_some() {
                 if deadline.is_none() {
                     continue;
@@ -975,15 +977,19 @@ impl Interpreter {
                 diagnostics.before_poll(console);
             }
             if let Some(timeout) = deadline {
+                #[cfg(unix)]
                 let changes = self.shares.as_ref().and_then(|shares| shares.wake_fd());
                 console.wait_for_io(
                     RAM,
                     &mut self.bytes,
                     timeout,
+                    #[cfg(unix)]
                     diagnostics.poll_control(),
+                    #[cfg(unix)]
                     changes,
                 )?;
             }
+            #[cfg(unix)]
             if let Some(shares) = &mut self.shares
                 && shares.take_change()?
             {
@@ -994,6 +1000,7 @@ impl Interpreter {
                 diagnostics.after_poll(console, deadline.is_some());
             }
             self.gic.set_line(super::console::IRQ, console.irq());
+            #[cfg(unix)]
             if diagnostics.service_control() && diagnostics.enabled() != OBSERVE {
                 return Ok(None);
             }

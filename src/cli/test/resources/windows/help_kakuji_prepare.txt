@@ -1,0 +1,10 @@
+Write a prepared Kakuji image from a Docker tar
+
+Usage: kakuji prepare [OPTIONS] [SOURCE]
+
+Arguments:
+  [SOURCE]  Local Docker tar. Omit or use '-' for stdin
+
+Options:
+  -o, --output <FILE>  Create a new file. The default is standard output
+  -h, --help           Print help

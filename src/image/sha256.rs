@@ -1,26 +1,29 @@
 //! Keep hardware acceleration for large image layers and a portable path
 //! for hosts that cannot run the TLS provider.
+#[cfg(unix)]
 use graviola::hashing::{Hash, HashContext, Sha256 as Accelerated};
 use sha2::Digest;
 
 pub(super) struct Sha256(State);
 
 enum State {
+    #[cfg(unix)]
     Accelerated(<Accelerated as Hash>::Context),
     Portable(sha2::Sha256),
 }
 
 impl Sha256 {
     pub(super) fn new() -> Self {
+        #[cfg(unix)]
         if graviola::util::is_cpu_supported() {
-            Self(State::Accelerated(Accelerated::new()))
-        } else {
-            Self(State::Portable(sha2::Sha256::new()))
+            return Self(State::Accelerated(Accelerated::new()));
         }
+        Self(State::Portable(sha2::Sha256::new()))
     }
 
     pub(super) fn update(&mut self, bytes: &[u8]) {
         match &mut self.0 {
+            #[cfg(unix)]
             State::Accelerated(hash) => hash.update(bytes),
             State::Portable(hash) => hash.update(bytes),
         }
@@ -28,11 +31,13 @@ impl Sha256 {
 
     pub(super) fn finish_hex(self) -> String {
         match self.0 {
+            #[cfg(unix)]
             State::Accelerated(hash) => hex(hash.finish().as_ref()),
             State::Portable(hash) => hex(&hash.finalize()),
         }
     }
 
+    #[cfg(any(unix, test))]
     pub(super) fn hex(bytes: &[u8]) -> String {
         let mut hash = Self::new();
         hash.update(bytes);

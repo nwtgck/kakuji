@@ -327,16 +327,24 @@ fn host_counter_and_idle_deadlines_use_the_advertised_frequency() {
 }
 
 #[cfg(not(kakuji_probe))]
-#[test]
-fn waiting_for_io_retires_wfi_without_skipping_the_timer() {
-    let mut c = cpu();
-    c.console = Some(super::super::console::Console::new(
+fn test_console() -> super::super::console::Console {
+    #[cfg(unix)]
+    return super::super::console::Console::new(
         std::fs::File::open("/dev/null").unwrap(),
         false,
         [false; 2],
         false,
         [None, None, None],
-    ));
+    );
+    #[cfg(windows)]
+    super::super::console::Console::empty()
+}
+
+#[cfg(not(kakuji_probe))]
+#[test]
+fn waiting_for_io_retires_wfi_without_skipping_the_timer() {
+    let mut c = cpu();
+    c.console = Some(test_console());
     c.gic.timers[0].ctrl = 1;
     c.gic.timers[0].compare = 5000;
     c.gic.timers[1].ctrl = 1;
@@ -453,25 +461,19 @@ fn initrd_fits_both_boot_layouts() {
 #[cfg(not(kakuji_probe))]
 #[test]
 fn linux_batches_match_single_steps_until_first_user_instruction() {
-    let disks = crate::host::process::Disks {
+    let disks = crate::host::volume::Disks {
         upper: "ext4",
         raw: None,
-        mode: crate::host::process::DiskMode::Temporary,
+        mode: crate::host::volume::DiskMode::Temporary,
     };
-    let initrd = super::super::boot::initramfs(&[], &disks, false, None, &[], &[], None).unwrap();
+    let initrd = super::super::boot::initramfs(&[], &disks, Default::default()).unwrap();
     let dtb = super::super::boot::board(128 << 20, initrd.len()).unwrap();
     let new = || {
         let mut cpu = Interpreter::new(super::super::LINUX_IMAGE, &dtb, &initrd);
         cpu.attach(super::super::block::Block::from_image(
             crate::image::disk::test_disk(),
         ));
-        cpu.console = Some(super::super::console::Console::new(
-            std::fs::File::open("/dev/null").unwrap(),
-            false,
-            [false; 2],
-            false,
-            [None, None, None],
-        ));
+        cpu.console = Some(test_console());
         cpu
     };
     let mut slow = new();
@@ -659,7 +661,7 @@ fn a_bound_system_word_retires_at_the_end_of_the_batch() {
     assert_eq!(cpu.regs.pc, 0x200);
 }
 
-#[cfg(not(kakuji_probe))]
+#[cfg(all(unix, not(kakuji_probe)))]
 #[test]
 fn unverified_boot_cannot_reach_virtio_devices() -> anyhow::Result<()> {
     use crate::image::Stream;

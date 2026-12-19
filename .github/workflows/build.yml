@@ -21,6 +21,14 @@ jobs:
         with:
           persist-credentials: false
           submodules: true
+      # Match MINGW_W64_VERSION in LLVM-MinGW's build-mingw-w64.sh.
+      - name: Fetch the Windows runtime sources and redistribution notices
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: mingw-w64/mingw-w64
+          ref: 6bbf64ca2c67b4571e8bd46024f6cdfe2f9c4875
+          path: mingw-w64
+          persist-credentials: false
       - name: Install kernel build tools
         run: |
           sudo apt-get update
@@ -76,7 +84,9 @@ jobs:
               # Only the provider comes from Git. Cargo vendors the cryptography library below.
               git -C third-party/graviola archive "$graviola" -- LICENSE rustls-graviola/{Cargo.toml,README.md,src} |
                 tar -xf - -C "$dir/third-party/graviola"
-              printf 'Kakuji %s\nLinux %s\nGraviola %s\n' "$GITHUB_SHA" "$linux" "$graviola" > "$dir/REVISIONS"
+              mingw=$(git -C mingw-w64 rev-parse HEAD)
+              git -C mingw-w64 archive --prefix=third-party/mingw-w64/ "$mingw" | tar -xf - -C "$dir"
+              printf 'Kakuji %s\nLinux %s\nGraviola %s\nMinGW-w64 %s\n' "$GITHUB_SHA" "$linux" "$graviola" "$mingw" > "$dir/REVISIONS"
               cp -a assets/gui/node_modules "$dir/assets/gui/"
               cd "$dir"
               cargo vendor --frozen --versioned-dirs --sync guest/init/Cargo.toml \
@@ -88,6 +98,8 @@ jobs:
               rust_docs="$(rustc --print sysroot)/share/doc/rust"
               cp -R "$rust_docs/licenses" LICENSES/rust
               cp "$rust_docs/COPYRIGHT-library.html" LICENSES/rust/
+              cp third-party/mingw-w64/COPYING LICENSES/windows/MinGW-w64-COPYING
+              cp third-party/mingw-w64/COPYING.MinGW-w64-runtime/COPYING.MinGW-w64-runtime.txt LICENSES/windows/
               tar -C /scratch/source -cf - kakuji | gzip -1 > /scratch/kakuji-source-with-linux.tar.gz
 
               # Stage the same license tree for every host ZIP.
@@ -117,6 +129,7 @@ jobs:
                 cmp "vendor/$zstd/$file" "$notices/LICENSES/crates/$zstd/$file"
               done
               for file in graviola-ISC.txt musl-COPYRIGHT rust/COPYRIGHT-library.html linux/COPYING \
+                windows/LLVM.txt windows/MinGW-w64-COPYING windows/COPYING.MinGW-w64-runtime.txt \
                 linux/LICENSES/preferred/GPL-2.0 linux/LICENSES/exceptions/Linux-syscall-note \
                 wland/NOTICE wland/LICENSE; do
                 test -s "$notices/LICENSES/$file"
@@ -223,7 +236,14 @@ jobs:
                       assert_eq!(std::env::consts::ARCH, "aarch64");
                       match std::env::args().nth(1).as_deref() {
                           Some("tar") => println!("guest ready"),
+                          Some("pipe") => {
+                              assert_eq!(std::env::var("SMOKE").unwrap(), "windows");
+                              std::fs::write("/probe", b"ok").unwrap();
+                              assert_eq!(std::fs::read("/probe").unwrap(), b"ok");
+                              std::io::copy(&mut std::io::stdin(), &mut std::io::stdout()).unwrap();
+                          }
                           Some("prepared") => {
+                              assert!(!std::path::Path::new("/probe").exists());
                               eprintln!("prepared guest");
                               std::process::exit(23);
                           }
@@ -260,16 +280,27 @@ jobs:
           - runner: macos-15
             target: aarch64-apple-darwin
             asset: kakuji-macos-arm64
+          - runner: ubuntu-24.04-arm
+            target: x86_64-pc-windows-gnullvm
+            asset: kakuji-windows-x86_64
+            windows: x86_64
+            machine: AMD64
+          - runner: ubuntu-24.04-arm
+            target: aarch64-pc-windows-gnullvm
+            asset: kakuji-windows-arm64
+            windows: aarch64
+            machine: ARM64
     runs-on: ${{ matrix.runner }}
     env:
       TARGET: ${{ matrix.target }}
       ASSET: ${{ matrix.asset }}
-      BINARY: unpacked/${{ matrix.asset }}/kakuji
+      EXECUTABLE: ${{ matrix.windows && 'kakuji.exe' || 'kakuji' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Fetch the TLS provider without the Linux source tree
+        if: ${{ !matrix.windows }}
         run: git submodule update --init --depth 1 -- third-party/graviola
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -293,13 +324,23 @@ jobs:
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET" --no-self-update
           CARGO_HOME="$RUNNER_TEMP/kakuji/cargo" cargo fetch --locked --target "$TARGET"
-          npm ci --prefix assets/gui --ignore-scripts --no-audit --no-fund --cache "$RUNNER_TEMP/kakuji/npm" --prefer-offline
-      - name: Set up static Linux builds
+      - name: Fetch the browser GUI
+        if: ${{ !matrix.windows }}
+        run: npm ci --prefix assets/gui --ignore-scripts --no-audit --no-fund --cache "$RUNNER_TEMP/kakuji/npm" --prefer-offline
+      - name: Set up Linux build containers
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends git musl-tools linux-libc-dev zip unzip
           docker pull ubuntu:24.04
+      - name: Fetch the pinned Windows cross compiler
+        if: matrix.windows
+        run: |
+          curl --fail --location --silent --show-error --retry 3 -o "$RUNNER_TEMP/llvm-mingw.tar.xz" \
+            https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt-ubuntu-22.04-aarch64.tar.xz
+          echo "8285046ceb5fb848bcdb8db2bdaef075725453b128ab339f8d4498140dd62eb5  $RUNNER_TEMP/llvm-mingw.tar.xz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/llvm-mingw"
+          tar -xJf "$RUNNER_TEMP/llvm-mingw.tar.xz" --strip-components=1 -C "$RUNNER_TEMP/llvm-mingw"
       - name: Identify the host build environment
         if: github.event_name == 'push' && github.ref_type == 'branch'
         id: host
@@ -323,8 +364,45 @@ jobs:
             ${{ runner.temp }}/kakuji/cache/${{ matrix.target }}/release/build/*
             !${{ runner.temp }}/kakuji/cache/${{ matrix.target }}/release/build/kakuji
           key: rust-deps-v1-${{ matrix.target }}-${{ steps.host.outputs.digest }}
+      - name: '[OFFLINE] Cross-compile the Windows executable and inspect its DLL imports'
+        if: matrix.windows
+        env:
+          ARCH: ${{ matrix.windows }}
+          MACHINE: ${{ matrix.machine }}
+        run: |
+          triple=${TARGET//-/_}
+          docker run --rm -i --pull=never --network none --read-only \
+            --cap-drop=ALL --security-opt=no-new-privileges:true \
+            --user "$(id -u):$(id -g)" --tmpfs /tmp:rw,nosuid,nodev \
+            -v "$PWD:/work:ro" -w /work \
+            -v "$RUNNER_TEMP/kakuji:/scratch" \
+            -v "$RUNNER_TEMP/llvm-mingw:/mingw:ro" \
+            -v "$(rustc --print sysroot):/rust:ro" \
+            -v /usr:/usr:ro -v /etc/alternatives:/etc/alternatives:ro \
+            -e PATH=/rust/bin:/mingw/bin:/usr/bin:/bin -e HOME=/tmp \
+            -e CARGO_HOME=/scratch/cargo -e CARGO_NET_OFFLINE=true \
+            -e CARGO_TARGET_DIR=/scratch/target -e CARGO_BUILD_BUILD_DIR=/scratch/cache \
+            -e TARGET -e MACHINE -e CARGO_PROFILE_RELEASE_STRIP=symbols \
+            -e "CC_$triple=$ARCH-w64-mingw32-clang" -e "AR_$triple=llvm-ar" \
+            -e "CARGO_TARGET_${triple^^}_LINKER=$ARCH-w64-mingw32-clang" \
+            ubuntu:24.04 bash -euo pipefail -s <<'OFFLINE'
+
+              cmp /mingw/LICENSE.TXT LICENSES/windows/LLVM.txt
+              cargo build --release --frozen --target "$TARGET" --bin kakuji
+              llvm-readobj --file-header --coff-imports "/scratch/target/$TARGET/release/kakuji.exe" > /tmp/pe
+              grep -F "Machine: IMAGE_FILE_MACHINE_$MACHINE " /tmp/pe
+              awk '
+                $1 == "Name:" {
+                  print $2
+                  seen = 1
+                  if (tolower($2) !~ /^(kernel32|ntdll|bcryptprimitives|api-ms-win-[a-z0-9-]+)\.dll$/) unexpected = 1
+                }
+                END { exit (!seen || unexpected) }
+              ' /tmp/pe
+
+          OFFLINE
       - name: '[OFFLINE] Build static Linux executable'
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && !matrix.windows
         shell: bash
         run: |
           triple=${TARGET//-/_}
@@ -398,13 +476,13 @@ jobs:
             -v "$PWD/licenses.tar.gz:/input/licenses.tar.gz:ro" \
             -v "$RUNNER_TEMP/package:/output" -w /output \
             -e PATH=/usr/bin:/bin -e HOME=/tmp -e ASSET \
-            -e RELEASE=/release -e README=/input/README.txt -e NOTICES=/input/licenses.tar.gz \
+            -e EXECUTABLE -e RELEASE=/release -e README=/input/README.txt -e NOTICES=/input/licenses.tar.gz \
             ubuntu:24.04 bash -eu -s <<'OFFLINE'
 
-              binary="$RELEASE/kakuji"
+              binary="$RELEASE/$EXECUTABLE"
               test -f "$binary" && test ! -L "$binary" || exit 1
               mkdir "$ASSET"
-              install -m 0755 "$binary" "$ASSET/kakuji"
+              install -m 0755 "$binary" "$ASSET/$EXECUTABLE"
               cp "$README" "$ASSET/README.txt"
               tar -xzf "$NOTICES" -C "$ASSET"
               zip -qr "$ASSET.zip" "$ASSET"
@@ -447,10 +525,12 @@ jobs:
       - name: Extract the portable ZIP
         run: |
           unzip -q "$RUNNER_TEMP/package/$ASSET.zip" -d unpacked
-          test -x "$BINARY"
-          cmp "$BINARY" "$RUNNER_TEMP/kakuji/target/$TARGET/release/kakuji"
+          binary="unpacked/$ASSET/$EXECUTABLE"
+          test -x "$binary"
+          cmp "$binary" "$RUNNER_TEMP/kakuji/target/$TARGET/release/$EXECUTABLE"
+          echo "BINARY=$binary" >> "$GITHUB_ENV"
       - name: Check for dynamic dependencies on Linux
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && !matrix.windows
         run: |
           file "$BINARY"
           readelf -lW -d "$BINARY" > elf.txt
@@ -466,7 +546,7 @@ jobs:
           otool -L "$BINARY" | tee libraries.txt
           awk 'NR > 1 && $1 !~ /^\/(usr\/lib|System\/Library)\// {exit 1}' libraries.txt
       - name: '[OFFLINE] Boot the guest on Linux'
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && !matrix.windows
         timeout-minutes: 5
         run: |
           docker run --rm -i --pull=never --network none --read-only \
@@ -517,10 +597,95 @@ jobs:
 
           OFFLINE
 
+  windows-smoke:
+    name: Boot the guest on ${{ matrix.runner }}
+    needs: build
+    permissions: {}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            asset: kakuji-windows-x86_64
+            arch: X64
+          - runner: windows-11-arm
+            asset: kakuji-windows-arm64
+            arch: Arm64
+    runs-on: ${{ matrix.runner }}
+    env:
+      ASSET: ${{ matrix.asset }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.asset }}.zip
+          skip-decompress: true
+          digest-mismatch: error
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: guest
+          path: guest
+          digest-mismatch: error
+      - name: Extract the ZIP and isolate the executable
+        shell: pwsh
+        run: |
+          if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -ne $env:ARCH) {
+            throw "Unexpected Windows runner architecture"
+          }
+          tar.exe -xf "$env:ASSET.zip"
+          if ($LASTEXITCODE) { throw "ZIP extraction failed" }
+          foreach ($file in "README.txt", "LICENSE", "LICENSES/linux/COPYING", "REVISIONS",
+                   "LICENSES/windows/LLVM.txt", "LICENSES/windows/MinGW-w64-COPYING",
+                   "LICENSES/windows/COPYING.MinGW-w64-runtime.txt") {
+            if (!(Test-Path "$env:ASSET/$file" -PathType Leaf)) { throw "Missing $file" }
+          }
+          New-Item -ItemType Directory -Path probe | Out-Null
+          Copy-Item "$env:ASSET/kakuji.exe" probe/
+          Copy-Item guest/smoke.tar probe/image.tar
+      # The rule covers this executable only. It does not isolate loopback or other programs.
+      - name: '[OUTBOUND BLOCKED] Boot the guest with Windows Firewall'
+        timeout-minutes: 5
+        working-directory: probe
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path .\kakuji.exe).Path
+          $rule = New-NetFirewallRule -DisplayName "Block Kakuji smoke test" -Program $exe `
+            -Direction Outbound -Action Block -Profile Any -Enabled True -ErrorAction Stop
+          try {
+            if (Get-NetFirewallProfile -PolicyStore ActiveStore | Where-Object Enabled -ne True) {
+              throw "Windows Firewall is disabled"
+            }
+            Get-NetFirewallRule -Name $rule.Name -PolicyStore ActiveStore -ErrorAction Stop
+            .\kakuji.exe --version
+            if ($LASTEXITCODE) { throw "Version check failed" }
+            cmd.exe /d /c '.\kakuji.exe run image.tar < NUL > out 2> err'
+            if ($LASTEXITCODE -or (Get-Content out -Raw).Trim() -ne "guest ready" -or (Get-Item err).Length) {
+              throw "Tar boot failed"
+            }
+            cmd.exe /d /c '.\kakuji.exe prepare < image.tar > image.kakuji'
+            if ($LASTEXITCODE) { throw "Prepare failed" }
+            .\kakuji.exe prepare image.tar -o "local image.kakuji"
+            if ($LASTEXITCODE -or (Get-FileHash "local image.kakuji").Hash -ne (Get-FileHash image.kakuji).Hash) {
+              throw "File and stream outputs differ"
+            }
+            [IO.File]::WriteAllBytes("$PWD/input", [byte[]]((0..255) * 1024))
+            cmd.exe /d /c '.\kakuji.exe run --memory 256M -e SMOKE=windows image.kakuji -- /smoke pipe < input > out 2> err'
+            if ($LASTEXITCODE -or (Get-Item err).Length -or (Get-FileHash input).Hash -ne (Get-FileHash out).Hash) {
+              throw "Binary I/O failed"
+            }
+            cmd.exe /d /c '.\kakuji.exe run image.kakuji -- /smoke prepared < NUL > out 2> err'
+            if ($LASTEXITCODE -ne 23 -or (Get-Item out).Length -or (Get-Content err -Raw).Trim() -ne "prepared guest") {
+              throw "Prepared boot failed"
+            }
+            $global:LASTEXITCODE = 0
+          } finally {
+            Remove-NetFirewallRule -Name $rule.Name
+          }
+
   release:
     name: Create GitHub Release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, windows-smoke]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -539,7 +704,8 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          assets=(kakuji-linux-arm64.zip kakuji-linux-x86_64.zip kakuji-macos-arm64.zip kakuji-source-with-linux.tar.gz)
+          assets=(kakuji-linux-arm64.zip kakuji-linux-x86_64.zip kakuji-macos-arm64.zip
+                  kakuji-windows-x86_64.zip kakuji-windows-arm64.zip kakuji-source-with-linux.tar.gz)
           sha256sum "${assets[@]}" > SHA256SUMS
           options=(--draft)
           if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then

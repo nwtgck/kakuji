@@ -178,6 +178,8 @@ fn inspect() -> io::Result<String> {
         (HOST, "aarch64-unknown-linux-musl"),
         (HOST, "x86_64-unknown-linux-musl"),
         (HOST, "aarch64-apple-darwin"),
+        (HOST, "x86_64-pc-windows-gnullvm"),
+        (HOST, "aarch64-pc-windows-gnullvm"),
         ("guest/init/Cargo.toml", "aarch64-unknown-linux-musl"),
         (TOOL, "aarch64-unknown-linux-gnu"),
     ] {

@@ -2,13 +2,31 @@
 
 [Back to Kakuji](../README.md) · [Build and test](development.md)
 
-- [Local images](#local-images), [raw filesystems](#raw-filesystems), [prepared images](#prepared-images) and [registries](#use-a-named-image)
+- [Windows](#windows), [local images](#local-images), [raw filesystems](#raw-filesystems), [prepared images](#prepared-images) and [registries](#use-a-named-image)
 - [Commands and terminals](#commands-and-terminals), [environment variables](#guest-environment-variables), [memory and CPUs](#memory-and-cpus), [temporary disks](#temporary-disk) and [keeping changes](#keep-changes-between-runs)
 - [Host files](#share-host-files), [outbound access](#outbound-network-access) and [port forwarding](#port-forwarding)
 - [Guest mounts and FUSE](#mount-a-directory-inside-the-guest), [disk images](#mount-a-disk-image), [namespaces and cgroups](#use-namespaces-and-cgroups) and [TUN/TAP](#create-a-virtual-network-interface-inside-a-guest)
 - [Control and exec](#run-another-command-in-a-guest), [stdio](#control-a-guest-over-standard-input-and-output) and [the browser GUI](#browser-gui)
 - [Event log](#guest-event-log) and [profiling](#guest-profiling)
 - [CLI help](#cli-help)
+
+## Windows
+
+Look for `kakuji-windows-x86_64.zip` or `kakuji-windows-arm64.zip` in the [release assets](https://github.com/nwtgck/kakuji/releases) or [Actions artifacts](https://github.com/nwtgck/kakuji/actions/workflows/build.yml). Extract the ZIP. The executable contains the Linux kernel and init program. You can move `kakuji.exe` on its own.
+
+Both Windows builds run **Linux ARM64** applications. Save a `linux/arm64` image on any machine with Docker using the [local image instructions](#local-images). Copy the tar to Windows, then run these commands in PowerShell from the directory containing the executable and the tar.
+
+```powershell
+.\kakuji.exe run .\app.tar python3 -c "print(6 * 7)"
+.\kakuji.exe prepare .\app.tar -o .\app.kakuji
+.\kakuji.exe run --memory 1G .\app.kakuji -- sh -c "uname -m"
+```
+
+Use `-o` with a new filename to avoid shell conversion of binary output. Docker archives can be plain, gzip or Zstandard. You can also run [raw ext4 and Btrfs images](#raw-filesystems) with a disposable writable layer.
+
+- The guest has 1 GiB of RAM by default. The temporary disk defaults to 256 MiB and may occupy its full size on the host. Change these limits with `--memory` and `--disk`.
+- Standard input, output and error are separate byte streams. Terminal emulation and job control are unavailable. Use pipes or files for binary data.
+- Windows supports local [`run`](../src/cli/test/resources/windows/help_kakuji_run.txt) and [`prepare`](../src/cli/test/resources/windows/help_kakuji_prepare.txt). Named images, container commands, persistent writes, host mounts, external networking, Control and the browser GUI are unavailable. The CLI rejects unsupported options.
 
 ## Local images
 
