@@ -5,8 +5,8 @@ use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 
+use super::rootfs::Timespec;
 use anyhow::Context as _;
-use rustix::fs::Timespec;
 
 use super::archive::MAX_JSON_BYTES;
 use super::launch::ImageConfig;

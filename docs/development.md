@@ -104,6 +104,25 @@ cargo build --release --locked
 ./target/aarch64-apple-darwin/release/kakuji run --tty ./app.tar -- sh
 ```
 
+### Cross-compile for Windows x64 and ARM64
+
+Build the Linux ARM64 guest once as above. Both Windows targets use the same artifacts. Install [LLVM-MinGW](https://github.com/mstorsjo/llvm-mingw/releases/tag/20261215) for the Linux build host and add its `bin` directory to `PATH`. The [workflow](../.github/workflows/build.yml) pins the Linux ARM64 UCRT package and verifies its checksum.
+
+```bash
+rustup target add x86_64-pc-windows-gnullvm aarch64-pc-windows-gnullvm
+for arch in x86_64 aarch64; do
+    target="$arch-pc-windows-gnullvm"
+    triple=${target//-/_}
+    env "CC_$triple=$arch-w64-mingw32-clang" "AR_$triple=llvm-ar" \
+        "CARGO_TARGET_${triple^^}_LINKER=$arch-w64-mingw32-clang" \
+        CARGO_PROFILE_RELEASE_STRIP=symbols \
+        cargo build --release --locked --target "$target" --bin kakuji
+    llvm-readobj --file-header --coff-imports "target/$target/release/kakuji.exe"
+done
+```
+
+CI builds and packages the executables in Linux containers with networking disabled. Each Windows runner downloads its ZIP and boots the test image with the extracted executable. A Windows Firewall rule blocks outbound traffic for that executable during the test. The rule does not cover loopback or other processes. See [Windows usage](usage.md#windows) for the supported commands.
+
 ## Dependency licenses
 
 Run the same offline [license check](distribution/licenses.md) as CI after changing dependencies or features. It works without guest artifacts.

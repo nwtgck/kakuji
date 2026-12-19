@@ -66,9 +66,9 @@ enum Stop {
     Queue(virtio::QueueError),
     #[cfg(not(kakuji_probe))]
     Mapping(std::io::Error),
-    #[cfg(not(kakuji_probe))]
+    #[cfg(all(unix, not(kakuji_probe)))]
     Loading(Box<MachineError>),
-    #[cfg(not(kakuji_probe))]
+    #[cfg(all(unix, not(kakuji_probe)))]
     ShareNotification(std::io::Error),
     Serial(std::io::Error),
 }
@@ -79,13 +79,13 @@ impl std::fmt::Display for Stop {
             Self::Fault(va, access, status) => write!(f, "{access:?} fault {status} at {va:#x}"),
             #[cfg(kernel_translation)]
             Self::Untranslated(word) => write!(f, "untranslated kernel instruction {word:#x}"),
-            #[cfg(not(kakuji_probe))]
+            #[cfg(all(unix, not(kakuji_probe)))]
             Self::Loading(error) => write!(f, "{error}"),
             Self::Physical(addr) => write!(f, "bus fault at {addr:#x}"),
             Self::MisalignedPc(addr) => write!(f, "misaligned {addr:#x}"),
             #[cfg(not(kakuji_probe))]
             Self::Mapping(e) => write!(f, "mapping guest memory: {e}"),
-            #[cfg(not(kakuji_probe))]
+            #[cfg(all(unix, not(kakuji_probe)))]
             Self::ShareNotification(e) => write!(f, "reading shared filesystem notifications: {e}"),
             Self::Serial(e) => write!(f, "serial output failed: {e}"),
             Self::Queue(error) => write!(f, "invalid virtqueue: {error:?}"),

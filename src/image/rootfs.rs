@@ -6,7 +6,14 @@ use std::io::{self, BufRead as _, BufReader, BufWriter, Read, Seek as _, SeekFro
 
 use anyhow::Context as _;
 use flate2::bufread::MultiGzDecoder;
-use rustix::fs::Timespec;
+#[cfg(unix)]
+pub(super) use rustix::fs::Timespec;
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Timespec {
+    pub tv_sec: i64,
+    pub tv_nsec: i64,
+}
 
 pub(super) const REGULAR: u16 = 0o100000;
 pub(super) const DIRECTORY: u16 = 0o040000;
@@ -435,7 +442,7 @@ fn pax_time(value: &str) -> ImageResult<Timespec> {
     );
     let mut tv_nsec = 0;
     for digit in fraction.bytes().chain(std::iter::repeat(b'0')).take(9) {
-        tv_nsec = tv_nsec * 10 + rustix::fs::Nsecs::from(digit - b'0');
+        tv_nsec = tv_nsec * 10 + i64::from(digit - b'0');
     }
     if whole.starts_with('-') && tv_nsec != 0 {
         tv_sec = tv_sec

@@ -2,13 +2,16 @@
 
 mod artifacts;
 mod cli;
+#[cfg(unix)]
 mod control;
 mod diagnostic;
+#[cfg(unix)]
 mod framed;
 mod guest;
 mod host;
 mod image;
 mod machine;
+#[cfg(unix)]
 mod network;
 
 #[doc(hidden)]

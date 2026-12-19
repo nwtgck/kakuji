@@ -1,6 +1,7 @@
 //! Optional observation of the virtual CPU and console. No Linux decisions
 //! depend on these readings. In particular, never walk a guest mapping mutably.
 use super::{ALIGNMENT_FAULT, Access, Interpreter};
+#[cfg(unix)]
 use crate::control::bridge::EventChannel;
 use crate::guest::diagnostic::JsonLines;
 use crate::machine::console::Console;
@@ -12,12 +13,15 @@ include!(crate::artifacts::artifact_path!("observation.rs"));
 
 pub(in crate::machine) struct Diagnostics {
     events: Option<JsonLines>,
+    #[cfg(unix)]
     network: Option<File>,
+    #[cfg(unix)]
     control: Option<EventChannel>,
     profile: Option<Box<Profile>>,
 }
 
 impl Diagnostics {
+    #[cfg(unix)]
     pub(in crate::machine) fn new(
         events: Option<(File, crate::host::process::WorkerReady)>,
         profile: Option<File>,
@@ -45,6 +49,15 @@ impl Diagnostics {
         }
     }
 
+    #[cfg(windows)]
+    pub(in crate::machine) fn local(events: Option<File>, profile: Option<File>) -> Self {
+        let start = Instant::now();
+        Self {
+            events: events.map(|file| JsonLines::new(file, "event log", start)),
+            profile: profile.map(|file| Box::new(Profile::new(file, start, false))),
+        }
+    }
+
     pub(in crate::machine) fn enabled(&self) -> bool {
         // Network-only subscriptions are serviced at I/O boundaries. They
         // must not turn on per-instruction CPU observation.
@@ -53,10 +66,12 @@ impl Diagnostics {
         }) || self.profile.is_some()
     }
 
+    #[cfg(unix)]
     pub(super) fn poll_control(&self) -> Option<rustix::event::PollFd<'_>> {
         self.control.as_ref().map(EventChannel::poll_fd)
     }
 
+    #[cfg(unix)]
     pub(super) fn service_control(&mut self) -> bool {
         if let (Some(source), Some(log)) = (&self.network, &self.events)
             && log.enabled_for("network.denied")
@@ -140,6 +155,7 @@ impl Diagnostics {
     }
 
     pub(in crate::machine) fn finish(&mut self, exit: Option<u8>) {
+        #[cfg(unix)]
         self.service_control();
         if let Some(p) = &mut self.profile {
             p.report("profile.finish", exit);
@@ -392,6 +408,7 @@ impl Profile {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn control_switches_observation_only_after_explicit_subscription() -> std::io::Result<()> {
     use std::io::{Read as _, Write as _};

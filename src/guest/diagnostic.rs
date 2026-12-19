@@ -9,6 +9,7 @@ use serde::Serialize;
 // the guest descriptor table. One scheduler writes events across fork/exec.
 pub(crate) struct JsonLines {
     file: Option<File>,
+    #[cfg(unix)]
     observer: Option<std::rc::Rc<crate::control::observe::Observer>>,
     kind: &'static str,
     pub(crate) start: Instant,
@@ -19,6 +20,7 @@ impl JsonLines {
     pub(crate) fn new(file: File, kind: &'static str, start: Instant) -> Self {
         Self {
             file: Some(file),
+            #[cfg(unix)]
             observer: None,
             kind,
             start,
@@ -26,6 +28,7 @@ impl JsonLines {
         }
     }
 
+    #[cfg(unix)]
     pub(crate) fn events(
         events: Option<(File, crate::host::process::WorkerReady)>,
         observer: Option<std::rc::Rc<crate::control::observe::Observer>>,
@@ -49,16 +52,25 @@ impl JsonLines {
     }
 
     pub(crate) fn enabled(&self) -> bool {
-        (self.file.is_some() && !self.failed.get())
-            || self.observer.as_ref().is_some_and(|sink| sink.enabled())
+        #[cfg(unix)]
+        if self.observer.as_ref().is_some_and(|sink| sink.enabled()) {
+            return true;
+        }
+        self.file.is_some() && !self.failed.get()
     }
 
     pub(crate) fn enabled_for(&self, event: &str) -> bool {
-        (self.file.is_some() && !self.failed.get())
-            || self
-                .observer
-                .as_ref()
-                .is_some_and(|sink| sink.enabled_for(event))
+        #[cfg(unix)]
+        if self
+            .observer
+            .as_ref()
+            .is_some_and(|sink| sink.enabled_for(event))
+        {
+            return true;
+        }
+        #[cfg(windows)]
+        let _ = event;
+        self.file.is_some() && !self.failed.get()
     }
 
     pub(crate) fn record(&self, record: impl Serialize) {
@@ -82,6 +94,9 @@ impl JsonLines {
 
     fn write(&self, record: impl Serialize, generation: Option<u64>) -> std::io::Result<()> {
         let mut line = serde_json::to_vec(&record)?;
+        #[cfg(windows)]
+        let _ = generation;
+        #[cfg(unix)]
         if let Some(observer) = &self.observer {
             observer.record(&line, generation);
         }

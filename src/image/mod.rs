@@ -8,12 +8,17 @@ mod sha256;
 
 pub(crate) mod disk;
 mod launch;
+#[cfg(unix)]
 mod pipeline;
 mod prepared;
+#[cfg(unix)]
 pub(crate) mod registry;
 mod rootfs;
+#[cfg(unix)]
 pub(crate) use archive::inflate;
+#[cfg(unix)]
 pub(crate) use archive::transfer::build::BuildImage;
+#[cfg(unix)]
 pub(crate) use pipeline::{Stream, can_overlap, stream_image, stream_with_ahead};
 
 use std::ffi::OsString;
@@ -27,6 +32,7 @@ use archive::Image;
 pub(crate) use launch::Launch;
 use rootfs::{Content, ImageNode, ImageRootfs};
 
+#[cfg(unix)]
 fn regular_file_size(file: &File) -> ImageResult<u64> {
     let metadata = rustix::fs::fstat(file)?;
     ensure!(
@@ -34,6 +40,13 @@ fn regular_file_size(file: &File) -> ImageResult<u64> {
         "Expected a regular local image file"
     );
     Ok(u64::try_from(metadata.st_size)?)
+}
+
+#[cfg(windows)]
+fn regular_file_size(file: &File) -> ImageResult<u64> {
+    let metadata = file.metadata()?;
+    ensure!(metadata.is_file(), "Expected a regular local image file");
+    Ok(metadata.len())
 }
 
 fn has_prepared_signature(file: &mut File) -> ImageResult<bool> {
@@ -84,11 +97,20 @@ pub(crate) fn load(
     Ok((config.launch(command, idle)?, rootfs))
 }
 
+#[cfg(windows)]
+pub(crate) fn copy_archive(input: impl io::Read, output: &mut File) -> ImageResult<()> {
+    let limit = archive::MAX_ARCHIVE_BYTES;
+    let count = io::copy(&mut input.take(limit + 1), output)?;
+    ensure!(count <= limit, "Expected an image tar of at most 8 GiB");
+    Ok(())
+}
+
 pub(crate) fn prepare(file: File, spool: File, output: impl Write) -> ImageResult<()> {
     let (config, rootfs) = Image::open(file)?.extract(spool)?;
     prepared::write(config, rootfs, output)
 }
 
+#[cfg(unix)]
 pub(crate) fn copy_prepared(mut file: File, mut output: impl Write) -> ImageResult<()> {
     let size = regular_file_size(&file)?;
     ensure!(

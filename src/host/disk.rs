@@ -1,11 +1,16 @@
 //! Provide a sparse volume for the guest's OverlayFS upper and work
 //! directories. Linux owns all filesystem operations after boot.
+#[cfg(unix)]
 use rustix::fs::{Mode, OFlags};
-use std::fs::{File, TryLockError};
+use std::fs::File;
+use std::fs::TryLockError;
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::{FileExt, MetadataExt};
+#[cfg(unix)]
 use std::path::Path;
 
+#[cfg(unix)]
 pub(crate) const DEFAULT_DISK: u64 = 64 << 30;
 pub(crate) const DISK_RANGE: std::ops::RangeInclusive<u64> = (64 << 20)..=(1 << 40);
 
@@ -84,6 +89,7 @@ pub(crate) fn probe(file: &File) -> io::Result<Option<DiskFs>> {
     Ok(fs)
 }
 
+#[cfg(unix)]
 fn exclusive(path: &Path) -> io::Result<File> {
     let flags =
         OFlags::RDWR | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::NOCTTY;
@@ -100,6 +106,7 @@ fn exclusive(path: &Path) -> io::Result<File> {
 
 // TODO: consider tar archives and prepared images once their changes
 // can be written back safely. Never initialize or resize the source.
+#[cfg(unix)]
 pub(crate) fn in_place(path: &Path) -> io::Result<(File, DiskFs)> {
     let file = exclusive(path)?;
     let bytes = file.metadata()?.len();
@@ -114,6 +121,7 @@ pub(crate) fn in_place(path: &Path) -> io::Result<(File, DiskFs)> {
     ))
 }
 
+#[cfg(unix)]
 pub(crate) fn open(
     path: &Path,
     size: Option<u64>,
@@ -149,6 +157,7 @@ pub(crate) fn open(
     Ok((file, found))
 }
 
+#[cfg(unix)]
 fn create_persistent(path: &Path, bytes: u64, fs: DiskFs) -> io::Result<(File, DiskFs)> {
     check_capacity(bytes)?;
     // Format a private file in the same directory, then publish it
@@ -167,6 +176,7 @@ fn create_persistent(path: &Path, bytes: u64, fs: DiskFs) -> io::Result<(File, D
     Ok((file, fs))
 }
 
+#[cfg(unix)]
 fn set_sparse_capacity(file: &File, bytes: u64) -> io::Result<()> {
     // A user's disk can reside on a filesystem that fills
     // gaps with allocated zeroes. Check a small gap on the same file before
@@ -181,6 +191,16 @@ fn set_sparse_capacity(file: &File, bytes: u64) -> io::Result<()> {
         ));
     }
     file.set_len(0)?;
+    file.set_len(bytes)
+}
+
+// File extension may allocate real space on Windows. Keep the temporary
+// volume small instead of assuming a sparse file is available.
+#[cfg(windows)]
+pub(crate) const DEFAULT_DISK: u64 = 256 << 20;
+
+#[cfg(windows)]
+fn set_sparse_capacity(file: &File, bytes: u64) -> io::Result<()> {
     file.set_len(bytes)
 }
 
@@ -200,5 +220,5 @@ fn put32(dst: &mut [u8], offset: usize, value: u32) {
     dst[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod test;

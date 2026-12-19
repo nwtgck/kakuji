@@ -5,13 +5,22 @@
 use super::Stop;
 use super::ram::Ram;
 use super::virtio::{Action, Memory, QueueError, Transport};
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::io::Errno;
-use rustix::termios::tcgetwinsize;
+#[cfg(unix)]
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    io::Errno,
+    termios::tcgetwinsize,
+};
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::io::{Seek, SeekFrom};
+#[cfg(windows)]
+mod windows;
+#[cfg(unix)]
 use std::os::fd::BorrowedFd;
+#[cfg(unix)]
 use std::rc::Rc;
 
 pub(super) const IRQ: u32 = 49;
@@ -27,7 +36,7 @@ const FIRST_RX: usize = 2 * (FIRST_CHANNEL as usize + 1);
 const QUEUES: usize = FIRST_RX + 2 * CHANNELS;
 const OUTPUT_QUEUES: [usize; 3] = [1, 5, 7];
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "test/console.rs"]
 mod test;
 
@@ -41,6 +50,7 @@ struct Channel {
 }
 
 impl Channel {
+    #[cfg(unix)]
     fn new(stream: File) -> Self {
         Self {
             stream,
@@ -90,8 +100,13 @@ pub(super) struct Console {
     outputs: [Output; 3],
     control: VecDeque<Vec<u8>>,
     tty: bool,
+    #[cfg(windows)]
+    input: windows::Input,
+    #[cfg(unix)]
     input: Rc<File>,
+    #[cfg(unix)]
     initial_position: Option<u64>,
+    #[cfg(unix)]
     readable: bool,
     opened: bool,
     closed: bool,
@@ -100,6 +115,7 @@ pub(super) struct Console {
 }
 
 impl Console {
+    #[cfg(unix)]
     pub fn new(
         input: File,
         readable: bool,
@@ -132,7 +148,9 @@ impl Console {
 
     // Keep regular input off port 0. Speculative reads from a stream would
     // move the caller's file offset past the last byte consumed by Linux.
+    #[cfg(unix)]
     pub(super) fn regular_input(&mut self) -> io::Result<Option<super::shares::RegularInput>> {
+        #[cfg(unix)]
         use rustix::fs::{FileType, fstat};
 
         if self.tty
@@ -150,6 +168,7 @@ impl Console {
         )))
     }
 
+    #[cfg(unix)]
     pub(super) fn streams(&mut self, read_only: [bool; 2], reserved: bool) -> [u8; 3] {
         use crate::guest::streams::*;
         if self.tty {
@@ -173,6 +192,7 @@ impl Console {
         modes
     }
 
+    #[cfg(unix)]
     fn restore_position(&self, bytes: &[u8]) -> Result<(), Stop> {
         let (Some(start), Ok(bytes)) = (self.initial_position, bytes.try_into()) else {
             return Err(Stop::Queue(QueueError::RequestLayout));
@@ -353,11 +373,15 @@ impl Console {
                 }
                 9 if matches!(data.len(), 1 | 9) && self.status.is_none() => {
                     if data.len() == 9 {
+                        #[cfg(unix)]
                         self.restore_position(&data[1..])?;
+                        #[cfg(windows)]
+                        return Err(Stop::Queue(QueueError::RequestLayout));
                     }
                     self.status = Some(data[0]);
                     // Linux can power off immediately after the final status
                     // write, even if some earlier descriptors are still live.
+                    #[cfg(unix)]
                     self.drain_outputs(mem)?;
                 }
                 q if q >= FIRST_RX && q & 1 != 0 => {
@@ -422,6 +446,7 @@ impl Console {
         Ok(())
     }
 
+    #[cfg(unix)]
     fn drain_outputs(&mut self, mem: &mut Memory<'_>) -> Result<(), Stop> {
         while self.outputs.iter().any(|o| o.pending.is_some()) {
             let mut writable = self
@@ -489,6 +514,7 @@ impl Console {
     // WFI can be interrupted by any live channel, including control and
     // display when stdin is closed. Do not spin on a readable descriptor
     // until Linux has offered a receive buffer for it.
+    #[cfg(unix)]
     pub fn wait_for_io(
         &mut self,
         base: u64,
@@ -573,6 +599,7 @@ impl Console {
         if !self.opened || self.closed {
             return Ok(());
         }
+        #[cfg(unix)]
         if self.tty
             && let Ok(window) = tcgetwinsize(rustix::stdio::stdout())
         {
@@ -586,22 +613,30 @@ impl Console {
         let Some(item) = self.bus.pending(&mem, 0)? else {
             return Ok(());
         };
-        let mut polls = [PollFd::new(self.input.as_ref(), PollFlags::IN)];
-        let timeout = Timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        if self.readable {
-            match poll(&mut polls, Some(&timeout)) {
-                Ok(0) | Err(Errno::INTR) => return Ok(()),
-                Ok(_) => {}
-                Err(e) => return Err(Stop::Serial(e.into())),
+        #[cfg(windows)]
+        if !self.input.ready(std::time::Duration::ZERO)? {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            let mut polls = [PollFd::new(self.input.as_ref(), PollFlags::IN)];
+            let timeout = Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            if self.readable {
+                match poll(&mut polls, Some(&timeout)) {
+                    Ok(0) | Err(Errno::INTR) => return Ok(()),
+                    Ok(_) => {}
+                    Err(e) => return Err(Stop::Serial(e.into())),
+                }
             }
         }
         let range = input_range(&self.bus.queues[0], &mem, item.head)?;
         let window = mem.data.window_mut(range.start)?;
         let count = range.len().min(window.len());
         let target = &mut window[..count];
+        #[cfg(unix)]
         let read = if !self.readable {
             0
         } else {
@@ -611,6 +646,8 @@ impl Console {
                 Err(e) => return Err(Stop::Serial(e)),
             }
         };
+        #[cfg(windows)]
+        let read = self.input.copy(target);
         if read == 0 {
             self.closed = true;
             self.event(0, PORT_OPEN, 0)?;
@@ -642,23 +679,30 @@ fn input_range(
 // the port that carries additional executions.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum PipeState {
+    #[cfg(unix)]
     Other,
     Connected,
     Closed,
 }
 
+#[cfg(unix)]
 fn disconnected(fd: &PollFd<'_>) -> bool {
     fd.revents().intersects(PollFlags::ERR | PollFlags::HUP)
 }
 
 struct Output {
+    #[cfg(unix)]
     fd: BorrowedFd<'static>,
+    #[cfg(unix)]
     probe: bool,
     opened: bool,
     pipe: PipeState,
+    #[cfg(windows)]
+    stderr: bool,
     pending: Option<usize>,
 }
 
+#[cfg(unix)]
 impl Output {
     fn new(fd: BorrowedFd<'static>, probe: bool) -> Self {
         Self {
@@ -672,6 +716,7 @@ impl Output {
 
     fn kind(&mut self) -> u8 {
         use crate::guest::streams::*;
+        #[cfg(unix)]
         use rustix::fs::{FileType, fstat};
         let Ok(stat) = fstat(self.fd) else {
             return PIPE;

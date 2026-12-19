@@ -1,5 +1,7 @@
+#[cfg(unix)]
 pub(crate) mod account;
 pub(crate) mod diagnostic;
+#[cfg(unix)]
 pub(crate) mod layer;
 pub(crate) mod streams;
 #[cfg(test)]
@@ -84,6 +86,7 @@ fn guest_environment<'a>(
 // A terminal command can have the opposite TTY mode from the main process.
 // Preserve the difference between an implicit TERM and an explicit value
 // (including TERM=xterm, an empty value or a request to remove it).
+#[cfg(any(test, unix))]
 pub(crate) fn control_settings(
     image: &[String],
     overrides: &crate::host::environment::GuestEnv,

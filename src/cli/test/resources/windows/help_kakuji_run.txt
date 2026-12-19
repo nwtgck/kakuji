@@ -1,0 +1,18 @@
+Run a local image with separate stdin, stdout and stderr
+
+Usage: kakuji run [OPTIONS] <SOURCE> [COMMAND]...
+
+Arguments:
+  <SOURCE>      Local linux/arm64 Docker tar (plain, gzip or zstd), prepared image, or raw ext4 or Btrfs filesystem
+  [COMMAND]...  Replace the image's Cmd
+
+Options:
+  -e, --env <NAME[=VALUE]>  Set a guest variable, or inherit it from the host by name. Repeatable
+      --no-tty              Keep guest streams separate (always enabled on Windows)
+      --memory <SIZE>       Limit guest RAM (64 MiB to 64 GiB in bytes, K, M, or G)
+      --host-cpus <COUNT>   Max host CPUs executing guest instructions at once. The runtime currently uses one [default: 1]
+      --disk <SIZE>         Set the temporary disk size. Defaults to 256 MiB and may use real disk space
+      --disk-fs <TYPE>      Choose the filesystem for guest changes [default: ext4] [possible values: ext4, btrfs]
+      --event-log <PATH>    Write guest events as JSON Lines to a new file
+      --profile <PATH>      Write guest timing and syscall statistics to a new JSON Lines file
+  -h, --help                Print help

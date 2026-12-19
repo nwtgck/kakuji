@@ -3,8 +3,11 @@
 use super::Stop;
 use super::ram::Ram;
 use super::virtio::*;
+#[cfg(windows)]
+use crate::host::FileExt as _;
 use std::fs::File;
 use std::ops::Range;
+#[cfg(unix)]
 use std::os::unix::fs::FileExt as _;
 
 pub(super) const IRQ: u32 = 48;
@@ -129,9 +132,9 @@ impl Block {
     }
 
     pub fn open(file: File) -> std::io::Result<Self> {
-        #[cfg(kakuji_probe)]
+        #[cfg(any(windows, kakuji_probe))]
         let len = file.metadata()?.len();
-        #[cfg(not(kakuji_probe))]
+        #[cfg(all(unix, not(kakuji_probe)))]
         let len = rustix::fs::fstat(&file)?.st_size as u64;
         if len == 0 || len % SECTOR != 0 {
             return Err(std::io::Error::new(
@@ -144,6 +147,9 @@ impl Block {
 
     #[cfg(not(kakuji_probe))]
     pub fn writable(file: File, persistent: bool) -> std::io::Result<Self> {
+        #[cfg(windows)]
+        let len = file.metadata()?.len() as i64;
+        #[cfg(unix)]
         let len = rustix::fs::fstat(&file)?.st_size;
         if len <= 0 || len % SECTOR as i64 != 0 {
             return Err(std::io::Error::new(

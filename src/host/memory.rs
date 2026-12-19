@@ -4,7 +4,7 @@ const MIN_GUEST_MEMORY: u64 = 64 << 20;
 pub(crate) const GUEST_MEMORY_RANGE: std::ops::RangeInclusive<u64> = MIN_GUEST_MEMORY..=64 * GIB;
 const FALLBACK_GUEST_MEMORY: u64 = GIB;
 
-pub(super) fn default_guest_memory() -> u64 {
+pub(crate) fn default_guest_memory() -> u64 {
     guest_limit(host_memory())
 }
 

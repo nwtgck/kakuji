@@ -1,12 +1,15 @@
 mod ahead;
+#[cfg(unix)]
 pub(in crate::image) mod transfer;
 use crate::diagnostic::ensure;
+use crate::host::FileExt as _;
 use crate::image::{ImageError, ImageResult};
+#[cfg(unix)]
 pub(crate) use ahead::inflate;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Take};
-use std::os::unix::fs::FileExt as _;
+#[cfg(unix)]
 pub(super) use transfer::Writer;
 
 use crate::image::sha256::Sha256;
@@ -20,6 +23,7 @@ pub(super) const MAX_ARCHIVE_BYTES: u64 = 8 << 30;
 const MAX_ARCHIVE_MEMBERS: usize = 8192;
 pub(super) const MAX_JSON_BYTES: u64 = 1024 * 1024;
 pub(super) const MAX_LAYERS: usize = 64;
+#[cfg(unix)]
 pub(super) const MAX_IMAGES: usize = 64;
 
 #[derive(Deserialize, Serialize)]
@@ -214,10 +218,12 @@ impl Image {
     }
 }
 
+#[cfg(unix)]
 pub(super) fn member_size(size: u64) -> u64 {
     512 + size.div_ceil(512) * 512
 }
 
+#[cfg(unix)]
 pub(super) fn append(
     archive: &mut tar::Builder<impl io::Write>,
     path: &str,

@@ -26,11 +26,13 @@ impl DiagnosticError {
 // Only for internal state that must exist by construction. A missing
 // guest resource belongs to the guest's normal error path. Accepting
 // only Option here prevents erasing the cause of a failed Result.
+#[cfg(unix)]
 pub(crate) trait Required<T> {
     #[track_caller]
     fn or_invariant(self, message: &'static str) -> Result<T, DiagnosticError>;
 }
 
+#[cfg(unix)]
 impl<T> Required<T> for Option<T> {
     #[track_caller]
     fn or_invariant(self, message: &'static str) -> Result<T, DiagnosticError> {

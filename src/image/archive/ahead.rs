@@ -4,11 +4,14 @@
 //! its SHA-256 and decoded byte count only after all writes have finished.
 //! No reply means the ordinary loader must restart at offset zero.
 
+use crate::host::FileExt as _;
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
-use std::os::unix::fs::FileExt as _;
 
-use super::{Image, MAX_ARCHIVE_BYTES};
+use super::Image;
+#[cfg(unix)]
+use super::MAX_ARCHIVE_BYTES;
+#[cfg(unix)]
 use crate::diagnostic::ensure;
 use crate::image::{
     ImageError, ImageResult, ImageRootfs,
@@ -166,11 +169,13 @@ impl Read for Positional {
     }
 }
 
+#[cfg(unix)]
 struct Prefix {
     file: File,
     offset: u64,
 }
 
+#[cfg(unix)]
 impl Write for Prefix {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         let n = self.file.write_at(data, self.offset)?;
@@ -182,6 +187,7 @@ impl Write for Prefix {
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn inflate(file: File, scratch: File, mut reply: File) -> ImageResult<()> {
     let mut value = [0; 8];
     reply.read_exact(&mut value)?;
@@ -229,6 +235,7 @@ pub(crate) fn inflate(file: File, scratch: File, mut reply: File) -> ImageResult
     Ok(())
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 mod test {
     use super::*;
