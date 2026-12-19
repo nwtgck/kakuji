@@ -305,6 +305,15 @@ In Docker, similar operations often require [relaxing the default security restr
 
 Kakuji means "each individually" in Japanese. The name also plays on *kaku* ("core") because each environment has its own Linux kernel.
 
+## Use cases
+
+- Run privileged Linux workloads without weakening your existing sandbox.
+- Give each AI agent its own Linux environment.
+- Experiment with Linux kernel features.
+- Test software across Linux distributions.
+- Spin up disposable development environments.
+- Run Linux applications on macOS.
+
 ## Philosophy
 
 ### Portable by design
