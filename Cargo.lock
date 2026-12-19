@@ -288,7 +288,7 @@ dependencies = [
 
 [[package]]
 name = "kakuji"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64",
