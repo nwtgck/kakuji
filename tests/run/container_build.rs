@@ -1,4 +1,4 @@
-use super::{KAKUJI_BIN, image};
+use super::{KAKUJI_BIN, images};
 use anyhow::{Context as _, ensure};
 use std::fs::{self, File};
 use std::io::Read;
@@ -91,11 +91,15 @@ CMD ["/renamed"]
 }
 
 #[test]
-#[ignore = "requires KAKUJI_TEST_IMAGE with a tagged arm64 Docker archive and sh, cat, ln, rm, dd and wc"]
 fn run_persists_guest_layers_across_build_save_and_load() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let home = dir.path();
-    let loaded = success(cli(home).args(["load", "-qi"]).arg(image()?).output()?)?;
+    let loaded = success(
+        cli(home)
+            .args(["load", "-qi"])
+            .arg(images::registry::alpine()?)
+            .output()?,
+    )?;
     let loaded = String::from_utf8(loaded)?;
     let base = loaded
         .lines()

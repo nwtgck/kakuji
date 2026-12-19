@@ -1,8 +1,8 @@
-use super::{Path, image, run};
+use super::{images, run};
 
 fn check(script: &str) -> anyhow::Result<()> {
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -11,7 +11,6 @@ fn check(script: &str) -> anyhow::Result<()> {
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn vectored_io_preserves_packet_boundaries() -> anyhow::Result<()> {
     check(
         r#"
@@ -42,7 +41,6 @@ for a, b in [udp(), socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM),
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn readv_splits_a_single_event_or_terminal_line() -> anyhow::Result<()> {
     check(
         r#"
@@ -87,7 +85,6 @@ os.close(master)
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn socket_copy_faults_preserve_streams_and_discard_unpeeked_packets() -> anyhow::Result<()> {
     check(
         r#"
@@ -155,7 +152,6 @@ for kind in ['tcp', 'udp', socket.SOCK_STREAM, socket.SOCK_SEQPACKET, socket.SOC
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn unix_control_messages_fail_in_order_without_transferring_files() -> anyhow::Result<()> {
     check(
         r#"
@@ -206,7 +202,6 @@ os.close(reader)
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn pwritev2_append_and_sync_apply_to_one_operation() -> anyhow::Result<()> {
     check(
         r#"
@@ -263,7 +258,6 @@ for append in (False, True):
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn pipe_vector_flags_are_per_call_and_survive_a_blocked_write() -> anyhow::Result<()> {
     check(
         r#"

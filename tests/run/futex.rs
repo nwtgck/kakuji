@@ -1,8 +1,8 @@
-use super::{Path, image, run};
+use super::{images, run};
 
 fn python(script: &str) -> anyhow::Result<()> {
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -12,7 +12,6 @@ fn python(script: &str) -> anyhow::Result<()> {
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn clone_vm_shares_private_futexes_and_vfork_only_parks_the_caller() -> anyhow::Result<()> {
     python(
         r#"
@@ -61,7 +60,6 @@ print('clone-vm-ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn futex_requeue_moves_waiters_without_waking_them() -> anyhow::Result<()> {
     python(
         r#"
@@ -119,7 +117,6 @@ with mmap.mmap(-1, 4096, flags=mmap.MAP_SHARED) as buf:
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn futex_wake_op_compares_the_original_signed_word() -> anyhow::Result<()> {
     python(
         r#"
@@ -155,7 +152,6 @@ assert second.value == 55
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image with robust pthread mutexes"]
 fn robust_mutexes_report_dead_thread_and_process_owners() -> anyhow::Result<()> {
     python(
         r#"
@@ -223,7 +219,6 @@ assert libc.pthread_mutexattr_destroy(attr) == 0
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn exec_clears_sibling_tid_and_wakes_a_shared_futex() -> anyhow::Result<()> {
     python(
         r#"
@@ -264,7 +259,6 @@ assert tid.value == 0
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image with robust pthread mutexes"]
 fn robust_list_access_tracks_peer_threads_and_dumpability_until_reaped() -> anyhow::Result<()> {
     super::run_unprivileged_python(
         r#"
@@ -333,7 +327,6 @@ head(pid, errno.ESRCH)
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn futex_waitv_validates_all_entries_and_reports_the_woken_index() -> anyhow::Result<()> {
     python(
         r#"

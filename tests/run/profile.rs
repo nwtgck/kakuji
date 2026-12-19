@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use serde_json::Value;
 
-use super::{image, runner};
+use super::{images, runner};
 
 fn rows(path: &Path) -> anyhow::Result<Vec<Value>> {
     let data = fs::read_to_string(path)?;
@@ -78,14 +78,13 @@ fn reports_image_load_failure_without_claiming_a_guest_exit() -> anyhow::Result<
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn can_read_a_live_profile_while_the_terminal_waits_for_input() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("profile.jsonl");
     let mut child = runner()
         .args(["--tty", "--profile"])
         .arg(&path)
-        .arg(image()?)
+        .arg(images::registry::python()?)
         .args([
             "--",
             "sh",
@@ -178,7 +177,6 @@ fn can_read_a_live_profile_while_the_terminal_waits_for_input() -> anyhow::Resul
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn profile_and_event_log_keep_separate_records() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let events = directory.path().join("events.jsonl");
@@ -201,7 +199,7 @@ print('private marker')
         .arg(&events)
         .arg("--profile")
         .arg(&profile)
-        .arg(image()?)
+        .arg(images::registry::python()?)
         .args(["--", "python3", "-S", "-c", script])
         .output()?;
     assert!(output.status.success(), "{output:?}");
@@ -238,7 +236,6 @@ print('private marker')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn host_cpu_limits_preserve_guest_topology_and_forked_memory() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let script = r#"
@@ -277,7 +274,7 @@ print(*struct.unpack_from('<3Q', shared))
         let output = std::process::Command::new(super::KAKUJI_BIN)
             .args(["run", "--host-cpus", &count.to_string(), "--profile"])
             .arg(&path)
-            .arg(image()?)
+            .arg(images::registry::python()?)
             .args(["--", "python3", "-S", "-c", script])
             .output()?;
         assert!(output.status.success(), "--host-cpus {count}: {output:?}");

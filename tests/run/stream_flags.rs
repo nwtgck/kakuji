@@ -1,7 +1,6 @@
-use super::{Path, image, run};
+use super::{images, run};
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn stream_flags_handle_split_writes_nonblocking_reads_and_eof() -> anyhow::Result<()> {
     let script = r#"
 import errno, os, select, signal, socket, time
@@ -77,7 +76,7 @@ for pair in (tcp, socket.socketpair):
         assert os.waitpid(pid, 0) == (pid, 0)
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -87,7 +86,6 @@ for pair in (tcp, socket.socketpair):
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn waitall_returns_partial_data_on_signals_and_file_transfers() -> anyhow::Result<()> {
     let script = r#"
 import array, os, signal, socket, time
@@ -127,7 +125,7 @@ with a, b:
     assert b.recv(1) == b'e'
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;

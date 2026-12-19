@@ -1,9 +1,8 @@
-use super::{Path, image, run, runner};
+use super::{Path, images, run, runner};
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn disk_file_reuses_overlay_state_with_a_tar_or_prepared_copy() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let dir = tempfile::tempdir()?;
     let copy = dir.path().join("copy");
     let out = std::process::Command::new(super::KAKUJI_BIN)
@@ -64,9 +63,8 @@ fn disk_file_reuses_overlay_state_with_a_tar_or_prepared_copy() -> anyhow::Resul
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn the_guest_disk_is_independent_of_ram_and_recovers_from_enospc() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"
 import errno, os, sys
 
@@ -123,7 +121,6 @@ assert open(path, 'rb').read() == b'usable'
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_additions_merge_with_the_image_and_disappear_at_exit() -> anyhow::Result<()> {
     let script = r#"
 import errno, os, subprocess, sys
@@ -194,7 +191,7 @@ fails(errno.EACCES, open, '/dev/kakuji-denied', 'w')
 fails(errno.EACCES, open, '/etc/kakuji-denied', 'w')
 fails(errno.EACCES, open, '/root/.kakuji-history', 'r')
 "#;
-    let image = image()?;
+    let image = images::registry::python()?;
     for program in [
         script,
         r#"
@@ -215,7 +212,6 @@ for path in ('/root/.kakuji-history', '/kakuji-moved', '/dev/kakuji-file', '/tmp
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_bind_preserves_names_inodes_and_mount_boundaries() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, errno, os
@@ -363,7 +359,7 @@ unmount(b'/target/point', error=errno.EPERM)
 print('ok')
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -374,7 +370,6 @@ print('ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn syncfs_checks_descriptors_on_guest_filesystems() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, errno, os
@@ -401,7 +396,7 @@ os.sync()
 assert open('/tmp/data', 'rb').read() == b'persist for this guest'
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -411,7 +406,6 @@ assert open('/tmp/data', 'rb').read() == b'persist for this guest'
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn copying_an_image_file_to_its_hard_link_preserves_the_contents() -> anyhow::Result<()> {
     let script = r#"
 import os, shutil, sys
@@ -447,7 +441,7 @@ for name in (source, alias):
     with open(name, 'rb') as f:
         assert f.read() == original
 "#;
-    let image = image()?;
+    let image = images::registry::python()?;
     for fs in ["ext4", "btrfs"] {
         let output = runner()
             .args(["--disk-fs", fs])
@@ -461,7 +455,6 @@ for name in (source, alias):
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn image_changes_follow_the_inode_and_disappear_with_the_guest() -> anyhow::Result<()> {
     let script = r#"
 import os, stat
@@ -511,7 +504,7 @@ assert not os.path.exists('/root')
 os.mkdir('/root')
 assert not os.listdir('/root')
 "#;
-    let image = image()?;
+    let image = images::registry::python()?;
     for program in [
         script,
         "import os; assert open('/etc/passwd', 'rb').read().startswith(b'root:') and not os.path.exists('/moved')",
@@ -528,7 +521,6 @@ assert not os.listdir('/root')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn image_pages_preserve_unwritten_bytes_and_zero_discarded_data() -> anyhow::Result<()> {
     let script = r#"
 import mmap, os
@@ -554,7 +546,7 @@ with open(path, 'r+b') as f:
     assert open(path, 'rb').read() == bytes(4096)
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -564,7 +556,6 @@ with open(path, 'r+b') as f:
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn faccessat_override_is_temporary_and_respects_effective_ids() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, errno, os, sys
@@ -613,7 +604,7 @@ access(439, path, flags=512, error=errno.EACCES)
 assert os.getresgid() == (0, 123, 0)
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -623,7 +614,6 @@ assert os.getresgid() == (0, 123, 0)
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn statx_matches_guest_metadata_for_paths_and_open_files() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, errno, os, struct, tempfile
@@ -673,7 +663,7 @@ with tempfile.TemporaryDirectory() as d:
     os.close(directory)
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -683,7 +673,6 @@ with tempfile.TemporaryDirectory() as d:
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn successful_changes_drop_only_applicable_setid_bits() -> anyhow::Result<()> {
     let script = r#"
 import errno, os, stat
@@ -720,7 +709,7 @@ os.unlink(name)
 print('setid-ok')
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -731,7 +720,6 @@ print('setid-ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn executable_excludes_writers_until_the_last_reference_closes() -> anyhow::Result<()> {
     let script = r#"
 import errno, os, subprocess, sys
@@ -773,7 +761,7 @@ subprocess.run(['./alias', '/dev/null'], check=True)
 print('ok')
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -784,7 +772,6 @@ print('ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn proc_exe_retains_the_executed_file_across_rename_unlink_and_exec() -> anyhow::Result<()> {
     let script = r#"
 import errno, os, sys
@@ -817,7 +804,7 @@ else:
 print('ok')
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -828,7 +815,6 @@ print('ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn relative_lookup_starts_at_the_held_directory_after_chmod_or_unlink() -> anyhow::Result<()> {
     let script = r#"
 import errno, os, tempfile
@@ -890,7 +876,7 @@ with tempfile.TemporaryDirectory(dir='/tmp') as top:
     os.chdir('/')
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -901,9 +887,8 @@ with tempfile.TemporaryDirectory(dir='/tmp') as top:
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 image with sh, cat, ln, readlink and rm"]
 fn persistent_disk_only_uses_kakuji_dns_while_networking_is_enabled() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let directory = tempfile::tempdir()?;
     for fs in ["ext4", "btrfs"] {
         let disk = directory.path().join(fs);

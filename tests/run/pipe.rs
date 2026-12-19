@@ -1,7 +1,6 @@
-use super::{Path, image, run};
+use super::{Path, images, run};
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn redirected_write_only_input_grants_neither_read_nor_write_access() -> anyhow::Result<()> {
     use std::io::{Seek as _, SeekFrom, Write as _};
 
@@ -37,7 +36,7 @@ assert os.read(r, 1) == b''
 "#;
     let result = super::runner()
         .arg("--no-tty")
-        .arg(image()?)
+        .arg(images::registry::python()?)
         .args(["--", "python3", "-S", "-c", script])
         .stdin(input.try_clone()?)
         .output()?;
@@ -48,11 +47,10 @@ assert os.read(r, 1) == b''
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn redirected_stream_errors_reach_the_calling_guest() -> anyhow::Result<()> {
     use std::fs::File;
 
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"
 import errno, os, sys
 
@@ -132,9 +130,8 @@ os.write(2, b'continued\n')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn closed_host_pipes_signal_only_the_guest_writer() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"
 import os, signal, sys
 
@@ -196,7 +193,6 @@ os.write(3 - fd, b'continued\n')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn read_only_host_outputs_do_not_expose_their_contents() -> anyhow::Result<()> {
     use std::io::Write as _;
     let mut source = tempfile::NamedTempFile::new()?;
@@ -213,7 +209,7 @@ else:
     raise AssertionError('unexpected write access')
 os.write(3 - fd, b'continued\n')
 "#;
-    let image = image()?;
+    let image = images::registry::python()?;
     for fd in ["1", "2"] {
         let mut command = super::runner();
         command
@@ -241,12 +237,11 @@ os.write(3 - fd, b'continued\n')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn a_departing_pipe_reader_disconnects_only_its_guest_stream() -> anyhow::Result<()> {
     use std::io::{Read as _, Write as _};
     use std::process::Stdio;
 
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"
 import os, select, signal, sys
 fd = int(sys.argv[1])
@@ -298,7 +293,6 @@ os.write(3 - fd, b'continued\n')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn packet_reads_and_poll_follow_pipe_slots() -> anyhow::Result<()> {
     let script = r#"
 import errno, fcntl, os, select, struct, termios
@@ -373,7 +367,7 @@ assert os.read(r, 1) == b''
 os.close(r)
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -383,7 +377,6 @@ os.close(r)
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn tee_preserves_the_source_and_packet_boundaries() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, errno, fcntl, os, select, signal
@@ -442,7 +435,7 @@ os.close(w)
 os.close(r)
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -452,7 +445,6 @@ os.close(r)
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn tee_waits_for_input_and_for_output_space() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, errno, fcntl, os, time
@@ -488,7 +480,7 @@ for fd in (r, s, t):
     os.close(fd)
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -498,7 +490,6 @@ for fd in (r, s, t):
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn splice_keeps_multi_page_datagrams_intact() -> anyhow::Result<()> {
     let script = r#"
 import os, socket
@@ -524,7 +515,7 @@ for family in (socket.AF_UNIX, socket.AF_INET):
             os.close(r)
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -534,7 +525,6 @@ for family in (socket.AF_UNIX, socket.AF_INET):
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn sleeping_io_survives_reuse_of_its_last_descriptor() -> anyhow::Result<()> {
     let script = r#"
 import os, fcntl, select, threading, time
@@ -602,7 +592,7 @@ for vector in (False, True):
         os.close(fd)
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -612,7 +602,6 @@ for vector in (False, True):
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn blocking_pipe_writes_resume_after_each_drain_and_report_interruptions() -> anyhow::Result<()> {
     let script = r#"
 import fcntl, os, signal, threading
@@ -671,7 +660,7 @@ for vector in (False, True):
     os.close(w)
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -681,7 +670,6 @@ for vector in (False, True):
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn fifo_poll_waits_for_the_first_writer_per_open_file_description() -> anyhow::Result<()> {
     let script = r#"
 import os, select, tempfile
@@ -728,7 +716,7 @@ with tempfile.TemporaryDirectory() as root:
     os.close(read)
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;

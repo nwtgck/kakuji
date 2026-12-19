@@ -1,4 +1,4 @@
-use super::{exfat_module, image, runner};
+use super::{images, runner};
 
 // Only the guest shell sees the disk image, loop device and mount point.
 const SCRIPT: &str = r#"
@@ -109,13 +109,13 @@ echo "$fs remounted and released"
 fn check_filesystem(fs: &str, mkfs_args: &[&str]) -> anyhow::Result<()> {
     let mut command = runner();
     if fs == "exfat" {
-        let mut module = exfat_module()?;
+        let mut module = images::exfat_module()?.into_os_string();
         module.push("=/exfat.ko");
         command.arg("--mount").arg(module);
     }
     let output = command
         .args(["--memory", "1G"])
-        .arg(image()?)
+        .arg(images::custom::debian_tools()?)
         .args(["--", "sh", "-euc", SCRIPT, "filesystem", fs])
         .args(mkfs_args)
         .output()?;
@@ -130,19 +130,16 @@ fn check_filesystem(fs: &str, mkfs_args: &[&str]) -> anyhow::Result<()> {
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 image with util-linux, coreutils, awk and e2fsprogs"]
 fn ext4_persists_files_across_loop_mounts() -> anyhow::Result<()> {
     check_filesystem("ext4", &[])
 }
 
 #[test]
-#[ignore = "requires KAKUJI_TEST_EXFAT_MODULE and a linux/arm64 image with BusyBox and a formatted /exfat.img"]
 fn exfat_module_cannot_unload_while_mounted_and_can_reload() -> anyhow::Result<()> {
     check_filesystem("exfat", &[])
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 image with util-linux, coreutils, lvm2 and e2fsprogs"]
 fn lvm_grows_a_mounted_ext4_filesystem_across_two_loop_devices() -> anyhow::Result<()> {
     let script = r#"
 dir=$(mktemp -d /tmp/lvm.XXXXXX)
@@ -188,7 +185,7 @@ echo "LVM extended and remounted"
 "#;
     let output = runner()
         .args(["--memory", "1G"])
-        .arg(image()?)
+        .arg(images::custom::debian_tools()?)
         .args(["--", "sh", "-euc", script])
         .output()?;
     assert!(output.status.success(), "{output:?}");
@@ -200,20 +197,17 @@ echo "LVM extended and remounted"
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 image with util-linux, coreutils, awk, cmp and btrfs-progs"]
 fn btrfs_preserves_reflinks_and_read_only_snapshots_across_loop_mounts() -> anyhow::Result<()> {
     check_filesystem("btrfs", &[])
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 image with util-linux, coreutils, awk, cmp and btrfs-progs with --csum sha256"]
 fn btrfs_verifies_sha256_checksums_across_loop_mounts() -> anyhow::Result<()> {
     // Exercise the kernel's SHA-256 path when the guest CPU advertises SHA instructions.
     check_filesystem("btrfs", &["--csum", "sha256"])
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 image with acl, util-linux, coreutils, grep, e2fsprogs and btrfs-progs"]
 fn posix_acls_control_inheritance_and_access_across_filesystems() -> anyhow::Result<()> {
     let script = r#"
 umask 077
@@ -275,7 +269,7 @@ echo "ACLs checked"
 "#;
     let output = runner()
         .args(["--memory", "1G"])
-        .arg(image()?)
+        .arg(images::custom::debian_tools()?)
         .args(["--", "sh", "-euc", script])
         .output()?;
     assert!(output.status.success(), "{output:?}");
@@ -284,7 +278,6 @@ echo "ACLs checked"
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 image with util-linux and coreutils"]
 fn loop_devices_are_created_on_demand_and_released_independently() -> anyhow::Result<()> {
     let script = r#"
 dir=$(mktemp -d /tmp/loops.XXXXXX)
@@ -311,7 +304,7 @@ rmdir "$dir"
 echo released
 "#;
     let output = runner()
-        .arg(image()?)
+        .arg(images::custom::debian_tools()?)
         .args(["--", "sh", "-euc", script])
         .output()?;
     assert!(output.status.success(), "{output:?}");
@@ -320,9 +313,8 @@ echo released
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 image with util-linux, coreutils and e2fsprogs"]
 fn persistent_disk_releases_loop_backing_files_before_shutdown() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::custom::debian_tools()?;
     let dir = tempfile::tempdir()?;
     let disk = dir.path().join("upper.img");
     let output = runner()
@@ -374,13 +366,12 @@ exit 23
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 image with util-linux, coreutils and dmsetup"]
 fn persistent_disk_rejects_an_unfinished_unmount() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let result = runner()
         .args(["--disk", "128M", "--disk-file"])
         .arg(dir.path().join("disk.img"))
-        .arg(image()?)
+        .arg(images::custom::debian_tools()?)
         .args([
             "sh",
             "-euc",

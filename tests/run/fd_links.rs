@@ -1,10 +1,8 @@
 use std::io::{Seek as _, SeekFrom, Write as _};
-use std::path::Path;
 
-use super::{image, run, runner};
+use super::{images, run, runner};
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn fd_links_reopen_the_same_inode_with_an_independent_offset() -> anyhow::Result<()> {
     let script = r#"
 import errno, os, stat
@@ -64,7 +62,7 @@ os.close(fd)
 print('files-ok')
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -75,7 +73,6 @@ print('files-ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn fd_links_reopen_pipe_ends_with_independent_flags_and_permissions() -> anyhow::Result<()> {
     let script = r#"
 import errno, os, stat
@@ -125,7 +122,7 @@ os.close(r2)
 print('pipes-ok')
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -136,7 +133,6 @@ print('pipes-ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar with bash"]
 fn bash_process_substitution_and_stdio_links() -> anyhow::Result<()> {
     let script = r#"
 set -eu
@@ -152,7 +148,11 @@ printf "tee\n" | tee "/dev/fd/$sink" >/dev/null
 exec {sink}>&-
 wait "$reader"
 "#;
-    let output = run(Path::new(&image()?), &["--", "bash", "-c", script], b"")?;
+    let output = run(
+        &images::registry::python()?,
+        &["--", "bash", "-c", script],
+        b"",
+    )?;
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"left\nright\nstdin\nstdout\ntee\n");
     assert_eq!(output.stderr, b"stderr\n");
@@ -160,7 +160,6 @@ wait "$reader"
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_streams_can_be_reopened_and_outlive_the_primary_command() -> anyhow::Result<()> {
     let script = r#"
 import os, stat, time
@@ -178,7 +177,7 @@ for path in ('/dev/stdout', '/dev/stderr'):
         out.write(data * 8192)
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"payload",
     )?;
@@ -198,7 +197,6 @@ for path in ('/dev/stdout', '/dev/stderr'):
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn reopening_stdin_redirected_inside_linux_has_an_independent_offset() -> anyhow::Result<()> {
     let script = r#"
 import os
@@ -209,7 +207,7 @@ with open('/dev/stdin', 'rb', buffering=0) as copy:
 assert os.read(0, 1) == b'b'
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &[
             "--",
             "sh",
@@ -226,7 +224,6 @@ assert os.read(0, 1) == b'b'
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn reopened_stdin_keeps_the_original_redirected_file_position() -> anyhow::Result<()> {
     let mut input = tempfile::tempfile()?;
     input.write_all(b"abcdef")?;
@@ -249,7 +246,7 @@ assert os.lseek(0, 0, os.SEEK_CUR) == 3
 os.close(fd)
 "#;
     let output = runner()
-        .arg(image()?)
+        .arg(images::registry::python()?)
         .args(["--", "python3", "-S", "-c", script])
         .stdin(input.try_clone()?)
         .output()?;
@@ -260,7 +257,6 @@ os.close(fd)
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn stream_inodes_survive_dup_fork_and_descriptor_reuse() -> anyhow::Result<()> {
     let script = r#"
 import os, socket
@@ -304,7 +300,7 @@ assert str(identity(r, 'pipe')).encode() != os.read(new_read, 256)
 print('streams-ok')
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;

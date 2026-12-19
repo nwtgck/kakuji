@@ -1,9 +1,8 @@
 use serde_json::{Deserializer, Value};
 
-use super::{image, runner};
+use super::{images, runner};
 
 #[test]
-#[ignore = "requires a linux/arm64 image with runc, a static busybox and coreutils"]
 fn runc_creates_and_removes_an_isolated_container_inside_the_guest() -> anyhow::Result<()> {
     let script = r#"
 # Both the runtime and the entire OCI bundle live inside the guest.
@@ -69,7 +68,7 @@ test ! -d /sys/fs/cgroup/inner
 if runc state inner >/dev/null 2>&1; then exit 1; fi
 "#;
     let output = runner()
-        .arg(image()?)
+        .arg(images::custom::debian_tools()?)
         .args(["--", "sh", "-euc", script])
         .output()?;
     assert!(output.status.success(), "{output:?}");

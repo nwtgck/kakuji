@@ -1,9 +1,8 @@
-use super::{Path, image, run};
+use super::{Path, images, run};
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn file_copies_preserve_offsets_and_enforce_linux_limits() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"
 import ctypes, errno, os, resource, signal
 
@@ -76,9 +75,8 @@ fails(errno.EFBIG, os.sendfile, dst, src, 0, 6)
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn sendfile_and_splice_preserve_bytes_across_pipes_and_sockets() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"
 import errno, os, socket
 
@@ -141,7 +139,6 @@ assert splice(r, dst, 1) == 0
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn file_advice_checks_ranges_and_descriptor_types() -> anyhow::Result<()> {
     let script = r#"
 import errno, os
@@ -166,7 +163,7 @@ fail(errno.EINVAL, fd, 0, -1, 0)
 fail(errno.EINVAL, fd, -1, 0, 0)
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;

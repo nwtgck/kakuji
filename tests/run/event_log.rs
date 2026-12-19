@@ -5,7 +5,7 @@ use std::path::Path;
 use anyhow::Context as _;
 use serde_json::Value;
 
-use super::{image, runner};
+use super::{images, runner};
 
 fn records(path: &Path) -> anyhow::Result<Vec<Value>> {
     assert_eq!(fs::metadata(path)?.permissions().mode() & 0o077, 0);
@@ -106,7 +106,6 @@ fn never_overwrites_an_existing_path() -> anyhow::Result<()> {
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn reports_enosys_and_disabled_network_without_changing_stdio_or_status() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("events.jsonl");
@@ -145,7 +144,7 @@ sys.exit(17)
     let output = runner()
         .arg("--event-log")
         .arg(&path)
-        .arg(image()?)
+        .arg(images::registry::python()?)
         .args(["--", "python3", "-S", "-c", script])
         .output()?;
     assert_eq!(output.status.code(), Some(17), "{output:?}");
@@ -192,7 +191,6 @@ sys.exit(17)
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn distinguishes_policy_denials_from_refused_loopback_connections() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("events.jsonl");
@@ -224,7 +222,7 @@ with socket.create_connection(('localhost',int(sys.argv[1])), timeout=5) as clie
             "--event-log",
         ])
         .arg(&path)
-        .arg(image()?)
+        .arg(images::registry::python()?)
         .args(["--", "python3", "-S", "-c", script, &port.to_string()])
         .output()?;
     assert!(output.status.success(), "{output:?}");
@@ -253,7 +251,6 @@ with socket.create_connection(('localhost',int(sys.argv[1])), timeout=5) as clie
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn logs_an_unhandled_illegal_instruction_and_returns_sigill() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("events.jsonl");
@@ -267,7 +264,7 @@ ctypes.CFUNCTYPE(None)(ctypes.addressof(ctypes.c_char.from_buffer(page)))()
     let output = runner()
         .arg("--event-log")
         .arg(&path)
-        .arg(image()?)
+        .arg(images::registry::python()?)
         .args(["--", "python3", "-S", "-c", script])
         .output()?;
     assert_eq!(output.status.code(), Some(128 + 4), "{output:?}");
@@ -286,7 +283,6 @@ ctypes.CFUNCTYPE(None)(ctypes.addressof(ctypes.c_char.from_buffer(page)))()
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar with glibc"]
 fn cpu_faults_reach_the_faulting_thread_or_terminate_its_process() -> anyhow::Result<()> {
     // Signal delivery and recovery must work without any observation enabled.
     let script = r#"
@@ -389,7 +385,7 @@ assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == -signal.SIGBUS
 print("parent survived")
 "#;
     let output = runner()
-        .arg(image()?)
+        .arg(images::registry::python()?)
         .args(["--", "python3", "-S", "-c", script])
         .output()?;
     assert!(output.status.success(), "{output:?}");
@@ -399,7 +395,6 @@ print("parent survived")
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn cpu_exception_records_identify_the_child_without_guessing_signal_actions() -> anyhow::Result<()>
 {
     let directory = tempfile::tempdir()?;
@@ -422,7 +417,7 @@ for word in (0xd4200000, 0xc8dffc01, 0xc89ffc01, None):
     let output = runner()
         .arg("--event-log")
         .arg(&path)
-        .arg(image()?)
+        .arg(images::registry::python()?)
         .args(["--", "python3", "-S", "-c", script])
         .output()?;
     assert!(output.status.success(), "{output:?}");
@@ -460,7 +455,6 @@ for word in (0xd4200000, 0xc8dffc01, 0xc89ffc01, None):
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn classifies_returns_by_linux_process_and_thread() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("events.jsonl");
@@ -482,7 +476,7 @@ assert os.wait()[1] == 0
     let output = runner()
         .arg("--event-log")
         .arg(&path)
-        .arg(image()?)
+        .arg(images::registry::python()?)
         .args(["--", "python3", "-S", "-c", script])
         .output()?;
     assert!(output.status.success(), "{output:?}");

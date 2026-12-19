@@ -1,8 +1,8 @@
-use super::{image, runner};
+use super::{images, runner};
 
 fn guest(script: &str) -> anyhow::Result<()> {
     let output = runner()
-        .arg(image()?)
+        .arg(images::custom::debian_tools()?)
         .args(["--", "sh", "-euc", script])
         .output()?;
     assert!(output.status.success(), "{output:?}");
@@ -10,7 +10,6 @@ fn guest(script: &str) -> anyhow::Result<()> {
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 image with iproute2, iputils-ping and wireguard-tools"]
 fn wireguard_connects_two_guest_network_namespaces() -> anyhow::Result<()> {
     guest(
         r#"
@@ -41,7 +40,6 @@ test -z "$interfaces"
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 image with iproute2, tc and iputils-ping"]
 fn netem_can_interrupt_and_restore_traffic_over_a_guest_bridge() -> anyhow::Result<()> {
     guest(
         r#"
@@ -71,7 +69,6 @@ ip netns del peer
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 image with nftables, grep and iputils-ping"]
 fn inet_nftables_counts_guest_loopback_packets() -> anyhow::Result<()> {
     guest(
         r#"
@@ -86,7 +83,6 @@ nft delete table inet demo
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 image with hostapd, wpasupplicant, iw, iproute2, iputils-ping, grep and coreutils"]
 fn simulated_wifi_connects_a_station_to_a_guest_access_point() -> anyhow::Result<()> {
     guest(
         r#"

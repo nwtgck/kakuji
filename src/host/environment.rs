@@ -173,11 +173,15 @@ pub(super) fn worker_mode() -> Option<bool> {
     }
 }
 
-#[cfg(all(test, unix))]
-pub(crate) fn test_registry() -> Option<(String, PathBuf)> {
-    let endpoint = env::var("KAKUJI_TEST_REGISTRY").ok()?;
-    let executable = env::var_os("KAKUJI_TEST_CLI")?;
-    Some((endpoint, PathBuf::from(executable)))
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+pub(crate) fn registry_test_paths() -> anyhow::Result<(PathBuf, PathBuf)> {
+    use anyhow::Context as _;
+    let images = env::var_os("KAKUJI_TEST_IMAGES")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("target/test-images"));
+    let cli = env::var_os("KAKUJI_TEST_CLI").context("Set KAKUJI_TEST_CLI to the kakuji binary")?;
+    Ok((images.join("alpine.tar"), cli.into()))
 }
 
 #[cfg(all(test, not(any(target_os = "macos", windows))))]

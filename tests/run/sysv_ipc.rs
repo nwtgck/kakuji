@@ -1,10 +1,8 @@
-use std::path::Path;
-
-use super::{image, run};
+use super::{images, run};
 
 fn check(script: &str) -> anyhow::Result<()> {
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -18,7 +16,6 @@ fn check(script: &str) -> anyhow::Result<()> {
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn ipc_namespace_isolates_shared_memory_keys_and_posix_queue_names() -> anyhow::Result<()> {
     check(
         r#"
@@ -66,7 +63,6 @@ print("ok")
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn sysv_semaphore_batches_undo_and_timeout() -> anyhow::Result<()> {
     check(
         r#"
@@ -110,7 +106,6 @@ print("ok")
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn sysv_message_selection_and_cross_process_delivery() -> anyhow::Result<()> {
     check(
         r#"
@@ -151,7 +146,6 @@ print("ok")
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn sysv_idle_calls_sleep_until_the_launcher_stops() -> anyhow::Result<()> {
     for call in [
         "libc.semop(libc.semget(0,1,0o600), (c.c_short * 3)(0, -1, 0), 1)",
@@ -171,7 +165,6 @@ raise AssertionError('an idle IPC operation returned')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn ipc_limits_and_invalid_proc_seeks_preserve_the_shared_offset() -> anyhow::Result<()> {
     check(
         r#"
@@ -211,7 +204,6 @@ print("ok")
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn sysv_tables_follow_changes_and_keep_attached_segments() -> anyhow::Result<()> {
     check(
         r#"

@@ -1,7 +1,6 @@
-use super::{Path, image, run};
+use super::{images, run};
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn tcp_and_udp_exchange_data_on_ipv6_loopback() -> anyhow::Result<()> {
     let script = r#"
 import errno, socket
@@ -50,7 +49,7 @@ for kind in (SOCK_STREAM, SOCK_DGRAM):
             print('UDP ::1 ok', flush=True)
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -61,7 +60,6 @@ for kind in (SOCK_STREAM, SOCK_DGRAM):
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn ipv6_wildcards_and_separate_family_bindings_route_by_destination() -> anyhow::Result<()> {
     let script = r#"
 import errno, socket
@@ -122,7 +120,7 @@ for kind in (SOCK_STREAM, SOCK_DGRAM):
         print('separate', bound, kind.name, flush=True)
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;

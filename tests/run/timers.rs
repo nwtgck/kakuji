@@ -1,8 +1,8 @@
-use super::{Path, image, run};
+use super::{images, run};
 
 fn python(script: &str) -> anyhow::Result<()> {
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -12,7 +12,6 @@ fn python(script: &str) -> anyhow::Result<()> {
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn blocked_alarm_restarts_only_after_process_signal_dequeue() -> anyhow::Result<()> {
     python(
         r#"
@@ -56,7 +55,6 @@ os.close(fd)
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python 3.13+ image tar"]
 fn timerfd_expirations_are_shared_across_readers_and_epoll() -> anyhow::Result<()> {
     python(
         r#"
@@ -100,7 +98,6 @@ os.close(other)
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python 3.13+ image tar"]
 fn absolute_timerfds_and_tai_sleeps_use_their_guest_clocks() -> anyhow::Result<()> {
     python(
         r#"
@@ -132,7 +129,6 @@ for clock in (time.CLOCK_REALTIME, time.CLOCK_MONOTONIC, time.CLOCK_BOOTTIME):
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn relative_sleeps_write_remaining_time_on_timer_interrupt() -> anyhow::Result<()> {
     python(
         r#"
@@ -173,7 +169,6 @@ for bad in (False, True):
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn posix_timers_report_payloads_and_overruns_through_signal_fds() -> anyhow::Result<()> {
     python(
         r#"
@@ -218,7 +213,6 @@ assert call(108, t, status) == -1 and c.get_errno() == errno.EINVAL
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn cpu_interval_timers_count_work_across_threads_and_skip_sleep() -> anyhow::Result<()> {
     python(
         r#"
@@ -280,7 +274,6 @@ for seconds in (0, 60, 0):
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn select_and_poll_report_remaining_time_on_expiry_and_interrupt() -> anyhow::Result<()> {
     python(
         r#"
