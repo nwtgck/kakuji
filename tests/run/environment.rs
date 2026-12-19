@@ -2,7 +2,7 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt as _;
 use std::process::Command;
 
-use super::{KAKUJI_BIN, image, runner};
+use super::{KAKUJI_BIN, images, runner};
 
 #[test]
 fn container_validates_files_before_resolving_the_image() -> anyhow::Result<()> {
@@ -26,7 +26,6 @@ fn container_validates_files_before_resolving_the_image() -> anyhow::Result<()> 
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_receives_only_selected_host_values_and_explicit_overrides() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let log = dir.path().join("events.jsonl");
@@ -71,7 +70,7 @@ print('ok')
         ])
         .arg("-e")
         .arg(OsStr::from_bytes(b"RAW=\xfe"))
-        .arg(image()?)
+        .arg(images::registry::python()?)
         .args([
             "--",
             "/usr/local/bin/python3",
@@ -94,9 +93,8 @@ print('ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn shell_cd_uses_the_guest_account_home() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     for (args, expected) in [(&[][..], "/root"), (&["--env", "HOME=/tmp"][..], "/tmp")] {
         let output = runner()
             .env("HOME", "/unrelated-host-home")

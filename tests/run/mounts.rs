@@ -6,10 +6,9 @@ use std::process::Stdio;
 use anyhow::Context as _;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
-use super::{image, runner};
+use super::{images, runner};
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn a_mount_does_not_replace_the_image_account_for_launch() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     fs::write(
@@ -19,7 +18,7 @@ fn a_mount_does_not_replace_the_image_account_for_launch() -> anyhow::Result<()>
     let output = runner()
         .arg("--mount")
         .arg(format!("{}=/etc", dir.path().display()))
-        .arg(image()?)
+        .arg(images::registry::python()?)
         .args(["--", "sh", "-c", "echo \"$HOME\"; cat /etc/passwd"])
         .output()?;
     assert!(output.status.success(), "{output:?}");
@@ -57,7 +56,6 @@ fn reverse_mounts_fail_before_image_lookup_or_host_changes() -> anyhow::Result<(
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn mounts_are_read_only_by_default_for_files_and_directories() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     let data = temp.path().join("data");
@@ -96,7 +94,7 @@ assert os.listdir('/data') == ['source']
             "--mount",
             "./data/source=/etc/passwd",
         ])
-        .arg(fs::canonicalize(image()?)?)
+        .arg(fs::canonicalize(images::registry::python()?)?)
         .args(["--", "python3", "-S", "-c", script])
         .output()?;
     assert!(output.status.success(), "{output:?}");
@@ -107,7 +105,6 @@ assert os.listdir('/data') == ['source']
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn writable_mounts_reflect_updates_while_the_guest_runs() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     let data = temp.path().join("data");
@@ -150,7 +147,7 @@ os.rmdir('out')
     let mut child = runner()
         .current_dir(temp.path())
         .args(["--mount-rw", "host:./data=guest:/data"])
-        .arg(fs::canonicalize(image()?)?)
+        .arg(fs::canonicalize(images::registry::python()?)?)
         .args(["--", "python3", "-S", "-c", script])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -199,7 +196,6 @@ os.rmdir('out')
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar and host loopback sockets"]
 fn a_full_descriptor_table_only_pauses_new_tcp_connections() -> anyhow::Result<()> {
     use rustix::process::{Pid, Resource, getrlimit, prlimit};
     use std::io::{BufRead, BufReader};
@@ -230,7 +226,7 @@ with socket.socket() as listener:
     let mut child = runner()
         .args(["--port", "0=9400", "--mount-rw"])
         .arg(format!("{}=/data", data.path().display()))
-        .arg(image()?)
+        .arg(images::registry::python()?)
         .args(["--", "python3", "-S", "-c", script])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -287,7 +283,6 @@ with socket.socket() as listener:
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn shared_directories_resume_and_rewind_independent_streams() -> anyhow::Result<()> {
     let data = tempfile::tempdir()?;
     for i in 0..1025 {
@@ -315,7 +310,7 @@ for _ in range(1100):
     let output = runner()
         .arg("--mount-rw")
         .arg(format!("{}=/data", data.path().display()))
-        .arg(image()?)
+        .arg(images::registry::python()?)
         .args(["--", "python3", "-S", "-c", script])
         .output()?;
     assert!(output.status.success(), "{output:?}");
@@ -325,7 +320,6 @@ for _ in range(1100):
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn mount_symlinks_resolve_in_the_guest_namespace() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     let data = temp.path().join("data");
@@ -354,7 +348,7 @@ for name in ('relative', 'absolute'):
     let output = runner()
         .current_dir(temp.path())
         .args(["--mount-rw", "./data=/data"])
-        .arg(fs::canonicalize(image()?)?)
+        .arg(fs::canonicalize(images::registry::python()?)?)
         .args(["--", "python3", "-S", "-c", script])
         .output()?;
     assert_eq!(fs::read(sibling.join("marker"))?, b"host only");
@@ -364,7 +358,6 @@ for name in ('relative', 'absolute'):
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_mount_tables_keep_shares_separate_from_guest_binds() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     fs::create_dir(temp.path().join("host-only-ro"))?;
@@ -409,7 +402,7 @@ assert info == open('/proc/self/mountinfo').read()
             "--mount-rw",
             "./host-only-rw=/tmp/shared",
         ])
-        .arg(fs::canonicalize(image()?)?)
+        .arg(fs::canonicalize(images::registry::python()?)?)
         .args(["--", "python3", "-S", "-c", script])
         .output()?;
     assert!(output.status.success(), "{output:?}");
@@ -418,7 +411,6 @@ assert info == open('/proc/self/mountinfo').read()
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn nested_mounts_preserve_metadata_and_support_private_mappings() -> anyhow::Result<()> {
     use std::os::unix::fs::MetadataExt as _;
     let temp = tempfile::tempdir()?;
@@ -454,7 +446,7 @@ for path, expected in [('/work/project', errno.ENOTEMPTY), ('/work/project/data'
     let output = runner()
         .current_dir(temp.path())
         .args(["--mount-rw", "./data=/work/project/data"])
-        .arg(fs::canonicalize(image()?)?)
+        .arg(fs::canonicalize(images::registry::python()?)?)
         .args(["--", "python3", "-S", "-c", script])
         .output()?;
     assert!(output.status.success(), "{output:?}");
@@ -468,7 +460,6 @@ for path, expected in [('/work/project', errno.ENOTEMPTY), ('/work/project/data'
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn inotify_on_a_read_only_mount_reports_host_writes_and_replacements() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     let data = temp.path().join("data");
@@ -519,7 +510,7 @@ assert open('/data/replace', 'rb').read() == b'replaced'
     let mut child = runner()
         .args(["--no-tty", "--mount"])
         .arg(format!("{}=/data", data.display()))
-        .arg(image()?)
+        .arg(images::registry::python()?)
         .args(["--", "python3", "-S", "-c", script])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

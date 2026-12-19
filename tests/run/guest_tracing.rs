@@ -1,9 +1,9 @@
-use super::{image, runner};
+use super::{images, runner};
 
 // Build the guest kernel with tools/kernel-build --tracing for these tests.
 fn guest(script: &str) -> anyhow::Result<()> {
     let output = runner()
-        .arg(image()?)
+        .arg(images::custom::tracing()?)
         .args(["--", "sh", "-euc", script])
         .output()?;
     assert!(output.status.success(), "{output:?}");

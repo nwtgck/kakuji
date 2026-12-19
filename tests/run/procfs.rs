@@ -1,7 +1,6 @@
-use super::{Path, image, run};
+use super::{Path, images, run};
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn peer_exe_keeps_the_running_file_after_replacement_and_unlink() -> anyhow::Result<()> {
     let script = r#"
 import os, subprocess
@@ -35,7 +34,7 @@ os.unlink(path)
 os.rmdir(base)
 "#;
     let result = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -44,7 +43,6 @@ os.rmdir(base)
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn proc_task_lists_only_the_target_process_threads_and_tracks_exit() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, os, threading
@@ -96,7 +94,7 @@ assert os.waitpid(pid, 0) == (pid, 0)
 assert not os.path.exists(directory)
 "#;
     let result = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -105,7 +103,6 @@ assert not os.path.exists(directory)
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn proc_cwd_tracks_guest_directories_across_rename_fork_and_unlink() -> anyhow::Result<()> {
     let script = r#"
 import os, stat, ctypes
@@ -171,7 +168,6 @@ os.rmdir(base)
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn proc_parent_follows_the_directory_and_checks_intermediate_entries() -> anyhow::Result<()> {
     let script = r#"
 import os, errno
@@ -210,7 +206,7 @@ with open('fd/../comm', 'rb') as f:
     assert f.read() == comm
 "#;
     let result = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -219,9 +215,8 @@ with open('fd/../comm', 'rb') as f:
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn uts_updates_survive_guest_exec_and_are_local_to_one_guest() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"
 import ctypes, errno, os, socket, subprocess
 libc = ctypes.CDLL(None, use_errno=True)
@@ -271,7 +266,6 @@ assert socket.gethostname() == 'build-node'
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_proc_clock_and_load_refresh_on_rewind() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, os, signal, struct, time
@@ -327,7 +321,7 @@ with open('/proc/uptime') as up, open('/proc/stat') as stat, open('/proc/loadavg
     assert not os.path.exists(f'/proc/{pid}')
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -337,7 +331,6 @@ with open('/proc/uptime') as up, open('/proc/stat') as stat, open('/proc/loadavg
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_proc_vmstat_counts_released_pages() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, errno, mmap, os
@@ -381,7 +374,7 @@ with open('/proc/vmstat') as f:
         assert all(events.isdisjoint(sample) for sample in (before, held, after))
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -391,7 +384,6 @@ with open('/proc/vmstat') as f:
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_proc_cmdline_reads_each_process_argument_bytes() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, os, sys
@@ -426,7 +418,7 @@ assert os.waitpid(pid, 0)[1] == 0
 assert cmdline('self') == args
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script, "hello", "", "world"],
         b"",
     )?;
@@ -436,7 +428,6 @@ assert cmdline('self') == args
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_scheduler_queries_use_the_guest_pid_namespace() -> anyhow::Result<()> {
     let script = r#"
 import errno, os
@@ -475,7 +466,7 @@ for pid in (child, upper):
         raise AssertionError('accepted an absent PID')
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -488,7 +479,6 @@ for pid in (child, upper):
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn zombie_proc_files_survive_slot_reuse_until_wait() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, os, signal
@@ -533,7 +523,7 @@ assert os.waitpid(second, 0) == (second, signal.SIGTERM)
 assert not os.path.exists('/proc/' + str(second))
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -546,7 +536,6 @@ assert not os.path.exists('/proc/' + str(second))
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn rewound_directories_show_current_files_and_processes() -> anyhow::Result<()> {
     let script = r#"
 import os
@@ -578,7 +567,7 @@ assert os.waitpid(pid, 0) == (pid, 0)
 assert str(pid) not in os.listdir(fd)
 "#;
     let result = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -587,7 +576,6 @@ assert str(pid) not in os.listdir(fd)
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_kernel_inventory_matches_uts_mounts_and_devices() -> anyhow::Result<()> {
     let script = r#"
 import os, stat
@@ -627,7 +615,7 @@ if '/sys' in mounts:
         assert int(device.split(':')[0]) in block_majors, device
 "#;
     let result = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -636,7 +624,6 @@ if '/sys' in mounts:
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_protocol_counts_follow_sockets_across_dup_fork_and_rewind() -> anyhow::Result<()> {
     let script = r#"
 import os, socket
@@ -682,7 +669,7 @@ assert os.waitpid(pid,0) == (pid,0)
 assert counts() == initial
 "#;
     let result = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -691,7 +678,6 @@ assert counts() == initial
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn kernel_log_contains_guest_printk_and_clears_only_in_its_guest() -> anyhow::Result<()> {
     let script = r#"
 import ctypes as c, errno, os
@@ -725,7 +711,7 @@ assert syslog(9, None, 0) == length - 3
 "#;
     for _ in 0..2 {
         let result = run(
-            Path::new(&image()?),
+            &images::registry::python()?,
             &["--", "python3", "-S", "-c", script],
             b"",
         )?;
@@ -735,7 +721,6 @@ assert syslog(9, None, 0) == length - 3
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn proc_limits_follow_prlimit_across_fork_rewind_and_exit() -> anyhow::Result<()> {
     let script = r#"
 import os, resource
@@ -792,7 +777,7 @@ with open('/proc/self/limits', 'rb', buffering=0) as report:
     assert read('/proc/self') == (88, 128)
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -805,7 +790,6 @@ with open('/proc/self/limits', 'rb', buffering=0) as report:
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn proc_peer_fds_use_live_descriptions_and_check_access() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, os, stat
@@ -876,7 +860,6 @@ assert not os.path.exists(base + '/fd')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn proc_unix_lists_guest_sockets_once_and_refreshes_after_close() -> anyhow::Result<()> {
     let script = r#"
 import os, socket
@@ -908,7 +891,7 @@ with open('/proc/net/unix', 'rb') as table:
 os.unlink(path)
 "#;
     let result = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -918,7 +901,6 @@ os.unlink(path)
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn proc_maps_track_protection_offsets_names_and_unmap() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, mmap, os
@@ -976,7 +958,7 @@ with open('/proc/self/maps', 'rb', buffering=0) as report:
     assert rows(report.read()) == []
 "#;
     let result = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -985,7 +967,6 @@ with open('/proc/self/maps', 'rb', buffering=0) as report:
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn proc_smaps_count_resident_aliases_and_private_copies() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, mmap, os
@@ -1041,7 +1022,7 @@ with mmap.mmap(-1, 1 << 32, flags=flags) as sparse:
     assert row['Rss'] == row['Anonymous'] == kb, row
 "#;
     let result = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -1050,7 +1031,6 @@ with mmap.mmap(-1, 1 << 32, flags=flags) as sparse:
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn proc_maps_peer_access_rollup_and_exec_lifetime() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, errno, os

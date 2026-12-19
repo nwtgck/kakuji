@@ -80,8 +80,11 @@ impl ImageStore {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
+#[cfg(target_os = "linux")]
 mod tests {
+    mod local;
+
     use crate::diagnostic::ensure;
     use std::io::Seek as _;
     use std::process::{Command, Stdio};
@@ -89,12 +92,13 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "set KAKUJI_TEST_REGISTRY and KAKUJI_TEST_CLI to exercise a local registry"]
+    #[ignore = "requires alpine.tar and KAKUJI_TEST_CLI pointing to the built binary"]
     fn pulls_and_runs_a_local_registry_image() -> anyhow::Result<()> {
-        let Some((endpoint, executable)) = crate::host::environment::test_registry() else {
-            return Ok(());
-        };
-        let registry = client::Registry::local_test(&endpoint);
+        let (image, executable) = crate::host::environment::registry_test_paths()?;
+        local::with_registry(&image, |registry| check_image(registry, executable))
+    }
+
+    fn check_image(registry: client::Registry, executable: PathBuf) -> anyhow::Result<()> {
         let reference = "alpine:3".parse::<ImageReference>()?;
         let data = tempfile::tempdir()?;
         let directory = data.path().join("kakuji/images");
@@ -180,6 +184,7 @@ mod tests {
                 "prepare",
                 "--image",
                 "docker.io/library/alpine:3",
+                "--pull=never",
                 "-o",
                 filename,
             ],

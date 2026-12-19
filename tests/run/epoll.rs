@@ -1,7 +1,6 @@
-use super::{Path, image, run};
+use super::{images, run};
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn nested_epoll_checks_ancestors_cycles_and_descriptor_lifetimes() -> anyhow::Result<()> {
     let script = r#"
 import errno, os, select
@@ -66,7 +65,7 @@ with select.epoll() as outer:
     os.close(fd)
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -77,7 +76,6 @@ with select.epoll() as outer:
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn nested_epoll_propagates_input_edges_and_timer_deadlines() -> anyhow::Result<()> {
     let script = r#"
 import os, select, time
@@ -140,7 +138,7 @@ with select.epoll() as a, select.epoll() as b, select.epoll() as c:
 os.close(fd)
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -151,7 +149,6 @@ os.close(fd)
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn nested_epoll_limits_wakeup_paths_across_duplicate_descriptors() -> anyhow::Result<()> {
     let script = r#"
 import errno, os, select
@@ -194,7 +191,7 @@ for duplicate in aliases:
 os.close(fd)
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;

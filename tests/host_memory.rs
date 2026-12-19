@@ -1,13 +1,21 @@
 //! Charge the launcher and all of its workers to the user who started a guest.
 
-use super::{image, runner};
+#![cfg(target_os = "linux")]
+
+pub mod images;
+
 use anyhow::{Context as _, ensure};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
-use std::process::{Child, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+// Cargo runs test binaries in sequence. Do not overlap the two measurements
+// inside this binary either, even with multiple libtest threads.
+static MEASUREMENT: Mutex<()> = Mutex::new(());
 
 struct Guest(Child);
 
@@ -21,9 +29,9 @@ impl Drop for Guest {
 fn start(tty: &str, command: &[&str]) -> anyhow::Result<Guest> {
     // Fix the advertised capacity so the host's own RAM does not set the budget.
     Ok(Guest(
-        runner()
-            .args([tty, "--memory", "4G"])
-            .arg(image()?)
+        Command::new(env!("CARGO_BIN_EXE_kakuji"))
+            .args(["run", tty, "--memory", "4G"])
+            .arg(images::registry::python()?)
             .args(command)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -155,8 +163,9 @@ fn footprint_kib(guests: &[Guest]) -> anyhow::Result<u64> {
 }
 
 #[test]
-#[ignore = "requires a release build, Linux procfs and a linux/arm64 python:3.14-slim image tar"]
+#[cfg_attr(debug_assertions, ignore = "requires a release build")]
 fn idle_shells_stay_within_host_memory_budget() -> anyhow::Result<()> {
+    let _measurement = MEASUREMENT.lock().expect("Memory measurement panicked");
     // Allow Linux to report free pages before measuring an idle terminal.
     let mut guests = vec![start_shell()?];
     std::thread::sleep(Duration::from_secs(2));
@@ -184,8 +193,9 @@ fn idle_shells_stay_within_host_memory_budget() -> anyhow::Result<()> {
 }
 
 #[test]
-#[ignore = "requires a release build, Linux procfs and a linux/arm64 python:3.14-slim image tar"]
+#[cfg_attr(debug_assertions, ignore = "requires a release build")]
 fn unmapping_pages_returns_memory_while_the_guest_is_alive() -> anyhow::Result<()> {
+    let _measurement = MEASUREMENT.lock().expect("Memory measurement panicked");
     let script = r#"
 import mmap
 size = 64 * 1024 * 1024

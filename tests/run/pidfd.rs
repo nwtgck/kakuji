@@ -1,7 +1,6 @@
-use super::{Path, image, run};
+use super::{images, run};
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn pidfds_follow_exit_and_reap_across_duplicate_descriptors() -> anyhow::Result<()> {
     let script = r#"
 import errno,fcntl,os,select,signal,subprocess,sys
@@ -73,7 +72,7 @@ os.close(fd)
 print('pidfd ok')
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -83,7 +82,6 @@ print('pidfd ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn clone_pidfd_writes_only_to_parent_and_obeys_wait_selection() -> anyhow::Result<()> {
     let script = r#"
 import ctypes,errno,fcntl,os,signal
@@ -124,7 +122,7 @@ for notification in (signal.SIGCHLD, 0):
 print('clone ok')
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -134,7 +132,6 @@ print('clone ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn pidfd_waitid_reports_stop_continue_and_exit() -> anyhow::Result<()> {
     let script = r#"
 import os, signal
@@ -160,7 +157,7 @@ os.close(fd)
 print('changes ok')
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -170,7 +167,6 @@ print('changes ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn waitid_leaves_siginfo_untouched_while_suspended() -> anyhow::Result<()> {
     let script = r#"
 import ctypes,errno,os,signal,threading,time
@@ -215,7 +211,7 @@ assert written == [bytes([173])*28], written
 print('waitid abi ok')
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -225,7 +221,6 @@ print('waitid abi ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn process_descriptor_info_tracks_the_guest_job_after_reaping() -> anyhow::Result<()> {
     let script = r#"
 import errno,fcntl,os,struct,tempfile
@@ -296,7 +291,7 @@ with tempfile.NamedTemporaryFile() as f:
 print('fdinfo ok')
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;

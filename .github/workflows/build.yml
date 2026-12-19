@@ -16,11 +16,52 @@ jobs:
   guest:
     name: Build the Linux ARM64 guest
     runs-on: ubuntu-24.04-arm
+    outputs:
+      toolchain: ${{ steps.tools.outputs.toolchain }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          submodules: true
+      - name: Fetch Graviola and identify the pinned Linux revision
+        id: linux
+        run: |
+          git submodule update --init --depth 1 -- third-party/graviola
+          echo "revision=$(git rev-parse HEAD:kernel/linux)" >> "$GITHUB_OUTPUT"
+      - name: Cache the Linux Git pack
+        id: linux-cache
+        if: github.event_name == 'push' && github.ref_type == 'branch'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/linux.pack
+          key: linux-pack-v1-${{ steps.linux.outputs.revision }}
+      - name: Fetch the pinned Linux sources
+        shell: bash
+        env:
+          REVISION: ${{ steps.linux.outputs.revision }}
+          CACHE_HIT: ${{ steps.linux-cache.outputs.cache-hit }}
+          CACHE_ENABLED: ${{ steps.linux-cache.outcome == 'success' }}
+        run: |
+          # Both kernel-build and source packaging use git archive. Neither needs a checkout.
+          git init -q --bare kernel/linux
+          pack="$RUNNER_TEMP/linux.pack"
+          if [[ "$CACHE_HIT" == true ]]; then
+            # Restore only Git objects. Rebuild the index and check the entire pinned tree.
+            echo "$REVISION" > kernel/linux/shallow
+            if git -C kernel/linux index-pack --stdin < "$pack" &&
+               git -C kernel/linux fsck --connectivity-only --no-dangling "$REVISION"; then
+              exit 0
+            fi
+            echo "::warning::Incomplete Linux pack. Fetching the pinned revision again."
+            mv kernel/linux "$RUNNER_TEMP/rejected-linux"
+            git init -q --bare kernel/linux
+          fi
+
+          linux_url=$(git config -f .gitmodules --get submodule.linux.url)
+          git -C kernel/linux fetch --depth=1 --no-tags "$linux_url" "$REVISION"
+          test "$(git -C kernel/linux rev-parse FETCH_HEAD)" = "$REVISION"
+          if [[ "$CACHE_ENABLED" == true && "$CACHE_HIT" != true ]]; then
+            git -C kernel/linux pack-objects --stdout --revs <<< "$REVISION" > "$pack"
+          fi
       # Match MINGW_W64_VERSION in LLVM-MinGW's build-mingw-w64.sh.
       - name: Fetch the Windows runtime sources and redistribution notices
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -30,10 +71,12 @@ jobs:
           path: mingw-w64
           persist-credentials: false
       - name: Install kernel build tools
+        id: tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bc binutils bison build-essential clang-18 flex libelf-dev libssl-dev m4
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-unknown-linux-musl --no-self-update
+          echo "toolchain=$RUSTUP_TOOLCHAIN" >> "$GITHUB_OUTPUT"
           docker pull ubuntu:24.04
       # Keep tags and manual runs independent of caches from earlier builds.
       # Always let Cargo and npm populate a fresh source tree from the lockfiles.
@@ -224,6 +267,8 @@ jobs:
               fi
               cargo run --release --frozen --manifest-path tools/kernel-build/Cargo.toml -- \
                 /scratch/kernel-build /scratch/guest </dev/null
+              # Test the module built alongside this kernel, including on guest cache hits.
+              cp /scratch/kernel-build/out/fs/exfat/exfat.ko /scratch/guest/
               if [[ "$USE_CCACHE" == true ]]; then ccache --show-stats; fi
 
               # One static ARM64 program in a Docker save archive.
@@ -263,6 +308,12 @@ jobs:
           path: ${{ runner.temp }}/kakuji/guest/
           if-no-files-found: error
           retention-days: 3
+
+  tests:
+    needs: guest
+    uses: ./.github/workflows/tests.yml
+    with:
+      toolchain: ${{ needs.guest.outputs.toolchain }}
 
   build:
     name: Build ${{ matrix.asset }}
@@ -334,7 +385,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends git musl-tools linux-libc-dev zip unzip
           docker pull ubuntu:24.04
-      - name: Fetch the pinned Windows cross compiler
+      - name: Fetch LLVM-MinGW from its upstream release and verify the checksum
         if: matrix.windows
         run: |
           curl --fail --location --silent --show-error --retry 3 -o "$RUNNER_TEMP/llvm-mingw.tar.xz" \
@@ -686,7 +737,7 @@ jobs:
   release:
     name: Create GitHub Release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [build, windows-smoke]
+    needs: [build, windows-smoke, tests]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

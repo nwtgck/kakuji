@@ -1,7 +1,6 @@
-use super::{Path, image, run};
+use super::{images, run};
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn init_reaps_orphans_while_the_primary_process_keeps_its_pipes_open() -> anyhow::Result<()> {
     let script = r#"
 import os, time
@@ -29,13 +28,16 @@ while any(os.path.exists(f'/proc/{pid}') for pid in children):
     time.sleep(0.01)
 os._exit(23)
 "#;
-    let output = run(Path::new(&image()?), &["python3", "-S", "-c", script], b"")?;
+    let output = run(
+        &images::registry::python()?,
+        &["python3", "-S", "-c", script],
+        b"",
+    )?;
     assert_eq!(output.status.code(), Some(23), "{output:?}");
     Ok(())
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn temporary_poll_masks_wake_for_pending_signals_and_restore() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, errno, os, select, signal
@@ -72,7 +74,7 @@ for number in (72, 73, 22, 441):
 ep.close()
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -82,7 +84,6 @@ ep.close()
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn pending_signals_are_private_to_the_receiving_thread() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, errno, os, select, signal, struct, threading
@@ -147,7 +148,7 @@ signal.signal(sig, signal.SIG_IGN)
 check_pending(False)
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -157,7 +158,6 @@ check_pending(False)
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn thread_signals_check_ids_and_follow_fork_and_exec() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, errno, os, signal, sys
@@ -191,7 +191,7 @@ assert sig in signal.sigpending()
 os.execv(sys.executable, ['python3', '-S', '-c', 'import signal; assert signal.SIGUSR1 in signal.sigpending()'])
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -201,7 +201,6 @@ os.execv(sys.executable, ['python3', '-S', '-c', 'import signal; assert signal.S
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn thread_signal_interrupts_the_target_sigsuspend() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, errno, os, signal, threading
@@ -228,7 +227,7 @@ assert results == [(-1, errno.EINTR), False], results
 assert seen == [sig], seen
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -238,7 +237,6 @@ assert seen == [sig], seen
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn thread_signals_check_guest_credentials_and_support_raise() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, errno, os, signal
@@ -269,7 +267,7 @@ assert os.waitpid(child, 0) == (child, 0)
 assert seen == [sig] * 3
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -279,7 +277,6 @@ assert seen == [sig] * 3
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn realtime_signals_queue_individually_and_respect_the_soft_limit() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, errno, os, resource, signal, struct
@@ -320,7 +317,7 @@ send(sig)
 drain([(sig, -6)])
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -330,7 +327,6 @@ drain([(sig, -6)])
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn queued_signal_limits_follow_the_receivers_real_user_id() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, errno, os, resource, signal
@@ -358,7 +354,7 @@ assert libc.tgkill(pid, pid, sig) == 0
 assert len(os.read(fd, 512)) == 384
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -368,7 +364,6 @@ assert len(os.read(fd, 512)) == 384
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn synchronous_signal_waits_dequeue_only_requested_signals() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, errno, os, signal, threading, time
@@ -420,7 +415,7 @@ assert not seen and sig not in signal.sigpending()
 print('wait-ok')
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -431,7 +426,6 @@ print('wait-ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn async_io_signals_the_guest_owner_across_dup_and_fork() -> anyhow::Result<()> {
     let script = r#"
 import errno, fcntl, os, signal, socket, struct
@@ -492,7 +486,7 @@ assert os.read(r, 1) == b''
 os.close(r)
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -502,7 +496,6 @@ os.close(r)
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn invalid_clone_flags_leave_the_guest_able_to_start_threads() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, errno, threading
@@ -521,7 +514,7 @@ worker.join()
 assert completed == [True]
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -531,7 +524,6 @@ assert completed == [True]
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn clone3_can_reset_handlers_while_preserving_ignored_and_blocked_signals() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, errno, os, signal
@@ -566,7 +558,7 @@ for flags in (0, CLONE_CLEAR_SIGHAND):
     assert (action(signal.SIGUSR1), action(signal.SIGUSR2)) == parent
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -576,7 +568,6 @@ for flags in (0, CLONE_CLEAR_SIGHAND):
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn child_notifications_follow_the_parent_disposition_and_include_cpu_time() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, os, signal, struct, time
@@ -652,7 +643,7 @@ for flags in (0, 1):  # SA_NOCLDSTOP
     assert user + system >= 4, (user, system)
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -662,7 +653,6 @@ for flags in (0, 1):  # SA_NOCLDSTOP
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn wait_and_parent_death_follow_the_thread_that_created_the_child() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, os, signal, threading, warnings
@@ -708,7 +698,7 @@ child = results[-1]
 assert os.waitpid(child, WNOTHREAD) == (child, 71 << 8)
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -718,7 +708,6 @@ assert os.waitpid(child, WNOTHREAD) == (child, 71 << 8)
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn orphaned_process_groups_ignore_default_terminal_stops_but_not_sigstop() -> anyhow::Result<()> {
     let script = r#"
 import os, signal
@@ -746,7 +735,7 @@ for orphan in (True, False):
     assert stopped == expected, (stopped, expected)
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -756,7 +745,6 @@ for orphan in (True, False):
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn inherited_epoll_tracks_the_original_signalfd_wait_queue_until_reregistered() -> anyhow::Result<()>
 {
     let script = r#"
@@ -806,7 +794,7 @@ for mode in ['idle', 'mod-idle', 'mod-ready', 're-add', 'parent-before']:
 os.close(fd)
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;

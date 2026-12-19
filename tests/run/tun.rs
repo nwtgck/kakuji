@@ -1,8 +1,8 @@
-use super::{Path, image, run};
+use super::{images, run};
 
 fn python(script: &str) -> anyhow::Result<()> {
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -12,7 +12,6 @@ fn python(script: &str) -> anyhow::Result<()> {
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn tun_and_tap_return_guest_udp_packets_without_host_network_access() -> anyhow::Result<()> {
     python(
         r#"
@@ -45,6 +44,9 @@ for kind in (1, 2):
     def flags():
         return struct.unpack_from('H', io(s, 0x8913, name + bytes(24)), 16)[0]
     assert flags() == (0x1090 if kind == 1 else 0x1002)
+    # Keep IPv6 multicast reports out of the IPv4 packet and counter checks.
+    with open('/proc/sys/net/ipv6/conf/' + label.decode() + '/disable_ipv6', 'w') as setting:
+        setting.write('1')
     for op, ip in [(0x8916, a), (0x891c, bytes([255,255,255,0]))]:
         io(s, op, name + struct.pack('H2x4s16x', 2, ip))
     io(s, 0x8914, name + struct.pack('H22x', 1))
@@ -101,7 +103,6 @@ for kind in (1, 2):
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn persistent_tun_reopens_in_another_process_and_does_not_grant_host_access() -> anyhow::Result<()>
 {
     python(
@@ -163,7 +164,6 @@ os.close(fd)
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn route_dumps_track_guest_links_and_addresses() -> anyhow::Result<()> {
     python(
         r#"

@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
-use std::ffi::OsString;
+mod images;
+
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::Path;
@@ -40,9 +41,6 @@ mod guest_runc;
 mod guest_systemd;
 #[path = "run/guest_tracing.rs"]
 mod guest_tracing;
-#[cfg(target_os = "linux")]
-#[path = "run/host_memory.rs"]
-mod host_memory;
 #[path = "run/image_filesystems.rs"]
 mod image_filesystems;
 #[path = "run/image_transfer.rs"]
@@ -130,24 +128,13 @@ assert os.getresuid() == os.getresgid() == (1000, 1000, 1000)
 os.execv(sys.executable, [sys.executable, '-S', '-c', sys.argv[1]])
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", launcher, script],
         b"",
     )?;
     assert!(output.status.success(), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
     Ok(())
-}
-
-fn image() -> anyhow::Result<OsString> {
-    std::env::var_os("KAKUJI_TEST_IMAGE").context(
-        "Set KAKUJI_TEST_IMAGE to a linux/arm64 image with the tools required by this test",
-    )
-}
-
-fn exfat_module() -> anyhow::Result<OsString> {
-    std::env::var_os("KAKUJI_TEST_EXFAT_MODULE")
-        .context("Set KAKUJI_TEST_EXFAT_MODULE to exfat.ko built for the guest kernel")
 }
 
 #[test]
@@ -191,12 +178,11 @@ fn invalid_run_options_fail_before_image_lookup() -> anyhow::Result<()> {
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn linux_realtime_is_seeded_at_launch_without_a_port_relay() -> anyhow::Result<()> {
     use std::time::SystemTime;
     let before = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &[
             "python3",
             "-c",
@@ -223,7 +209,6 @@ fn linux_realtime_is_seeded_at_launch_without_a_port_relay() -> anyhow::Result<(
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar and host loopback sockets"]
 fn forwards_tcp_and_udp_in_both_directions() -> anyhow::Result<()> {
     let timeout = Duration::from_secs(15);
     let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -276,7 +261,7 @@ with socket.socket() as server, socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         .arg(format!("guest:5432=host:{}", tcp.local_addr()?))
         .arg("--port")
         .arg(format!("guest:5053=host:{}/udp", udp.local_addr()?.port()))
-        .arg(image()?)
+        .arg(images::registry::python()?)
         .args(["--", "python3", "-c", script])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -392,9 +377,8 @@ with socket.socket() as server, socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar and host loopback sockets"]
 fn guest_tcp_uses_only_allowed_destinations() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let host_name = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let port = host_name.local_addr()?.port();
     let denied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -540,9 +524,8 @@ rejected('localhost', {port}, errno.ECONNREFUSED)
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn isolated_image_default_command_uses_stdio_and_returns_its_status() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let mut host_file = tempfile::NamedTempFile::new()?;
     host_file.write_all(b"host-only\n")?;
     let host_path = serde_json::to_string(&host_file.path().to_string_lossy())?;
@@ -682,9 +665,8 @@ raise SystemExit(7)
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn image_commands_use_the_guest_path() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let image = Path::new(&image);
     for args in [&["ls"][..], &["--", "ls", "-la"][..]] {
         let output = run(image, args, b"")?;
@@ -712,9 +694,8 @@ fn image_commands_use_the_guest_path() -> anyhow::Result<()> {
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn prepared_images_run_from_named_and_piped_inputs() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let directory = tempfile::tempdir()?;
     let binary = KAKUJI_BIN;
     let named = directory.path().join("prepared-without-extension");
@@ -790,9 +771,8 @@ fn prepared_images_run_from_named_and_piped_inputs() -> anyhow::Result<()> {
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn shell_runs_concurrent_pipeline_stages_and_waits_for_their_status() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"
 set -e
 python3 -S -c 'import sys; sys.stdout.buffer.write(bytes(131073))' | cat | wc -c
@@ -811,9 +791,8 @@ printf 'hello\n' | (wc -c; exit 17)
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar with Bash"]
 fn bash_can_wait_for_a_background_job_across_input_lines() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let output = run(
         Path::new(&image),
         &["--", "bash", "-s"],
@@ -829,7 +808,6 @@ fn bash_can_wait_for_a_background_job_across_input_lines() -> anyhow::Result<()>
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_times_tracks_elapsed_cpu_and_reaped_children() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, errno, os, resource, time
@@ -868,7 +846,7 @@ assert abs(end.children_user - usage.ru_utime) < tick, (end, usage)
 assert abs(end.children_system - usage.ru_stime) < tick, (end, usage)
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -877,9 +855,8 @@ assert abs(end.children_system - usage.ru_stime) < tick, (end, usage)
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_getrusage_accounts_for_threads_and_reaped_children() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"
 import ctypes, errno, os, resource, signal, sys, threading
 
@@ -943,9 +920,8 @@ print('getrusage ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_process_group_waits_report_stop_continue_and_signal_exit() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"
 import errno
 import os
@@ -1010,9 +986,8 @@ print('guest job control')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_yields_to_other_processes_during_computation() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"
 import os
 import struct
@@ -1059,7 +1034,6 @@ with subprocess.Popen([path]) as child:
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_exec_rejects_bad_argument_and_environment_vectors_locally() -> anyhow::Result<()> {
     let script = r#"
 import ctypes as c, errno, os
@@ -1075,7 +1049,7 @@ for vector, expected in [(1, errno.EFAULT), (bad_string, errno.EFAULT), (oversiz
 os.execve('/bin/echo', ['echo', 'still running'], {})
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -1085,9 +1059,8 @@ os.execve('/bin/echo', ['echo', 'still running'], {})
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_executes_an_elf_written_to_a_temporary_file() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"import errno, os, shutil, subprocess
 
 path = '/tmp/guest-python'
@@ -1123,9 +1096,8 @@ print('temporary executable')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_working_directory_survives_rename_fork_and_exec() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"import os, subprocess
 
 os.mkdir('/tmp/work')
@@ -1158,7 +1130,6 @@ print('guest working directory')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_personality_follows_the_calling_thread_across_clone_and_exec() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, errno, os, sys, threading
@@ -1190,7 +1161,7 @@ assert personality(0) == fixed
 assert personality(query) == 0
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -1200,9 +1171,8 @@ assert personality(query) == 0
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_thread_names_follow_fork_exec_and_thread_switches() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"
 import ctypes, errno, os, threading
 libc = ctypes.CDLL(None, use_errno=True)
@@ -1262,9 +1232,8 @@ assert get_name() == b'main'
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_python_threads_share_memory_and_synchronize() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"
 import os
 import select
@@ -1378,9 +1347,8 @@ print('guest threads synchronized')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_utimensat_handles_path_descriptor_and_omitted_times() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"
 import ctypes, errno, os, struct
 libc = ctypes.CDLL(None, use_errno=True)
@@ -1456,9 +1424,8 @@ print('utimensat ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_truncate_follows_paths_and_updates_open_files() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"
 import ctypes, errno, os, struct
 
@@ -1518,9 +1485,8 @@ print('truncate ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_user_xattrs_follow_inodes_and_enforce_access() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"
 import ctypes, errno, os, stat, struct
 
@@ -1639,9 +1605,8 @@ print('xattr ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_inotify_tracks_inodes_across_edits_and_moves() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"
 import ctypes, errno, fcntl, os, select, struct, termios
 libc = ctypes.CDLL(None, use_errno=True)
@@ -1730,11 +1695,10 @@ print('inotify ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_background_job_runs_while_shell_waits_on_piped_input() -> anyhow::Result<()> {
     let mut child = runner()
         .arg("--no-tty")
-        .arg(image()?)
+        .arg(images::registry::python()?)
         .arg("sh")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1758,7 +1722,6 @@ fn guest_background_job_runs_while_shell_waits_on_piped_input() -> anyhow::Resul
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_statfs_agrees_with_mounts_and_tracks_open_files() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, errno, os
@@ -1837,7 +1800,7 @@ os.rmdir(directory)
 print('statfs ok')
 "#;
     let output = runner()
-        .arg(image()?)
+        .arg(images::registry::python()?)
         .args(["--", "python3", "-S", "-c", script])
         .output()?;
     assert!(
@@ -1851,7 +1814,6 @@ print('statfs ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_exit_releases_only_the_exiting_process_file_handles() -> anyhow::Result<()> {
     let script = r#"
 import os, sys
@@ -1900,7 +1862,7 @@ assert os.statvfs('/tmp') == before
 print('file lifetime ok')
 "#;
     let output = runner()
-        .arg(image()?)
+        .arg(images::registry::python()?)
         .args(["--", "python3", "-S", "-c", script])
         .output()?;
     assert!(
@@ -1914,9 +1876,8 @@ print('file lifetime ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_tmp_supports_sqlite_and_open_file_lifetimes() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"
 import errno
 import fcntl
@@ -2044,9 +2005,8 @@ print('sqlite file ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_tmp_links_resolve_inside_the_guest() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"
 import errno
 import os
@@ -2102,7 +2062,6 @@ print('guest symlinks ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn rust_cpu_uses_a_shared_memory_budget_by_default() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, mmap
@@ -2122,7 +2081,7 @@ with mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS) as data:
 "#;
     let output = Command::new(KAKUJI_BIN)
         .arg("run")
-        .arg(image()?)
+        .arg(images::registry::python()?)
         .args(["--", "python3", "-c", script])
         .stdin(Stdio::null())
         .output()?;
@@ -2135,9 +2094,8 @@ with mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS) as data:
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn selected_guest_memory_is_shared_across_processes() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"
 import ctypes
 import mmap
@@ -2158,7 +2116,9 @@ assert size * 3 // 4 < total < size, (size, total)
 
 flags = mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
 page = mmap.PAGESIZE
-length = size // 2
+# Split usable RAM, leaving room to fork even on a 64 MiB guest. Together
+# the mappings would consume all of MemTotal before accounting for Python.
+length = total // (2 * page) * page
 data = mmap.mmap(-1, length, flags=flags)
 data[::page] = b'A' * (length // page)
 child = os.fork()
@@ -2187,7 +2147,8 @@ print('guest memory budget ok')
             .output()?;
         assert!(
             output.status.success(),
-            "{mib} MiB: {}",
+            "{mib} MiB ({}): {}",
+            output.status,
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(output.stdout, b"guest memory budget ok\n", "{mib} MiB");
@@ -2196,9 +2157,8 @@ print('guest memory budget ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_tmp_rejects_final_dot_entries_without_changing_the_tree() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"
 import ctypes, errno, os
 
@@ -2269,9 +2229,8 @@ print('final components ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_tmp_renames_open_files_and_directory_trees() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"
 import ctypes
 import errno
@@ -2337,9 +2296,8 @@ print('tmp rename ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn python_can_spawn_a_guest_command() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let output = run(
         Path::new(&image),
         &[
@@ -2385,9 +2343,8 @@ print("exec through proc")
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn named_unix_socket_transfers_a_sealed_memfd_and_fifo_exchanges_bytes() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"import array, errno, fcntl, mmap, os, socket, stat
 
 fifo = '/tmp/wayland-log'
@@ -2467,9 +2424,8 @@ print('guest display transport primitives')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn unix_datagram_socketpair_preserves_messages_and_peer_shutdown_semantics() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"
 import errno, select, socket
 
@@ -2521,19 +2477,20 @@ print('unix datagram socketpair')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn unix_socketpair_transfers_packets_between_guest_processes() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"
 import os, socket, struct, subprocess, sys
 
-child_code = """
+child_code = r"""
 import os, socket, sys
 with socket.socket(fileno=int(sys.argv[1])) as peer:
     assert peer.family == socket.AF_UNIX
     assert peer.type == socket.SOCK_SEQPACKET
     data, ancillary, flags, address = peer.recvmsg(2, 0, socket.MSG_PEEK)
-    assert (data, ancillary, flags, address) == (b'ab', [], socket.MSG_TRUNC, None)
+    assert (data, ancillary, flags) == (b'ab', [], socket.MSG_TRUNC)
+    # SO_PASSCRED autobinds the sender to an abstract Unix address on send.
+    assert address == peer.getpeername() and address.startswith(b'\0'), address
     assert os.read(peer.fileno(), 2) == b'ab'
     assert peer.recv(8) == b'second'
     assert peer.recv(8) == b''
@@ -2597,7 +2554,6 @@ print('unix socketpair')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn unix_sockets_deliver_explicit_sender_credentials_and_rights() -> anyhow::Result<()> {
     let script = r#"
 import array, os, socket, struct
@@ -2645,7 +2601,7 @@ with sender, receiver:
 print('unix sender credentials')
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -2656,7 +2612,6 @@ print('unix sender credentials')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn unix_sockets_check_credentials_against_the_sending_task() -> anyhow::Result<()> {
     let script = r#"
 import errno, os, socket, struct
@@ -2692,7 +2647,7 @@ with sender, receiver:
 print('unix credential checks')
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -2703,9 +2658,8 @@ print('unix credential checks')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn unix_socket_passes_open_guest_files_between_processes() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"
 import array, errno, fcntl, os, socket, subprocess, sys
 
@@ -2804,9 +2758,8 @@ print('passed guest files')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_mprotect_continues_after_merging_adjacent_ranges() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"
 import ctypes, errno, mmap
 
@@ -2836,7 +2789,6 @@ print('merged guest protections')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_mmap_populate_and_mincore_track_guest_pages() -> anyhow::Result<()> {
     let script = r#"
 import ctypes as c, errno, mmap, os
@@ -2883,7 +2835,7 @@ os.close(fd)
 print('guest residency')
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -2894,9 +2846,8 @@ print('guest residency')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_madvise_discards_resident_private_pages() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"
 import mmap
 
@@ -2928,9 +2879,8 @@ print('discarded private pages')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_shared_file_mappings_share_pages_across_processes() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"
 import mmap, os, subprocess, sys
 
@@ -3020,9 +2970,8 @@ print("shared pages")
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_sysv_shared_memory_survives_fork_and_remove() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"import ctypes as c, errno, mmap, os, struct
 
 libc = c.CDLL(None, use_errno=True)
@@ -3108,9 +3057,8 @@ print('System V shared memory ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_alarm_interrupts_sleep_and_restores_signal_context() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"import ctypes, errno, os, signal, time
 
 seen = []
@@ -3164,9 +3112,8 @@ print('guest alarm and signal return ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_parent_exit_delivers_requested_signal_after_reparenting() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"import ctypes, os, signal, time
 
 libc = ctypes.CDLL(None, use_errno=True)
@@ -3211,9 +3158,8 @@ print('parent death signal ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_event_descriptors_share_an_anonymous_inode() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"import ctypes, os, select
 
 libc = ctypes.CDLL(None, use_errno=True)
@@ -3248,9 +3194,8 @@ print('anonymous inode ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_signalfd_reads_queued_process_signals() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"import ctypes, os, select, signal, struct
 
 libc = ctypes.CDLL(None, use_errno=True)
@@ -3305,9 +3250,8 @@ print('signalfd ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_epoll_observes_pipes_and_an_inherited_event_counter() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"
 import errno, fcntl, os, select, subprocess, sys
 
@@ -3369,9 +3313,8 @@ print('guest epoll')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_processes_exchange_bytes_over_loopback_tcp() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"
 import errno, os, socket, subprocess, sys
 
@@ -3424,9 +3367,8 @@ print('loopback TCP')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_loopback_tcp_timers_advance_while_tasks_wait() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"
 import socket, threading
 
@@ -3463,9 +3405,8 @@ print('loopback TCP timer')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_process_shared_semaphores_wake_across_mapping_aliases() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"
 import ctypes, mmap, os, signal, time
 
@@ -3510,7 +3451,6 @@ print('process-shared semaphore')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn redirected_stdin_preserves_file_type_and_position() -> anyhow::Result<()> {
     use std::io::{Seek as _, SeekFrom};
 
@@ -3552,7 +3492,7 @@ else:
     raise AssertionError('unexpected controlling terminal')
 "#;
     let output = runner()
-        .arg(image()?)
+        .arg(images::registry::python()?)
         .args(["--", "python3", "-S", "-c", script])
         .stdin(input.try_clone()?)
         .output()?;
@@ -3562,7 +3502,6 @@ else:
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn failed_read_does_not_consume_piped_input() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, errno, os
@@ -3574,7 +3513,7 @@ assert os.read(0, 2) == b'b'
 assert os.read(0, 1) == b''
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"ab",
     )?;
@@ -3584,7 +3523,6 @@ assert os.read(0, 1) == b''
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn tty_interrupt_is_delivered_as_a_signal_and_preserves_later_input() -> anyhow::Result<()> {
     let script = r#"
 import os, signal
@@ -3608,7 +3546,6 @@ assert os.read(0, 16) == b'after\n'
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn tty_uses_the_controlling_terminal_after_stdin_redirection() -> anyhow::Result<()> {
     let script = r#"import os, select, stat
 assert all(os.isatty(fd) for fd in (0, 1, 2))
@@ -3634,13 +3571,11 @@ assert os.read(fd, 10) == b'exit\n'
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn tty_shell_returns_to_the_prompt_after_an_external_command() -> anyhow::Result<()> {
     tty_session(&["sh"], "# ", b"ls -la\n", " usr\r\n", b"exit 7\n", 7)
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn tty_python_reads_a_command_at_its_prompt() -> anyhow::Result<()> {
     tty_session(
         &["python3"],
@@ -3653,7 +3588,6 @@ fn tty_python_reads_a_command_at_its_prompt() -> anyhow::Result<()> {
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn tty_pending_input_includes_buffered_bytes() -> anyhow::Result<()> {
     let script = r#"import fcntl, os, select, struct, termios
 def pending():
@@ -3681,7 +3615,6 @@ assert os.read(0, 10) == b'exit\n'
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_epoll_wakes_for_terminal_input() -> anyhow::Result<()> {
     let script = r#"import os, select
 
@@ -3718,7 +3651,7 @@ fn tty_session(
     exit: &[u8],
     status: i32,
 ) -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let mut child = runner()
         .arg("--tty")
         .arg(image)
@@ -3778,7 +3711,6 @@ fn tty_session(
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn standalone_tcp_listener_waits_until_the_launcher_stops() -> anyhow::Result<()> {
     let script = r#"
 import select, socket
@@ -3796,7 +3728,7 @@ with socket.socket() as listener:
 fn expect_idle_guest(script: &str) -> anyhow::Result<()> {
     let mut child = runner()
         .arg("--no-tty")
-        .arg(image()?)
+        .arg(images::registry::python()?)
         .args(["--", "python3", "-S", "-c", script])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -3834,7 +3766,6 @@ fn expect_idle_guest(script: &str) -> anyhow::Result<()> {
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn unix_socket_buffers_preserve_queued_bytes_and_update_readiness() -> anyhow::Result<()> {
     let script = r#"
 import select, socket
@@ -3865,7 +3796,7 @@ for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM, socket.SOCK_SEQPACKET):
         assert a.send(b'z') == 1 and b.recv(1) == b'z'
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
