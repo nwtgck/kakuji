@@ -8,11 +8,11 @@ Build the guest kernel on Linux ARM64. You need Git, tar, Rust and Cargo, Clang,
 
 Run the commands below from the repository root. Use a case-sensitive filesystem for the kernel build directory. The artifact output directory must not already exist.
 
-For a Git checkout, fetch the pinned stable kernel, the Graviola source and the locked GUI assets. Skip this step if you extracted `kakuji-source-with-linux.tar.gz` on a case-sensitive filesystem. The archive includes these sources and the vendored Rust dependencies.
+For a Git checkout, fetch the pinned Linux, Graviola and crosvm sources and the locked GUI assets. Skip this step if you extracted `kakuji-source-with-linux.tar.gz` on a case-sensitive filesystem. The archive includes these sources and the vendored Rust dependencies.
 
 ```bash
-git submodule sync -- kernel/linux third-party/graviola
-git submodule update --init --depth 1 -- kernel/linux third-party/graviola
+git submodule sync -- kernel/linux third-party/graviola third-party/crosvm
+git submodule update --init --depth 1 -- kernel/linux third-party/graviola third-party/crosvm
 npm ci --prefix assets/gui --ignore-scripts
 ```
 
@@ -30,7 +30,7 @@ kakuji --version
 
 The [build tool](../tools/kernel-build/) uses `git apply` to apply the [kernel patches](../kernel/patches/) to a private copy of the pinned [Linux kernel](../kernel/linux), then translates it to Safe Rust. This also works with the source archive outside a Git checkout. The guest artifacts can be reused across hosts. Cargo compiles the Linux worker for the target CPU when it builds the CLI.
 
-On every host, Cargo uses Git to apply the [TLS provider patch](../third-party/rustls-graviola/KAKUJI.md) in its build directory. The Graviola checkout stays unchanged. Its nested submodules are unnecessary.
+Cargo reads dependency manifests when resolving the lockfile for all targets. On Unix it builds the [TLS provider](../third-party/rustls-graviola/KAKUJI.md). On Linux arm64 it also builds [KVM support from crosvm](../third-party/crosvm-kvm/KAKUJI.md). The patches apply to private copies in the build directory. Neither checkout needs its nested submodules.
 
 On Linux, Kakuji applies Landlock and seccomp to its workers independently when available. Neither is required to run a guest.
 
@@ -80,10 +80,10 @@ This build supports tracepoints such as system calls and scheduler events. It le
 
 ### Use the guest artifacts on Linux x86-64
 
-Copy the artifact directory from a Linux ARM64 build of the same revision to `target/kakuji-artifacts` on the x86-64 host. In a Git checkout, fetch the provider and GUI assets as shown below. Build the CLI with a C compiler and Linux headers for the host.
+Copy the artifact directory from a Linux ARM64 build of the same revision to `target/kakuji-artifacts` on the x86-64 host. In a Git checkout, fetch the Rust dependencies and GUI assets as shown below. Build the CLI with a C compiler and Linux headers for the host.
 
 ```bash
-git submodule update --init --depth 1 -- third-party/graviola
+git submodule update --init --depth 1 -- third-party/graviola third-party/crosvm
 npm ci --prefix assets/gui --ignore-scripts
 cargo build --release --locked
 ./target/x86_64-unknown-linux-gnu/release/kakuji --version
@@ -96,7 +96,7 @@ The [distribution workflow](../.github/workflows/build.yml) shows how to build t
 Generate the guest artifacts on Linux ARM64 first. Use that artifact directory on the Mac, either through a shared checkout or by copying it. Run the following from the Kakuji checkout on the Mac.
 
 ```bash
-git submodule update --init --depth 1 -- third-party/graviola
+git submodule update --init --depth 1 -- third-party/graviola third-party/crosvm
 npm ci --prefix assets/gui --ignore-scripts
 export KAKUJI_ARTIFACTS_DIR="$PWD/target/kakuji-artifacts"
 cargo build --release --locked
@@ -109,6 +109,7 @@ cargo build --release --locked
 Build the Linux ARM64 guest once as above. Both Windows targets use the same artifacts. Install [LLVM-MinGW](https://github.com/mstorsjo/llvm-mingw/releases/tag/20261215) for the Linux build host and add its `bin` directory to `PATH`. The [workflow](../.github/workflows/build.yml) pins the Linux ARM64 UCRT package and verifies its checksum.
 
 ```bash
+git submodule update --init --depth 1 -- third-party/crosvm
 rustup target add x86_64-pc-windows-gnullvm aarch64-pc-windows-gnullvm
 for arch in x86_64 aarch64; do
     target="$arch-pc-windows-gnullvm"

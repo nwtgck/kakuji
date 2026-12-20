@@ -1,0 +1,20 @@
+--- a/lib.rs
++++ b/lib.rs
+@@ -15,14 +15,14 @@
+ /// serialized the original value. That should be OK as long as the serialization and
+ /// deserialization paths make symmetric use of `AnySnapshot`.
+ #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+-pub struct AnySnapshot(ciborium::Value);
++pub struct AnySnapshot(serde_json::Value);
+
+ impl AnySnapshot {
+     pub fn to_any(x: impl serde::Serialize) -> anyhow::Result<Self> {
+-        Ok(AnySnapshot(ciborium::Value::serialized(&x)?))
++        Ok(AnySnapshot(serde_json::to_value(x)?))
+     }
+
+     pub fn from_any<T: serde::de::DeserializeOwned>(x: Self) -> anyhow::Result<T> {
+-        Ok(x.0.deserialized()?)
++        Ok(serde_json::from_value(x.0)?)
+     }
+ }

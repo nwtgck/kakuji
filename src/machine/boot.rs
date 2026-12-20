@@ -99,25 +99,34 @@ pub(super) fn initramfs(
 }
 
 pub(super) fn board(memory: u64, initrd: usize) -> Result<Vec<u8>, MachineError> {
-    let mut dtb = crate::artifacts::bytes!("board.dtb").to_vec();
-    // Patch only unique placeholders in the fixed, build-time device tree.
-    fn patch<const N: usize>(
-        dtb: &mut [u8],
-        before: [u8; N],
-        after: [u8; N],
-    ) -> Result<(), MachineError> {
-        let mut hits = dtb
-            .windows(N)
-            .enumerate()
-            .filter_map(|(i, p)| (p == before).then_some(i));
-        match (hits.next(), hits.next()) {
-            (Some(i), None) => {
-                dtb[i..i + N].copy_from_slice(&after);
-                Ok(())
-            }
-            _ => Err(MachineError::Boot("invalid board template")),
-        }
-    }
+    prepare_board(crate::artifacts::bytes!("board.dtb"), memory, initrd)
+}
+
+pub(super) fn board_el2(memory: u64, initrd: usize) -> Result<Vec<u8>, MachineError> {
+    prepare_board(crate::artifacts::bytes!("board-el2.dtb"), memory, initrd)
+}
+
+#[cfg(host_kvm)]
+pub(super) fn kvm_board(memory: u64, initrd: usize, v3: bool) -> Result<Vec<u8>, MachineError> {
+    let template: &[u8] = if v3 {
+        crate::artifacts::bytes!("board-kvm-v3.dtb")
+    } else {
+        crate::artifacts::bytes!("board-kvm-v2.dtb")
+    };
+    let mut board = prepare_board(template, memory, initrd)?;
+    // Linux processes early parameters in order. Set the log level before
+    // earlycon replays the boot log, avoiding several KVM exits per byte.
+    // Errors still reach the UART and dmesg retains the complete log.
+    patch(
+        &mut board,
+        *b"earlycon=pl011,0x09000000 console=ttyAMA0,115200 loglevel=7",
+        *b"loglevel=4 earlycon=pl011,0x09000000 console=ttyAMA0,115200",
+    )?;
+    Ok(board)
+}
+
+fn prepare_board(template: &[u8], memory: u64, initrd: usize) -> Result<Vec<u8>, MachineError> {
+    let mut dtb = template.to_vec();
     let mut seed = [0; 32];
     getrandom::fill(&mut seed).map_err(|_| MachineError::Boot("missing entropy"))?;
     // The arm64 Image header includes memory reserved for BSS beyond the file.
@@ -139,4 +148,23 @@ pub(super) fn board(memory: u64, initrd: usize) -> Result<Vec<u8>, MachineError>
     patch(&mut dtb, 0x08ab_cdefu64.to_be_bytes(), memory.to_be_bytes())?;
     patch(&mut dtb, std::array::from_fn(|i| i as u8), seed)?;
     Ok(dtb)
+}
+
+// Patch only unique placeholders in the fixed, build-time device tree.
+fn patch<const N: usize>(
+    dtb: &mut [u8],
+    before: [u8; N],
+    after: [u8; N],
+) -> Result<(), MachineError> {
+    let mut hits = dtb
+        .windows(N)
+        .enumerate()
+        .filter_map(|(i, p)| (p == before).then_some(i));
+    match (hits.next(), hits.next()) {
+        (Some(i), None) => {
+            dtb[i..i + N].copy_from_slice(&after);
+            Ok(())
+        }
+        _ => Err(MachineError::Boot("invalid board template")),
+    }
 }

@@ -269,6 +269,19 @@ Kakuji allocates host memory on demand and can return free pages while the guest
 
 Each guest has one virtual CPU. `--host-cpus` sets an upper limit on the host CPUs that can execute guest instructions at once. The default is 1. Raising the limit does not yet enable parallel execution. Host I/O threads are outside this limit.
 
+### KVM
+
+By default, Kakuji uses its software CPU and never opens the host's `/dev/kvm`. On Linux ARM64, use `--host-kvm` to run on the host's KVM device. This can speed up CPU-intensive work, but startup can be slower, especially inside a virtual machine. If Kakuji cannot initialize KVM, it reports the reason and exits before starting the guest. It never retries the command on another CPU.
+
+Use `--kvm` to give the guest its own KVM device. Kakuji runs the outer guest on the software CPU with ARM virtualization extensions. The guest kernel creates `/dev/kvm` and manages any virtual machines inside it. This works without access to the host's `/dev/kvm`. For an inner Linux VM, use one ARM64 CPU and a GICv2 interrupt controller.
+
+```bash
+kakuji run --kvm --image alpine:3 -- ls -l /dev/kvm
+kakuji run --host-kvm ./app.tar -- uname -a
+```
+
+`--kvm` and `--profile` require the software CPU, so neither can be combined with `--host-kvm` on the same guest. Only the software CPU reports unsupported syscalls and selected CPU exceptions in the [event log](#guest-event-log) or over Control. It also records unsupported socket operations in the local event log. Both CPUs report network denials.
+
 ## Temporary disk
 
 By default, each guest writes its changes to a temporary 64 GiB ext4 disk. Choose `--disk` and `--disk-fs` independently of `--memory` on `kakuji run`. The Docker-style `container run` uses the defaults.
@@ -603,7 +616,7 @@ For live diagnostics, use `kakuji run --event-log /dev/stderr ./app.tar bash`. K
 
 Each record includes the elapsed time in microseconds (`elapsed_us`) and one of these events.
 
-- On Linux hosts, `host.sandbox` is the first record. It reports `landlock` and `seccomp` as `applied` or `unavailable` for the worker before it loads the image. Only the local event log receives this record.
+- On Linux hosts, `host.sandbox` is the first record. It identifies the CPU backend (`cpu` is `software` or `kvm`) and reports `landlock` and `seccomp` as `applied` or `unavailable` for the worker before it loads the image. When KVM is active, `kvm` reports the same protections for the virtual CPU process. Only the local event log receives this record.
 - `syscall.unsupported` records an `ENOSYS` result with the AArch64 syscall number and its name when known. Programs sometimes probe a feature and successfully fall back.
 - `socket.unsupported_family` records the requested address family, socket type and protocol when `socket` returns `EAFNOSUPPORT`.
 - `socket.unsupported_option` records the operation, level and option number when `getsockopt` or `setsockopt` returns `ENOPROTOOPT`. The option value stays private.

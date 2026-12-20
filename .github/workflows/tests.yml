@@ -44,7 +44,7 @@ jobs:
           key: downloads-guest-v1-${{ hashFiles('Cargo.lock', 'guest/init/Cargo.lock', 'tools/kernel-build/Cargo.lock', 'assets/gui/package-lock.json') }}
       - name: Fetch the test toolchain and dependencies
         run: |
-          git submodule update --init --depth 1 -- third-party/graviola
+          git submodule update --init --depth 1 -- third-party/graviola third-party/crosvm
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
           export CARGO_HOME="$RUNNER_TEMP/kakuji/cargo"
           cargo fetch --locked --target host-tuple

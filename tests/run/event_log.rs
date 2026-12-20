@@ -52,6 +52,8 @@ fn worker_protections_are_logged_once_before_image_loading() -> anyhow::Result<(
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["event"], "host.sandbox");
     assert_eq!(events[0]["elapsed_us"], 0);
+    assert_eq!(events[0]["cpu"], "software");
+    assert!(events[0].get("kvm").is_none());
     for field in ["landlock", "seccomp"] {
         assert!(matches!(
             events[0][field].as_str(),

@@ -1,0 +1,12 @@
+[package]
+name = "bit_field"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+path = "../../crosvm/bit_field/src/lib.rs"
+
+[dependencies]
+bit_field_derive = { path = "../bit_field_derive" }

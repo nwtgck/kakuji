@@ -1,0 +1,7 @@
+/dts-v1/;
+
+/include/ "board-kvm.dtsi"
+
+&gic {
+    compatible = "arm,cortex-a15-gic";
+};

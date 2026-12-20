@@ -1,0 +1,31 @@
+[package]
+name = "hypervisor"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+path = "../../crosvm/hypervisor/src/lib.rs"
+
+[dependencies]
+aarch64_sys_reg.workspace = true
+anyhow.workspace = true
+base.workspace = true
+bit_field = { path = "../bit_field" }
+bitflags.workspace = true
+cfg-if.workspace = true
+cros_fdt = { path = "../../crosvm/cros_fdt" }
+data_model = { path = "../../crosvm/common/data_model" }
+enumn = "0.1"
+kvm_sys.workspace = true
+libc.workspace = true
+resources.workspace = true
+serde.workspace = true
+snapshot.workspace = true
+sync.workspace = true
+vm_memory.workspace = true
+zerocopy.workspace = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("enable_haxm_tests", "geniezone", "gunyah", "halla", "haxm", "noncoherent-dma", "whpx"))'] }

@@ -1,0 +1,12 @@
+[package]
+name = "sync"
+version = "0.1.99"
+license.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+path = "../../crosvm/common/sync/src/lib.rs"
+
+[lints.rust]
+mismatched_lifetime_syntaxes = "allow"

@@ -183,7 +183,7 @@ impl Block {
         if header.len() != 16 || status.len() != 1 {
             return Err(Stop::Queue(QueueError::RequestLayout));
         }
-        let raw = mem.data.read(header.clone());
+        let raw = mem.data.dma_array::<16>(header.clone())?;
         let kind = u32::from_le_bytes(raw[0..4].try_into().expect("opcode"));
         let sector = u64::from_le_bytes(raw[8..16].try_into().expect("sector"));
         let completion = match kind {
@@ -243,23 +243,20 @@ impl Block {
             let mut start = range.start;
             while start < range.end {
                 let count = if let Some(file) = dest {
-                    let window = ram.window(start).expect("validated DMA range");
-                    let count = window.len().min(range.end - start);
-                    if file.write_all_at(&window[..count], offset).is_err() {
+                    let remaining = super::ram::REGION - start % super::ram::REGION;
+                    let count = remaining.min(range.end - start);
+                    let data = ram.dma_read(start..start + count)?;
+                    if file.write_all_at(&data, offset).is_err() {
                         return Ok(Completion::IoError);
                     }
                     count
                 } else {
-                    let window = ram.window_mut(start)?;
-                    let count = window.len().min(range.end - start);
-                    if self
-                        .file
-                        .read_exact_at(&mut window[..count], offset)
-                        .is_err()
-                    {
-                        return Ok(Completion::IoError);
+                    match ram.dma_fill(start..range.end, |data| {
+                        self.file.read_exact_at(data, offset).map(|()| data.len())
+                    })? {
+                        Ok(count) => count,
+                        Err(_) => return Ok(Completion::IoError),
                     }
-                    count
                 };
                 start += count;
                 offset += count as u64;
@@ -289,7 +286,9 @@ impl Block {
         if range.len() != 16 {
             return Completion::IoError;
         }
-        let raw = ram.read(range.clone());
+        let Ok(raw) = ram.dma_array::<16>(range.clone()) else {
+            return Completion::IoError;
+        };
         let sector = u64::from_le_bytes(raw[0..8].try_into().expect("sector"));
         let count = u32::from_le_bytes(raw[8..12].try_into().expect("sector count"));
         if raw[12..] != [0; 4] {

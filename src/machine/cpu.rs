@@ -48,7 +48,17 @@ enum Access {
 }
 
 #[derive(Debug)]
+struct Stage2Fault {
+    address: u64,
+    ipa: u64,
+    access: Access,
+    status: u8,
+    table: bool,
+}
+
+#[derive(Debug)]
 enum Stop {
+    Stage2(Box<Stage2Fault>),
     Fault(u64, Access, u8),
     #[cfg(kernel_translation)]
     Untranslated(u32),
@@ -66,6 +76,8 @@ enum Stop {
     Queue(virtio::QueueError),
     #[cfg(not(kakuji_probe))]
     Mapping(std::io::Error),
+    #[cfg(host_kvm)]
+    Kvm(std::io::Error),
     #[cfg(all(unix, not(kakuji_probe)))]
     Loading(Box<MachineError>),
     #[cfg(all(unix, not(kakuji_probe)))]
@@ -76,6 +88,7 @@ enum Stop {
 impl std::fmt::Display for Stop {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Stage2(fault) => write!(f, "stage 2 fault {fault:?}"),
             Self::Fault(va, access, status) => write!(f, "{access:?} fault {status} at {va:#x}"),
             #[cfg(kernel_translation)]
             Self::Untranslated(word) => write!(f, "untranslated kernel instruction {word:#x}"),
@@ -85,6 +98,8 @@ impl std::fmt::Display for Stop {
             Self::MisalignedPc(addr) => write!(f, "misaligned {addr:#x}"),
             #[cfg(not(kakuji_probe))]
             Self::Mapping(e) => write!(f, "mapping guest memory: {e}"),
+            #[cfg(host_kvm)]
+            Self::Kvm(e) => write!(f, "communicating with the KVM CPU: {e}"),
             #[cfg(all(unix, not(kakuji_probe)))]
             Self::ShareNotification(e) => write!(f, "reading shared filesystem notifications: {e}"),
             Self::Serial(e) => write!(f, "serial output failed: {e}"),

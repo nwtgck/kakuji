@@ -6,3 +6,7 @@
 	path = third-party/graviola
 	url = https://github.com/ctz/graviola.git
 	shallow = true
+[submodule "crosvm"]
+	path = third-party/crosvm
+	url = https://github.com/google/crosvm.git
+	shallow = true

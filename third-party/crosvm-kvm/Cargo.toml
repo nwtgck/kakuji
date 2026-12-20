@@ -1,0 +1,48 @@
+[package]
+name = "crosvm-kvm"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[workspace]
+resolver = "2"
+members = ["base", "bit_field", "bit_field_derive", "hypervisor", "kvm_sys", "resources", "snapshot", "sync", "vm_memory"]
+
+[workspace.package]
+version = "0.1.0"
+license = "BSD-3-Clause"
+edition = "2021"
+publish = false
+
+[workspace.dependencies]
+base = { path = "base" }
+hypervisor = { path = "hypervisor" }
+kvm_sys = { path = "kvm_sys" }
+resources = { path = "resources" }
+snapshot = { path = "snapshot" }
+vm_memory = { path = "vm_memory" }
+
+aarch64_sys_reg = { path = "../crosvm/aarch64_sys_reg" }
+sync = { path = "sync" }
+anyhow = "1"
+bitflags = "2.2.1"
+cfg-if = "1"
+libc = "0.2.188"
+remain = "0.2"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+thiserror = "1.0.23"
+zerocopy = { version = "0.8.13", features = ["derive", "alloc"] }
+
+[dependencies]
+aarch64_sys_reg.workspace = true
+anyhow.workspace = true
+base.workspace = true
+hypervisor.workspace = true
+kvm_sys.workspace = true
+libc.workspace = true
+serde.workspace = true
+snapshot.workspace = true
+sync.workspace = true
+vm_memory.workspace = true

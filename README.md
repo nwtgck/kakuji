@@ -254,7 +254,19 @@ Try [giving one process a different system uptime](docs/usage.md#use-namespaces-
 </details>
 
 <details>
-<summary><h3>Run unprivileged — systemd and runc</h3></summary>
+<summary><h3>Run unprivileged — KVM, systemd, and runc</h3></summary>
+
+#### Run Kakuji inside Kakuji
+
+Give the guest its own `/dev/kvm` even when the host has none. This example uses host mounts on Linux or macOS. Save an ARM64 Alpine image as `alpine.tar` and the Linux ARM64 release binary as `kakuji-linux-arm64`.
+
+```bash
+kakuji run --kvm --memory 768M \
+  --mount ./kakuji-linux-arm64=/kakuji --mount ./alpine.tar=/alpine.tar \
+  ./alpine.tar -- /kakuji run --host-kvm --memory 128M /alpine.tar -- uname -a
+```
+
+The inner Kakuji uses the outer guest's KVM device to boot a second Linux kernel.
 
 #### Start a service with systemd as PID 1
 
@@ -331,7 +343,7 @@ Linux environments should be as easy to distribute as files.
 You can give a program root privileges in its own Linux environment while keeping the host's existing restrictions in place.
 
 - Independent filesystems, processes and network stacks.
-- Software virtualization without KVM or other hardware virtualization support.
+- No host KVM device or hardware virtualization required.
 - Guest-local [mounts and FUSE](docs/usage.md#mount-a-directory-inside-the-guest), [ext4 and Btrfs disk images](docs/usage.md#mount-a-disk-image), [TUN/TAP](docs/usage.md#create-a-virtual-network-interface-inside-a-guest), [namespaces and cgroups](docs/usage.md#use-namespaces-and-cgroups).
 - Explicit access to host files and external networks.
 
@@ -624,13 +636,13 @@ The viewer listens on `127.0.0.1` by default. [Run the GUI from a local archive]
 
 Diagnose a program without mixing diagnostics into its output.
 
-- [`--event-log events.jsonl`](docs/usage.md#guest-event-log) records unsupported syscalls and socket operations, selected CPU exceptions, denied connections and Linux worker protections.
+- [`--event-log events.jsonl`](docs/usage.md#guest-event-log) records denied connections and Linux worker protections. The software CPU also reports unsupported syscalls and socket operations and selected CPU exceptions.
 - [`--profile profile.jsonl`](docs/usage.md#guest-profiling) shows time spent in setup, Linux, userspace and idle waits.
 - [Control events](src/cli/test/resources/spec/events/overview.txt) let a client subscribe while a guest is running.
 
 ## How it works
 
-Kakuji [translates Linux to safe Rust](tools/kernel-build/) at build time. A [software CPU](src/machine/) executes ARM64 instructions without generating machine code at runtime. Linux itself handles system calls, scheduling, virtual memory, filesystems and networking.
+Kakuji [translates Linux to safe Rust](tools/kernel-build/) at build time. By default, a [software CPU](src/machine/) executes ARM64 instructions without generating machine code at runtime. On Linux ARM64, [`--host-kvm`](docs/usage.md#kvm) runs the guest on the host's KVM device. Linux itself handles system calls, scheduling, virtual memory, filesystems and networking.
 
 Kakuji allocates memory on demand and can return free pages to the host while the guest runs. Each guest has one virtual CPU. Some ARM64 instructions and devices are still unsupported.
 
@@ -645,4 +657,4 @@ Kakuji's source code and prebuilt binaries are both available for free under ope
 - **Source code** — Kakuji's original code uses the [MIT License](LICENSE).
 - **Prebuilt binaries** — Each executable includes Linux and is distributed as a whole under [GPLv2 only](https://opensource.org/license/gpl-2-0).
 
-For the corresponding source, download `kakuji-source-with-linux.tar.gz` from the same release or Actions run. GitHub's automatic source downloads omit the Linux and Graviola submodules. [License details](docs/distribution/licenses.md)
+For the corresponding source, download `kakuji-source-with-linux.tar.gz` from the same release or Actions run. GitHub's automatic source downloads omit the Linux, Graviola and crosvm submodules. [License details](docs/distribution/licenses.md)

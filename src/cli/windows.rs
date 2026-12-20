@@ -63,6 +63,7 @@ fn local_image(file: File) -> CliResult<File> {
 }
 
 pub(super) fn run(args: RunArgs) -> CliResult<u8> {
+    crate::diagnostic::ensure!(!args.cpu.host_kvm, "--host-kvm requires a Linux arm64 host");
     let env = GuestEnv::default().arguments(args.env)?;
     let file = File::open(args.source)?;
     let (file, raw) = match disk::probe(&file)? {
@@ -82,6 +83,7 @@ pub(super) fn run(args: RunArgs) -> CliResult<u8> {
         },
         env,
         memory: args.cpu.memory.unwrap_or_else(memory::default_guest_memory),
+        guest_kvm: args.cpu.guest_kvm,
         spool: tempfile::tempfile()?,
         disks: crate::host::volume::Disks {
             raw,

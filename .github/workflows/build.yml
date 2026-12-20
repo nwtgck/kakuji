@@ -22,10 +22,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Fetch Graviola and identify the pinned Linux revision
+      - name: Fetch Rust dependencies and identify the pinned Linux revision
         id: linux
         run: |
-          git submodule update --init --depth 1 -- third-party/graviola
+          git submodule update --init --depth 1 -- third-party/graviola third-party/crosvm
           echo "revision=$(git rev-parse HEAD:kernel/linux)" >> "$GITHUB_OUTPUT"
       - name: Cache the Linux Git pack
         id: linux-cache
@@ -117,19 +117,28 @@ jobs:
               cargo run --manifest-path tools/check-licenses/Cargo.toml --frozen -- --strict
               test ! -s tools/check-licenses/pending.txt
 
-              # GitHub's generated source archive omits both submodules.
+              # GitHub's generated source archive omits submodules.
               dir=/scratch/source/kakuji
               mkdir -p "$dir/kernel/linux" "$dir/third-party/graviola"
               git archive HEAD | tar -xf - -C "$dir"
               linux=$(git rev-parse HEAD:kernel/linux)
               graviola=$(git rev-parse HEAD:third-party/graviola)
+              crosvm=$(git rev-parse HEAD:third-party/crosvm)
               git -C kernel/linux archive "$linux" | tar -xf - -C "$dir/kernel/linux"
+              # Include the source of the Linux ARM64 backend and its build dependencies.
+              git -C third-party/crosvm archive --prefix=third-party/crosvm/ "$crosvm" -- \
+                Cargo.toml LICENSE aarch64_sys_reg base/{src,base_event_token_derive} bit_field \
+                common/{data_model,sync} cros_fdt/{Cargo.toml,src} \
+                devices/src/irqchip/{aarch64.rs,kvm/aarch64.rs} \
+                hypervisor/src/{aarch64.rs,caps.rs,kvm,lib.rs} kvm_sys/src/{lib.rs,aarch64} \
+                resources/src snapshot/src/any_snapshot.rs vm_memory/src | tar -xf - -C "$dir"
               # Only the provider comes from Git. Cargo vendors the cryptography library below.
               git -C third-party/graviola archive "$graviola" -- LICENSE rustls-graviola/{Cargo.toml,README.md,src} |
                 tar -xf - -C "$dir/third-party/graviola"
               mingw=$(git -C mingw-w64 rev-parse HEAD)
               git -C mingw-w64 archive --prefix=third-party/mingw-w64/ "$mingw" | tar -xf - -C "$dir"
-              printf 'Kakuji %s\nLinux %s\nGraviola %s\nMinGW-w64 %s\n' "$GITHUB_SHA" "$linux" "$graviola" "$mingw" > "$dir/REVISIONS"
+              printf 'Kakuji %s\nLinux %s\nGraviola %s\ncrosvm %s\nMinGW-w64 %s\n' \
+                "$GITHUB_SHA" "$linux" "$graviola" "$crosvm" "$mingw" > "$dir/REVISIONS"
               cp -a assets/gui/node_modules "$dir/assets/gui/"
               cd "$dir"
               cargo vendor --frozen --versioned-dirs --sync guest/init/Cargo.toml \
@@ -158,7 +167,8 @@ jobs:
               # LICENSES/graviola-ISC.txt carries the matching copyright notices.
               cp --parents -t "$notices" vendor/graviola-0.4.6/README.md
               cp --parents -t "$notices/LICENSES" third-party/rustls-graviola/{Cargo.toml,KAKUJI.md} \
-                third-party/graviola/LICENSE third-party/graviola/rustls-graviola/{Cargo.toml,README.md}
+                third-party/graviola/LICENSE third-party/graviola/rustls-graviola/{Cargo.toml,README.md} \
+                third-party/crosvm/{LICENSE,common/data_model/LICENSE} third-party/crosvm-kvm/KAKUJI.md
               mv "$notices/vendor" "$notices/LICENSES/crates"
               # CDLA-Permissive-2.0 section 2.1 requires the agreement with
               # the certificate data. Check the source and binary notices.
@@ -172,6 +182,7 @@ jobs:
                 cmp "vendor/$zstd/$file" "$notices/LICENSES/crates/$zstd/$file"
               done
               for file in graviola-ISC.txt musl-COPYRIGHT rust/COPYRIGHT-library.html linux/COPYING \
+                third-party/crosvm/LICENSE third-party/crosvm/common/data_model/LICENSE \
                 windows/LLVM.txt windows/MinGW-w64-COPYING windows/COPYING.MinGW-w64-runtime.txt \
                 linux/LICENSES/preferred/GPL-2.0 linux/LICENSES/exceptions/Linux-syscall-note \
                 wland/NOTICE wland/LICENSE; do
@@ -350,9 +361,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Fetch the TLS provider without the Linux source tree
-        if: ${{ !matrix.windows }}
-        run: git submodule update --init --depth 1 -- third-party/graviola
+      - name: Fetch Rust dependencies without the Linux source tree
+        run: git submodule update --init --depth 1 -- third-party/graviola third-party/crosvm
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: guest

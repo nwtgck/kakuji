@@ -151,8 +151,14 @@ pub(super) fn run(args: RunArgs) -> CliResult<u8> {
     )?;
     let bindings = args.mounts.bindings()?;
     let env = crate::host::environment::GuestEnv::default().arguments(args.env)?;
-    let mounts = crate::host::mount::Sources::prepare(bindings)?;
     let executable = process::current_executable()?;
+    // A requested CPU must be ready before pulling images or opening guest outputs.
+    let cpu = if args.cpu.host_kvm {
+        process::Cpu::host_kvm(&executable, args.cpu.memory)?
+    } else {
+        process::Cpu::software(args.cpu.memory)
+    };
+    let mounts = crate::host::mount::Sources::prepare(bindings)?;
     let tty =
         !args.idle && !stdio && (args.tty || (!args.no_tty && process::stdio_shares_terminal()));
     let path = match args.source {
@@ -171,7 +177,8 @@ pub(super) fn run(args: RunArgs) -> CliResult<u8> {
             idle: args.idle,
             stdin: !args.idle && !stdio,
             control,
-            memory: args.cpu.memory,
+            cpu,
+            guest_kvm: args.cpu.guest_kvm,
             disk: args.disk,
             disk_fs: args.disk_fs,
             disk_file: args.disk_file,
@@ -197,6 +204,8 @@ pub(super) fn worker(args: WorkerArgs) -> CliResult<u8> {
             args.mounts,
             args.control,
             args.control_stdio,
+            args.cpu.host_kvm,
+            args.cpu.guest_kvm,
         )?,
         command,
     )
@@ -327,10 +336,41 @@ mod tests {
             let args = parse(&argv)?;
             assert_eq!(args.cpu.host_cpus.get(), 1);
             assert_eq!(args.cpu.memory, None);
+            assert!(!args.cpu.host_kvm);
+            assert!(!args.cpu.guest_kvm);
         }
         for flag in ["--experimental-rust-cpu", "--cpu"] {
             let Err(error) = parse(&[flag, "app.tar"]) else {
                 panic!("Unexpectedly accepted {flag}");
+            };
+            assert_eq!(error.kind(), ErrorKind::UnknownArgument);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn kvm_options_apply_to_the_selected_level_only() -> anyhow::Result<()> {
+        let accelerated = parse(&["--host-kvm", "app.tar"])?;
+        assert!(accelerated.cpu.host_kvm);
+        assert!(!accelerated.cpu.guest_kvm);
+        let outer = parse(&[
+            "--kvm",
+            "outer.tar",
+            "--",
+            "kakuji",
+            "run",
+            "--host-kvm",
+            "inner.tar",
+        ])?;
+        assert!(!outer.cpu.host_kvm);
+        assert!(outer.cpu.guest_kvm);
+        assert_eq!(outer.command, ["kakuji", "run", "--host-kvm", "inner.tar"]);
+        assert!(parse(&["--no-host-kvm", "app.tar"]).is_err());
+        assert!(parse(&["--host-kvm", "--kvm", "app.tar"]).is_err());
+        assert!(parse(&["--profile", "p.jsonl", "--host-kvm", "app.tar"]).is_err());
+        for flag in ["--host-kvm", "--kvm"] {
+            let Err(error) = Cli::try_parse_from(["kakuji", "cont", "run", flag, "ubuntu"]) else {
+                panic!("Unexpected {flag} on container run");
             };
             assert_eq!(error.kind(), ErrorKind::UnknownArgument);
         }

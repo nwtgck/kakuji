@@ -155,7 +155,7 @@ impl Device {
                 if range.len() > MAX_IO + 4096 - input.len() {
                     return Err(Stop::Queue(QueueError::TransferSize));
                 }
-                input.extend_from_slice(&mem.data.read(range.clone()));
+                input.extend_from_slice(&mem.data.dma_read(range.clone())?);
             }
         }
         let response = self.export.request(&input, capacity);

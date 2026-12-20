@@ -64,12 +64,7 @@ impl Memory<'_> {
         Ok(pos..pos + size)
     }
     fn read<const N: usize>(&self, addr: u64) -> Result<[u8; N], Stop> {
-        Ok(self
-            .data
-            .read(self.range(addr, N)?)
-            .as_ref()
-            .try_into()
-            .expect("DMA length"))
+        self.data.dma_array(self.range(addr, N)?)
     }
 }
 

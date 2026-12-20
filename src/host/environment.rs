@@ -164,6 +164,16 @@ pub(super) fn set_worker_mode(command: &mut Command, tty: bool) {
     }
 }
 
+#[cfg(host_kvm)]
+pub(super) fn set_vcpu_mode(command: &mut Command) {
+    command.env(WORKER_MODE, "3");
+}
+
+#[cfg(host_kvm)]
+pub(super) fn is_vcpu() -> bool {
+    env::var_os(WORKER_MODE).as_deref() == Some(OsStr::new("3"))
+}
+
 #[cfg(unix)]
 pub(super) fn worker_mode() -> Option<bool> {
     match env::var(WORKER_MODE).as_deref() {

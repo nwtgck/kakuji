@@ -1,0 +1,43 @@
+--- a/lib.rs
++++ b/lib.rs
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+
+-//! Virtual machine guest memory abstraction.
++// Virtual machine guest memory abstraction.
+
+ mod guest_address;
+ pub mod guest_memory;
+--- a/guest_memory.rs
++++ b/guest_memory.rs
+@@ -29,12 +29,9 @@
+ use base::VolatileMemory;
+ use base::VolatileMemoryError;
+ use base::VolatileSlice;
+-use cros_async::mem;
+-use cros_async::BackingMemory;
+ use remain::sorted;
+ use serde::Deserialize;
+ use serde::Serialize;
+-use serde_keyvalue::FromKeyValues;
+ use snapshot::AnySnapshot;
+ use thiserror::Error;
+ use zerocopy::FromBytes;
+@@ -146,7 +143,7 @@
+     StaticSwiotlbRegion,
+ }
+
+-#[derive(Clone, Debug, Serialize, Deserialize, FromKeyValues, PartialEq, Eq, PartialOrd, Ord)]
++#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+ #[serde(deny_unknown_fields)]
+ pub struct FileBackedMappingParameters {
+     pub path: std::path::PathBuf,
+@@ -1130,6 +1127,7 @@
+     data_ranges: Vec<std::ops::Range<usize>>,
+ }
+
++#[cfg(any())] // No cros_async adapter in Kakuji.
+ // SAFETY:
+ // It is safe to implement BackingMemory because GuestMemory can be mutated any time already.
+ unsafe impl BackingMemory for GuestMemory {

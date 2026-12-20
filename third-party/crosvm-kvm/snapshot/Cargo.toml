@@ -1,0 +1,15 @@
+[package]
+name = "snapshot"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+publish.workspace = true
+build = "../patch.rs"
+
+[lib]
+path = "../patched.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true

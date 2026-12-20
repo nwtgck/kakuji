@@ -57,3 +57,53 @@ fn unaligned_reports_do_not_touch_neighbours_and_reuse_is_zeroed() {
     ram.write(REGION + 4, &[9]).unwrap();
     assert_eq!(ram.read(REGION..REGION + 5).as_ref(), [0, 0, 0, 0, 9]);
 }
+
+#[cfg(host_kvm)]
+#[test]
+fn shared_ram_snapshots_descriptors_and_discards_only_reported_pages() -> std::io::Result<()> {
+    use rustix::fs::{MemfdFlags, memfd_create};
+    use std::fs::File;
+    use std::os::unix::fs::MetadataExt as _;
+
+    let cpu = File::from(memfd_create("ram", MemfdFlags::CLOEXEC)?);
+    cpu.set_len((REGION * 3) as u64)?;
+    let mut ram = Ram::shared(cpu.try_clone()?, 3 * REGION);
+    assert_eq!(cpu.metadata()?.blocks(), 0);
+    ram.write(REGION - 1, &[1, 2, 3, 4]).unwrap();
+    ram.write(REGION * 2, &[5]).unwrap();
+    let snapshot = ram.dma_read(REGION - 1..REGION + 3).unwrap();
+    cpu.write_all_at(&[7], REGION as u64)?;
+    assert_eq!(snapshot.as_ref(), &[1, 2, 3, 4]);
+    assert_eq!(
+        ram.dma_array::<4>(REGION - 1..REGION + 3).unwrap(),
+        [1, 7, 3, 4]
+    );
+    let blocks = cpu.metadata()?.blocks();
+    ram.release(REGION..2 * REGION);
+    assert!(cpu.metadata()?.blocks() < blocks);
+    assert_eq!(
+        ram.dma_array::<4>(REGION - 1..REGION + 3).unwrap(),
+        [1, 0, 0, 0]
+    );
+    assert_eq!(ram.dma_array::<1>(2 * REGION..2 * REGION + 1).unwrap(), [5]);
+
+    let input = REGION..REGION + 3;
+    ram.dma_fill(input.clone(), |buf| {
+        buf.fill(8);
+        Ok(1)
+    })
+    .unwrap()?;
+    let mut read = [0; 3];
+    cpu.read_exact_at(&mut read, REGION as u64)?;
+    assert_eq!(read, [8, 0, 0]);
+    let refused = ram
+        .dma_fill(input, |buf| {
+            buf.fill(9);
+            Err(std::io::ErrorKind::WouldBlock.into())
+        })
+        .unwrap();
+    assert_eq!(refused.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    cpu.read_exact_at(&mut read, REGION as u64)?;
+    assert_eq!(read, [8, 0, 0]);
+    Ok(())
+}

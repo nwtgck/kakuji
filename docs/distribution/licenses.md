@@ -14,10 +14,10 @@ Both Windows executables link MinGW-w64 startup and runtime code. CI packages th
 
 Run the check from the repository root after changing dependencies, features or release targets. It uses Cargo and the Rust standard library. It does not build the guest or require the target toolchains.
 
-With a fresh checkout, fetch the pinned provider and populate Cargo's cache once. Skip this step if you extracted `kakuji-source-with-linux.tar.gz`, which includes both the provider sources and the vendored dependencies.
+With a fresh checkout, fetch the pinned submodules and populate Cargo's cache once. Skip this step if you extracted `kakuji-source-with-linux.tar.gz`, which includes the sources and vendored dependencies.
 
 ```bash
-git submodule update --init --depth 1 -- third-party/graviola
+git submodule update --init --depth 1 -- third-party/graviola third-party/crosvm
 cargo fetch --locked
 cargo fetch --locked --manifest-path guest/init/Cargo.toml
 cargo fetch --locked --manifest-path tools/kernel-build/Cargo.toml
@@ -34,6 +34,12 @@ cargo run --manifest-path tools/check-licenses/Cargo.toml --frozen -- --strict
 ```
 
 The [pending report](../../tools/check-licenses/pending.txt) records unresolved questions. The development check compares the output with this file, including versions, targets, enabled features, license expressions and dependency paths. A resolved finding also changes the report. Review each difference before editing the file. The strict check ignores the recorded report. CI requires both a successful strict check and an empty report before packaging.
+
+## KVM on Linux arm64
+
+The Linux arm64 executable uses [crosvm](https://github.com/google/crosvm) under BSD-3-Clause. The source archive includes the required files from the pinned revision and [the manifests and patches used by Kakuji](../../third-party/crosvm-kvm/KAKUJI.md). The build uses crosvm's KVM and interrupt controller code. It omits the CBOR snapshot dependency.
+
+The ZIPs include `LICENSES/third-party/crosvm/LICENSE` and the separate notice at `LICENSES/third-party/crosvm/common/data_model/LICENSE`. When updating the submodule, check the notices in all selected modules and the release dependency graph.
 
 ## Zstandard
 

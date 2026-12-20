@@ -458,6 +458,21 @@ fn initrd_fits_both_boot_layouts() {
     ));
 }
 
+#[cfg(all(host_kvm, not(kakuji_probe)))]
+#[test]
+fn only_host_kvm_reduces_boot_logging_before_registering_the_early_console() {
+    use super::super::boot;
+    let has = |board: &[u8], option: &[u8]| board.windows(option.len()).any(|s| s == option);
+    for v3 in [false, true] {
+        let board = boot::kvm_board(128 << 20, 4096, v3).unwrap();
+        assert!(has(&board, b"loglevel=4 earlycon=pl011,"));
+        assert!(!has(&board, b"loglevel=7"));
+    }
+    for build in [boot::board, boot::board_el2] {
+        assert!(has(&build(128 << 20, 4096).unwrap(), b"loglevel=7"));
+    }
+}
+
 #[cfg(not(kakuji_probe))]
 #[test]
 fn linux_batches_match_single_steps_until_first_user_instruction() {

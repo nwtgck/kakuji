@@ -11,6 +11,8 @@ Options:
       --no-tty              Keep guest streams separate (always enabled on Windows)
       --memory <SIZE>       Limit guest RAM (64 MiB to 64 GiB in bytes, K, M, or G)
       --host-cpus <COUNT>   Max host CPUs executing guest instructions at once. The runtime currently uses one [default: 1]
+      --kvm                 Provide the guest's own /dev/kvm through software virtualization
+      --host-kvm            Run the guest using the host's /dev/kvm (Linux arm64 hosts only)
       --disk <SIZE>         Set the temporary disk size. Defaults to 256 MiB and may use real disk space
       --disk-fs <TYPE>      Choose the filesystem for guest changes [default: ext4] [possible values: ext4, btrfs]
       --event-log <PATH>    Write guest events as JSON Lines to a new file

@@ -49,6 +49,8 @@ mod image_transfer;
 mod inet_options;
 #[path = "run/ipv6.rs"]
 mod ipv6;
+#[path = "run/kvm.rs"]
+mod kvm;
 #[path = "run/limits.rs"]
 mod limits;
 #[path = "run/links.rs"]

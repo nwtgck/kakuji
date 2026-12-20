@@ -90,6 +90,12 @@ enum Command {
     #[cfg(unix)]
     #[command(name = crate::host::process::PREPARE_WORKER_COMMAND, hide = true)]
     PrepareWorker(prepare::WorkerArgs),
+    #[cfg(host_kvm)]
+    #[command(name = "__kvm-cpu", hide = true)]
+    KvmCpu {
+        #[arg(long, value_parser = resources::parse_memory)]
+        memory: u64,
+    },
 }
 
 pub(crate) fn run_cli() -> CliResult<u8> {
@@ -112,5 +118,7 @@ pub(crate) fn run_cli() -> CliResult<u8> {
         Command::RunWorker(args) => run::worker(args),
         #[cfg(unix)]
         Command::PrepareWorker(args) => prepare::worker(args),
+        #[cfg(host_kvm)]
+        Command::KvmCpu { memory } => Ok(crate::host::process::kvm::run(memory)?),
     }
 }

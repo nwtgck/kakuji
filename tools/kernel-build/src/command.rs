@@ -286,12 +286,14 @@ pub(crate) fn translate(repo: &Path, kernel: &Path, dir: &Path) -> BuildResult<(
             .arg(kernel.join("vmlinux"))
             .arg(dir.join("linux.bin")),
     )?;
-    checked(
-        Command::new(kernel.join("scripts/dtc/dtc"))
-            .args(["-I", "dts", "-O", "dtb", "-o"])
-            .arg(dir.join("board.dtb"))
-            .arg(repo.join("kernel/board.dts")),
-    )?;
+    for board in ["board", "board-el2", "board-kvm-v2", "board-kvm-v3"] {
+        checked(
+            Command::new(kernel.join("scripts/dtc/dtc"))
+                .args(["-I", "dts", "-O", "dtb", "-o"])
+                .arg(dir.join(format!("{board}.dtb")))
+                .arg(repo.join(format!("kernel/{board}.dts"))),
+        )?;
+    }
     let translator = dir.join("translate");
     checked(
         Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))

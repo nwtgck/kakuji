@@ -345,7 +345,7 @@ impl Console {
             if range.len() > 32768 {
                 return Err(Stop::Queue(QueueError::TransferSize));
             }
-            let data = &mem.data.read(range.clone());
+            let data = &mem.data.dma_read(range.clone())?;
             match queue {
                 CONTROL_TX => self.message(data)?,
                 1 | 5 | 7 if queue != 1 || self.tty => {
@@ -487,9 +487,7 @@ impl Console {
             };
             let range = input_range(&self.bus.queues[rx], mem, item.head)?;
             // A device may return a short read at a RAM region boundary.
-            let window = mem.data.window_mut(range.start)?;
-            let count = range.len().min(window.len());
-            match channel.stream.read(&mut window[..count]) {
+            match mem.data.dma_fill(range, |buf| channel.stream.read(buf))? {
                 Ok(0) => channel.disconnected = true,
                 Ok(n) => self.bus.finish(mem, rx, item, n as u32)?,
                 Err(e) if retry(&e) => break,
@@ -522,15 +520,18 @@ impl Console {
         timeout: std::time::Duration,
         observations: Option<PollFd<'_>>,
         changes: Option<PollFd<'_>>,
-    ) -> Result<(), Stop> {
-        if timeout.is_zero() || self.irq() {
-            return Ok(());
+        cpu: Option<PollFd<'_>>,
+    ) -> Result<bool, Stop> {
+        // In software an asserted interrupt wakes WFI. The hardware CPU
+        // receives the line independently and can issue concurrent MMIO.
+        if timeout.is_zero() || (cpu.is_none() && self.irq()) {
+            return Ok(false);
         }
         let mut mem = Memory { base, data };
         let mut fds = Vec::with_capacity(1 + OUTPUT_QUEUES.len() + CHANNELS);
         if self.opened && !self.closed && self.bus.pending(&mem, 0)?.is_some() {
             if !self.readable {
-                return Ok(());
+                return Ok(false);
             }
             fds.push(PollFd::new(self.input.as_ref(), PollFlags::IN));
         }
@@ -563,6 +564,8 @@ impl Console {
         }
         fds.extend(observations);
         fds.extend(changes);
+        let cpu_index = fds.len();
+        fds.extend(cpu);
         // Terminal size changes do not necessarily make stdin readable.
         let timeout = if self.tty {
             timeout.min(std::time::Duration::from_millis(50))
@@ -574,18 +577,22 @@ impl Console {
             tv_nsec: timeout.subsec_nanos().into(),
         };
         match poll(&mut fds, Some(&timeout)) {
-            Ok(0) | Err(Errno::INTR) => return Ok(()),
+            Ok(0) | Err(Errno::INTR) => return Ok(false),
             Err(e) => return Err(Stop::Serial(e.into())),
             Ok(_) => {}
         }
         let closed = watched.map(|slot| slot.is_some_and(|n| disconnected(&fds[n])));
+        let cpu_ready = fds
+            .get(cpu_index)
+            .is_some_and(|fd| !fd.revents().is_empty());
         drop(fds);
         for (index, closed) in closed.into_iter().enumerate() {
             if closed {
                 self.disconnect_pipe(index)?;
             }
         }
-        self.send_control(&mut mem)
+        self.send_control(&mut mem)?;
+        Ok(cpu_ready)
     }
 
     pub fn poll(&mut self, base: u64, data: &mut Ram) -> Result<(), Stop> {
@@ -633,21 +640,24 @@ impl Console {
             }
         }
         let range = input_range(&self.bus.queues[0], &mem, item.head)?;
-        let window = mem.data.window_mut(range.start)?;
-        let count = range.len().min(window.len());
-        let target = &mut window[..count];
         #[cfg(unix)]
         let read = if !self.readable {
             0
         } else {
-            match self.input.as_ref().read(target) {
+            match mem
+                .data
+                .dma_fill(range, |buf| self.input.as_ref().read(buf))?
+            {
                 Ok(n) => n,
                 Err(e) if retry(&e) => return Ok(()),
                 Err(e) => return Err(Stop::Serial(e)),
             }
         };
         #[cfg(windows)]
-        let read = self.input.copy(target);
+        let read = mem
+            .data
+            .dma_fill(range, |buf| Ok(self.input.copy(buf)))?
+            .map_err(Stop::Serial)?;
         if read == 0 {
             self.closed = true;
             self.event(0, PORT_OPEN, 0)?;

@@ -28,6 +28,9 @@ rustix = { version = "1", features = ["event", "fs", "net", "process", "stdio", 
 rustls-graviola = { version = "=0.4.6", path = "third-party/rustls-graviola" }
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 
+[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
+crosvm-kvm = { path = "third-party/crosvm-kvm" }
+
 [build-dependencies]
 cc = "1"
 

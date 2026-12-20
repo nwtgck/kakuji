@@ -25,6 +25,12 @@ pub(super) struct CpuArgs {
     /// Max host CPUs executing guest instructions at once. The runtime currently uses one.
     #[arg(long, value_name = "COUNT", default_value = "1")]
     pub(super) host_cpus: NonZeroUsize,
+    /// Provide the guest's own /dev/kvm through software virtualization.
+    #[arg(long = "kvm")]
+    pub(super) guest_kvm: bool,
+    /// Run the guest using the host's /dev/kvm (Linux arm64 hosts only).
+    #[arg(long, conflicts_with_all = ["guest_kvm", "profile"])]
+    pub(super) host_kvm: bool,
 }
 
 fn parse_size(size: &str) -> Option<u64> {

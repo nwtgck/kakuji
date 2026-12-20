@@ -1,0 +1,18 @@
+[package]
+name = "bit_field_derive"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+path = "../../crosvm/bit_field/bit_field_derive/src/bit_field_derive.rs"
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full"] }
+
+[lints.rust]
+mismatched_lifetime_syntaxes = "allow"

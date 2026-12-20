@@ -40,6 +40,8 @@ use super::environment;
 use super::gui::{GuiAddress, GuiListener};
 use super::terminal::Terminal;
 
+#[cfg(host_kvm)]
+pub(crate) mod kvm;
 #[cfg(test)]
 mod test;
 
@@ -49,6 +51,43 @@ pub(crate) const RUN_WORKER_COMMAND: &str = "__run-worker";
 pub(crate) const PREPARE_WORKER_COMMAND: &str = "__prepare-worker";
 const WORKER_FD_COUNT: usize = 5;
 
+// Keep the vCPU and the memory size it was created with together. A software
+// guest never probes /dev/kvm or starts a CPU companion.
+pub(crate) struct Cpu {
+    memory: u64,
+    #[cfg(host_kvm)]
+    accelerator: Option<(RunProcess, kvm::Devices)>,
+}
+
+impl Cpu {
+    pub(crate) fn software(memory: Option<u64>) -> Self {
+        Self {
+            memory: memory.unwrap_or_else(super::memory::default_guest_memory),
+            #[cfg(host_kvm)]
+            accelerator: None,
+        }
+    }
+
+    // An explicit --host-kvm request must either succeed or report why it
+    // failed. If automatic selection returns, fall back to software when
+    // initialization is denied, even if /dev/kvm exists. Decide before boot.
+    #[cfg(host_kvm)]
+    pub(crate) fn host_kvm(executable: &Path, memory: Option<u64>) -> HostResult<Self> {
+        let memory = memory.unwrap_or_else(super::memory::default_guest_memory);
+        let accelerator = kvm::spawn(executable, memory)
+            .map_err(|e| e.context("Cannot initialize --host-kvm"))?;
+        Ok(Self {
+            memory,
+            accelerator: Some(accelerator),
+        })
+    }
+
+    #[cfg(not(host_kvm))]
+    pub(crate) fn host_kvm(_: &Path, _: Option<u64>) -> HostResult<Self> {
+        crate::diagnostic::bail!("--host-kvm requires a Linux arm64 host");
+    }
+}
+
 pub(crate) struct RunOptions {
     pub(crate) idle: bool,
     pub(crate) control: Option<crate::control::Config>,
@@ -56,7 +95,8 @@ pub(crate) struct RunOptions {
     pub(crate) mounts: super::mount::Sources,
     pub(crate) tty: bool,
     pub(crate) stdin: bool,
-    pub(crate) memory: Option<u64>,
+    pub(crate) cpu: Cpu,
+    pub(crate) guest_kvm: bool,
     pub(crate) disk: Option<u64>,
     pub(crate) disk_fs: Option<DiskFs>,
     pub(crate) disk_file: Option<PathBuf>,
@@ -84,6 +124,9 @@ pub(crate) struct WorkerFiles {
     pub(crate) tty: bool,
     pub(crate) stream_modes: StreamModes,
     pub(crate) memory: u64,
+    #[cfg(host_kvm)]
+    pub(crate) host_kvm: Option<kvm::Devices>,
+    pub(crate) guest_kvm: bool,
     pub(crate) gui: Option<File>,
     pub(crate) event_log: Option<(File, WorkerReady)>,
     pub(crate) network_events: Option<File>,
@@ -240,7 +283,8 @@ pub(crate) fn build_layer(
         mounts: super::mount::Sources::default(),
         tty: false,
         stdin: false,
-        memory: None,
+        cpu: Cpu::software(None),
+        guest_kvm: false,
         disk: None,
         disk_fs: None,
         disk_file: None,
@@ -267,7 +311,8 @@ fn launch_worker(
         mounts,
         tty,
         stdin: attach_input,
-        memory,
+        cpu,
+        guest_kvm,
         disk,
         disk_fs,
         disk_file,
@@ -341,7 +386,9 @@ fn launch_worker(
     } else {
         tempfile::tempfile().map_err(|e| HostError::Io(e).context("Creating rootfs spool"))?
     };
-    let memory = memory.unwrap_or_else(super::memory::default_guest_memory);
+    let memory = cpu.memory;
+    #[cfg(host_kvm)]
+    let (_accelerator, bridge) = cpu.accelerator.unzip();
     let terminal = tty
         .then(Terminal::open)
         .transpose()
@@ -354,6 +401,13 @@ fn launch_worker(
         .stdin(Stdio::from(OwnedFd::from(endpoint)))
         .arg(RUN_WORKER_COMMAND);
     worker.arg("--memory").arg(memory.to_string());
+    #[cfg(host_kvm)]
+    if bridge.is_some() {
+        worker.arg("--host-kvm");
+    }
+    if guest_kvm {
+        worker.arg("--kvm");
+    }
     if let Some(setup) = &external {
         worker.arg("--control");
         if setup.stdio() {
@@ -462,6 +516,10 @@ fn launch_worker(
             input,
         ],
     )?;
+    #[cfg(host_kvm)]
+    if let Some(bridge) = bridge {
+        bridge.pass(&control)?;
+    }
     // The worker and launcher share an open file description. Keep the
     // exclusive lock through the final host sync, even if the worker exits.
     let saved_disk = match mode {
@@ -522,7 +580,7 @@ fn launch_worker(
     if let Some(file) = &event_log {
         // Return the constructor's result with the log FD. Only the run
         // worker writes the log, using the same clock as the guest events.
-        send_files(&control, worker_ready.0, &[file.as_fd()])?;
+        send_files(&control, worker_ready.worker, &[file.as_fd()])?;
     }
     let denials = if network.egress_enabled() && (event_log.is_some() || external.is_some()) {
         let (send, receive) = UnixDatagram::pair()?;
@@ -902,7 +960,7 @@ fn worker_status(child: &mut RunProcess) -> HostResult<u8> {
 }
 
 pub(super) fn send_files(
-    control: &UnixStream,
+    control: &impl AsFd,
     kind: u8,
     fds: &[std::os::fd::BorrowedFd<'_>],
 ) -> HostResult<()> {
@@ -925,12 +983,18 @@ pub(super) fn send_files(
 }
 
 #[derive(Debug)]
-pub(crate) struct WorkerReady(u8);
+pub(crate) struct WorkerReady {
+    worker: u8,
+    kvm: Option<u8>,
+}
 
 impl WorkerReady {
     fn parse(byte: u8) -> io::Result<Self> {
         match byte {
-            b'K' | b'0'..=b'3' => Ok(Self(byte)),
+            b'K' | b'0'..=b'3' => Ok(Self {
+                worker: byte,
+                kvm: None,
+            }),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Invalid worker readiness response",
@@ -940,22 +1004,28 @@ impl WorkerReady {
 
     pub(crate) fn log_sandbox(self, log: &crate::guest::diagnostic::JsonLines) {
         // macOS and older worker objects only signal readiness.
-        if self.0 == b'K' {
+        if self.worker == b'K' {
             return;
         }
         // linux/sandbox.c reports bit 0 for Landlock and bit 1 for seccomp.
-        let applied = self.0 - b'0';
-        let status = |bit: u8| {
-            if applied & bit != 0 {
+        let status = |byte: u8, bit: u8| {
+            if (byte - b'0') & bit != 0 {
                 "applied"
             } else {
                 "unavailable"
             }
         };
-        log.record(serde_json::json!({
+        let mut record = serde_json::json!({
             "event": "host.sandbox", "elapsed_us": 0, "pid": null, "tid": null,
-            "landlock": status(1), "seccomp": status(2),
-        }));
+            "landlock": status(self.worker, 1), "seccomp": status(self.worker, 2),
+            "cpu": if self.kvm.is_some() { "kvm" } else { "software" },
+        });
+        if let Some(cpu) = self.kvm {
+            record["kvm"] = serde_json::json!({
+                "landlock": status(cpu, 1), "seccomp": status(cpu, 2),
+            });
+        }
+        log.record(record);
     }
 }
 
@@ -1000,6 +1070,10 @@ pub(super) fn receive_files<const N: usize>(kind: u8) -> HostResult<[File; N]> {
 }
 
 fn receive_file_list(count: usize) -> HostResult<(u8, Vec<File>)> {
+    receive_file_list_from(io::stdin(), count)
+}
+
+fn receive_file_list_from(socket: impl AsFd, count: usize) -> HostResult<(u8, Vec<File>)> {
     let mut byte = [0];
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(WORKER_FD_COUNT))];
     let mut ancillary = RecvAncillaryBuffer::new(&mut space);
@@ -1009,7 +1083,7 @@ fn receive_file_list(count: usize) -> HostResult<(u8, Vec<File>)> {
     let flags = RecvFlags::CMSG_CLOEXEC;
     let message = retry_on_intr(|| {
         recvmsg(
-            io::stdin(),
+            socket.as_fd(),
             &mut [IoSliceMut::new(&mut byte)],
             &mut ancillary,
             flags,
@@ -1070,6 +1144,8 @@ pub(crate) fn receive_worker_files(
     mounts: bool,
     control: bool,
     control_stdio: bool,
+    host_kvm: bool,
+    guest_kvm: bool,
 ) -> HostResult<WorkerFiles> {
     let tty = environment::worker_mode().or_invariant("Start a guest with kakuji run")?;
     #[cfg(target_os = "macos")]
@@ -1077,6 +1153,14 @@ pub(crate) fn receive_worker_files(
     let marker = if tty { b'T' } else { b'F' };
     let memory = memory.or_invariant("Missing memory limit from the launcher")?;
     let [image, spool, writable_disk, stdin] = receive_files(marker)?;
+    #[cfg(host_kvm)]
+    let host_kvm = if host_kvm {
+        Some(kvm::Devices::receive(io::stdin(), memory)?)
+    } else {
+        None
+    };
+    #[cfg(not(host_kvm))]
+    ensure!(!host_kvm, "--host-kvm requires a Linux arm64 host");
     let mut modes = [0; 7];
     super::channel::Control.read_exact(&mut modes)?;
     let [readable, out, err, loading, fs, raw, mode] = modes;
@@ -1147,7 +1231,13 @@ pub(crate) fn receive_worker_files(
     let event_log = if event_log {
         let (byte, files) = receive_file_list(1)?;
         let [file] = files.try_into().map_err(|_| HostError::DescriptorCount)?;
-        Some((file, WorkerReady::parse(byte)?))
+        let ready = WorkerReady::parse(byte)?;
+        #[cfg(host_kvm)]
+        let ready = WorkerReady {
+            kvm: host_kvm.as_ref().map(|vm| vm.sandbox),
+            ..ready
+        };
+        Some((file, ready))
     } else {
         None
     };
@@ -1168,6 +1258,9 @@ pub(crate) fn receive_worker_files(
         stdin,
         tty,
         memory,
+        #[cfg(host_kvm)]
+        host_kvm,
+        guest_kvm,
         event_log,
         network_events: receive_diagnostic(network_events, b'D')?,
         profile: receive_diagnostic(profile, b'S')?,

@@ -225,6 +225,9 @@ impl Code {
 impl Interpreter {
     pub(super) fn advance(&mut self, code: &mut Code, budget: u64) -> Result<u64, Stop> {
         debug_assert!(budget > 0);
+        if self.stage2 {
+            return self.execute::<false>().map(|()| 1);
+        }
         let mut limit = budget.min(Cursor::LIMIT);
         if self.sys.daif & 0x80 == 0 {
             let now = self.irq_counter();
@@ -233,8 +236,8 @@ impl Interpreter {
             }
             if self.clock.is_none() {
                 for timer in &self.gic.timers {
-                    if timer.ctrl & 3 == 1 && timer.compare > now {
-                        limit = limit.min(timer.compare.saturating_mul(16) - self.ticks);
+                    if timer.ctrl & 3 == 1 && timer.deadline() > now {
+                        limit = limit.min(timer.deadline().saturating_mul(16) - self.ticks);
                     }
                 }
             }

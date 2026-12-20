@@ -4,7 +4,7 @@ use std::env;
 use std::io;
 use std::path::PathBuf;
 
-const ARTIFACT_FORMAT: &str = "linux-aarch64-machine-v35";
+const ARTIFACT_FORMAT: &str = "linux-aarch64-machine-v36";
 const ARTIFACTS_DIR_ENV: &str = "KAKUJI_ARTIFACTS_DIR";
 
 fn main() -> io::Result<()> {
@@ -15,10 +15,14 @@ fn main() -> io::Result<()> {
         "kakuji_probe",
         "no_page_cache",
         "no_decode_cache",
+        "host_kvm",
     ] {
         println!("cargo:rustc-check-cfg=cfg({setting})");
     }
     println!("cargo:rustc-cfg=kernel_translation");
+    if target_os == "linux" && env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
+        println!("cargo:rustc-cfg=host_kvm");
+    }
     let root = PathBuf::from(
         env::var_os("CARGO_MANIFEST_DIR")
             .ok_or_else(|| io::Error::other("Missing package directory"))?,
@@ -62,6 +66,7 @@ fn main() -> io::Result<()> {
         // The worker uses the host ABI. Only the guest artifacts are shared
         // across targets. Link the object directly so its constructor runs.
         let source = "src/host/linux/sandbox.c";
+        println!("cargo:rerun-if-changed=src/host/linux/kvm_filter.h");
         println!("cargo:rerun-if-changed={source}");
         let objects = cc::Build::new()
             .file(source)
@@ -90,6 +95,9 @@ fn main() -> io::Result<()> {
         "sites.bin",
         "operands.bin",
         "board.dtb",
+        "board-el2.dtb",
+        "board-kvm-v2.dtb",
+        "board-kvm-v3.dtb",
         "guest-init",
     ] {
         require_artifact(&artifact_dir, file)?;
