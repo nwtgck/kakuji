@@ -49,7 +49,6 @@ fn copy(
 }
 
 #[test]
-#[ignore = "requires a tagged linux/arm64 Docker image tar with a POSIX shell and common utilities"]
 fn files_and_directories_round_trip_through_a_running_container() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
     let fixture = Fixture::new()?;
@@ -102,7 +101,6 @@ fn files_and_directories_round_trip_through_a_running_container() -> anyhow::Res
 }
 
 #[test]
-#[ignore = "requires a tagged linux/arm64 Docker image tar with a POSIX shell and common utilities"]
 fn neither_guest_nor_destination_links_redirect_a_copy() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
     let fixture = Fixture::new()?;

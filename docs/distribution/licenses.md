@@ -4,14 +4,20 @@ Kakuji's original code uses the [MIT License](../../LICENSE). The [Linux kernel]
 
 Each ZIP includes the full terms in `LICENSES/linux/LICENSES/preferred/GPL-2.0`. Third-party components retain their own licenses, including [musl](../../LICENSES/musl-COPYRIGHT) and the [viewer](../../assets/gui/NOTICE). See the [ZIP instructions](README.txt) for notices and corresponding source.
 
+## Windows runtime
+
+The Windows builds use [LLVM-MinGW 20261215](https://github.com/mstorsjo/llvm-mingw/releases/tag/20261215). [LLVM's Apache 2.0 license with LLVM exceptions](../../LICENSES/windows/LLVM.txt) addresses both code embedded during compilation and combinations with GPLv2 software. See the [LLVM licensing policy](https://llvm.org/docs/DeveloperPolicy.html). CI compares the license file with the one in the compiler package.
+
+Both Windows executables link MinGW-w64 startup and runtime code. CI packages the [MinGW-w64 license](https://github.com/mingw-w64/mingw-w64/blob/6bbf64ca2c67b4571e8bd46024f6cdfe2f9c4875/COPYING) and [runtime notices](https://github.com/mingw-w64/mingw-w64/blob/6bbf64ca2c67b4571e8bd46024f6cdfe2f9c4875/COPYING.MinGW-w64-runtime/COPYING.MinGW-w64-runtime.txt) under `LICENSES/windows/` in the shared notice bundle. The source archive includes the same revision under `third-party/mingw-w64/`. When updating LLVM-MinGW, check its [runtime revision](https://github.com/mstorsjo/llvm-mingw/blob/20261215/build-mingw-w64.sh) and update the workflow and notices together.
+
 ## Checking Cargo licenses
 
 Run the check from the repository root after changing dependencies, features or release targets. It uses Cargo and the Rust standard library. It does not build the guest or require the target toolchains.
 
-With a fresh checkout, fetch the pinned provider and populate Cargo's cache once. Skip this step if you extracted `kakuji-source-with-linux.tar.gz`, which includes both the provider sources and the vendored dependencies.
+With a fresh checkout, fetch the pinned submodules and populate Cargo's cache once. Skip this step if you extracted `kakuji-source-with-linux.tar.gz`, which includes the sources and vendored dependencies.
 
 ```bash
-git submodule update --init --depth 1 -- third-party/graviola
+git submodule update --init --depth 1 -- third-party/graviola third-party/crosvm
 cargo fetch --locked
 cargo fetch --locked --manifest-path guest/init/Cargo.toml
 cargo fetch --locked --manifest-path tools/kernel-build/Cargo.toml
@@ -28,6 +34,12 @@ cargo run --manifest-path tools/check-licenses/Cargo.toml --frozen -- --strict
 ```
 
 The [pending report](../../tools/check-licenses/pending.txt) records unresolved questions. The development check compares the output with this file, including versions, targets, enabled features, license expressions and dependency paths. A resolved finding also changes the report. Review each difference before editing the file. The strict check ignores the recorded report. CI requires both a successful strict check and an empty report before packaging.
+
+## KVM on Linux arm64
+
+The Linux arm64 executable uses [crosvm](https://github.com/google/crosvm) under BSD-3-Clause. The source archive includes the required files from the pinned revision and [the manifests and patches used by Kakuji](../../third-party/crosvm-kvm/KAKUJI.md). The build uses crosvm's KVM and interrupt controller code. It omits the CBOR snapshot dependency.
+
+The ZIPs include `LICENSES/third-party/crosvm/LICENSE` and the separate notice at `LICENSES/third-party/crosvm/common/data_model/LICENSE`. When updating the submodule, check the notices in all selected modules and the release dependency graph.
 
 ## Zstandard
 
@@ -55,7 +67,7 @@ The [policy](../../tools/check-licenses/src/main.rs) matches complete expression
 
 ## Scope
 
-The tool runs `cargo tree --frozen` with the default release feature selection for each [build target](../../.github/workflows/build.yml). It checks the host program on Linux ARM64 and x86-64 with musl and on macOS ARM64, the guest init on Linux ARM64 with musl, and the kernel build tool on Linux ARM64 with GNU libc. Update the selection in `inspect` when the release matrix or feature flags change.
+The tool runs `cargo tree --frozen` with the default release feature selection for each [build target](../../.github/workflows/build.yml). It checks the host program on Linux ARM64 and x86-64 with musl, macOS ARM64 and Windows x64 and ARM64 with LLVM-MinGW, the guest init on Linux ARM64 with musl, and the kernel build tool on Linux ARM64 with GNU libc. Update the selection in `inspect` when the release matrix or feature flags change.
 
 `runtime` covers normal dependency paths. `build` covers build-only dependencies, procedural macros and the kernel build tool. Development dependencies are excluded. Identical findings across targets share a heading.
 

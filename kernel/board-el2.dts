@@ -1,0 +1,15 @@
+/dts-v1/;
+
+// The host Linux in an EL2 boot uses HVC for KVM, and SMC for PSCI.
+/include/ "board.dtsi"
+
+&{/psci} {
+    method = "smc";
+};
+
+&gic {
+    // GICD, GICC, GICH, GICV, and the maintenance interrupt.
+    reg = <0 0x08000000 0 0x10000>, <0 0x08010000 0 0x10000>,
+          <0 0x08020000 0 0x1000>,  <0 0x08030000 0 0x2000>;
+    interrupts = <1 9 0x104>;
+};

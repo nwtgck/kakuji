@@ -1,5 +1,9 @@
 use super::decode::*;
-use super::{Access, Registers, Stop};
+#[path = "cpu/aarch64/hypervisor.rs"]
+mod hypervisor;
+#[path = "cpu/aarch64/vgic.rs"]
+mod vgic;
+use super::{Access, Registers, Stage2Fault, Stop};
 #[cfg(kakuji_probe)]
 #[path = "trace.rs"]
 mod trace;
@@ -9,6 +13,9 @@ use std::io::Write;
 #[cfg(not(kakuji_probe))]
 #[path = "batch.rs"]
 mod batch;
+#[cfg(host_kvm)]
+#[path = "kvm.rs"]
+mod kvm;
 #[cfg(not(kakuji_probe))]
 #[path = "observation.rs"]
 mod observation;
@@ -111,6 +118,8 @@ struct Sys {
 pub(super) struct Interpreter {
     regs: Registers,
     sys: Sys,
+    hyp: Option<Box<hypervisor::Hyp>>,
+    stage2: bool,
     ticks: u64,
     // Only booted guests have a host clock. The instruction probes advance
     // a deterministic counter by one for every sixteen retired instructions.
@@ -134,9 +143,9 @@ pub(super) struct Interpreter {
     wake_at: Option<u64>,
     #[cfg(not(kakuji_probe))]
     executing_frame: u64,
-    #[cfg(not(kakuji_probe))]
+    #[cfg(all(unix, not(kakuji_probe)))]
     pub(super) shares: Option<Box<super::shares::Device>>,
-    #[cfg(not(kakuji_probe))]
+    #[cfg(all(unix, not(kakuji_probe)))]
     pub(super) pending: Option<(crate::image::Stream, Option<std::fs::File>)>,
     disk: Option<super::block::Block>,
     pub(super) writable_disk: Option<super::block::Block>,
@@ -156,7 +165,16 @@ impl Interpreter {
         initrd: &[u8],
         len: usize,
     ) -> Result<Self, Stop> {
-        let mut bytes = super::ram::Ram::new(len);
+        Self::with_memory(image, dtb, initrd, super::ram::Ram::new(len))
+    }
+
+    pub(super) fn with_memory(
+        image: &[u8],
+        dtb: &[u8],
+        initrd: &[u8],
+        mut bytes: super::ram::Ram,
+    ) -> Result<Self, Stop> {
+        let len = bytes.len();
         let start = (ENTRY - RAM) as usize;
         assert!(dtb.len() < start);
         bytes.write(0, dtb)?;
@@ -171,6 +189,8 @@ impl Interpreter {
                 daif: 0x3c0,
                 ..Default::default()
             },
+            hyp: None,
+            stage2: false,
             ticks: 0,
             #[cfg(not(kakuji_probe))]
             clock: None,
@@ -183,9 +203,9 @@ impl Interpreter {
             reservation: None,
             gic: super::interrupt::Distributor::new(),
             uart: [0; 64],
-            #[cfg(not(kakuji_probe))]
+            #[cfg(all(unix, not(kakuji_probe)))]
             shares: None,
-            #[cfg(not(kakuji_probe))]
+            #[cfg(all(unix, not(kakuji_probe)))]
             pending: None,
             disk: None,
             writable_disk: None,
@@ -251,7 +271,26 @@ impl Interpreter {
     }
 
     fn translate_as(&self, va: u64, access: Access, user: bool) -> Result<Translation, Stop> {
-        if self.sys.sctlr & 1 == 0 {
+        if self.stage2 {
+            let mut mapping = self.stage1::<true>(&self.sys, va, access, user)?;
+            mapping.physical = self.translate_stage2(va, mapping.physical, access, false)?;
+            return Ok(mapping);
+        }
+        let sys = match &self.hyp {
+            Some(hyp) if hyp.active => &hyp.sys,
+            _ => &self.sys,
+        };
+        self.stage1::<false>(sys, va, access, user)
+    }
+
+    fn stage1<const STAGE2: bool>(
+        &self,
+        sys: &Sys,
+        va: u64,
+        access: Access,
+        user: bool,
+    ) -> Result<Translation, Stop> {
+        if sys.sctlr & 1 == 0 {
             if user {
                 return Err(Stop::Fault(va, access, 4));
             }
@@ -264,11 +303,11 @@ impl Interpreter {
         if user && upper != 0 {
             return Err(Stop::Fault(va, access, 4));
         }
-        let tsz = (self.sys.tcr >> (16 * upper)) & 63;
+        let tsz = (sys.tcr >> (16 * upper)) & 63;
         if !(16..=39).contains(&tsz) || (if upper == 1 { !va } else { va }) >> (64 - tsz) != 0 {
             return Err(Stop::Fault(va, access, 4));
         }
-        let mut table = self.sys.ttbr[upper] & 0x0000_ffff_ffff_f000;
+        let mut table = sys.ttbr[upper] & 0x0000_ffff_ffff_f000;
         let first = (tsz - 16) / 9;
         // FEAT_HPDS is absent. Keep restrictions inherited from every
         // intermediate table, including one replacing a block mapping.
@@ -281,8 +320,20 @@ impl Interpreter {
                 } else {
                     511
                 };
-            let address = table + index * 8;
-            let pte = self.table_word(address)?;
+            let descriptor = table + index * 8;
+            let address = if STAGE2 {
+                self.translate_stage2(va, descriptor, access, true)?
+            } else {
+                descriptor
+            };
+            let pte = match self.table_word(address) {
+                Ok(pte) => pte,
+                // External abort reading an inner page table (e.g. MMIO).
+                Err(Stop::Physical(_)) if STAGE2 => {
+                    return Err(Stop::Fault(va, access, 20 + level as u8));
+                }
+                Err(error) => return Err(error),
+            };
             if pte & 1 == 0 || level == 3 && pte & 2 == 0 {
                 return Err(Stop::Fault(va, access, level as u8 + 4));
             }
@@ -292,7 +343,7 @@ impl Interpreter {
                 continue;
             }
             let clear = pte & PTE_AF == 0;
-            if clear && self.sys.tcr & TCR_HA == 0 {
+            if clear && (sys.tcr & TCR_HA == 0 || STAGE2) {
                 return Err(Stop::Fault(va, access, level as u8 + 8));
             }
             // AP and APTable govern data access. EL0 can fetch execute-only
@@ -302,7 +353,7 @@ impl Interpreter {
             let allowed = match access {
                 Access::Read => readable,
                 Access::Write => writable,
-                Access::Execute if writable && self.sys.sctlr & SCTLR_WXN != 0 => false,
+                Access::Execute if writable && sys.sctlr & SCTLR_WXN != 0 => false,
                 Access::Execute if user => pte & PTE_UXN == 0 && hierarchy & TABLE_UXN == 0,
                 Access::Execute => {
                     // An EL0-writable leaf implies PXN before table restrictions.
@@ -334,7 +385,7 @@ impl Interpreter {
         let pa = self.page(pc, Access::Execute)?;
         let offset = pa.wrapping_sub(RAM) as usize;
         let Some(word) = self.bytes.window(offset).and_then(|s| s.first_chunk()) else {
-            return Err(Stop::Physical(pa));
+            return Err(self.bus_fault(pc, Access::Execute, Stop::Physical(pa)));
         };
         Ok((u32::from_le_bytes(*word), pa))
     }
@@ -396,6 +447,17 @@ impl Interpreter {
         Ok(bytes)
     }
 
+    // A vCPU can issue accesses to physical interfaces mapped by KVM
+    // (notably GICV) that the device cannot service. Deliver a synchronous
+    // external abort at the inner VA, without terminating the outer Linux.
+    #[cold]
+    fn bus_fault(&self, va: u64, access: Access, error: Stop) -> Stop {
+        match error {
+            Stop::Device(_) | Stop::Physical(_) if self.stage2 => Stop::Fault(va, access, 0x10),
+            error => error,
+        }
+    }
+
     fn load(&mut self, address: u64, data: &mut [u8]) -> Result<(), Stop> {
         let count = data.len().min(4096 - (address & PAGE_MASK) as usize);
         let pa = self.page(address, Access::Read)?;
@@ -403,10 +465,12 @@ impl Interpreter {
         if let Some(bytes) = self.bytes.window(pos).and_then(|v| v.get(..count)) {
             data[..count].copy_from_slice(bytes);
         } else if count <= 4 {
-            let result = self.device(pa, count, None)?;
+            let result = self
+                .device(pa, count, None)
+                .map_err(|error| self.bus_fault(address, Access::Read, error))?;
             data[..count].copy_from_slice(&result.to_le_bytes()[..count]);
         } else {
-            return Err(Stop::Physical(pa));
+            return Err(self.bus_fault(address, Access::Read, Stop::Physical(pa)));
         }
         if count < data.len() {
             self.load(address.wrapping_add(count as u64), &mut data[count..])?;
@@ -422,6 +486,7 @@ impl Interpreter {
             return self.store_split(address, pa, data, count);
         }
         self.store_part(pa, data)
+            .map_err(|error| self.bus_fault(address, Access::Write, error))
     }
 
     #[inline(never)]
@@ -435,7 +500,8 @@ impl Interpreter {
         // Check the next page before committing any bytes of this store.
         let next = address.wrapping_add(count as u64);
         self.page(next, Access::Write)?;
-        self.store_part(pa, &data[..count])?;
+        self.store_part(pa, &data[..count])
+            .map_err(|error| self.bus_fault(address, Access::Write, error))?;
         self.store(next, &data[count..])
     }
 
@@ -459,7 +525,7 @@ impl Interpreter {
         Ok(())
     }
 
-    #[cfg(not(kakuji_probe))]
+    #[cfg(all(unix, not(kakuji_probe)))]
     pub(super) fn attach_pending(&mut self) -> Result<(), super::MachineError> {
         if let Some((stream, notice)) = self.pending.take() {
             let root = stream.finish().map_err(super::MachineError::Image)?;
@@ -477,6 +543,7 @@ impl Interpreter {
             self.executing_frame = batch::INVALID;
             // Boot may overlap archive extraction. No virtio device can
             // exchange data with the host before all layers are validated.
+            #[cfg(unix)]
             if self.pending.is_some() && matches!(pa, 0x0a00_0000..=0x0a00_4fff) {
                 self.attach_pending()
                     .map_err(|e| Stop::Loading(Box::new(e)))?;
@@ -491,7 +558,7 @@ impl Interpreter {
                 result
             }
             0x0a00_3000..=0x0a00_3fff => {
-                #[cfg(not(kakuji_probe))]
+                #[cfg(all(unix, not(kakuji_probe)))]
                 if let Some(shares) = &mut self.shares {
                     let result = shares.access(pa, count, write, RAM, &mut self.bytes);
                     self.gic.set_line(super::shares::IRQ, shares.irq());
@@ -521,6 +588,12 @@ impl Interpreter {
                 result
             }
             0x08000000..=0x0801ffff => self.gic.access(pa, count, write, self.counter()),
+            0x0802_0000..=0x0803_1fff if self.hyp.is_some() => {
+                let hyp = self.hyp.as_deref_mut().expect("EL2 device");
+                let value = hyp.gic.access(pa, count, write, &mut self.gic)?;
+                self.gic.maintenance(hyp.gic.maintenance());
+                Ok(value)
+            }
             0x9000000..=0x9000fff => {
                 let index = ((pa & 4095) >> 2) as usize;
                 if let Some(value) = write {
@@ -617,7 +690,7 @@ impl Interpreter {
                 // through any alias without explicit guest cache maintenance.
                 SystemReg::CacheType => 0xb444_c004,
                 SystemReg::CounterFrequency => CLOCK,
-                SystemReg::VirtualCounter => self.counter(),
+                SystemReg::VirtualCounter => self.counter().wrapping_sub(self.gic.timers[1].offset),
             };
             self.set(r, Width::Double, value);
         } else {
@@ -645,7 +718,15 @@ impl Interpreter {
         };
         let v = self.value(r, Width::Double);
         match word {
-            0xd4000002 => {
+            _ if word & !0x1fffe0 == 0xd4000002 && self.hyp.is_some() => {
+                return Ok(self.el2_entry(next, Some(0x5a000000 | u64::from(word >> 5 & 65535))));
+            }
+            0xd4000002 | 0xd4000003
+                if matches!(
+                    (word, &self.hyp),
+                    (0xd4000002, None) | (0xd4000003, Some(_))
+                ) && !self.stage2 =>
+            {
                 // PSCI v0.2, as advertised by the virtual board.
                 self.regs.x[0] = match self.regs.x[0] {
                     0x84000000 => 2,
@@ -654,6 +735,9 @@ impl Interpreter {
                     0x84000009 => return Err(Stop::Reset),
                     _ => u64::MAX,
                 };
+            }
+            0xd69f03e0 if self.hyp.as_ref().is_some_and(|h| h.active) => {
+                return self.el2_return(word);
             }
             0xd69f03e0 => {
                 match self.sys.spsr & 15 {
@@ -674,9 +758,15 @@ impl Interpreter {
                 self.sys.daif &= !(((word >> 2) & 0x3c0) as u64)
             }
             // Conservatively invalidate this entire CPU on every TLBI.
-            _ if word & 0xffff_f000 == 0xd508_8000 => {
+            _ if word & 0xffff_f000 == 0xd508_8000
+                || word & 0xffff_f000 == 0xd50c_8000
+                    && self.hyp.as_ref().is_some_and(|h| h.active) =>
+            {
                 #[cfg(kernel_translation)]
                 self.cache.clear_pages();
+            }
+            _ if word & !31 == 0xd508_7800 && self.hyp.as_ref().is_some_and(|h| h.active) => {
+                self.at_s1e1r(v);
             }
             _ if word & 0xffff_f000 == 0xd508_7000
                 || word & 0xffff_ffe0 == 0xd50b_7a20
@@ -684,23 +774,36 @@ impl Interpreter {
             _ if word & 0xffd0_0000 == 0xd510_0000 => {
                 let read = word & (1 << 21) != 0;
                 let key = word & 0x001f_ffe0;
+                if self.hyp.is_some() && self.hyp_register(key, read, r, v) {
+                    return Ok(next);
+                }
                 #[cfg(kernel_translation)]
                 if !read && matches!(key, 0x181000 | 0x182000 | 0x182020 | 0x182040) {
                     self.cache.clear_pages();
                 }
-                if matches!(key, 0x1be220 | 0x1be240 | 0x1be320 | 0x1be340) {
+                if matches!(
+                    key,
+                    0x1be200 | 0x1be220 | 0x1be240 | 0x1be300 | 0x1be320 | 0x1be340
+                ) {
                     let now = self.counter();
                     let timer = &mut self.gic.timers[((key >> 8) & 1) as usize];
                     let control = key & 0xff == 0x20;
+                    let relative = key & 0xff == 0;
                     if read {
                         let result = if control {
                             timer.status(now)
+                        } else if relative {
+                            timer.deadline().wrapping_sub(now) & 0xffff_ffff
                         } else {
                             timer.compare
                         };
                         self.set(r, Width::Double, result);
                     } else if control {
                         timer.ctrl = v & 3
+                    } else if relative {
+                        timer.compare = now
+                            .wrapping_sub(timer.offset)
+                            .wrapping_add_signed(v as i32 as i64);
                     } else {
                         timer.compare = v;
                     }
@@ -784,7 +887,9 @@ impl Interpreter {
     }
 
     fn execute<const TRACE: bool>(&mut self) -> Result<(), Stop> {
-        if self.sys.daif & 0x80 == 0 && self.gic.pending(self.irq_counter()).is_some() {
+        if self.stage2 {
+            self.nested_irq();
+        } else if self.sys.daif & 0x80 == 0 && self.gic.pending(self.irq_counter()).is_some() {
             self.exception(self.regs.pc, None);
         }
         let result = self.instruction::<TRACE>();
@@ -796,20 +901,43 @@ impl Interpreter {
             Ok(()) => {}
             // Both single stepping and the decoded batch path can reject an
             // instruction at execution time (for example, an unsupported FPCR).
-            Err(Stop::Illegal(_)) if self.sys.user => {
+            Err(Stop::Stage2(fault)) => self.take_stage2_fault(&fault),
+            // A vCPU program can issue arbitrary EL1 instructions. Unsupported
+            // system registers are undefined in that VM, not CPU failures.
+            Err(Stop::Register(_)) if self.stage2 => {
                 self.exception(self.regs.pc, Some(1 << 25));
             }
-            Err(Stop::Breakpoint(word)) if self.sys.user => {
+            Err(Stop::Illegal(_)) if self.sys.user || self.stage2 => {
+                self.exception(self.regs.pc, Some(1 << 25));
+            }
+            Err(Stop::Breakpoint(word)) if self.sys.user || self.stage2 => {
                 let comment = u64::from((word >> 5) & 65535);
                 self.exception(self.regs.pc, Some(0xf2000000 | comment));
             }
-            Err(Stop::MisalignedPc(pc)) if self.sys.user && self.sys.vbar != 0 => {
+            Err(Stop::MisalignedPc(pc)) if self.stage2 || self.sys.user && self.sys.vbar != 0 => {
                 // EC 0x22 selects Linux's PC alignment handler. No instruction
                 // was fetched, so both FAR_EL1 and ELR_EL1 name the target.
                 self.sys.far = pc;
                 self.exception(pc, Some(0x22 << 26 | 1 << 25));
             }
-            Err(Stop::Fault(va, access, status)) if self.sys.vbar != 0 => {
+            Err(Stop::Fault(va, access, status)) if self.hyp.as_ref().is_some_and(|h| h.active) => {
+                let hyp = self.hyp.as_deref_mut().expect("EL2 enabled");
+                if hyp.sys.vbar == 0 {
+                    return Err(Stop::Fault(va, access, status));
+                }
+                hyp.sys.far = va;
+                let class = if access == Access::Execute {
+                    0x21
+                } else {
+                    0x25
+                };
+                let write = u64::from(access == Access::Write);
+                self.regs.pc = self.el2_entry(
+                    self.regs.pc,
+                    Some(class << 26 | 1 << 25 | write << 6 | u64::from(status)),
+                );
+            }
+            Err(Stop::Fault(va, access, status)) if self.stage2 || self.sys.vbar != 0 => {
                 let class = if access == Access::Execute {
                     0x20
                 } else {
@@ -833,8 +961,8 @@ impl Interpreter {
             .gic
             .timers
             .iter()
-            .filter(|t| t.ctrl & 3 == 1 && t.compare > now)
-            .map(|t| t.compare.saturating_mul(16))
+            .filter(|t| t.ctrl & 3 == 1 && t.deadline() > now)
+            .map(|t| t.deadline().saturating_mul(16))
             .min();
         // An attached machine can wake on host I/O before the timer.
         #[cfg(not(kakuji_probe))]
@@ -851,6 +979,10 @@ impl Interpreter {
     fn instruction<const TRACE: bool>(&mut self) -> Result<(), Stop> {
         let pc = self.regs.pc;
         let (word, _pa) = self.fetch(pc)?;
+        if self.stage2 {
+            self.regs.pc = self.nested_instruction(word, pc)?;
+            return Ok(());
+        }
         if !self.sys.user && word == WFI {
             let now = self.counter();
             if self.gic.pending(now).is_none() {
@@ -963,6 +1095,7 @@ impl Interpreter {
                 .map(|end| idle_timeout(end.saturating_sub(self.counter().saturating_mul(16))));
             // The console cannot have any queues before its first MMIO.
             // Do not poll host input or wait for I/O while validation runs.
+            #[cfg(unix)]
             if self.pending.is_some() {
                 if deadline.is_none() {
                     continue;
@@ -975,15 +1108,21 @@ impl Interpreter {
                 diagnostics.before_poll(console);
             }
             if let Some(timeout) = deadline {
+                #[cfg(unix)]
                 let changes = self.shares.as_ref().and_then(|shares| shares.wake_fd());
                 console.wait_for_io(
                     RAM,
                     &mut self.bytes,
                     timeout,
+                    #[cfg(unix)]
                     diagnostics.poll_control(),
+                    #[cfg(unix)]
                     changes,
+                    #[cfg(unix)]
+                    None,
                 )?;
             }
+            #[cfg(unix)]
             if let Some(shares) = &mut self.shares
                 && shares.take_change()?
             {
@@ -994,6 +1133,7 @@ impl Interpreter {
                 diagnostics.after_poll(console, deadline.is_some());
             }
             self.gic.set_line(super::console::IRQ, console.irq());
+            #[cfg(unix)]
             if diagnostics.service_control() && diagnostics.enabled() != OBSERVE {
                 return Ok(None);
             }
@@ -1003,6 +1143,13 @@ impl Interpreter {
         let log = String::from_utf8_lossy(&self.boot_log);
         let tail = log.lines().rev().take(4).collect::<Vec<_>>();
         let status = tail.into_iter().rev().collect::<Vec<_>>().join(" | ");
+        #[cfg(host_kvm)]
+        if self.bytes.is_shared() {
+            return super::MachineError::Kvm {
+                reason: error.to_string(),
+                status: status.escape_default().to_string(),
+            };
+        }
         super::MachineError::Stopped {
             pc: self.regs.pc,
             word: self.observed_instruction(),

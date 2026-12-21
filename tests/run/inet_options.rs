@@ -1,7 +1,6 @@
-use super::{Path, image, run};
+use super::{images, run};
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn udp_options_control_the_guest_queue_and_received_ttl() -> anyhow::Result<()> {
     let script = r#"
 import errno, select, socket, struct
@@ -64,7 +63,7 @@ def burst(size):
 assert 0 < burst(4096) < burst(32768) == 20
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -74,7 +73,6 @@ assert 0 < burst(4096) < burst(32768) == 20
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn tcp_buffers_and_linger_affect_the_stream() -> anyhow::Result<()> {
     let script = r#"
 import errno, socket, struct, time
@@ -129,7 +127,7 @@ for seconds in (0, 1):
         assert peer.recv(1) == b''
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -139,7 +137,6 @@ for seconds in (0, 1):
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn tcp_reuseport_preserves_independent_listeners() -> anyhow::Result<()> {
     let script = r#"
 import errno, select, socket
@@ -197,7 +194,7 @@ with member(('127.0.0.1', 0), 20) as first, member(first.getsockname(), 30) as s
     assert exchange([second]) == second
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -207,7 +204,6 @@ with member(('127.0.0.1', 0), 20) as first, member(first.getsockname(), 30) as s
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn socket_name_lengths_are_validated_before_the_operation() -> anyhow::Result<()> {
     let script = r#"
 import ctypes as c, errno, socket, struct
@@ -257,7 +253,7 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as rx, socket.socket(socke
     assert rx.recv(1) == b'y'
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -267,7 +263,6 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as rx, socket.socket(socke
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn tcp_shutdown_preserves_queued_bytes_and_reports_poll_and_reset_errors() -> anyhow::Result<()> {
     let script = r#"
 import errno, select, signal, socket
@@ -341,7 +336,7 @@ with socket.socket() as listener:
             assert b.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -351,7 +346,6 @@ with socket.socket() as listener:
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn tcp_linger_waits_only_for_final_close_and_keeps_sending_after_timeout() -> anyhow::Result<()> {
     let script = r#"
 import fcntl, os, signal, socket, struct, threading, time
@@ -423,7 +417,7 @@ for mode in ('timeout','thread','signal'):
     receiver.close()
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;

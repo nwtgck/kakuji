@@ -1,7 +1,6 @@
-use super::{Path, image, run, run_unprivileged_python};
+use super::{images, run, run_unprivileged_python};
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn unprivileged_user_namespace_maps_only_the_callers_ids() -> anyhow::Result<()> {
     run_unprivileged_python(
         r#"
@@ -50,7 +49,6 @@ with tempfile.TemporaryDirectory() as directory:
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn cgroup_v2_enforces_and_releases_the_process_limit() -> anyhow::Result<()> {
     python(
         r#"
@@ -126,7 +124,6 @@ assert not group.exists() and set(control.read_text().split()) == original
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn cgroup_memory_limit_kills_only_the_over_budget_child() -> anyhow::Result<()> {
     python(
         r#"
@@ -164,7 +161,7 @@ assert not group.exists() and set(control.read_text().split()) == original
 
 fn python(script: &str) -> anyhow::Result<()> {
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;

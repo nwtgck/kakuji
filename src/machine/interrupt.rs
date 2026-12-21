@@ -6,11 +6,17 @@ use super::Stop;
 pub(super) struct Timer {
     pub ctrl: u64,
     pub compare: u64,
+    pub offset: u64,
 }
 
 impl Timer {
+    pub fn deadline(&self) -> u64 {
+        self.compare.wrapping_add(self.offset)
+    }
+
     pub fn status(&self, now: u64) -> u64 {
-        self.ctrl & 3 | (u64::from(self.ctrl & 1 != 0 && now >= self.compare) << 2)
+        self.ctrl & 3
+            | (u64::from(self.ctrl & 1 != 0 && now.wrapping_sub(self.offset) >= self.compare) << 2)
     }
 }
 
@@ -49,16 +55,32 @@ impl Distributor {
         }
     }
 
+    #[cfg(host_kvm)]
+    pub fn level_lines(&self) -> u32 {
+        self.lines
+    }
+
+    pub fn deactivate(&mut self, id: u32) {
+        if id < 64 {
+            self.regs[0x300 / 4 + (id / 32) as usize] &= !(1 << (id % 32));
+        }
+    }
+
+    pub fn maintenance(&mut self, high: bool) {
+        let bit = 1 << 25;
+        self.regs[0x200 / 4] = (self.regs[0x200 / 4] & !bit) | if high { bit } else { 0 };
+    }
+
     pub fn pending(&self, now: u64) -> Option<u32> {
         if self.active.is_some() || self.regs[0] & self.cpu[0] & 1 == 0 {
             return None;
         }
-        let mask = self.regs[0x100 / 4];
-        let software = mask & self.regs[0x200 / 4] & 0xffff;
+        let mask = self.regs[0x100 / 4] & !self.regs[0x300 / 4];
+        let software = mask & self.regs[0x200 / 4] & (0xffff | 1 << 25);
         if software != 0 {
             return Some(software.trailing_zeros());
         }
-        let external = self.lines & self.regs[0x104 / 4];
+        let external = self.lines & self.regs[0x104 / 4] & !self.regs[0x304 / 4];
         if external != 0 {
             let id = 32 + external.trailing_zeros();
             let prio = (self.regs[0x400 / 4 + (id / 4) as usize] >> ((id % 4) * 8)) & 255;
@@ -107,7 +129,7 @@ impl Distributor {
                             self.regs[0x200 / 4] |= 1 << (v & 15);
                         }
                     }
-                    0x100 | 0x104 => self.regs[index] |= v,
+                    0x100 | 0x104 | 0x300 | 0x304 => self.regs[index] |= v,
                     0x180 | 0x184 => self.regs[index - 0x80 / 4] &= !v,
                     0x280 | 0x284 | 0x380 | 0x384 => self.regs[index - 0x80 / 4] &= !v,
                     0x800..=0x81f => {}
@@ -129,12 +151,18 @@ impl Distributor {
                     if id < 16 {
                         self.regs[0x200 / 4] &= !(1 << id);
                     }
+                    self.regs[0x300 / 4 + (id / 32) as usize] |= 1 << (id % 32);
                     self.active = Some(id);
                 }
                 Ok(id.unwrap_or(1023))
             }
             (0x10 | 0x1000, Some(id)) => {
-                if (offset == 0x1000 || self.cpu[0] & 512 == 0) && self.active == Some(id & 1023) {
+                // In split mode EOIR drops priority. The interrupt stays
+                // active until DIR or a hardware-backed virtual EOI.
+                if offset == 0x1000 || self.cpu[0] & 512 == 0 {
+                    self.deactivate(id & 1023);
+                }
+                if offset == 0x10 && self.active == Some(id & 1023) {
                     self.active = None;
                 }
                 Ok(0)

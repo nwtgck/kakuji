@@ -1,7 +1,6 @@
-use super::{Path, image, run};
+use super::{images, run};
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn threads_unshare_descriptors_but_keep_open_file_descriptions() -> anyhow::Result<()> {
     let script = r#"
 import ctypes as c, errno, fcntl, os, threading
@@ -84,7 +83,7 @@ os.close(fd)
 print('tables-ok')
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -95,7 +94,6 @@ print('tables-ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn clone_files_shares_descriptors_until_unshare_or_exec() -> anyhow::Result<()> {
     let script = r#"
 import ctypes as c, errno, fcntl, os, signal
@@ -161,7 +159,7 @@ assert os.path.samestat(os.fstat(fd), os.fstat(101))
 print('peer-ok')
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -172,7 +170,6 @@ print('peer-ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn a_private_file_table_outlives_its_creator_until_the_last_thread_exits() -> anyhow::Result<()> {
     let script = r#"
 import ctypes as c, os, threading
@@ -214,7 +211,7 @@ assert os.read(reader, 5) == b'alive' and os.read(reader, 1) == b''
 print('handoff-ok')
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;

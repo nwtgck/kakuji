@@ -1,5 +1,5 @@
 //! Exercise the real guest helpers, including Linux open file lifetimes.
-use super::{Guest, image, receive, runner, send};
+use super::{Guest, images, receive, runner, send};
 use anyhow::{Context as _, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -326,12 +326,11 @@ fn process_queries_and_signals_use_guest_pids() -> anyhow::Result<()> {
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn exec_overrides_are_local_to_one_command() -> anyhow::Result<()> {
     let mut c = Client::start(
         runner()
             .args(["--control", "stdio:", "--idle", "-e", "MODE=initial"])
-            .arg(image()?),
+            .arg(images::registry::python()?),
     )?;
     let argv = ["sh", "-c", r#"printf '%s %s' "$PWD" "$MODE""#];
     let baseline = c.stream("exec", json!({"argv":argv}))?;

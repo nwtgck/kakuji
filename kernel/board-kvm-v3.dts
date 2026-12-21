@@ -1,0 +1,7 @@
+/dts-v1/;
+
+/include/ "board-kvm.dtsi"
+
+&gic {
+    compatible = "arm,gic-v3";
+};

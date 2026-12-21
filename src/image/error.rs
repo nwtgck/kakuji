@@ -1,10 +1,12 @@
 use crate::diagnostic::Trace;
+#[cfg(unix)]
 use crate::host::HostError;
 
 pub(crate) type ImageResult<T> = Result<T, ImageError>;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ImageError {
+    #[cfg(unix)]
     #[error(transparent)]
     Host(HostError),
     #[error(transparent)]
@@ -15,6 +17,7 @@ pub(crate) enum ImageError {
     Utf8(#[from] std::str::Utf8Error),
     #[error(transparent)]
     Integer(#[from] std::num::ParseIntError),
+    #[cfg(unix)]
     #[error(transparent)]
     Os(#[from] rustix::io::Errno),
     #[error(transparent)]
@@ -30,13 +33,11 @@ impl ImageError {
         match self {
             Self::Diagnostic(e) => Trace::from_diagnostic(e),
             Self::Anyhow(e) => Trace::from_anyhow(e),
+            #[cfg(unix)]
             Self::Host(e) => e.diagnostic_trace(),
-            Self::Json(_)
-            | Self::Range(_)
-            | Self::Utf8(_)
-            | Self::Integer(_)
-            | Self::Os(_)
-            | Self::Io(_) => None,
+            #[cfg(unix)]
+            Self::Os(_) => None,
+            Self::Json(_) | Self::Range(_) | Self::Utf8(_) | Self::Integer(_) | Self::Io(_) => None,
         }
     }
 }

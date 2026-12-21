@@ -127,6 +127,7 @@ fn lower(ops: &[Op], cond: u8) -> Option<String> {
         }
     }
     let transfers = &ops[first..end];
+    let mut tail = &ops[end..];
     let skipped = if let [Op::ZeroCacheLine(Reg::X(base))] = transfers {
         writeln!(
             body,
@@ -140,10 +141,36 @@ fn lower(ops: &[Op], cond: u8) -> Option<String> {
     {
         paired_transfers(&mut body, transfers)?;
         0
+    } else if let [test, Op::Branch(Branch::Condition(cc, delta)), rest @ ..] = tail
+        && *delta >= 4 * (rest.len() as i64 + 2)
+        && matches!(
+            test,
+            Op::Logic {
+                dst: Reg::Zero,
+                kind: Logic::Test,
+                ..
+            } | Op::Add {
+                dst: Reg::Zero,
+                flags: true,
+                ..
+            }
+        )
+    {
+        // A store-only sequence leaves registers untouched. Evaluate a
+        // following test before the writes so a side exit can retry this
+        // iteration with no effects. Keep the old flags for conditional
+        // stores, then use the test flags for the remaining instructions.
+        body.push_str("let _guard_flags={\n");
+        arithmetic(&mut body, *test)?;
+        writeln!(body, "if condition_holds(_nzcv,{cc}) {{break;}} _nzcv}};").expect("string write");
+        let count = stores(&mut body, transfers)?;
+        body.push_str("let _nzcv=_guard_flags;\n");
+        tail = rest;
+        count
     } else {
         stores(&mut body, transfers)?
     };
-    for &op in &ops[end..] {
+    for &op in tail {
         arithmetic(&mut body, op)?;
     }
     let fixed = count - skipped;
@@ -463,6 +490,30 @@ mod test {
             let mut changed = words;
             changed[i] = replacement;
             assert!(scan(0, &changed).bodies.is_empty(), "word {i}");
+        }
+    }
+
+    #[test]
+    fn a_post_store_test_can_exit_without_retiring_part_of_an_iteration() {
+        // Four STR, TST X0,#255, B.EQ past the loop, B.NE to the first STR.
+        let words = [
+            WORDS[0], WORDS[1], WORDS[2], WORDS[3], 0xf2401c1f, 0x54000040, 0x54ffff41,
+        ];
+        let loops = scan(0, &words);
+        let body = &loops.bodies[0].1;
+        assert!(
+            body.find("if condition_holds(_nzcv,0) {break;}").unwrap()
+                < body.find("loop_output::<32>").unwrap()
+        );
+        assert!(body.contains("retired+=7"));
+        for (i, replacement) in [
+            (4, 0xf2401c00), // ANDS writes the source of the stores.
+            (5, 0x54000020), // The target is inside the loop.
+            (2, 0xf9400820), // A load changes the test operand.
+        ] {
+            let mut changed = words;
+            changed[i] = replacement;
+            assert!(scan(0, &changed).bodies.is_empty());
         }
     }
 

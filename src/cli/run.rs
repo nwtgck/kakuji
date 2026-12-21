@@ -1,7 +1,8 @@
+#[cfg(test)]
+use super::resources::parse_memory;
 use crate::cli::CliError;
 use crate::cli::CliResult;
 use std::ffi::OsString;
-use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use clap::Args;
@@ -13,18 +14,7 @@ use crate::host::process;
 use crate::machine::run_image;
 use crate::network::{Forward, NetworkPolicy, NetworkRule};
 
-impl clap::ValueEnum for DiskFs {
-    fn value_variants<'a>() -> &'a [Self] {
-        &[Self::Ext4, Self::Btrfs]
-    }
-
-    fn to_possible_value(&self) -> Option<clap::builder::PossibleValue> {
-        Some(match self {
-            Self::Ext4 => "ext4".into(),
-            Self::Btrfs => "btrfs".into(),
-        })
-    }
-}
+use super::resources::{CpuArgs, parse_disk};
 
 #[derive(Args)]
 struct NetworkArgs {
@@ -47,18 +37,6 @@ impl From<NetworkArgs> for NetworkPolicy {
             forwards: args.port,
         }
     }
-}
-
-#[derive(Args)]
-struct CpuArgs {
-    /// Limit guest RAM (64 MiB to 64 GiB in bytes, K, M, or G).
-    #[arg(long, value_name = "SIZE", value_parser = parse_memory)]
-    memory: Option<u64>,
-    // One execution thread satisfies any positive ceiling. It does not
-    // change the guest topology or require a worker pool.
-    /// Max host CPUs executing guest instructions at once. The runtime currently uses one.
-    #[arg(long, value_name = "COUNT", default_value = "1")]
-    host_cpus: NonZeroUsize,
 }
 
 #[derive(Args)]
@@ -173,8 +151,14 @@ pub(super) fn run(args: RunArgs) -> CliResult<u8> {
     )?;
     let bindings = args.mounts.bindings()?;
     let env = crate::host::environment::GuestEnv::default().arguments(args.env)?;
-    let mounts = crate::host::mount::Sources::prepare(bindings)?;
     let executable = process::current_executable()?;
+    // A requested CPU must be ready before pulling images or opening guest outputs.
+    let cpu = if args.cpu.host_kvm {
+        process::Cpu::host_kvm(&executable, args.cpu.memory)?
+    } else {
+        process::Cpu::software(args.cpu.memory)
+    };
+    let mounts = crate::host::mount::Sources::prepare(bindings)?;
     let tty =
         !args.idle && !stdio && (args.tty || (!args.no_tty && process::stdio_shares_terminal()));
     let path = match args.source {
@@ -193,7 +177,8 @@ pub(super) fn run(args: RunArgs) -> CliResult<u8> {
             idle: args.idle,
             stdin: !args.idle && !stdio,
             control,
-            memory: args.cpu.memory,
+            cpu,
+            guest_kvm: args.cpu.guest_kvm,
             disk: args.disk,
             disk_fs: args.disk_fs,
             disk_file: args.disk_file,
@@ -219,41 +204,12 @@ pub(super) fn worker(args: WorkerArgs) -> CliResult<u8> {
             args.mounts,
             args.control,
             args.control_stdio,
+            args.cpu.host_kvm,
+            args.cpu.guest_kvm,
         )?,
         command,
     )
     .map_err(CliError::Machine)
-}
-
-fn parse_size(size: &str) -> Option<u64> {
-    let (number, multiplier) = match size.as_bytes().last() {
-        Some(b'k' | b'K') => (&size[..size.len() - 1], 1 << 10),
-        Some(b'm' | b'M') => (&size[..size.len() - 1], 1 << 20),
-        Some(b'g' | b'G') => (&size[..size.len() - 1], 1 << 30),
-        Some(b't' | b'T') => (&size[..size.len() - 1], 1 << 40),
-        _ => (size, 1),
-    };
-    number
-        .parse::<u64>()
-        .ok()
-        .and_then(|number| number.checked_mul(multiplier))
-        .filter(|bytes| bytes.is_multiple_of(4096))
-}
-
-fn parse_memory(size: &str) -> Result<u64, &'static str> {
-    parse_size(size)
-        .filter(|bytes| crate::host::memory::GUEST_MEMORY_RANGE.contains(bytes))
-        .ok_or(
-            "Specify a 4 KiB multiple from 64 MiB to 64 GiB in bytes or with a K, M, or G suffix",
-        )
-}
-
-fn parse_disk(size: &str) -> Result<u64, &'static str> {
-    parse_size(size)
-        .filter(|bytes| crate::host::disk::DISK_RANGE.contains(bytes))
-        .ok_or(
-            "Specify a 4 KiB multiple from 64 MiB to 1 TiB in bytes or with a K, M, G, or T suffix",
-        )
 }
 
 #[cfg(test)]
@@ -380,10 +336,41 @@ mod tests {
             let args = parse(&argv)?;
             assert_eq!(args.cpu.host_cpus.get(), 1);
             assert_eq!(args.cpu.memory, None);
+            assert!(!args.cpu.host_kvm);
+            assert!(!args.cpu.guest_kvm);
         }
         for flag in ["--experimental-rust-cpu", "--cpu"] {
             let Err(error) = parse(&[flag, "app.tar"]) else {
                 panic!("Unexpectedly accepted {flag}");
+            };
+            assert_eq!(error.kind(), ErrorKind::UnknownArgument);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn kvm_options_apply_to_the_selected_level_only() -> anyhow::Result<()> {
+        let accelerated = parse(&["--host-kvm", "app.tar"])?;
+        assert!(accelerated.cpu.host_kvm);
+        assert!(!accelerated.cpu.guest_kvm);
+        let outer = parse(&[
+            "--kvm",
+            "outer.tar",
+            "--",
+            "kakuji",
+            "run",
+            "--host-kvm",
+            "inner.tar",
+        ])?;
+        assert!(!outer.cpu.host_kvm);
+        assert!(outer.cpu.guest_kvm);
+        assert_eq!(outer.command, ["kakuji", "run", "--host-kvm", "inner.tar"]);
+        assert!(parse(&["--no-host-kvm", "app.tar"]).is_err());
+        assert!(parse(&["--host-kvm", "--kvm", "app.tar"]).is_err());
+        assert!(parse(&["--profile", "p.jsonl", "--host-kvm", "app.tar"]).is_err());
+        for flag in ["--host-kvm", "--kvm"] {
+            let Err(error) = Cli::try_parse_from(["kakuji", "cont", "run", flag, "ubuntu"]) else {
+                panic!("Unexpected {flag} on container run");
             };
             assert_eq!(error.kind(), ErrorKind::UnknownArgument);
         }

@@ -2,10 +2,28 @@
 include!("cpu.rs");
 mod boot;
 mod console;
+#[cfg(unix)]
 mod shares;
 
 use crate::host::memory::GUEST_MEMORY_RANGE;
-use crate::host::process::{DiskMode, ImageSource, OutputMode, WorkerFiles};
+#[cfg(unix)]
+use crate::host::process::{OutputMode, WorkerFiles};
+use crate::host::volume::{DiskMode, ImageSource};
+#[cfg(windows)]
+use LocalFiles as WorkerFiles;
+
+#[cfg(windows)]
+pub(crate) struct LocalFiles {
+    pub image: ImageSource,
+    pub env: crate::host::environment::GuestEnv,
+    pub memory: u64,
+    pub guest_kvm: bool,
+    pub spool: std::fs::File,
+    pub disks: crate::host::volume::Disks,
+    pub writable_disk: std::fs::File,
+    pub event_log: Option<std::fs::File>,
+    pub profile: Option<std::fs::File>,
+}
 use crate::image::disk::Disk;
 use crate::image::{self, Launch};
 use std::ffi::OsString;
@@ -20,6 +38,9 @@ pub(crate) enum MachineError {
     Disk(#[source] std::io::Error),
     #[error("The virtual board requires 64 MiB to 64 GiB of RAM")]
     Memory,
+    #[cfg(host_kvm)]
+    #[error("Host KVM stopped: {reason}. Guest console: {status}")]
+    Kvm { reason: String, status: String },
     #[error("Initializing guest RAM: {0}")]
     InitialRam(String),
     #[error("Invalid boot data: {0}")]
@@ -39,6 +60,9 @@ pub(crate) fn run_image(
     mut files: WorkerFiles,
     command: Option<Vec<OsString>>,
 ) -> Result<u8, MachineError> {
+    #[cfg(windows)]
+    let mut diagnostics = aarch64::Diagnostics::local(files.event_log.take(), files.profile.take());
+    #[cfg(unix)]
     let mut diagnostics = aarch64::Diagnostics::new(
         files.event_log.take(),
         files.profile.take(),
@@ -51,6 +75,7 @@ pub(crate) fn run_image(
     result
 }
 
+#[cfg(unix)]
 fn validated(notice: Option<std::fs::File>) -> Result<(), MachineError> {
     use std::io::Write as _;
     if let Some(mut sender) = notice {
@@ -63,6 +88,7 @@ fn validated(notice: Option<std::fs::File>) -> Result<(), MachineError> {
 
 enum BootDisk {
     Ready(block::Block),
+    #[cfg(unix)]
     Pending(image::Stream),
 }
 
@@ -84,6 +110,7 @@ fn launch_image(
         },
         disk,
     ) = match files.image {
+        #[cfg(unix)]
         ImageSource::Streaming(file) => {
             let (launch, stream) =
                 image::Stream::start(file, files.spool, command).map_err(MachineError::Image)?;
@@ -116,47 +143,80 @@ fn launch_image(
             )
         }
     };
-    let control = files
-        .control
-        .as_ref()
-        .map(|_| crate::guest::control_settings(&env, &files.env, files.control_stdio));
-    let (port_stream, mappings) = files.ports.unzip();
-    let mut targets = Vec::new();
-    for mount in &files.mounts {
-        targets.push(4 | u8::from(mount.writable) | (u8::from(mount.directory) << 1));
-        targets.extend_from_slice(&mount.target);
-        targets.push(0);
-    }
-    let gui = files.gui.is_some();
-    let mut console = console::Console::new(
-        files.stdin,
-        files.stream_modes.readable_input,
-        files
-            .stream_modes
-            .output
-            .map(|m| m == OutputMode::Nonblocking),
-        files.tty,
-        [files.gui, files.control, port_stream],
+    #[cfg(windows)]
+    let (console, streams, services) = (
+        console::Console::local().map_err(MachineError::Input)?,
+        [crate::guest::streams::PIPE; 3],
+        boot::HostServices::default(),
     );
-    let input = console.regular_input().map_err(MachineError::Input)?;
-    let streams = console.streams(
-        files.stream_modes.output.map(|m| m == OutputMode::ReadOnly),
-        files.control_stdio,
-    );
+    #[cfg(unix)]
+    let (console, streams, services, input) = {
+        let control = files
+            .control
+            .as_ref()
+            .map(|_| crate::guest::control_settings(&env, &files.env, files.control_stdio));
+        let (port_stream, mappings) = files.ports.unzip();
+        let mut targets = Vec::new();
+        for mount in &files.mounts {
+            targets.push(4 | u8::from(mount.writable) | (u8::from(mount.directory) << 1));
+            targets.extend_from_slice(&mount.target);
+            targets.push(0);
+        }
+        let gui = files.gui.is_some();
+        let mut console = console::Console::new(
+            files.stdin,
+            files.stream_modes.readable_input,
+            files
+                .stream_modes
+                .output
+                .map(|m| m == OutputMode::Nonblocking),
+            files.tty,
+            [files.gui, files.control, port_stream],
+        );
+        let input = console.regular_input().map_err(MachineError::Input)?;
+        let streams = console.streams(
+            files.stream_modes.output.map(|m| m == OutputMode::ReadOnly),
+            files.control_stdio,
+        );
+        let services = boot::HostServices {
+            gui,
+            control,
+            ports: mappings.unwrap_or_default(),
+            shares: targets,
+            stdin: input.as_ref().map(shares::RegularInput::settings),
+        };
+        (console, streams, services, input)
+    };
     let launch = crate::guest::launch(argv, env, working_dir, user, files.env, streams);
-    let initrd = boot::initramfs(
-        &launch,
-        &files.disks,
-        gui,
-        control,
-        mappings.as_deref().unwrap_or_default(),
-        &targets,
-        input.as_ref().map(shares::RegularInput::settings).as_ref(),
-    )?;
-    let board = boot::board(memory, initrd.len())?;
-    let mut machine = aarch64::Interpreter::with_ram(LINUX_IMAGE, &board, &initrd, memory as usize)
-        .map_err(|e| MachineError::InitialRam(e.to_string()))?;
-    drop((launch, initrd, board));
+    let initrd = boot::initramfs(&launch, &files.disks, services)?;
+    let direct = || {
+        let board = if files.guest_kvm {
+            boot::board_el2(memory, initrd.len())?
+        } else {
+            boot::board(memory, initrd.len())?
+        };
+        let mut machine =
+            aarch64::Interpreter::with_ram(LINUX_IMAGE, &board, &initrd, memory as usize)
+                .map_err(|e| MachineError::InitialRam(e.to_string()))?;
+        if files.guest_kvm {
+            machine.enable_el2();
+        }
+        Ok::<_, MachineError>(machine)
+    };
+    #[cfg(host_kvm)]
+    let (mut machine, bus) = match files.host_kvm {
+        None => (direct()?, None),
+        Some(devices) => {
+            let board = boot::kvm_board(memory, initrd.len(), devices.v3)?;
+            let bytes = ram::Ram::shared(devices.ram, memory as usize);
+            let machine = aarch64::Interpreter::with_memory(LINUX_IMAGE, &board, &initrd, bytes)
+                .map_err(|e| MachineError::InitialRam(e.to_string()))?;
+            (machine, Some(devices.bus))
+        }
+    };
+    #[cfg(not(host_kvm))]
+    let mut machine = direct()?;
+    drop((launch, initrd));
     if files.disks.mode != DiskMode::InPlace {
         machine.writable_disk = Some(
             block::Block::writable(
@@ -169,20 +229,38 @@ fn launch_image(
     match disk {
         BootDisk::Ready(disk) => {
             machine.attach(disk);
+            #[cfg(unix)]
             validated(files.validation)?;
         }
+        #[cfg(unix)]
         BootDisk::Pending(stream) => machine.pending = Some((stream, files.validation)),
     }
+    #[cfg(unix)]
     if !files.mounts.is_empty() || input.is_some() {
         machine.shares = Some(Box::new(shares::Device::new(files.mounts, input)));
     }
+    #[cfg(host_kvm)]
+    let result = if let Some(bus) = bus {
+        machine.attach_pending()?;
+        machine.boot_kvm(console, diagnostics, bus)
+    } else {
+        machine.boot(console, diagnostics)
+    };
+    #[cfg(not(host_kvm))]
     let result = machine.boot(console, diagnostics);
     // Even an early CPU failure must not hide a bad image.
+    #[cfg(unix)]
     machine.attach_pending()?;
     match result {
+        #[cfg(unix)]
         Err(Stop::Loading(error)) => Err(*error),
         Ok(code) => Ok(code),
         Err(Stop::Serial(error)) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(141),
         Err(error) => Err(machine.failure(error)),
     }
 }
+
+#[cfg(host_kvm)]
+pub(crate) const KVM_RAM: u64 = aarch64::RAM;
+#[cfg(host_kvm)]
+pub(crate) const KVM_ENTRY: u64 = aarch64::ENTRY;

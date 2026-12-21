@@ -3,9 +3,9 @@
 //! Linux to allocate all further chunks as the guest writes data.
 //! Layout and key IDs: kernel/linux/include/uapi/linux/btrfs_tree.h.
 use super::{BLOCK, put16, put32, uuid};
+use crate::host::FileExt as _;
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::FileExt;
 
 const NODE: u64 = 16 << 10;
 const SYSTEM: u64 = 1 << 20;

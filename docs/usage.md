@@ -2,13 +2,31 @@
 
 [Back to Kakuji](../README.md) · [Build and test](development.md)
 
-- [Local images](#local-images), [raw filesystems](#raw-filesystems), [prepared images](#prepared-images) and [registries](#use-a-named-image)
+- [Windows](#windows), [local images](#local-images), [raw filesystems](#raw-filesystems), [prepared images](#prepared-images) and [registries](#use-a-named-image)
 - [Commands and terminals](#commands-and-terminals), [environment variables](#guest-environment-variables), [memory and CPUs](#memory-and-cpus), [temporary disks](#temporary-disk) and [keeping changes](#keep-changes-between-runs)
 - [Host files](#share-host-files), [outbound access](#outbound-network-access) and [port forwarding](#port-forwarding)
 - [Guest mounts and FUSE](#mount-a-directory-inside-the-guest), [disk images](#mount-a-disk-image), [namespaces and cgroups](#use-namespaces-and-cgroups) and [TUN/TAP](#create-a-virtual-network-interface-inside-a-guest)
 - [Control and exec](#run-another-command-in-a-guest), [stdio](#control-a-guest-over-standard-input-and-output) and [the browser GUI](#browser-gui)
 - [Event log](#guest-event-log) and [profiling](#guest-profiling)
 - [CLI help](#cli-help)
+
+## Windows
+
+Look for `kakuji-windows-x86_64.zip` or `kakuji-windows-arm64.zip` in the [release assets](https://github.com/nwtgck/kakuji/releases) or [Actions artifacts](https://github.com/nwtgck/kakuji/actions/workflows/build.yml). Extract the ZIP. The executable contains the Linux kernel and init program. You can move `kakuji.exe` on its own.
+
+Both Windows builds run **Linux ARM64** applications. Save a `linux/arm64` image on any machine with Docker using the [local image instructions](#local-images). Copy the tar to Windows, then run these commands in PowerShell from the directory containing the executable and the tar.
+
+```powershell
+.\kakuji.exe run .\app.tar python3 -c "print(6 * 7)"
+.\kakuji.exe prepare .\app.tar -o .\app.kakuji
+.\kakuji.exe run --memory 1G .\app.kakuji -- sh -c "uname -m"
+```
+
+Use `-o` with a new filename to avoid shell conversion of binary output. Docker archives can be plain, gzip or Zstandard. You can also run [raw ext4 and Btrfs images](#raw-filesystems) with a disposable writable layer.
+
+- The guest has 1 GiB of RAM by default. The temporary disk defaults to 256 MiB and may occupy its full size on the host. Change these limits with `--memory` and `--disk`.
+- Standard input, output and error are separate byte streams. Terminal emulation and job control are unavailable. Use pipes or files for binary data.
+- Windows supports local [`run`](../src/cli/test/resources/windows/help_kakuji_run.txt) and [`prepare`](../src/cli/test/resources/windows/help_kakuji_prepare.txt). Named images, container commands, persistent writes, host mounts, external networking, Control and the browser GUI are unavailable. The CLI rejects unsupported options.
 
 ## Local images
 
@@ -250,6 +268,19 @@ Use `kakuji run --memory 1g ./app.tar bash` to set the guest's RAM to 1 GiB. You
 Kakuji allocates host memory on demand and can return free pages while the guest is running. Linux still needs memory to track the pages available to each guest. Reducing the guest's RAM can shrink that overhead even before you start an application.
 
 Each guest has one virtual CPU. `--host-cpus` sets an upper limit on the host CPUs that can execute guest instructions at once. The default is 1. Raising the limit does not yet enable parallel execution. Host I/O threads are outside this limit.
+
+### KVM
+
+By default, Kakuji uses its software CPU and never opens the host's `/dev/kvm`. On Linux ARM64, use `--host-kvm` to run on the host's KVM device. This can speed up CPU-intensive work, but startup can be slower, especially inside a virtual machine. If Kakuji cannot initialize KVM, it reports the reason and exits before starting the guest. It never retries the command on another CPU.
+
+Use `--kvm` to give the guest its own KVM device. Kakuji runs the outer guest on the software CPU with ARM virtualization extensions. The guest kernel creates `/dev/kvm` and manages any virtual machines inside it. This works without access to the host's `/dev/kvm`. For an inner Linux VM, use one ARM64 CPU and a GICv2 interrupt controller.
+
+```bash
+kakuji run --kvm --image alpine:3 -- ls -l /dev/kvm
+kakuji run --host-kvm ./app.tar -- uname -a
+```
+
+`--kvm` and `--profile` require the software CPU, so neither can be combined with `--host-kvm` on the same guest. Only the software CPU reports unsupported syscalls and selected CPU exceptions in the [event log](#guest-event-log) or over Control. It also records unsupported socket operations in the local event log. Both CPUs report network denials.
 
 ## Temporary disk
 
@@ -585,7 +616,7 @@ For live diagnostics, use `kakuji run --event-log /dev/stderr ./app.tar bash`. K
 
 Each record includes the elapsed time in microseconds (`elapsed_us`) and one of these events.
 
-- On Linux hosts, `host.sandbox` is the first record. It reports `landlock` and `seccomp` as `applied` or `unavailable` for the worker before it loads the image. Only the local event log receives this record.
+- On Linux hosts, `host.sandbox` is the first record. It identifies the CPU backend (`cpu` is `software` or `kvm`) and reports `landlock` and `seccomp` as `applied` or `unavailable` for the worker before it loads the image. When KVM is active, `kvm` reports the same protections for the virtual CPU process. Only the local event log receives this record.
 - `syscall.unsupported` records an `ENOSYS` result with the AArch64 syscall number and its name when known. Programs sometimes probe a feature and successfully fall back.
 - `socket.unsupported_family` records the requested address family, socket type and protocol when `socket` returns `EAFNOSUPPORT`.
 - `socket.unsupported_option` records the operation, level and option number when `getsockopt` or `setsockopt` returns `ENOPROTOOPT`. The option value stays private.

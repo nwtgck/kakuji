@@ -41,6 +41,10 @@
     BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM), \
     BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
 
+#ifdef __aarch64__
+#include "kvm_filter.h"
+#endif
+
 /* The worker operates on explicitly supplied FDs and non-executable memory. */
 static struct sock_filter filter[] = {
     BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
@@ -151,7 +155,7 @@ static int hardening_failure(int error)
     }
 }
 
-static int try_landlock(void)
+static int try_landlock(bool kvm)
 {
     long abi = syscall(SYS_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
     if (abi < 0)
@@ -174,6 +178,16 @@ static int try_landlock(void)
     int ruleset = (int)syscall(SYS_landlock_create_ruleset, &access, sizeof(access), 0);
     if (ruleset < 0)
         return hardening_failure(errno);
+#ifdef __aarch64__
+    if (kvm && allow_kvm(ruleset) < 0) {
+        int saved_errno = errno;
+        if (close(ruleset) != 0)
+            return -1;
+        return hardening_failure(saved_errno);
+    }
+#else
+    (void)kvm;
+#endif
     long restricted = syscall(SYS_landlock_restrict_self, ruleset, 0);
     int saved_errno = errno;
     if (close(ruleset) != 0)
@@ -186,20 +200,29 @@ static int try_landlock(void)
     return hardening_failure(saved_errno);
 }
 
-static int try_seccomp(bool tty)
+static int try_seccomp(bool tty, bool kvm)
 {
     size_t count = sizeof(filter) / sizeof(filter[0]);
-    struct sock_filter terminal_filter[
-        sizeof(filter) / sizeof(filter[0]) + sizeof(terminal_ioctls) / sizeof(terminal_ioctls[0])];
     struct sock_filter *rules = filter;
-    if (tty) {
+    const struct sock_filter *extra = terminal_ioctls;
+    size_t length = tty ? sizeof(terminal_ioctls) : 0;
+#ifdef __aarch64__
+    if (kvm) {
+        extra = kvm_filter;
+        length = sizeof(kvm_filter);
+    }
+#else
+    (void)kvm;
+#endif
+    struct sock_filter extended[count + length / sizeof(filter[0])];
+    if (length != 0) {
         const size_t prefix = 4; /* Architecture check and system call number load. */
-        memcpy(terminal_filter, filter, prefix * sizeof(filter[0]));
-        memcpy(terminal_filter + prefix, terminal_ioctls, sizeof(terminal_ioctls));
-        memcpy(terminal_filter + prefix + sizeof(terminal_ioctls) / sizeof(terminal_ioctls[0]),
-               filter + prefix, (count - prefix) * sizeof(filter[0]));
-        count += sizeof(terminal_ioctls) / sizeof(terminal_ioctls[0]);
-        rules = terminal_filter;
+        memcpy(extended, filter, prefix * sizeof(filter[0]));
+        memcpy(extended + prefix, extra, length);
+        memcpy(extended + prefix + length / sizeof(filter[0]), filter + prefix,
+               (count - prefix) * sizeof(filter[0]));
+        count += length / sizeof(filter[0]);
+        rules = extended;
     }
     const struct sock_fprog program = {
         .len = (unsigned short)count,
@@ -219,14 +242,14 @@ static int try_seccomp(bool tty)
     return -1;
 }
 
-static int restrict_process(bool tty, char *ready)
+static int restrict_process(bool tty, bool kvm, char *ready)
 {
     if (prepare_worker() != 0)
         return -1;
-    const int landlock = try_landlock();
+    const int landlock = try_landlock(kvm);
     if (landlock < 0)
         return -1;
-    const int seccomp = try_seccomp(tty);
+    const int seccomp = try_seccomp(tty, kvm);
     if (seccomp < 0)
         return -1;
     *ready = '0' + landlock + 2 * seccomp;
@@ -239,10 +262,17 @@ __attribute__((constructor))
 static void restrict_run_worker(void)
 {
     const char *worker = getenv("KAKUJI_INTERNAL_WORKER");
-    if (!worker || (strcmp(worker, "1") != 0 && strcmp(worker, "2") != 0))
+    if (!worker)
+        return;
+#ifdef __aarch64__
+    const bool kvm = strcmp(worker, "3") == 0;
+#else
+    const bool kvm = false;
+#endif
+    if (!kvm && strcmp(worker, "1") != 0 && strcmp(worker, "2") != 0)
         return;
     char ready;
-    if (restrict_process(strcmp(worker, "2") == 0, &ready) != 0) {
+    if (restrict_process(strcmp(worker, "2") == 0, kvm, &ready) != 0) {
         perror("Applying Kakuji worker isolation");
         _exit(125);
     }

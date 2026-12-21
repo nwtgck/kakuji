@@ -1,8 +1,8 @@
 //! Empty ext4 volume. See kernel/linux/Documentation/filesystems/ext4.
 use super::{BLOCK, put16, put32, uuid};
+use crate::host::FileExt as _;
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::FileExt;
 
 const GROUP: u32 = BLOCK * 8; // One block bitmap per group.
 const INODE_SIZE: u32 = 256;

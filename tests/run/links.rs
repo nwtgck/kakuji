@@ -1,7 +1,6 @@
-use super::{Path, image, run};
+use super::{images, run};
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn path_descriptors_hold_links_without_opening_their_targets() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, errno, fcntl, os, stat
@@ -45,7 +44,7 @@ os.close(os.open('fifo', os.O_PATH))
 assert open('regular').read() == 'data'
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -55,7 +54,6 @@ assert open('regular').read() == 'data'
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn hard_links_share_metadata_and_contents_but_keep_distinct_names() -> anyhow::Result<()> {
     let script = r#"
 import os, errno, stat
@@ -113,7 +111,7 @@ assert os.fstat(b).st_nlink == 0
 assert os.pread(a, 3, 0) == b'aXc'
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -123,7 +121,6 @@ assert os.pread(a, 3, 0) == b'aXc'
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn inotify_reports_the_link_used_for_each_write() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, os, struct
@@ -151,7 +148,7 @@ assert events == [(create, b'a'), (create, b'b'), (modify, b'a'), (modify, b'b')
                   (delete, b'a'), (modify, b'b')], events
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -161,7 +158,6 @@ assert events == [(create, b'a'), (create, b'b'), (modify, b'a'), (modify, b'b')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn unnamed_files_can_be_published_unless_exclusive_or_unlinked() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, errno, os
@@ -190,7 +186,7 @@ exclusive = os.open('/tmp', os.O_TMPFILE | os.O_RDWR | os.O_EXCL, 0o600)
 publish(exclusive, b'/tmp/exclusive', errno.ENOENT)
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -200,7 +196,6 @@ publish(exclusive, b'/tmp/exclusive', errno.ENOENT)
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn short_relative_paths_work_below_path_max() -> anyhow::Result<()> {
     let script = r#"
 import errno, os
@@ -228,7 +223,7 @@ else:
     raise AssertionError('guest-supplied pathname longer than PATH_MAX')
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -238,7 +233,6 @@ else:
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn direct_file_attribute_calls_reject_at_fdcwd() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, errno, os, stat
@@ -255,7 +249,7 @@ assert stat.S_IMODE(os.stat('.').st_mode) == 0o750
 assert libc.fchownat(-100, b'', -1, -1, 0x1000) == 0
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -265,7 +259,6 @@ assert libc.fchownat(-100, b'', -1, -1, 0x1000) == 0
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn inotify_distinguishes_fifo_io_from_directory_events() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, os, struct
@@ -316,7 +309,7 @@ expect((parent, directory | opened, b''), (parent, directory | access, b''),
        (parent, directory | close_read, b''))
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;

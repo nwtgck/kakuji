@@ -20,7 +20,7 @@ fn worker_reports_each_host_protection_only_to_the_event_file() -> anyhow::Resul
             record,
             serde_json::json!({
                 "event": "host.sandbox", "elapsed_us": 0, "pid": null, "tid": null,
-                "landlock": landlock, "seccomp": seccomp,
+                "landlock": landlock, "seccomp": seccomp, "cpu": "software",
             })
         );
     }
@@ -84,5 +84,24 @@ fn staging_cleanup_only_shrinks_the_owned_spool() -> io::Result<()> {
     file.seek(io::SeekFrom::Start(1024))?;
     discard_staging_tail(file.try_clone()?)?;
     assert_eq!(file.metadata()?.len(), 5);
+    Ok(())
+}
+
+#[cfg(host_kvm)]
+#[test]
+fn kvm_and_device_sandbox_reports_are_independent() -> anyhow::Result<()> {
+    use crate::guest::diagnostic::JsonLines;
+    let file = tempfile::NamedTempFile::new()?;
+    let report = WorkerReady {
+        worker: b'2',
+        kvm: Some(b'1'),
+    };
+    JsonLines::events(Some((file.reopen()?, report)), None, Instant::now());
+    let record: serde_json::Value = serde_json::from_slice(&std::fs::read(file.path())?)?;
+    assert_eq!(record["cpu"], "kvm");
+    assert_eq!(record["landlock"], "unavailable");
+    assert_eq!(record["seccomp"], "applied");
+    assert_eq!(record["kvm"]["landlock"], "applied");
+    assert_eq!(record["kvm"]["seccomp"], "unavailable");
     Ok(())
 }

@@ -1,16 +1,34 @@
 mod error;
+#[cfg(windows)]
+mod file;
+#[cfg(windows)]
+pub(crate) use file::FileExt;
+#[cfg(unix)]
+pub(crate) use std::os::unix::fs::FileExt;
+pub(crate) mod volume;
 pub(crate) use error::{HostError, HostResult};
+#[cfg(unix)]
 pub(crate) mod channel;
+#[cfg(unix)]
 pub(crate) mod curl;
+#[cfg(unix)]
 pub(crate) mod data_dir;
 pub(crate) mod disk;
+#[cfg(unix)]
 pub(crate) mod egress;
 pub(crate) mod environment;
+#[cfg(unix)]
 pub(crate) mod gui;
+#[cfg(unix)]
 pub(crate) mod http;
 pub(crate) mod memory;
+#[cfg(unix)]
 pub(crate) mod mount;
+#[cfg(unix)]
 pub(crate) mod process;
+#[cfg(unix)]
 pub(crate) mod staged;
+#[cfg(unix)]
 mod tcp;
+#[cfg(unix)]
 pub(crate) mod terminal;

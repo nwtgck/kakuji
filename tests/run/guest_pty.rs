@@ -1,7 +1,6 @@
-use super::{Path, image, run};
+use super::{images, run};
 
 #[test]
-#[ignore = "requires a linux/arm64 Python 3.13+ image tar"]
 fn guest_ptmx_exposes_isolated_canonical_and_raw_slaves() -> anyhow::Result<()> {
     let script = r#"
 import errno, fcntl, os, select, stat, struct, termios, tty
@@ -115,7 +114,7 @@ os.close(s)
 print('edge triggered ok')
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -129,7 +128,6 @@ print('edge triggered ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python 3.13+ image tar"]
 fn guest_session_uses_the_slave_and_hangs_up_on_the_last_master_close() -> anyhow::Result<()> {
     let script = r#"
 import os, select, signal, termios
@@ -207,7 +205,7 @@ os.close(slave)
 print("released")
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -221,7 +219,6 @@ print("released")
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python 3.13+ image tar"]
 fn guest_pty_read_deadlines_follow_vmin_and_vtime() -> anyhow::Result<()> {
     let script = r#"
 import os, select, termios, time, tty
@@ -253,7 +250,7 @@ os.close(m)
 print('vmin vtime ok')
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -264,7 +261,6 @@ print('vmin vtime ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python 3.13+ image tar"]
 fn guest_pty_transfers_payloads_through_vectors_sendfile_and_splice() -> anyhow::Result<()> {
     let script = r#"
 import os, select, tempfile, tty
@@ -303,7 +299,7 @@ os.close(r)
 print('reverse splice', flush=True)
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -317,7 +313,6 @@ print('reverse splice', flush=True)
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn pty_flow_control_preserves_input_and_wakes_the_writer() -> anyhow::Result<()> {
     let script = r#"
 import errno, os, select, termios as t
@@ -380,7 +375,7 @@ os.close(m)
 print('flow-ok')
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -391,7 +386,6 @@ print('flow-ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn pty_canonical_editing_respects_utf8_and_extended_controls() -> anyhow::Result<()> {
     let script = r#"
 import os, termios as t
@@ -417,7 +411,7 @@ os.close(m)
 print('editing-ok')
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -428,7 +422,6 @@ print('editing-ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn pty_job_control_preserves_transfers_and_detaches_only_the_caller() -> anyhow::Result<()> {
     let script = r#"
 import errno, fcntl, os, select, signal, termios as t
@@ -503,7 +496,7 @@ assert os.waitpid(leader, 0) == (leader, 0)
 print('jobs-ok')
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;

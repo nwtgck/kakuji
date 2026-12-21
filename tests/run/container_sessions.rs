@@ -1,4 +1,4 @@
-use super::{KAKUJI_BIN, image};
+use super::{KAKUJI_BIN, images};
 use anyhow::{Context as _, ensure};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::io::{Read as _, Write as _};
@@ -59,7 +59,7 @@ impl Fixture {
             fixture
                 .cli()
                 .args(["cont", "load", "-qi"])
-                .arg(image()?)
+                .arg(images::registry::alpine()?)
                 .output()?,
         )?;
         fixture.image = String::from_utf8(output)?
@@ -148,7 +148,6 @@ fn empty_listing_and_validation_do_not_need_an_image() -> anyhow::Result<()> {
 }
 
 #[test]
-#[ignore = "requires a tagged linux/arm64 Docker image with a POSIX shell and Unix sockets"]
 fn plain_run_with_explicit_control_is_never_registered() -> anyhow::Result<()> {
     let fixture = Fixture::new()?;
     let socket = fixture.root.path().join("private.sock");
@@ -195,7 +194,6 @@ fn plain_run_with_explicit_control_is_never_registered() -> anyhow::Result<()> {
 }
 
 #[test]
-#[ignore = "requires a tagged linux/arm64 Docker image with a POSIX shell and Unix sockets"]
 fn exec_reuses_the_running_guest_and_preserves_stdio_and_status() -> anyhow::Result<()> {
     let fixture = Fixture::new()?;
     let mut main = fixture.start(Some("demo.1"), "echo data >/tmp/existing; echo ready; cat")?;
@@ -305,7 +303,6 @@ fn exec_reuses_the_running_guest_and_preserves_stdio_and_status() -> anyhow::Res
 }
 
 #[test]
-#[ignore = "requires a tagged linux/arm64 Docker image with a POSIX shell and Unix sockets"]
 fn stop_targets_the_primary_and_respects_the_grace_period() -> anyhow::Result<()> {
     let fixture = Fixture::new()?;
     // The fixture keeps stdin open. Wait in a shell builtin so the first
@@ -348,7 +345,6 @@ fn stop_targets_the_primary_and_respects_the_grace_period() -> anyhow::Result<()
 }
 
 #[test]
-#[ignore = "requires a tagged linux/arm64 Docker image with a POSIX shell and Unix sockets"]
 fn reclaim_after_a_crash_and_failed_start() -> anyhow::Result<()> {
     let fixture = Fixture::new()?;
     let mut guest = fixture.start(Some("again"), "sleep 90")?;

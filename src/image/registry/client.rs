@@ -480,11 +480,13 @@ mod tests {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
         }
-        write!(
-            stream,
+        // Send the complete redirect together. The client can close the
+        // connection as soon as it has read the headers.
+        let response = format!(
             "HTTP/1.1 {status_and_headers}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
-        )?;
+        );
+        stream.write_all(response.as_bytes())?;
         Ok(request)
     }
 

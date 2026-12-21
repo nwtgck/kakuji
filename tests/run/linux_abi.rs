@@ -1,8 +1,8 @@
-use super::{Path, image, run, run_unprivileged_python};
+use super::{images, run, run_unprivileged_python};
 
 fn python(script: &str) -> anyhow::Result<()> {
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -12,7 +12,6 @@ fn python(script: &str) -> anyhow::Result<()> {
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image with util-linux and hostname"]
 fn guest_namespaces_isolate_mounts_and_hostname() -> anyhow::Result<()> {
     python(
         r#"
@@ -50,7 +49,6 @@ with tempfile.TemporaryDirectory() as directory:
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn rseq_is_advertised_to_the_loader_and_validates_flags() -> anyhow::Result<()> {
     python(
         r#"
@@ -67,7 +65,6 @@ assert libc.syscall(283, 0, 0, 0) >= 0  # MEMBARRIER_CMD_QUERY
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_ebpf_maps_and_socket_filters() -> anyhow::Result<()> {
     python(
         r#"
@@ -118,7 +115,6 @@ with sender, receiver:
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_seccomp_filter_only_restricts_the_child() -> anyhow::Result<()> {
     run_unprivileged_python(
         r#"
@@ -152,7 +148,6 @@ with tempfile.TemporaryDirectory() as root:
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_landlock_limits_the_child_to_one_writable_directory() -> anyhow::Result<()> {
     run_unprivileged_python(
         r#"
@@ -193,7 +188,6 @@ with tempfile.TemporaryDirectory() as root:
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_perf_counts_task_time_and_page_faults_only_while_enabled() -> anyhow::Result<()> {
     run_unprivileged_python(
         r#"
@@ -223,7 +217,6 @@ for event in (1, 2):  # PERF_COUNT_SW_TASK_CLOCK and PERF_COUNT_SW_PAGE_FAULTS
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn io_uring_reports_supported_operations_and_rejects_a_closed_ring() -> anyhow::Result<()> {
     python(
         r#"

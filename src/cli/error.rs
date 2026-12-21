@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use crate::control::ControlError;
 use crate::diagnostic::Trace;
 use crate::host::HostError;
@@ -10,6 +11,7 @@ pub(crate) type CliResult<T> = Result<T, CliError>;
 pub(crate) enum CliError {
     #[error(transparent)]
     Host(#[from] HostError),
+    #[cfg(unix)]
     #[error(transparent)]
     Control(#[from] ControlError),
     #[error(transparent)]
@@ -18,12 +20,14 @@ pub(crate) enum CliError {
     Machine(#[from] MachineError),
     #[error(transparent)]
     Range(#[from] std::num::TryFromIntError),
+    #[cfg(unix)]
     #[error(transparent)]
     Os(#[from] rustix::io::Errno),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Diagnostic(#[from] crate::diagnostic::DiagnosticError),
+    #[cfg(unix)]
     #[error(transparent)]
     Anyhow(anyhow::Error),
 }
@@ -32,12 +36,16 @@ impl CliError {
     fn diagnostic_trace(&self) -> Option<Trace<'_>> {
         match self {
             Self::Diagnostic(e) => Trace::from_diagnostic(e),
+            #[cfg(unix)]
             Self::Anyhow(e) => Trace::from_anyhow(e),
             Self::Machine(_) => None,
             Self::Host(e) => e.diagnostic_trace(),
             Self::Image(e) => e.diagnostic_trace(),
+            #[cfg(unix)]
             Self::Control(e) => e.diagnostic_trace(),
-            Self::Range(_) | Self::Os(_) | Self::Io(_) => None,
+            #[cfg(unix)]
+            Self::Os(_) => None,
+            Self::Range(_) | Self::Io(_) => None,
         }
     }
 }

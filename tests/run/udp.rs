@@ -1,7 +1,6 @@
-use super::{Path, image, run};
+use super::{images, run};
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn loopback_udp_reports_port_refusals_once_per_datagram() -> anyhow::Result<()> {
     let script = r#"
 import errno, select, socket
@@ -55,7 +54,7 @@ with udp() as s, udp() as receiver, s.dup() as duplicate, select.epoll() as ep:
         check_error(errno.EAGAIN, lambda: unconnected.recv(1))
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;

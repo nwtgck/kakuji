@@ -4,6 +4,8 @@
 use super::Stop;
 use std::borrow::Cow;
 use std::ops::Range;
+#[cfg(host_kvm)]
+use std::os::unix::fs::FileExt as _;
 
 // Match the board's minimum free-page reporting order (64 Linux pages).
 // CPU accesses split at 4 KiB. Device descriptors can span several regions.
@@ -19,6 +21,10 @@ type Mapping = Box<[u8]>;
 pub(super) struct Ram {
     len: usize,
     regions: Box<[Region]>,
+    // Only DMA and the boot loader share this backend. Translated CPU
+    // instructions continue to use private windows directly.
+    #[cfg(host_kvm)]
+    shared: Option<std::fs::File>,
 }
 
 #[derive(Default)]
@@ -38,7 +44,26 @@ impl Ram {
         let regions = std::iter::repeat_with(Region::default)
             .take(len.div_ceil(REGION))
             .collect();
-        Self { len, regions }
+        Self {
+            len,
+            regions,
+            #[cfg(host_kvm)]
+            shared: None,
+        }
+    }
+
+    #[cfg(host_kvm)]
+    pub fn shared(file: std::fs::File, len: usize) -> Self {
+        Self {
+            len,
+            regions: Box::default(),
+            shared: Some(file),
+        }
+    }
+
+    #[cfg(host_kvm)]
+    pub fn is_shared(&self) -> bool {
+        self.shared.is_some()
     }
 
     pub fn len(&self) -> usize {
@@ -124,9 +149,63 @@ impl Ram {
         Cow::Owned(data)
     }
 
+    // A guest can update shared memory while the device worker is running.
+    // Snapshot a bounded descriptor/payload before parsing or validating it.
+    pub fn dma_array<const N: usize>(&self, range: Range<usize>) -> Result<[u8; N], Stop> {
+        debug_assert_eq!(range.len(), N);
+        #[cfg(host_kvm)]
+        if let Some(file) = &self.shared {
+            let mut bytes = [0; N];
+            file.read_exact_at(&mut bytes, range.start as u64)
+                .map_err(Stop::Mapping)?;
+            return Ok(bytes);
+        }
+        Ok(self.read(range).as_ref().try_into().expect("DMA length"))
+    }
+
+    pub fn dma_read(&self, range: Range<usize>) -> Result<Cow<'_, [u8]>, Stop> {
+        #[cfg(host_kvm)]
+        if let Some(file) = &self.shared {
+            let mut data = vec![0; range.len()];
+            file.read_exact_at(&mut data, range.start as u64)
+                .map_err(Stop::Mapping)?;
+            return Ok(Cow::Owned(data));
+        }
+        Ok(self.read(range))
+    }
+
+    // Distinguish an I/O result (e.g. EAGAIN) from loss of the RAM backing.
+    // For private memory, the device still writes directly to the page.
+    pub fn dma_fill(
+        &mut self,
+        range: Range<usize>,
+        read: impl FnOnce(&mut [u8]) -> std::io::Result<usize>,
+    ) -> Result<std::io::Result<usize>, Stop> {
+        #[cfg(host_kvm)]
+        if let Some(file) = &self.shared {
+            let mut buf = vec![0; range.len().min(REGION)];
+            let count = match read(&mut buf) {
+                Ok(n) => n,
+                Err(error) => return Ok(Err(error)),
+            };
+            file.write_all_at(&buf[..count], range.start as u64)
+                .map_err(Stop::Mapping)?;
+            return Ok(Ok(count));
+        }
+        let window = self.window_mut(range.start)?;
+        let count = range.len().min(window.len());
+        Ok(read(&mut window[..count]))
+    }
+
     pub fn write(&mut self, mut offset: usize, mut bytes: &[u8]) -> Result<(), Stop> {
         if offset > self.len || bytes.len() > self.len - offset {
             return Err(Stop::Physical(offset as u64));
+        }
+        #[cfg(host_kvm)]
+        if let Some(file) = &self.shared {
+            return file
+                .write_all_at(bytes, offset as u64)
+                .map_err(Stop::Mapping);
         }
         while !bytes.is_empty() {
             let part = self.window_mut(offset)?;
@@ -141,6 +220,18 @@ impl Ram {
     // Only release complete mappings inside the reported interval. Never
     // round outwards, even when Linux changes the report order at runtime.
     pub fn release(&mut self, range: Range<usize>) {
+        #[cfg(host_kvm)]
+        if let Some(file) = &self.shared {
+            use rustix::fs::{FallocateFlags, fallocate};
+            // A free-page report is a hint. A refused discard retains RAM.
+            let _ = fallocate(
+                file,
+                FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE,
+                range.start as u64,
+                range.len() as u64,
+            );
+            return;
+        }
         let start = range.start.div_ceil(REGION);
         let end = if range.end == self.len {
             self.regions.len()

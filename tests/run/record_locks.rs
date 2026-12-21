@@ -1,7 +1,6 @@
 use std::fs;
-use std::path::Path;
 
-use super::{image, run, runner};
+use super::{images, run, runner};
 
 const LOCKS: &str = r#"
 import errno, fcntl, os, struct
@@ -26,7 +25,6 @@ def rejected(error, *args, **kwargs):
 "#;
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn ofd_and_posix_locks_share_ranges_but_have_distinct_owners() -> anyhow::Result<()> {
     let script = r#"
 path = '/tmp/record'
@@ -87,7 +85,7 @@ print('ranges-ok')
 "#;
     let script = [LOCKS, script].concat();
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", &script],
         b"",
     )?;
@@ -98,7 +96,6 @@ print('ranges-ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn ofd_locks_follow_descriptions_across_transfer_and_fork() -> anyhow::Result<()> {
     let script = r#"
 import array, socket, time
@@ -140,7 +137,7 @@ print('sharing-ok')
 "#;
     let script = [LOCKS, script].concat();
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", &script],
         b"",
     )?;
@@ -151,7 +148,6 @@ print('sharing-ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn sleeping_locks_keep_the_original_range_and_description() -> anyhow::Result<()> {
     let script = r#"
 import tempfile, threading
@@ -206,7 +202,7 @@ print('wait-ok')
 "#;
     let script = [LOCKS, script].concat();
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", &script],
         b"",
     )?;
@@ -217,7 +213,6 @@ print('wait-ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn file_mappings_keep_the_open_description_until_the_last_unmap() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, mmap, select, tempfile
@@ -303,7 +298,7 @@ print('mappings-ok')
 "#;
     let script = [LOCKS, script].concat();
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", &script],
         b"",
     )?;
@@ -314,7 +309,6 @@ print('mappings-ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn separate_opens_of_a_mounted_file_share_guest_locks() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     fs::create_dir(temp.path().join("data"))?;
@@ -348,7 +342,7 @@ print('mounts-ok')
             "--mount-rw",
             "./data=/mounted",
         ])
-        .arg(fs::canonicalize(image()?)?)
+        .arg(fs::canonicalize(images::registry::python()?)?)
         .args(["--", "python3", "-S", "-c", &script])
         .output()?;
     assert!(output.status.success(), "{output:?}");
@@ -359,7 +353,6 @@ print('mounts-ok')
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn proc_locks_and_fdinfo_track_ranges_owners_and_release() -> anyhow::Result<()> {
     let script = r#"
 path = '/tmp/lock-info'
@@ -406,7 +399,7 @@ os.unlink(path)
 "#;
     let script = [LOCKS, script].concat();
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", &script],
         b"",
     )?;

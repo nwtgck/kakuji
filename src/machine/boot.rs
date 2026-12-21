@@ -1,19 +1,31 @@
 use super::aarch64::{ENTRY, RAM, initrd_offset};
 use super::{LINUX_IMAGE, MachineError};
-use crate::host::process::DiskMode;
+use crate::host::volume::DiskMode;
 use std::io::Write as _;
+
+#[derive(Default)]
+pub(super) struct HostServices {
+    pub gui: bool,
+    pub control: Option<&'static [u8]>,
+    pub ports: Vec<u8>,
+    pub shares: Vec<u8>,
+    pub stdin: Option<[u8; 9]>,
+}
 
 // Only the init program and its input live in the initramfs. The image's
 // files, including a possible /init, are on the separate root disk.
 pub(super) fn initramfs(
     launch: &[u8],
-    disks: &crate::host::process::Disks,
-    gui: bool,
-    control: Option<&[u8]>,
-    ports: &[u8],
-    shares: &[u8],
-    stdin: Option<&[u8; 9]>,
+    disks: &crate::host::volume::Disks,
+    services: HostServices,
 ) -> Result<Vec<u8>, MachineError> {
+    let HostServices {
+        gui,
+        control,
+        ports,
+        shares,
+        stdin,
+    } = &services;
     let init = crate::artifacts::bytes!("guest-init");
     if init.len() + launch.len() + ports.len() + shares.len() > 24 * 1024 * 1024 {
         return Err(MachineError::Boot("initramfs too large"));
@@ -39,14 +51,20 @@ pub(super) fn initramfs(
         ("control", 0o100400, 0, 0, control.unwrap_or_default()),
         ("shares", 0o100400, 0, 0, shares),
         ("ports", 0o100400, 0, 0, ports),
-        ("stdin", 0o100400, 0, 0, stdin.map_or(&[][..], |v| &v[..])),
+        (
+            "stdin",
+            0o100400,
+            0,
+            0,
+            stdin.as_ref().map_or(&[][..], |v| &v[..]),
+        ),
         ("TRAILER!!!", 0, 0, 0, &[][..]),
     ]
     .into_iter()
     .filter(|(name, ..)| disks.mode == DiskMode::Persistent || *name != "persistent")
     .filter(|(name, ..)| disks.mode == DiskMode::InPlace || *name != "in-place")
     .filter(|(name, ..)| disks.mode == DiskMode::Build || *name != "build-layer")
-    .filter(|(name, ..)| gui || *name != "gui")
+    .filter(|(name, ..)| *gui || *name != "gui")
     .filter(|(name, ..)| control.is_some() || *name != "control")
     .filter(|(name, ..)| !shares.is_empty() || *name != "shares")
     .filter(|(name, ..)| stdin.is_some() || *name != "stdin")
@@ -81,25 +99,34 @@ pub(super) fn initramfs(
 }
 
 pub(super) fn board(memory: u64, initrd: usize) -> Result<Vec<u8>, MachineError> {
-    let mut dtb = crate::artifacts::bytes!("board.dtb").to_vec();
-    // Patch only unique placeholders in the fixed, build-time device tree.
-    fn patch<const N: usize>(
-        dtb: &mut [u8],
-        before: [u8; N],
-        after: [u8; N],
-    ) -> Result<(), MachineError> {
-        let mut hits = dtb
-            .windows(N)
-            .enumerate()
-            .filter_map(|(i, p)| (p == before).then_some(i));
-        match (hits.next(), hits.next()) {
-            (Some(i), None) => {
-                dtb[i..i + N].copy_from_slice(&after);
-                Ok(())
-            }
-            _ => Err(MachineError::Boot("invalid board template")),
-        }
-    }
+    prepare_board(crate::artifacts::bytes!("board.dtb"), memory, initrd)
+}
+
+pub(super) fn board_el2(memory: u64, initrd: usize) -> Result<Vec<u8>, MachineError> {
+    prepare_board(crate::artifacts::bytes!("board-el2.dtb"), memory, initrd)
+}
+
+#[cfg(host_kvm)]
+pub(super) fn kvm_board(memory: u64, initrd: usize, v3: bool) -> Result<Vec<u8>, MachineError> {
+    let template: &[u8] = if v3 {
+        crate::artifacts::bytes!("board-kvm-v3.dtb")
+    } else {
+        crate::artifacts::bytes!("board-kvm-v2.dtb")
+    };
+    let mut board = prepare_board(template, memory, initrd)?;
+    // Linux processes early parameters in order. Set the log level before
+    // earlycon replays the boot log, avoiding several KVM exits per byte.
+    // Errors still reach the UART and dmesg retains the complete log.
+    patch(
+        &mut board,
+        *b"earlycon=pl011,0x09000000 console=ttyAMA0,115200 loglevel=7",
+        *b"loglevel=4 earlycon=pl011,0x09000000 console=ttyAMA0,115200",
+    )?;
+    Ok(board)
+}
+
+fn prepare_board(template: &[u8], memory: u64, initrd: usize) -> Result<Vec<u8>, MachineError> {
+    let mut dtb = template.to_vec();
     let mut seed = [0; 32];
     getrandom::fill(&mut seed).map_err(|_| MachineError::Boot("missing entropy"))?;
     // The arm64 Image header includes memory reserved for BSS beyond the file.
@@ -121,4 +148,23 @@ pub(super) fn board(memory: u64, initrd: usize) -> Result<Vec<u8>, MachineError>
     patch(&mut dtb, 0x08ab_cdefu64.to_be_bytes(), memory.to_be_bytes())?;
     patch(&mut dtb, std::array::from_fn(|i| i as u8), seed)?;
     Ok(dtb)
+}
+
+// Patch only unique placeholders in the fixed, build-time device tree.
+fn patch<const N: usize>(
+    dtb: &mut [u8],
+    before: [u8; N],
+    after: [u8; N],
+) -> Result<(), MachineError> {
+    let mut hits = dtb
+        .windows(N)
+        .enumerate()
+        .filter_map(|(i, p)| (p == before).then_some(i));
+    match (hits.next(), hits.next()) {
+        (Some(i), None) => {
+            dtb[i..i + N].copy_from_slice(&after);
+            Ok(())
+        }
+        _ => Err(MachineError::Boot("invalid board template")),
+    }
 }

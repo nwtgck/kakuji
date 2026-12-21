@@ -2,9 +2,9 @@
 //! the layers, so the existing loader needs a seekable copy before it can start.
 //! Keep both the compressed stream and the resulting file bounded, including
 //! concatenated gzip members and Zstandard frames.
+use crate::host::FileExt as _;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
-use std::os::unix::fs::FileExt as _;
 
 use super::archive::MAX_ARCHIVE_BYTES;
 

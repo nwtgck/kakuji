@@ -21,6 +21,10 @@ Options:
           Limit guest RAM (64 MiB to 64 GiB in bytes, K, M, or G)
       --host-cpus <COUNT>
           Max host CPUs executing guest instructions at once. The runtime currently uses one [default: 1]
+      --kvm
+          Provide the guest's own /dev/kvm through software virtualization
+      --host-kvm
+          Run the guest using the host's /dev/kvm (Linux arm64 hosts only)
       --disk <SIZE>
           Set the disk size for guest changes (64 MiB to 1 TiB in bytes, K, M, G, or T). New disks default to 64 GiB
       --disk-fs <TYPE>

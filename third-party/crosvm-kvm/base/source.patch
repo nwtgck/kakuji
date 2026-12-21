@@ -1,0 +1,75 @@
+--- a/lib.rs
++++ b/lib.rs
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+
+-//! Safe, cross-platform-compatible wrappers for system interfaces.
++// Safe, cross-platform-compatible wrappers for system interfaces.
+
+ mod alloc;
+ mod clock;
+@@ -27,7 +27,6 @@
+ mod worker_thread;
+ mod write_zeroes;
+
+-pub mod sys;
+ pub use alloc::LayoutAllocation;
+
+ pub use clock::Clock;
+@@ -107,7 +106,7 @@
+         };
+
+         pub use linux::{
+-            drop_capabilities, pipe, read_raw_stdin
++            pipe, read_raw_stdin
+         };
+         pub use linux::{enable_core_scheduling, set_rt_prio_limit, set_rt_round_robin};
+         pub use linux::{flock, FlockOperation};
+--- a/sys/linux/mod.rs
++++ b/sys/linux/mod.rs
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+
+-//! Small system utility modules for usage by other modules.
++// Small system utility modules for usage by other modules.
+
+ #[cfg(target_os = "android")]
+ mod android;
+@@ -15,10 +15,7 @@
+ use linux as target_os;
+ use log::warn;
+ #[macro_use]
+-pub mod ioctl;
+-#[macro_use]
+ pub mod syslog;
+-mod capabilities;
+ mod descriptor;
+ mod event;
+ mod file;
+@@ -59,7 +56,6 @@
+ use std::sync::OnceLock;
+ use std::time::Duration;
+
+-pub use capabilities::drop_capabilities;
+ pub use event::EventExt;
+ pub(crate) use event::PlatformEvent;
+ pub use file::find_next_data;
+--- a/shm.rs
++++ b/shm.rs
+@@ -11,7 +11,6 @@
+
+ use crate::descriptor::AsRawDescriptor;
+ use crate::descriptor::SafeDescriptor;
+-use crate::Error;
+ use crate::RawDescriptor;
+ use crate::Result;
+
+@@ -78,5 +77,6 @@
+     }
+ }
+
++#[cfg(any())] // No audio device in Kakuji.
+ impl audio_streams::shm_streams::SharedMemory for SharedMemory {
+     type Error = Error;

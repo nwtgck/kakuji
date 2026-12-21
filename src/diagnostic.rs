@@ -1,7 +1,9 @@
 mod error;
 
 pub use error::DiagnosticError;
-pub(crate) use error::{Required, bail, ensure};
+#[cfg(unix)]
+pub(crate) use error::Required;
+pub(crate) use error::{bail, ensure};
 
 // Transparent errors skip their wrapper in the source chain. Keep the original trace.
 pub(crate) struct Trace<'a> {

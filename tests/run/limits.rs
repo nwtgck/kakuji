@@ -1,7 +1,6 @@
-use super::{Path, image, run};
+use super::{images, run};
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn descriptor_limits_govern_allocations_and_survive_fork_and_exec() -> anyhow::Result<()> {
     let script = r#"
 import array, ctypes, errno, fcntl, os, resource, select, socket, sys
@@ -81,7 +80,7 @@ assert os.waitpid(pid, 0)[1] == 0
 assert resource.getrlimit(R) == (32, 64)
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -91,7 +90,6 @@ assert resource.getrlimit(R) == (32, 64)
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn long_exec_arguments_leave_room_for_the_entire_file_table() -> anyhow::Result<()> {
     let script = r#"
 import os, sys
@@ -122,7 +120,7 @@ assert os.write(3, b'x') == 1
 os.execve(sys.executable, [sys.executable, '-BS', '-c', child, 'a' * 120000], {})
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-BS", "-c", script],
         b"",
     )?;
@@ -132,7 +130,6 @@ os.execve(sys.executable, [sys.executable, '-BS', '-c', child, 'a' * 120000], {}
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn prlimit_targets_guest_threads_and_retains_zombie_limits_until_wait() -> anyhow::Result<()> {
     let script = r#"
 import ctypes as c, errno, os, resource, threading, time
@@ -210,7 +207,7 @@ os.close(w)
 assert os.waitpid(other, 0) == (other, 9 << 8)
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -221,7 +218,6 @@ assert os.waitpid(other, 0) == (other, 9 << 8)
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn prlimit_checks_real_effective_and_saved_ids_and_hard_limit() -> anyhow::Result<()> {
     let script = r#"
 import ctypes as c, errno, os, resource
@@ -277,7 +273,7 @@ for changed in range(7):
     assert prlimit(0, R) == original
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -288,7 +284,6 @@ for changed in range(7):
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn prlimit_arms_the_target_process_cpu_limit() -> anyhow::Result<()> {
     let script = r#"
 import os, resource, signal, time
@@ -327,7 +322,7 @@ os.close(r)
 assert resource.getrlimit(R) == start
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -338,7 +333,6 @@ assert resource.getrlimit(R) == start
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn file_size_limits_clip_writes_and_signal_failed_extensions() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, errno, os, resource, signal
@@ -385,7 +379,14 @@ fail(os.pwritev, fd, [b'xy', b'z'], 10)
 fail(os.truncate, '/tmp/size', 11)
 fail(os.ftruncate, fd, 100)
 fail(os.posix_fallocate, fd, 5, 15)
-fail(fallocate, fd, 1, 11, 4)  # KEEP_SIZE still checks the limit.
+# KEEP_SIZE can reserve space beyond EOF on the disk-backed root filesystem.
+fallocate(fd, 1, 11, 4)
+assert os.fstat(fd).st_size == 10 and not received
+# Linux shmem checks the end of the reservation even with KEEP_SIZE.
+shmem = os.memfd_create('size')
+fail(fallocate, shmem, 1, 11, 4)
+assert os.fstat(shmem).st_size == 0
+os.close(shmem)
 fallocate(fd, 3, 11, 4)  # Punching holes never extends the file.
 assert not received
 append = os.open('/tmp/size', os.O_APPEND | os.O_WRONLY)
@@ -397,7 +398,7 @@ assert os.fstat(append).st_size == 10
 assert not received
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -407,7 +408,6 @@ assert not received
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn pipe_capacity_controls_writes_and_readiness() -> anyhow::Result<()> {
     let script = r#"
 import errno, fcntl, os, select
@@ -452,7 +452,6 @@ assert fcntl.fcntl(r, get) == 8192
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn duplicated_descriptors_share_offsets_and_survive_replacement() -> anyhow::Result<()> {
     let script = r#"
 import os, sys
@@ -490,7 +489,7 @@ assert os.pread(23,10,0) == b'0123'
 os.close(23)
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -500,7 +499,6 @@ os.close(23)
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_can_keep_32_children_alive_and_reap_them() -> anyhow::Result<()> {
     let script = r#"
 import os
@@ -521,7 +519,7 @@ for _ in range(2):
         assert os.waitpid(child, 0) == (child, n << 8)
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -531,7 +529,6 @@ for _ in range(2):
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn dumpable_is_shared_by_threads_and_reset_on_exec_and_id_changes() -> anyhow::Result<()> {
     let script = r#"
 import ctypes, errno, os, sys, threading
@@ -578,7 +575,7 @@ os.seteuid(0)
 assert get() == 0
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -588,7 +585,6 @@ assert get() == 0
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_can_run_32_threads_and_exec_with_an_unreaped_child() -> anyhow::Result<()> {
     let script = r#"
 import os, threading
@@ -622,7 +618,7 @@ assert os.waitpid(next_child,0) == (next_child,0)
 assert os.waitpid(child,0) == (child,23 << 8)
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;

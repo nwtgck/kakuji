@@ -1,4 +1,4 @@
-use super::{KAKUJI_BIN, image, runner};
+use super::{KAKUJI_BIN, images, runner};
 use anyhow::{Context as _, ensure};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde_json::{Value, json};
@@ -70,7 +70,6 @@ fn receive(reader: &mut BufReader<UnixStream>) -> anyhow::Result<Value> {
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn unix_stream_shares_the_guest_and_separates_executions() -> anyhow::Result<()> {
     let (mut client, guest) = UnixStream::pair()?;
     client.set_read_timeout(Some(Duration::from_secs(30)))?;
@@ -79,7 +78,7 @@ fn unix_stream_shares_the_guest_and_separates_executions() -> anyhow::Result<()>
     let mut main = Guest(
         runner()
             .args(["--control", "stdio:", "-e", "MODE=initial"])
-            .arg(image()?)
+            .arg(images::registry::python()?)
             .arg("bash")
             .stdin(Stdio::from(OwnedFd::from(guest.try_clone()?)))
             .stdout(Stdio::from(OwnedFd::from(guest)))
@@ -192,7 +191,6 @@ fn unix_stream_shares_the_guest_and_separates_executions() -> anyhow::Result<()>
 mod cbor;
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn stdio_switches_to_cbor_and_drains_after_pipe_eof() -> anyhow::Result<()> {
     use cbor::Value as Cbor;
 
@@ -231,7 +229,7 @@ fn stdio_switches_to_cbor_and_drains_after_pipe_eof() -> anyhow::Result<()> {
     let mut run = Guest(
         runner()
             .args(["--control", "stdio:"])
-            .arg(image()?)
+            .arg(images::registry::python()?)
             .arg("cat")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -316,7 +314,7 @@ fn controlled_shell() -> anyhow::Result<(Guest, String)> {
     let mut main = Guest(
         runner()
             .args(["--control", &addr])
-            .arg(image()?)
+            .arg(images::registry::python()?)
             .arg("bash")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -343,7 +341,6 @@ fn wait_for_output(file: &impl AsFd) -> anyhow::Result<()> {
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar and host loopback sockets"]
 fn blocked_primary_output_does_not_stop_other_executions() -> anyhow::Result<()> {
     let script = r#"
 import os, select, sys
@@ -386,7 +383,7 @@ while data:
         let mut main = Guest(
             runner()
                 .args(["--control", &addr])
-                .arg(image()?)
+                .arg(images::registry::python()?)
                 .args(["python3", "-S", "-c", script, fd])
                 .stdin(Stdio::null())
                 .stdout(stdout)
@@ -430,7 +427,6 @@ while data:
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar and host loopback sockets"]
 fn exec_uses_a_shared_terminal_unless_disabled() -> anyhow::Result<()> {
     use rustix::fs::{Mode, OFlags, open};
     let (mut main, addr) = controlled_shell()?;
@@ -461,7 +457,6 @@ fn exec_uses_a_shared_terminal_unless_disabled() -> anyhow::Result<()> {
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar and host loopback sockets"]
 fn exec_terminal_owns_a_guest_session() -> anyhow::Result<()> {
     let (mut main, addr) = controlled_shell()?;
     let script = r#"
@@ -484,7 +479,6 @@ sys.exit(17)
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar and host loopback sockets"]
 fn exec_tty_eof_only_applies_to_canonical_input() -> anyhow::Result<()> {
     let (mut main, addr) = controlled_shell()?;
     // In raw mode use VTIME to finish the read. A PTY has no half-close.
@@ -532,7 +526,6 @@ fn exec_tty_eof_only_applies_to_canonical_input() -> anyhow::Result<()> {
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar and host loopback sockets"]
 fn exec_cli_preserves_binary_data_and_reports_status() -> anyhow::Result<()> {
     let (mut main, addr) = controlled_shell()?;
     let mut command = Guest(
@@ -576,7 +569,6 @@ fn exec_cli_preserves_binary_data_and_reports_status() -> anyhow::Result<()> {
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn stdio_network_subscription_excludes_syscalls_and_stops_on_request() -> anyhow::Result<()> {
     let (mut client, guest) = UnixStream::pair()?;
     client.set_read_timeout(Some(Duration::from_secs(25)))?;
@@ -593,7 +585,7 @@ for port in sys.stdin:
     let mut main = Guest(
         runner()
             .args(["--control", "stdio:", "--allow-net", "allowed.test:443"])
-            .arg(image()?)
+            .arg(images::registry::python()?)
             .args(["--", "python3", "-Su", "-c", script])
             .stdin(Stdio::from(OwnedFd::from(guest.try_clone()?)))
             .stdout(Stdio::from(OwnedFd::from(guest)))
@@ -649,7 +641,6 @@ for port in sys.stdin:
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar with glibc"]
 fn stdio_cpu_subscription_reports_a_handled_exception_in_the_faulting_thread() -> anyhow::Result<()>
 {
     let (mut client, guest) = UnixStream::pair()?;
@@ -685,7 +676,7 @@ for line in sys.stdin:
     let mut main = Guest(
         runner()
             .args(["--control", "stdio:"])
-            .arg(image()?)
+            .arg(images::registry::python()?)
             .args(["--", "python3", "-Su", "-c", script])
             .stdin(Stdio::from(OwnedFd::from(guest.try_clone()?)))
             .stdout(Stdio::from(OwnedFd::from(guest)))
@@ -749,7 +740,6 @@ for line in sys.stdin:
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn sixteen_additional_commands_share_the_guest_and_reuse_slots() -> anyhow::Result<()> {
     let (mut client, guest) = UnixStream::pair()?;
     client.set_read_timeout(Some(Duration::from_secs(30)))?;
@@ -758,7 +748,7 @@ fn sixteen_additional_commands_share_the_guest_and_reuse_slots() -> anyhow::Resu
     let mut main = Guest(
         runner()
             .args(["--control", "stdio:"])
-            .arg(image()?)
+            .arg(images::registry::python()?)
             .arg("cat")
             .stdin(Stdio::from(OwnedFd::from(guest.try_clone()?)))
             .stdout(Stdio::from(OwnedFd::from(guest)))

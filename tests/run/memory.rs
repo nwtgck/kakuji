@@ -1,7 +1,6 @@
-use super::{Path, image, run};
+use super::{Path, images, run};
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn arm64_writable_pages_allow_reads_before_and_after_faults() -> anyhow::Result<()> {
     let script = r#"
 import ctypes as c, errno, mmap, os
@@ -32,7 +31,7 @@ for f in (r, w, fd):
     os.close(f)
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;
@@ -42,9 +41,8 @@ for f in (r, w, fd):
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_mremap_moves_private_pages_and_preserves_shared_offsets() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"
 import ctypes as c, errno, mmap, os
 libc = c.CDLL(None, use_errno=True)
@@ -130,9 +128,8 @@ os.close(fd)
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_proc_memory_tracks_mappings_and_resident_pages() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"
 import ctypes, mmap, os, resource, threading
 page = mmap.PAGESIZE
@@ -215,9 +212,8 @@ assert after < active and freed < used - n // 2, (after, freed, active, used)
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn guest_proc_memory_lists_only_live_guest_processes() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"
 import ctypes, fcntl, os, signal
 
@@ -302,9 +298,8 @@ for name in [b'first ) worker', b'second']:
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar with Python 3.13 or later"]
 fn guest_msync_checks_the_full_range_and_preserves_mapping_semantics() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"
 import ctypes as c, errno, mmap, os
 libc = c.CDLL(None, use_errno=True)
@@ -368,9 +363,8 @@ os.unlink(path)
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn file_pages_follow_writes_until_private_and_fault_after_truncate() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"
 import errno, mmap, os, signal
 page = mmap.PAGESIZE
@@ -437,9 +431,8 @@ os.close(fd)
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar with glibc"]
 fn readahead_advice_checks_mappings_without_discarding_data() -> anyhow::Result<()> {
-    let image = image()?;
+    let image = images::registry::python()?;
     let script = r#"
 import ctypes as c, errno, mmap
 libc = c.CDLL(None, use_errno=True)
@@ -472,7 +465,6 @@ m.close()
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn first_shared_file_store_updates_mtime_and_ctime() -> anyhow::Result<()> {
     let script = r#"
 import mmap, os, sys, time
@@ -517,7 +509,7 @@ for index, (prefault, readv) in enumerate(((False, False), (False, True),
             assert modified > before[0] and changed > before[1], (readv, stamps(), before)
 os.close(fd)
 "#;
-    let image = image()?;
+    let image = images::registry::python()?;
     for path in ["/tmp/mapped", "/dev/shm/mapped"] {
         let output = run(
             Path::new(&image),
@@ -531,7 +523,6 @@ os.close(fd)
 }
 
 #[test]
-#[ignore = "requires a linux/arm64 Python image tar"]
 fn fallocate_reserves_and_punches_pages_shared_with_mappings() -> anyhow::Result<()> {
     let script = r#"
 import ctypes as c, errno, fcntl, mmap, os
@@ -580,7 +571,7 @@ for kind in ['memfd', 'temporary']:
     os.close(fd)
 "#;
     let output = run(
-        Path::new(&image()?),
+        &images::registry::python()?,
         &["--", "python3", "-S", "-c", script],
         b"",
     )?;

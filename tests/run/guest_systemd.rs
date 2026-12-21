@@ -1,7 +1,6 @@
-use super::{image, runner};
+use super::{images, runner};
 
 #[test]
-#[ignore = "requires a linux/arm64 image with systemd, systemctl, util-linux and coreutils"]
 fn systemd_manages_a_service_as_pid_one_in_a_guest_namespace() -> anyhow::Result<()> {
     let script = r#"
 # Keep the guest supervisor in the outer namespace. Only the service
@@ -62,7 +61,7 @@ if test -d "$group/init.scope"; then rmdir "$group/init.scope"; fi
 rmdir "$group"
 "#;
     let output = runner()
-        .arg(image()?)
+        .arg(images::custom::debian_tools()?)
         .args(["--", "sh", "-euc", script])
         .output()?;
     assert!(output.status.success(), "{output:?}");

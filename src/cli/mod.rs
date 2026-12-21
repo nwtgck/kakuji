@@ -1,22 +1,37 @@
 mod error;
 pub use error::CliFailure;
 pub(crate) use error::{CliError, CliResult};
+#[cfg(unix)]
 mod container;
+#[cfg(unix)]
 mod control;
+#[cfg(unix)]
 mod exec;
+#[cfg(unix)]
 mod mount;
+#[cfg(unix)]
 mod named_image;
 mod output;
+#[cfg(unix)]
 mod prepare;
+#[cfg(unix)]
 mod pull;
+mod resources;
+#[cfg(unix)]
 mod run;
 #[cfg(test)]
 mod test;
 
 use clap::{ArgAction, Args, Parser, Subcommand};
 
-use self::prepare::PrepareArgs;
-use self::run::{RunArgs, WorkerArgs};
+#[cfg(windows)]
+mod windows;
+#[cfg(unix)]
+use self::prepare::{PrepareArgs, prepare};
+#[cfg(unix)]
+use self::run::{RunArgs, WorkerArgs, run};
+#[cfg(windows)]
+use windows::{PrepareArgs, RunArgs, prepare, run};
 
 use crate::artifacts::VERSION;
 
@@ -44,23 +59,43 @@ struct GlobalArgs {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run a command from a local file or a named image.
+    #[cfg_attr(unix, doc = "Run a command from a local file or a named image.")]
+    #[cfg_attr(
+        windows,
+        doc = "Run a local image with separate stdin, stdout and stderr."
+    )]
     Run(RunArgs),
+    #[cfg(unix)]
     /// Run another command inside a running guest.
     Exec(exec::ExecArgs),
+    #[cfg(unix)]
     /// Inspect the protocol for controlling a running guest.
     Control(control::ControlArgs),
+    #[cfg(unix)]
     /// Download and prepare a named image without starting a guest.
     Pull(pull::PullArgs),
+    #[cfg(unix)]
     /// Manage and run container images.
     #[command(visible_alias = "cont")]
     Container(container::ContainerArgs),
-    /// Write a prepared Kakuji image from a local Docker tar or a named image.
+    #[cfg_attr(
+        unix,
+        doc = "Write a prepared Kakuji image from a local Docker tar or a named image."
+    )]
+    #[cfg_attr(windows, doc = "Write a prepared Kakuji image from a Docker tar.")]
     Prepare(PrepareArgs),
+    #[cfg(unix)]
     #[command(name = crate::host::process::RUN_WORKER_COMMAND, hide = true)]
     RunWorker(WorkerArgs),
+    #[cfg(unix)]
     #[command(name = crate::host::process::PREPARE_WORKER_COMMAND, hide = true)]
     PrepareWorker(prepare::WorkerArgs),
+    #[cfg(host_kvm)]
+    #[command(name = "__kvm-cpu", hide = true)]
+    KvmCpu {
+        #[arg(long, value_parser = resources::parse_memory)]
+        memory: u64,
+    },
 }
 
 pub(crate) fn run_cli() -> CliResult<u8> {
@@ -69,13 +104,21 @@ pub(crate) fn run_cli() -> CliResult<u8> {
         command,
     } = Cli::parse();
     match command {
-        Command::Run(args) => run::run(args),
+        Command::Run(args) => run(args),
+        #[cfg(unix)]
         Command::Exec(args) => exec::exec(args),
+        #[cfg(unix)]
         Command::Control(args) => control::dispatch(args),
+        #[cfg(unix)]
         Command::Pull(args) => pull::pull(args),
+        #[cfg(unix)]
         Command::Container(args) => container::dispatch(args),
-        Command::Prepare(args) => prepare::prepare(args),
+        Command::Prepare(args) => prepare(args),
+        #[cfg(unix)]
         Command::RunWorker(args) => run::worker(args),
+        #[cfg(unix)]
         Command::PrepareWorker(args) => prepare::worker(args),
+        #[cfg(host_kvm)]
+        Command::KvmCpu { memory } => Ok(crate::host::process::kvm::run(memory)?),
     }
 }
