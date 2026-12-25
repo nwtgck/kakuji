@@ -133,6 +133,7 @@ pub(super) fn run(args: RunArgs) -> CliResult<u8> {
             stdin: args.interactive,
             cpu: process::Cpu::software(None),
             guest_kvm: false,
+            minimal_devices: false,
             disk: None,
             disk_fs: None,
             disk_file: None,

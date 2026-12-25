@@ -10,6 +10,41 @@ fn guest(script: &str) -> anyhow::Result<()> {
 }
 
 #[test]
+fn virtual_interfaces_exchange_packets_across_guest_namespaces() -> anyhow::Result<()> {
+    guest(
+        r#"
+ip netns add peer
+ip link add base type veth peer name far netns peer
+ip link set base up
+ip -n peer link set far up
+for kind in vlan macvlan ipvlan; do
+    if [ "$kind" = vlan ]; then
+        ip link add link base name left type vlan id 7
+        ip -n peer link add link far name right type vlan id 7
+    else
+        mode=bridge
+        if [ "$kind" = ipvlan ]; then mode=l2; fi
+        ip link add link base name left type "$kind" mode "$mode"
+        ip link add link base name right type "$kind" mode "$mode"
+        ip link set right netns peer
+    fi
+    ip addr add 192.0.2.1/24 dev left
+    ip link set left up
+    ip -n peer addr add 192.0.2.2/24 dev right
+    ip -n peer link set right up
+    tc qdisc add dev left root tbf rate 1mbit burst 4096 latency 1s
+    ping -n -c 1 -W 5 192.0.2.2
+    tc qdisc del dev left root
+    ip link del left
+    ip -n peer link del right
+done
+ip link del base
+ip netns del peer
+"#,
+    )
+}
+
+#[test]
 fn wireguard_connects_two_guest_network_namespaces() -> anyhow::Result<()> {
     guest(
         r#"

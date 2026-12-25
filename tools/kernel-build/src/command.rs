@@ -70,12 +70,13 @@ pub(crate) fn linux_source(repo: &Path, work: &Path) -> BuildResult<std::path::P
         id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit()),
         "Invalid kernel revision"
     );
-    // Keep the two source origins distinct, even at the same Linux revision.
-    // Older tools must not reuse a tree with the shared-file notification patch.
-    let (origin, unpatched) = if checkout {
-        ("archive-v3", "archive-v2")
+    // Do not let older tools reuse a tree with Kakuji's boot patches.
+    // Both earlier patch sets can be updated in place, but a Git checkout
+    // and a source package need separate trees even at the same revision.
+    let (origin, previous_origins) = if checkout {
+        ("archive-v4", ["archive-v2", "archive-v3"])
     } else {
-        ("source-package-v2", "source-package")
+        ("source-package-v3", ["source-package", "source-package-v2"])
     };
     let identity = format!("{origin} {id}");
     let stamp = work.join("source-id");
@@ -89,7 +90,10 @@ pub(crate) fn linux_source(repo: &Path, work: &Path) -> BuildResult<std::path::P
             "Expected a private Linux source tree. Choose a fresh build directory"
         );
         let previous = std::fs::read_to_string(&stamp)?;
-        if previous.trim() == format!("{unpatched} {id}") {
+        if previous_origins
+            .iter()
+            .any(|origin| previous.trim() == format!("{origin} {id}"))
+        {
             std::fs::write(stamp, identity)?;
         } else {
             ensure!(
@@ -157,64 +161,58 @@ fn source_package_patches_only_its_own_build_tree_once() -> anyhow::Result<()> {
     let repo = package.path();
     let id = "1".repeat(40);
     std::fs::write(repo.join("REVISIONS"), format!("Linux {id}\n"))?;
-    std::fs::create_dir_all(repo.join("kernel/linux"))?;
-    let input = repo.join("kernel/linux/Makefile");
-    std::fs::write(&input, "original\n")?;
-    let notice = repo.join("kernel/linux/NOTICE");
-    std::fs::write(&notice, "original\n")?;
-    let config = repo.join("kernel/linux/Kconfig");
-    std::fs::write(&config, "hardware\n")?;
-    std::fs::create_dir_all(repo.join("kernel/patches"))?;
-    std::fs::write(
-        repo.join("kernel/patches/share-watch.patch"),
-        "--- a/Makefile\n+++ b/Makefile\n@@ -1 +1 @@\n-original\n+patched\n",
-    )?;
-    std::fs::write(
-        repo.join("kernel/patches/share-watch-notices.patch"),
-        "--- a/NOTICE\n+++ b/NOTICE\n@@ -1 +1 @@\n-original\n+updated\n",
-    )?;
-    std::fs::write(
-        repo.join("kernel/patches/software-perf.patch"),
-        "--- a/Kconfig\n+++ b/Kconfig\n@@ -1 +1 @@\n-hardware\n+software\n",
-    )?;
-
-    let loop_driver = repo.join("kernel/linux/loop.c");
-    std::fs::write(&loop_driver, "loop driver\n")?;
-    std::fs::write(
-        repo.join("kernel/patches/loop-shutdown.patch"),
-        "--- a/loop.c\n+++ b/loop.c\n@@ -1 +1 @@\n-loop driver\n+with shutdown\n",
-    )?;
+    let tree = repo.join("kernel/linux");
+    let patches = repo.join("kernel/patches");
+    std::fs::create_dir_all(&tree)?;
+    std::fs::create_dir_all(&patches)?;
+    let fixtures = [
+        ("share-watch", "Makefile"),
+        ("share-watch-notices", "NOTICE"),
+        ("software-perf", "Kconfig"),
+        ("loop-shutdown", "loop.c"),
+        ("param-groups", "params.c"),
+        ("vt-devices", "vt.c"),
+    ];
+    for (patch, file) in fixtures {
+        std::fs::write(tree.join(file), "original\n")?;
+        std::fs::write(
+            patches.join(format!("{patch}.patch")),
+            format!("--- a/{file}\n+++ b/{file}\n@@ -1 +1 @@\n-original\n+{patch}\n"),
+        )?;
+    }
 
     let work = tempfile::tempdir()?;
     let source = linux_source(repo, work.path())?;
-    let stamp = work.path().join("source-id");
-    std::fs::write(&stamp, format!("archive-v2 {id}"))?;
-    assert!(linux_source(repo, work.path()).is_err());
-    std::fs::write(&stamp, format!("source-package {id}"))?;
-    for _ in 0..2 {
-        let copy = linux_source(repo, work.path())?;
-        assert_eq!(copy, source);
-        apply_kernel_patches(repo, &copy)?;
-        assert_eq!(std::fs::read_to_string(copy.join("Makefile"))?, "patched\n");
-        assert_eq!(std::fs::read_to_string(copy.join("Kconfig"))?, "software\n");
-        assert_eq!(std::fs::read_to_string(copy.join("NOTICE"))?, "updated\n");
-        assert_eq!(
-            std::fs::read_to_string(copy.join("loop.c"))?,
-            "with shutdown\n"
-        );
-    }
-    // Reuse a build tree that predates the separate notice patch.
-    std::fs::copy(&notice, source.join("NOTICE"))?;
     apply_kernel_patches(repo, &source)?;
-    assert_eq!(std::fs::read_to_string(source.join("NOTICE"))?, "updated\n");
-    assert_eq!(
-        std::fs::read_to_string(stamp)?,
-        format!("source-package-v2 {id}")
-    );
-    assert_eq!(std::fs::read_to_string(input)?, "original\n");
-    assert_eq!(std::fs::read_to_string(config)?, "hardware\n");
-    assert_eq!(std::fs::read_to_string(loop_driver)?, "loop driver\n");
-    assert_eq!(std::fs::read_to_string(notice)?, "original\n");
+    let stamp = work.path().join("source-id");
+    std::fs::write(&stamp, format!("archive-v3 {id}"))?;
+    assert!(linux_source(repo, work.path()).is_err());
+    // Each older build tree already includes a different subset of patches.
+    for (origin, missing) in [
+        ("source-package", &["NOTICE"][..]),
+        ("source-package-v2", &["params.c", "vt.c"]),
+    ] {
+        std::fs::write(&stamp, format!("{origin} {id}"))?;
+        for file in missing {
+            std::fs::copy(tree.join(file), source.join(file))?;
+        }
+        for _ in 0..2 {
+            let copy = linux_source(repo, work.path())?;
+            assert_eq!(copy, source);
+            apply_kernel_patches(repo, &copy)?;
+            for (patch, file) in fixtures {
+                assert_eq!(
+                    std::fs::read_to_string(copy.join(file))?,
+                    format!("{patch}\n")
+                );
+                assert_eq!(std::fs::read_to_string(tree.join(file))?, "original\n");
+            }
+            assert_eq!(
+                std::fs::read_to_string(&stamp)?,
+                format!("source-package-v3 {id}")
+            );
+        }
+    }
     Ok(())
 }
 
@@ -226,6 +224,8 @@ pub(crate) fn apply_kernel_patches(repo: &Path, source: &Path) -> BuildResult<()
         "share-watch-notices.patch",
         "software-perf.patch",
         "loop-shutdown.patch",
+        "param-groups.patch",
+        "vt-devices.patch",
     ] {
         apply_patch_once(source, &patches.join(name))?;
     }

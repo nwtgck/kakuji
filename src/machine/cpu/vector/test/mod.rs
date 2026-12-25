@@ -208,6 +208,57 @@ fn shifts_before_saturating_and_narrowing() {
 }
 
 #[test]
+fn variable_shifts_round_the_signed_low_byte_count_and_saturate_only_left() {
+    const QC: u32 = 1 << 27;
+    for (word, value, shift, expected, flags) in [
+        (0x5ee2_5420, -3i64 as u64, 0x12ff, u64::MAX, 0), // SRSHL D, -3 / 2
+        (0x7ee2_5420, u64::MAX, 0xc0, 1, 0),              // URSHL D, right by 64
+        (0x7ee2_5c20, u64::MAX, 0x80, 0, 0),              // UQRSHL D, right by 128
+        (0x5ee2_4c20, u64::MAX, 63, 1 << 63, 0),          // SQSHL D
+        (0x5ee2_4c20, u64::MAX, 64, 1 << 63, QC),
+        (0x7ee2_4c20, 1, 127, u64::MAX, QC),            // UQSHL D
+        (0x5e22_5c20, 0x7f, 0xff, 64, 0),               // SQRSHL B
+        (0x5e62_5c20, 0x8000, 0x0101, 0x8000, QC),      // SQRSHL H
+        (0x7ea2_5c20, 0x8000_0000, 1, 0xffff_ffff, QC), // UQRSHL S
+        (0x7ea2_5c20, 0, 127, 0, 0),
+    ] {
+        let mut regs = Registers::default();
+        regs.simd[1] = [value, u64::MAX];
+        regs.simd[2] = [shift, 1];
+        regs.fpsr = 4;
+        step(&mut regs, decode(word).unwrap());
+        assert_eq!(regs.simd[0], [expected, 0], "{word:#x}");
+        assert_eq!(regs.fpsr, flags | 4, "{word:#x}");
+    }
+    assert!(decode(0x5ea2_5420).is_none()); // SRSHL has only the D scalar form.
+    assert!(decode(0x0ee2_4c20).is_none()); // No 1D vector encoding.
+}
+
+#[test]
+fn saturating_shifts_ignore_unused_lanes_and_preserve_sticky_qc() {
+    let mut regs = Registers::default();
+    regs.simd[0] = [0x0001_7fff_8000_ffff, u64::MAX];
+    step(&mut regs, decode(0x2f10_6400).unwrap()); // SQSHLU v0.4h, v0.4h, #0
+    assert_eq!(regs.simd[0], [0x0001_7fff_0000_0000, 0]);
+    assert_eq!(regs.fpsr, 1 << 27);
+    regs.simd[1] = [1, 0];
+    step(&mut regs, decode(0x7f7f_7420).unwrap()); // UQSHL d0, d1, #63
+    assert_eq!(regs.simd[0], [1 << 63, 0]);
+    assert_eq!(regs.fpsr, 1 << 27);
+    regs.fpsr = 0;
+    regs.simd[1] = [0x0000_0000_8000_0001, 0x7fff_ffff_0000_0002];
+    regs.simd[2] = [0x0000_0001_0000_00ff, 1 << 32];
+    step(&mut regs, decode(0x0ea2_5c20).unwrap()); // SQRSHL v0.2s, v1.2s, v2.2s
+    assert_eq!(regs.simd[0], [0xc000_0001, 0]);
+    assert_eq!(regs.fpsr, 0);
+    step(&mut regs, decode(0x4ea2_5c20).unwrap()); // SQRSHL v0.4s, v1.4s, v2.4s
+    assert_eq!(regs.simd[0], [0xc000_0001, 0x7fff_ffff_0000_0002]);
+    assert_eq!(regs.fpsr, 1 << 27);
+    assert!(decode(0x0f40_7420).is_none()); // No SQSHL v0.1d.
+    assert!(decode(0x5f08_6420).is_none()); // SQSHLU requires U=1.
+}
+
+#[test]
 fn widens_absolute_differences() {
     let mut registers = Registers::default();
     registers.simd[19] = [0xffff_ffff_ffff_ffff, 0];
@@ -220,4 +271,111 @@ fn widens_absolute_differences() {
     let sabal2 = decode(0x4e62_5020).expect("sabal2");
     step(&mut registers, sabal2);
     assert_eq!(registers.simd[0], [0x0000_fffe_0000_fffe; 2]);
+}
+
+#[test]
+fn polynomial_multiply_keeps_byte_lanes_independent_when_registers_alias() {
+    let mut regs = Registers::default();
+    regs.simd[1] = [0x0080_ff03, 0x8001];
+    regs.simd[2] = [0x0007_ff03, 0x8003];
+    regs.fpsr = 1 << 27;
+    for (word, expected) in [
+        (0x2e22_9c20, [0x0080_5505, 0]),      // PMUL v0.8b
+        (0x6e22_9c20, [0x0080_5505, 3]),      // PMUL v0.16b
+        (0x0e22_e020, [0x0380_5555_0005, 0]), // PMULL
+    ] {
+        step(&mut regs, decode(word).unwrap());
+        assert_eq!(regs.simd[0], expected);
+    }
+    step(&mut regs, decode(0x4e22_e021).unwrap()); // PMULL2 v1.8h, v1.16b, v2.16b
+    assert_eq!(regs.simd[1], [0x4000_0003, 0]);
+    assert_eq!(regs.fpsr, 1 << 27);
+    assert!(decode(0x0e62_e020).is_none()); // Reserved 16-bit inputs.
+    assert!(decode(0x0ee2_e020).is_none()); // Unadvertised 64-bit inputs.
+}
+
+#[test]
+fn doubles_and_saturates_product_before_accumulating() {
+    let mut regs = Registers::default();
+    regs.simd[0] = [0xffff_ffff, 0];
+    regs.simd[1] = [0x8000, 0];
+    regs.simd[2] = [0x8000, 0];
+    step(&mut regs, decode(0x5e62_9020).unwrap()); // SQDMLAL s0, h1, h2
+    assert_eq!(regs.simd[0], [0x7fff_fffe, 0]);
+    assert_eq!(regs.fpsr, 1 << 27);
+
+    regs.fpsr = 0;
+    regs.simd[0] = [0x8000_0000, 0];
+    regs.simd[1][1] = 0xffff_0003_0002_0001;
+    regs.simd[2][1] = 2 << 48;
+    step(&mut regs, decode(0x4f72_7820).unwrap()); // SQDMLSL2 v0.4s, v1.8h, v2.h[7]
+    assert_eq!(regs.simd[0], [0xffff_fff8_8000_0000, 0x0000_0004_ffff_fff4]);
+    assert_eq!(regs.fpsr, 1 << 27);
+    assert!(decode(0x5e22_9020).is_none()); // No byte operand.
+}
+
+#[test]
+fn signed_saturation_uses_the_correct_sign_for_each_operand() {
+    const QC: u32 = 1 << 27;
+    for (word, previous, source, result, flags) in [
+        (0x5ee0_7820, 0, 1 << 63, i64::MAX as u64, QC), // SQABS D
+        (0x7e20_7820, 0, 0x80, 0x7f, QC),               // SQNEG B
+        (0x5e20_3820, 0x80, 0xff, 0x7f, 0),             // SUQADD B
+        (0x5e20_3820, 0x81, 0xff, 0x7f, QC),
+        (0x7ee0_3820, u64::MAX, u64::MAX, u64::MAX - 1, 0), // USQADD D
+        (0x7ee0_3820, 0, u64::MAX, 0, QC),
+    ] {
+        let mut regs = Registers::default();
+        regs.simd[0] = [previous, u64::MAX];
+        regs.simd[1] = [source, 0];
+        step(&mut regs, decode(word).unwrap());
+        assert_eq!(regs.simd[0], [result, 0], "{word:#x}");
+        assert_eq!(regs.fpsr, flags, "{word:#x}");
+    }
+}
+
+#[test]
+fn signed_pairwise_extrema_and_bit_counts_are_lane_local() {
+    let mut regs = Registers::default();
+    regs.simd[1] = [0xffff_ffff_0000_0001, u64::MAX];
+    regs.simd[2] = [0x8000_0000_7fff_ffff, 0];
+    step(&mut regs, decode(0x0ea2_a420).unwrap()); // SMAXP
+    assert_eq!(regs.simd[0], [0x7fff_ffff_0000_0001, 0]);
+    step(&mut regs, decode(0x0ea2_ac20).unwrap()); // SMINP
+    assert_eq!(regs.simd[0], [0x8000_0000_ffff_ffff, 0]);
+    regs.simd[1][0] = 0xff00_807f_12f0_0102;
+    step(&mut regs, decode(0x2e60_5820).unwrap()); // RBIT
+    assert_eq!(regs.simd[0], [0xff00_01fe_480f_8040, 0]);
+    step(&mut regs, decode(0x0e20_4820).unwrap()); // CLS
+    assert_eq!(regs.simd[0], [0x0707_0000_0203_0605, 0]);
+}
+
+#[test]
+fn unsigned_estimates_keep_fixed_point_boundaries_and_flags() {
+    let mut regs = Registers::default();
+    regs.simd[1] = [0x4000_0000_3fff_ffff, 0xa000_0000_8000_0000];
+    regs.fpsr = 1;
+    step(&mut regs, decode(0x4ea1_c820).unwrap()); // URECPE
+    assert_eq!(regs.simd[0], [u64::MAX, 0xcc80_0000_ff80_0000]);
+    step(&mut regs, decode(0x6ea1_c820).unwrap()); // URSQRTE
+    assert_eq!(regs.simd[0], [0xff80_0000_ffff_ffff, 0xa180_0000_b480_0000]);
+    step(&mut regs, decode(0x2ea1_c820).unwrap());
+    assert_eq!(regs.simd[0], [0xff80_0000_ffff_ffff, 0]);
+    assert_eq!(regs.fpsr, 1);
+    assert!(decode(0x6ee1_c820).is_none()); // No D form.
+}
+
+#[test]
+fn duplicate_and_insert_ignore_unused_index_bits_but_ext_requires_zero_size() {
+    let mut regs = Registers::default();
+    regs.x[1] = 0x1234;
+    regs.simd[1] = [0x1234_5678, 0];
+    step(&mut regs, decode(0x0e03_0c20).unwrap()); // DUP v0.8b, w1
+    assert_eq!(regs.simd[0], [0x3434_3434_3434_3434, 0]);
+    step(&mut regs, decode(0x6e04_0c20).unwrap()); // INS v0.s[0], v1.s[0]
+    assert_eq!(regs.simd[0], [0x3434_3434_1234_5678, 0]);
+    assert!(decode(0x2e00_0020).is_some());
+    for word in [0x2e40_0020, 0x6e80_0020, 0x6ec0_0020, 0x2e00_4020] {
+        assert!(decode(word).is_none(), "{word:#x}");
+    }
 }

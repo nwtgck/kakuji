@@ -37,6 +37,11 @@ fn mount_lower() -> io::Result<&'static str> {
         "0" => ("vdb", "vda"),
         _ => return Err(io::ErrorKind::InvalidData.into()),
     };
+    mount_image(image)?;
+    Ok(scratch)
+}
+
+fn mount_image(image: &str) -> io::Result<()> {
     let lower = fs::read_to_string("/lower-fs")?;
     // A read-only mount can still attempt recovery. Never replay a journal
     // or log into the source, even before OverlayFS has been mounted.
@@ -53,11 +58,40 @@ fn mount_lower() -> io::Result<&'static str> {
         Flags::RDONLY,
         options,
     )?;
-    Ok(scratch)
+    Ok(())
+}
+
+fn mount_tmpfs() -> io::Result<()> {
+    // The only block device is the read-only lower. Let Linux apply its
+    // normal tmpfs limit unless the caller requested a different ceiling.
+    device("/dev/vda", true, false)?;
+    mount_image("vda")?;
+    let options = if Path::new("/tmpfs-size").try_exists()? {
+        let mut bytes = [0; 8];
+        File::open("/tmpfs-size")?.read_exact(&mut bytes)?;
+        let size = u64::from_le_bytes(bytes);
+        Some(std::ffi::CString::new(format!("size={size}"))?)
+    } else {
+        None
+    };
+    mount(
+        "tmpfs",
+        "/changes",
+        "tmpfs",
+        Flags::empty(),
+        options.as_deref(),
+    )?;
+    mount_overlay(false)
 }
 
 pub(super) fn run(start: impl FnOnce(bool) -> io::Result<u8>) -> io::Result<u8> {
     mount("sysfs", "/sys", "sysfs", Flags::empty(), None)?;
+    let filesystem = fs::read_to_string("/disk-fs")?;
+    if filesystem == "tmpfs" {
+        mount_tmpfs()?;
+        unmount("/sys", UnmountFlags::empty())?;
+        return start(false);
+    }
     let direct = Path::new("/in-place").try_exists()?;
     let scratch = if direct {
         device("/dev/vda", true, false)?;
@@ -66,7 +100,6 @@ pub(super) fn run(start: impl FnOnce(bool) -> io::Result<u8>) -> io::Result<u8> 
         mount_lower()?
     };
     let discard = fs::read_to_string(format!("/sys/block/{scratch}/queue/discard_max_bytes"))?;
-    let filesystem = fs::read_to_string("/disk-fs")?;
     let options = match (filesystem.as_str(), discard.trim() != "0") {
         // The empty disk can have thousands of unused groups. Let Linux
         // load their allocation bitmaps on demand, even on an idle guest.

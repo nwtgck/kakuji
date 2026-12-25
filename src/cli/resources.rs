@@ -1,16 +1,21 @@
 use crate::host::disk::DiskFs;
+use crate::host::volume::UpperFs;
 use clap::Args;
 use std::num::NonZeroUsize;
 
-impl clap::ValueEnum for DiskFs {
+impl clap::ValueEnum for UpperFs {
     fn value_variants<'a>() -> &'a [Self] {
-        &[Self::Ext4, Self::Btrfs]
+        &[
+            Self::Disk(DiskFs::Ext4),
+            Self::Disk(DiskFs::Btrfs),
+            Self::Tmpfs,
+        ]
     }
 
     fn to_possible_value(&self) -> Option<clap::builder::PossibleValue> {
         Some(match self {
-            Self::Ext4 => "ext4".into(),
-            Self::Btrfs => "btrfs".into(),
+            Self::Disk(fs) => fs.name().into(),
+            Self::Tmpfs => "tmpfs".into(),
         })
     }
 }
@@ -31,6 +36,9 @@ pub(super) struct CpuArgs {
     /// Run the guest using the host's /dev/kvm (Linux arm64 hosts only).
     #[arg(long, conflicts_with_all = ["guest_kvm", "profile"])]
     pub(super) host_kvm: bool,
+    /// Skip creating /dev/tty1 through /dev/tty63 and simulated Wi-Fi radios at boot. PTYs still work.
+    #[arg(long)]
+    pub(super) minimal_devices: bool,
 }
 
 fn parse_size(size: &str) -> Option<u64> {

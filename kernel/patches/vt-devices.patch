@@ -1,0 +1,38 @@
+--- a/drivers/tty/vt/vt.c
++++ b/drivers/tty/vt/vt.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /*
+  *  Copyright (C) 1991, 1992  Linus Torvalds
++ *  Modified by Kakuji on 2026-12-26 to make VT device creation optional.
+  */
+ 
+ /*
+@@ -3952,8 +3953,14 @@
+ 
+ ATTRIBUTE_GROUPS(vt_dev);
+ 
++/* Skip the numbered device nodes only. Keep tty0 and the VT driver. */
++static bool dynamic_devices;
++module_param(dynamic_devices, bool, 0);
++
+ int __init vty_init(const struct file_operations *console_fops)
+ {
++	unsigned long flags = TTY_DRIVER_REAL_RAW | TTY_DRIVER_RESET_TERMIOS;
++
+ 	cdev_init(&vc0_cdev, console_fops);
+ 	if (cdev_add(&vc0_cdev, MKDEV(TTY_MAJOR, 0), 1) ||
+ 	    register_chrdev_region(MKDEV(TTY_MAJOR, 0), 1, "/dev/vc/0") < 0)
+@@ -3966,9 +3973,10 @@
+ 
+ 	vcs_init();
+ 
+-	console_driver = tty_alloc_driver(MAX_NR_CONSOLES, TTY_DRIVER_REAL_RAW |
+-			TTY_DRIVER_RESET_TERMIOS);
++	if (dynamic_devices)
++		flags |= TTY_DRIVER_DYNAMIC_DEV;
++	console_driver = tty_alloc_driver(MAX_NR_CONSOLES, flags);
+ 	if (IS_ERR(console_driver))
+ 		panic("Couldn't allocate console driver\n");
+ 
+ 	console_driver->name = "tty";

@@ -18,9 +18,10 @@ pub(crate) struct LocalFiles {
     pub env: crate::host::environment::GuestEnv,
     pub memory: u64,
     pub guest_kvm: bool,
+    pub minimal_devices: bool,
     pub spool: std::fs::File,
     pub disks: crate::host::volume::Disks,
-    pub writable_disk: std::fs::File,
+    pub writable_disk: Option<std::fs::File>,
     pub event_log: Option<std::fs::File>,
     pub profile: Option<std::fs::File>,
 }
@@ -189,12 +190,13 @@ fn launch_image(
     };
     let launch = crate::guest::launch(argv, env, working_dir, user, files.env, streams);
     let initrd = boot::initramfs(&launch, &files.disks, services)?;
+    let build = |kind| boot::board(kind, memory, initrd.len(), files.minimal_devices);
     let direct = || {
-        let board = if files.guest_kvm {
-            boot::board_el2(memory, initrd.len())?
+        let board = build(if files.guest_kvm {
+            boot::Board::El2
         } else {
-            boot::board(memory, initrd.len())?
-        };
+            boot::Board::El1
+        })?;
         let mut machine =
             aarch64::Interpreter::with_ram(LINUX_IMAGE, &board, &initrd, memory as usize)
                 .map_err(|e| MachineError::InitialRam(e.to_string()))?;
@@ -207,7 +209,7 @@ fn launch_image(
     let (mut machine, bus) = match files.host_kvm {
         None => (direct()?, None),
         Some(devices) => {
-            let board = boot::kvm_board(memory, initrd.len(), devices.v3)?;
+            let board = build(boot::Board::Kvm { v3: devices.v3 })?;
             let bytes = ram::Ram::shared(devices.ram, memory as usize);
             let machine = aarch64::Interpreter::with_memory(LINUX_IMAGE, &board, &initrd, bytes)
                 .map_err(|e| MachineError::InitialRam(e.to_string()))?;
@@ -217,13 +219,10 @@ fn launch_image(
     #[cfg(not(host_kvm))]
     let mut machine = direct()?;
     drop((launch, initrd));
-    if files.disks.mode != DiskMode::InPlace {
+    if let Some(writable) = files.writable_disk {
         machine.writable_disk = Some(
-            block::Block::writable(
-                files.writable_disk,
-                files.disks.mode == DiskMode::Persistent,
-            )
-            .map_err(MachineError::Disk)?,
+            block::Block::writable(writable, files.disks.mode == DiskMode::Persistent)
+                .map_err(MachineError::Disk)?,
         );
     }
     match disk {
@@ -239,6 +238,12 @@ fn launch_image(
     if !files.mounts.is_empty() || input.is_some() {
         machine.shares = Some(Box::new(shares::Device::new(files.mounts, input)));
     }
+    // Count full image validation in setup_us. On a bad layer there must
+    // be no profile.ready record and no guest instructions in the profile.
+    #[cfg(unix)]
+    if diagnostics.profiling() {
+        machine.attach_pending()?;
+    }
     #[cfg(host_kvm)]
     let result = if let Some(bus) = bus {
         machine.attach_pending()?;
@@ -251,13 +256,18 @@ fn launch_image(
     // Even an early CPU failure must not hide a bad image.
     #[cfg(unix)]
     machine.attach_pending()?;
-    match result {
+    let status = match result {
         #[cfg(unix)]
-        Err(Stop::Loading(error)) => Err(*error),
+        Err(Stop::Loading(error)) => return Err(*error),
         Ok(code) => Ok(code),
         Err(Stop::Serial(error)) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(141),
         Err(error) => Err(machine.failure(error)),
-    }
+    };
+    // Drain observations only for validated guests. Servicing the channel
+    // on an image error could acknowledge a queued subscription at shutdown.
+    #[cfg(unix)]
+    diagnostics.service_control();
+    status
 }
 
 #[cfg(host_kvm)]

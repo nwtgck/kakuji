@@ -25,10 +25,12 @@ Options:
           Provide the guest's own /dev/kvm through software virtualization
       --host-kvm
           Run the guest using the host's /dev/kvm (Linux arm64 hosts only)
+      --minimal-devices
+          Skip creating /dev/tty1 through /dev/tty63 and simulated Wi-Fi radios at boot. PTYs still work
       --disk <SIZE>
           Set the disk size for guest changes (64 MiB to 1 TiB in bytes, K, M, G, or T). New disks default to 64 GiB
       --disk-fs <TYPE>
-          Choose the filesystem for guest changes. New disks default to ext4 [possible values: ext4, btrfs]
+          Choose the filesystem for guest changes. New disks default to ext4. With tmpfs, --disk caps usage of guest RAM (default: half of RAM) [possible values: ext4, btrfs, tmpfs]
       --disk-file <PATH>
           Keep guest changes in a raw disk file. Create it if absent or reuse it as is
       --in-place

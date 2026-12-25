@@ -131,13 +131,12 @@ pub(super) fn lower(op: Op, pc: u64) -> Option<Step> {
             second: Some(second),
             bits: 8,
             elements: 16,
-            operation: kind @ (LaneOperation::PairwiseMax | LaneOperation::PairwiseMin),
-        }) => Step::PairBytes(
-            dst as u8,
-            first as u8,
-            second,
-            matches!(kind, LaneOperation::PairwiseMin),
-        ),
+            operation:
+                LaneOperation::PairwiseExtremum {
+                    signed: false,
+                    minimum,
+                },
+        }) => Step::PairBytes(dst as u8, first as u8, second, minimum),
         Op::Copy {
             dst: X(dst),
             source: X(src),

@@ -8,9 +8,9 @@ use std::path::PathBuf;
 use clap::Args;
 
 use super::named_image::PullPolicy;
-use crate::host::disk::DiskFs;
 use crate::host::gui::GuiAddress;
 use crate::host::process;
+use crate::host::volume::UpperFs;
 use crate::machine::run_image;
 use crate::network::{Forward, NetworkPolicy, NetworkRule};
 
@@ -66,9 +66,9 @@ pub(super) struct RunArgs {
     /// Set the disk size for guest changes (64 MiB to 1 TiB in bytes, K, M, G, or T). New disks default to 64 GiB.
     #[arg(long, value_name = "SIZE", value_parser = parse_disk)]
     disk: Option<u64>,
-    /// Choose the filesystem for guest changes. New disks default to ext4.
+    /// Choose the filesystem for guest changes. New disks default to ext4. With tmpfs, --disk caps usage of guest RAM (default: half of RAM).
     #[arg(long, value_name = "TYPE", value_enum)]
-    disk_fs: Option<DiskFs>,
+    disk_fs: Option<UpperFs>,
     /// Keep guest changes in a raw disk file. Create it if absent or reuse it as is.
     #[arg(long, value_name = "PATH")]
     disk_file: Option<PathBuf>,
@@ -143,6 +143,10 @@ pub(super) fn run(args: RunArgs) -> CliResult<u8> {
     );
     let network = NetworkPolicy::from(args.network);
     // Reject conflicting options before resolving (and possibly pulling) an image.
+    crate::diagnostic::ensure!(
+        args.disk_file.is_none() || args.disk_fs != Some(UpperFs::Tmpfs),
+        "--disk-fs tmpfs cannot be used with --disk-file"
+    );
     network.validate_forwards()?;
     process::validate_diagnostics(
         args.event_log.as_deref(),
@@ -179,6 +183,7 @@ pub(super) fn run(args: RunArgs) -> CliResult<u8> {
             control,
             cpu,
             guest_kvm: args.cpu.guest_kvm,
+            minimal_devices: args.cpu.minimal_devices,
             disk: args.disk,
             disk_fs: args.disk_fs,
             disk_file: args.disk_file,
@@ -206,6 +211,7 @@ pub(super) fn worker(args: WorkerArgs) -> CliResult<u8> {
             args.control_stdio,
             args.cpu.host_kvm,
             args.cpu.guest_kvm,
+            args.cpu.minimal_devices,
         )?,
         command,
     )
@@ -214,6 +220,7 @@ pub(super) fn worker(args: WorkerArgs) -> CliResult<u8> {
 
 #[cfg(test)]
 mod tests {
+    use crate::host::disk::DiskFs;
     use clap::{Parser as _, error::ErrorKind};
 
     use super::super::{Cli, Command};
@@ -237,7 +244,11 @@ mod tests {
         assert_eq!(parse(&["app.tar"])?.disk_fs, None);
         assert_eq!(
             parse(&["--disk-fs", "btrfs", "app.tar"])?.disk_fs,
-            Some(DiskFs::Btrfs)
+            Some(UpperFs::Disk(DiskFs::Btrfs))
+        );
+        assert_eq!(
+            parse(&["--disk-fs", "tmpfs", "app.tar"])?.disk_fs,
+            Some(UpperFs::Tmpfs)
         );
         assert!(parse(&["--disk-fs", "unknown", "app.tar"]).is_err());
         for (flag, value) in [
@@ -275,6 +286,7 @@ mod tests {
             &["--image"][..],
             &["--disk", "1G"],
             &["--disk-fs", "ext4"],
+            &["--disk-fs", "tmpfs"],
             &["--disk-file", "delta"],
         ] {
             assert!(parse(&[&["--in-place"], other, &["rootfs"]].concat()).is_err());
@@ -305,7 +317,7 @@ mod tests {
         assert_eq!(args.source, None);
         assert_eq!(
             (args.disk, args.disk_fs),
-            (Some(64 << 30), Some(DiskFs::Ext4))
+            (Some(64 << 30), Some(UpperFs::Disk(DiskFs::Ext4)))
         );
         Ok(())
     }
@@ -338,6 +350,7 @@ mod tests {
             assert_eq!(args.cpu.memory, None);
             assert!(!args.cpu.host_kvm);
             assert!(!args.cpu.guest_kvm);
+            assert!(!args.cpu.minimal_devices);
         }
         for flag in ["--experimental-rust-cpu", "--cpu"] {
             let Err(error) = parse(&[flag, "app.tar"]) else {
@@ -368,7 +381,7 @@ mod tests {
         assert!(parse(&["--no-host-kvm", "app.tar"]).is_err());
         assert!(parse(&["--host-kvm", "--kvm", "app.tar"]).is_err());
         assert!(parse(&["--profile", "p.jsonl", "--host-kvm", "app.tar"]).is_err());
-        for flag in ["--host-kvm", "--kvm"] {
+        for flag in ["--host-kvm", "--kvm", "--minimal-devices"] {
             let Err(error) = Cli::try_parse_from(["kakuji", "cont", "run", flag, "ubuntu"]) else {
                 panic!("Unexpected {flag} on container run");
             };
