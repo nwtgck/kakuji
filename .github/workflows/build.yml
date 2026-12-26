@@ -609,7 +609,7 @@ jobs:
         run: |
           lipo "$BINARY" -verify_arch arm64
           codesign --verify --strict "$BINARY"
-          codesign --display --entitlements - "$BINARY" > entitlements.plist
+          codesign --display --entitlements - --xml "$BINARY" > entitlements.plist
           test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.hypervisor' entitlements.plist)" = true
           otool -L "$BINARY" | tee libraries.txt
           awk 'NR > 1 && $1 !~ /^\/(usr\/lib|System\/Library)\// {exit 1}' libraries.txt
