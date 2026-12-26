@@ -516,16 +516,17 @@ fn linux_batches_match_single_steps_until_first_user_instruction() {
         false,
     )
     .unwrap();
-    let new = || {
-        let mut cpu = Interpreter::new(super::super::LINUX_IMAGE, &dtb, &initrd);
+    // Compare the production image mapping with an eager copy, including
+    // the code Linux patches before entering user mode.
+    let image = super::super::LINUX_IMAGE;
+    let mut slow = Interpreter::new(image, &dtb, &initrd);
+    let mut fast = Interpreter::with_ram(image, &dtb, &initrd, 128 << 20).unwrap();
+    for cpu in [&mut slow, &mut fast] {
         cpu.attach(super::super::block::Block::from_image(
             crate::image::disk::test_disk(),
         ));
         cpu.console = Some(test_console());
-        cpu
-    };
-    let mut slow = new();
-    let mut fast = new();
+    }
     let mut code = batch::Code::new();
     // Vary the first few dispatch boundaries and then check regularly until
     // Linux enters /init. The final batch must stop at the change of EL.

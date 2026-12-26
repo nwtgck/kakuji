@@ -1,7 +1,8 @@
-//! Guest physical memory. A zero read needs no allocation. The first write
-//! maps a private region, populated one host page at a time. Dropping a
-//! whole mapping releases it without applying advice to a borrowed slice.
+//! Guest RAM starts as shared zeroes or immutable slices of the embedded kernel.
+//! The first write makes a region private. Releasing a whole region drops
+//! its mapping and restores zeroes, even if it originally held kernel code.
 use super::Stop;
+use Backing::{Initial, Private};
 use std::borrow::Cow;
 use std::ops::Range;
 #[cfg(host_kvm)]
@@ -27,10 +28,25 @@ pub(super) struct Ram {
     shared: Option<std::fs::File>,
 }
 
-#[derive(Default)]
 struct Region {
     version: u64,
-    mapping: Option<Mapping>,
+    backing: Backing,
+}
+
+enum Backing {
+    Private(Mapping),
+    // Either the shared zeroes or a region of the immutable kernel.
+    Initial(&'static [u8]),
+}
+
+impl Backing {
+    #[inline(always)]
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Private(bytes) => bytes,
+            Initial(bytes) => bytes,
+        }
+    }
 }
 
 impl Region {
@@ -41,8 +57,12 @@ impl Region {
 
 impl Ram {
     pub fn new(len: usize) -> Self {
-        let regions = std::iter::repeat_with(Region::default)
-            .take(len.div_ceil(REGION))
+        let regions = (0..len)
+            .step_by(REGION)
+            .map(|start| Region {
+                version: 0,
+                backing: Initial(&ZERO[..(len - start).min(REGION)]),
+            })
             .collect();
         Self {
             len,
@@ -50,6 +70,25 @@ impl Ram {
             #[cfg(host_kvm)]
             shared: None,
         }
+    }
+
+    // The embedded kernel is immutable. Share whole regions until the guest
+    // writes (e.g. Linux alternatives). Keep the partial tail in ordinary RAM.
+    #[cfg(not(kakuji_probe))]
+    pub fn load_image(&mut self, start: usize, image: &'static [u8]) -> Result<(), Stop> {
+        // Hardware-backed RAM has no software regions.
+        if self.regions.is_empty() || !start.is_multiple_of(REGION) {
+            return self.write(start, image);
+        }
+        if start > self.len || image.len() > self.len - start {
+            return Err(Stop::Physical(start as u64));
+        }
+        let (chunks, tail) = image.as_chunks::<REGION>();
+        for (slot, data) in self.regions[start / REGION..].iter_mut().zip(chunks) {
+            slot.invalidate();
+            slot.backing = Initial(data);
+        }
+        self.write(start + chunks.len() * REGION, tail)
     }
 
     #[cfg(host_kvm)]
@@ -81,27 +120,29 @@ impl Ram {
     // The returned slice ends at the next region boundary or the end of RAM.
     #[inline(always)]
     pub fn window(&self, offset: usize) -> Option<&[u8]> {
-        let slot = self.regions.get(offset / REGION)?;
-        match &slot.mapping {
-            Some(bytes) => bytes.get(offset % REGION..),
-            None => self.zero(offset),
-        }
+        self.regions
+            .get(offset / REGION)?
+            .backing
+            .bytes()
+            .get(offset % REGION..)
     }
 
     #[cold]
-    fn zero(&self, offset: usize) -> Option<&[u8]> {
-        let end = (self.len - (offset & !(REGION - 1))).min(REGION);
-        ZERO.get(offset % REGION..end)
-    }
-
-    #[cold]
-    fn allocate(slot: &mut Option<Mapping>, remaining: usize) -> Result<&mut [u8], Stop> {
-        let size = remaining.min(REGION);
+    fn allocate(slot: &mut Backing) -> Result<&mut [u8], Stop> {
+        let initial = slot.bytes();
+        let size = initial.len();
         #[cfg(not(kakuji_probe))]
-        let mapping = Mapping::map_anon(size).map_err(Stop::Mapping)?;
+        let mut mapping = Mapping::map_anon(size).map_err(Stop::Mapping)?;
         #[cfg(kakuji_probe)]
-        let mapping = vec![0; size].into_boxed_slice();
-        Ok(slot.insert(mapping))
+        let mut mapping = vec![0; size].into_boxed_slice();
+        // New anonymous mappings already read as zero. Copying ZERO would
+        // fault in every host page for a single guest store.
+        if !std::ptr::eq(initial, &ZERO[..size]) {
+            mapping.copy_from_slice(initial);
+        }
+        *slot = Private(mapping);
+        let Private(bytes) = slot else { unreachable!() };
+        Ok(bytes)
     }
 
     // A translated loop can only commit to already mapped memory. Leave
@@ -110,7 +151,10 @@ impl Ram {
     #[inline(always)]
     pub fn mapped_mut<const N: usize>(&mut self, offset: usize) -> Option<&mut [u8; N]> {
         let region = self.regions.get_mut(offset / REGION)?;
-        let out = region.mapping.as_mut()?.get_mut(offset % REGION..)?.first_chunk_mut()?;
+        let Private(bytes) = &mut region.backing else {
+            return None;
+        };
+        let out = bytes.get_mut(offset % REGION..)?.first_chunk_mut()?;
         region.version = region.version.saturating_add(1);
         Some(out)
     }
@@ -121,10 +165,10 @@ impl Ram {
     pub fn window_mut(&mut self, offset: usize) -> Result<&mut [u8], Stop> {
         let region = &mut self.regions[offset / REGION];
         region.invalidate();
-        let slot = &mut region.mapping;
+        let slot = &mut region.backing;
         let bytes = match slot {
-            Some(mapping) => &mut mapping[..],
-            None => Self::allocate(slot, self.len - (offset & !(REGION - 1)))?,
+            Private(mapping) => &mut mapping[..],
+            Initial(_) => Self::allocate(slot)?,
         };
         Ok(&mut bytes[offset % REGION..])
     }
@@ -241,7 +285,7 @@ impl Ram {
         if start < end {
             for region in &mut self.regions[start..end] {
                 region.invalidate();
-                region.mapping = None;
+                region.backing = Initial(&ZERO[..region.backing.bytes().len()]);
             }
         }
     }
