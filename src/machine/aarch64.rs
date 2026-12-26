@@ -13,6 +13,9 @@ use std::io::Write;
 #[cfg(not(kakuji_probe))]
 #[path = "batch.rs"]
 mod batch;
+#[cfg(all(any(host_hvf, test), not(kakuji_probe)))]
+#[path = "hvf.rs"]
+pub(super) mod hvf;
 #[cfg(host_kvm)]
 #[path = "kvm.rs"]
 mod kvm;
@@ -156,11 +159,16 @@ pub(super) struct Interpreter {
 impl Interpreter {
     #[cfg(any(kakuji_probe, test))]
     pub(super) fn new(image: &[u8], dtb: &[u8], initrd: &[u8]) -> Self {
-        Self::with_ram(image, dtb, initrd, 128 * 1024 * 1024).expect("test guest memory")
+        let mut bytes = super::ram::Ram::new(128 * 1024 * 1024);
+        bytes
+            .write((ENTRY - RAM) as usize, image)
+            .expect("test image");
+        Self::initialize(dtb, initrd, bytes).expect("test guest memory")
     }
 
+    #[cfg(not(kakuji_probe))]
     pub(super) fn with_ram(
-        image: &[u8],
+        image: &'static [u8],
         dtb: &[u8],
         initrd: &[u8],
         len: usize,
@@ -168,17 +176,21 @@ impl Interpreter {
         Self::with_memory(image, dtb, initrd, super::ram::Ram::new(len))
     }
 
+    #[cfg(not(kakuji_probe))]
     pub(super) fn with_memory(
-        image: &[u8],
+        image: &'static [u8],
         dtb: &[u8],
         initrd: &[u8],
         mut bytes: super::ram::Ram,
     ) -> Result<Self, Stop> {
+        bytes.load_image((ENTRY - RAM) as usize, image)?;
+        Self::initialize(dtb, initrd, bytes)
+    }
+
+    fn initialize(dtb: &[u8], initrd: &[u8], mut bytes: super::ram::Ram) -> Result<Self, Stop> {
         let len = bytes.len();
-        let start = (ENTRY - RAM) as usize;
-        assert!(dtb.len() < start);
+        assert!(dtb.len() < (ENTRY - RAM) as usize);
         bytes.write(0, dtb)?;
-        bytes.write(start, image)?;
         bytes.write(initrd_offset(len as u64) as usize, initrd)?;
         let mut regs = Registers::new(ENTRY, 0);
         regs.x[0] = RAM;
@@ -1143,6 +1155,13 @@ impl Interpreter {
         let log = String::from_utf8_lossy(&self.boot_log);
         let tail = log.lines().rev().take(4).collect::<Vec<_>>();
         let status = tail.into_iter().rev().collect::<Vec<_>>().join(" | ");
+        #[cfg(host_hvf)]
+        if self.bytes.is_hvf() {
+            return super::MachineError::Hvf(format!(
+                "{error}. Guest console: {}",
+                status.escape_default()
+            ));
+        }
         #[cfg(host_kvm)]
         if self.bytes.is_shared() {
             return super::MachineError::Kvm {

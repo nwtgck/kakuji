@@ -17,6 +17,7 @@ pub(super) enum Operation {
     OrNot,
     Xor,
     Not,
+    ReverseBits,
     Select,
     InsertOne,
     InsertZero,
@@ -55,11 +56,22 @@ pub(super) enum LaneOperation {
     },
     Saturating {
         signed: bool,
-        subtract: bool,
+        operation: Saturating,
     },
-    PairwiseMax,
-    PairwiseMin,
+    PairwiseExtremum {
+        signed: bool,
+        minimum: bool,
+    },
     PairwiseAdd,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Saturating {
+    Add,
+    Subtract,
+    MixedAdd,
+    Absolute,
+    Negate,
 }
 
 #[derive(Clone, Copy)]
@@ -72,11 +84,17 @@ pub(super) enum Permutation {
 #[derive(Clone, Copy)]
 pub(super) enum ImmediateShift {
     Left,
+    SaturatingLeft {
+        signed_input: bool,
+        signed_output: bool,
+    },
     InsertLeft,
     Right,
     InsertRight,
     SignedRight,
-    RoundedRight { signed: bool },
+    RoundedRight {
+        signed: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -84,6 +102,12 @@ pub(super) enum MultiplyResult {
     Product,
     Add,
     Subtract,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum WideningProduct {
+    Regular { signed: bool },
+    SaturatingDouble { scalar: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -116,11 +140,18 @@ pub(super) enum Op {
         source: usize,
         full: bool,
     },
-    CountLeadingZeros {
+    CountLeading {
         dst: usize,
         source: usize,
         bits: u32,
         elements: u32,
+        signed: bool,
+    },
+    UnsignedEstimate {
+        dst: usize,
+        source: usize,
+        full: bool,
+        root: bool,
     },
     SumLanes {
         dst: usize,
@@ -183,6 +214,8 @@ pub(super) enum Op {
         bits: u32,
         elements: u32,
         signed: bool,
+        round: bool,
+        saturating: bool,
     },
     Widen {
         dst: usize,
@@ -209,8 +242,15 @@ pub(super) enum Op {
         element: Option<u32>,
         bits: u32,
         upper: bool,
-        signed: bool,
+        kind: WideningProduct,
         operation: MultiplyResult,
+    },
+    PolynomialBytes {
+        dst: usize,
+        first: usize,
+        second: usize,
+        full: bool,
+        widen: bool,
     },
     DoublingMultiplyHigh {
         dst: usize,
@@ -446,16 +486,17 @@ pub(super) fn decode(word: u32) -> Option<Op> {
             full,
         });
     }
-    if word & 0xbf3f_fc00 == 0x2e20_4800 {
+    if word & 0x9f3f_fc00 == 0x0e20_4800 {
         let bits = 8 << field(word, 22, 3);
         if bits == 64 {
             return None;
         }
-        return Some(Op::CountLeadingZeros {
+        return Some(Op::CountLeading {
             dst,
             source: first,
             bits,
             elements: (if full { 128 } else { 64 }) / bits,
+            signed: field(word, 29, 1) == 0,
         });
     }
     if encoding == 0x5ef1_b800 {
@@ -476,7 +517,15 @@ pub(super) fn decode(word: u32) -> Option<Op> {
             bits: 32 << field(word, 22, 1),
         });
     }
-    if word & 0xbf20_8400 == 0x2e00_0000 {
+    if word & 0x9fff_fc00 == 0x0ea1_c800 {
+        return Some(Op::UnsignedEstimate {
+            dst,
+            source: first,
+            full,
+            root: field(word, 29, 1) != 0,
+        });
+    }
+    if word & 0xbfe0_8400 == 0x2e00_0000 {
         let bytes = field(word, 11, 15);
         return (full || bytes < 8).then_some(Op::ExtractBytes {
             dst,
@@ -499,24 +548,41 @@ pub(super) fn decode(word: u32) -> Option<Op> {
     if word & 0x9ff8_0c00 == 0x0f00_0400 {
         return modified_immediate(word, dst, full);
     }
-    let scalar_insert_right = word & 0xff80_fc00 == 0x7f00_4400;
-    let insert_right = word & 0xbf80_fc00 == 0x2f00_4400 || scalar_insert_right;
-    let scalar_round_right = matches!(word & 0xdf80_fc00, 0x5f00_2400 | 0x5f00_3400);
-    let scalar = matches!(word & 0xdf80_fc00, 0x5f00_0400 | 0x5f00_1400 | 0x5f00_5400)
-        || scalar_insert_right
-        || scalar_round_right;
-    let round_right = scalar_round_right || matches!(word & 0x9f80_fc00, 0x0f00_2400 | 0x0f00_3400);
-    if scalar
-        || insert_right
-        || round_right
-        || matches!(word & 0x9f80_fc00, 0x0f00_0400 | 0x0f00_1400 | 0x0f00_5400)
-    {
+    let scalar = word & 0x5000_0000 == 0x5000_0000;
+    let encoding = word & !(u32::from(scalar) << 28);
+    let unsigned = field(word, 29, 1) != 0;
+    let shift = match encoding & 0x9f80_fc00 {
+        0x0f00_0400 | 0x0f00_1400 => Some(if unsigned {
+            ImmediateShift::Right
+        } else {
+            ImmediateShift::SignedRight
+        }),
+        0x0f00_2400 | 0x0f00_3400 => Some(ImmediateShift::RoundedRight { signed: !unsigned }),
+        0x0f00_4400 if unsigned => Some(ImmediateShift::InsertRight),
+        0x0f00_5400 => Some(if unsigned {
+            ImmediateShift::InsertLeft
+        } else {
+            ImmediateShift::Left
+        }),
+        0x0f00_6400 if unsigned => Some(ImmediateShift::SaturatingLeft {
+            signed_input: true,
+            signed_output: false,
+        }),
+        0x0f00_7400 => Some(ImmediateShift::SaturatingLeft {
+            signed_input: !unsigned,
+            signed_output: !unsigned,
+        }),
+        _ => None,
+    };
+    if let Some(operation) = shift {
         let immediate = field(word, 16, 127);
-        if immediate < 8 || (scalar && immediate < 64) {
+        if immediate < 8 {
             return None;
         }
         let bits = 1 << immediate.ilog2();
-        if bits == 64 && !full {
+        if (bits == 64 && !full)
+            || (scalar && bits != 64 && !matches!(operation, ImmediateShift::SaturatingLeft { .. }))
+        {
             return None;
         }
         let elements = if scalar {
@@ -524,16 +590,12 @@ pub(super) fn decode(word: u32) -> Option<Op> {
         } else {
             (if full { 128 } else { 64 }) / bits
         };
-        let left = field(word, 14, 1) != 0 && !insert_right;
-        let unsigned = field(word, 29, 1) != 0;
-        let operation = match (left, unsigned) {
-            (true, false) => ImmediateShift::Left,
-            (true, true) => ImmediateShift::InsertLeft,
-            (false, unsigned) if round_right => ImmediateShift::RoundedRight { signed: !unsigned },
-            (false, false) => ImmediateShift::SignedRight,
-            (false, true) if insert_right => ImmediateShift::InsertRight,
-            (false, true) => ImmediateShift::Right,
-        };
+        let left = matches!(
+            operation,
+            ImmediateShift::Left
+                | ImmediateShift::InsertLeft
+                | ImmediateShift::SaturatingLeft { .. }
+        );
         return Some(Op::ShiftImmediate {
             dst,
             first,
@@ -563,8 +625,7 @@ pub(super) fn decode(word: u32) -> Option<Op> {
             signed: field(word, 29, 1) == 0,
         });
     }
-    let scalar = word & 0x5000_0000 == 0x5000_0000;
-    let narrow = (word & 0xbf80_f400) & !(u32::from(scalar) << 28);
+    let narrow = encoding & 0xbf80_f400;
     if matches!(
         narrow,
         0x0f00_8400 | 0x2f00_8400 | 0x0f00_9400 | 0x2f00_9400
@@ -603,7 +664,6 @@ pub(super) fn decode(word: u32) -> Option<Op> {
     }
     let bits = 8 << field(word, 22, 3);
     let elements = (if full { 128 } else { 64 }) / bits;
-    let encoding = word & !(u32::from(scalar) << 28);
     let indexed_high = encoding & 0xbf00_e400 == 0x0f00_c000;
     if indexed_high || encoding & 0x9f20_fc00 == 0x0e20_b400 {
         let (second, element, round) = if indexed_high {
@@ -635,6 +695,50 @@ pub(super) fn decode(word: u32) -> Option<Op> {
             signed: false,
         });
     }
+    if matches!(bits, 16 | 32) {
+        let long = match encoding & 0xbf20_fc00 {
+            0x0e20_9000 => Some(MultiplyResult::Add),
+            0x0e20_b000 => Some(MultiplyResult::Subtract),
+            0x0e20_d000 => Some(MultiplyResult::Product),
+            _ => None,
+        };
+        let indexed = match encoding & 0xbf00_f400 {
+            0x0f00_3000 => Some(MultiplyResult::Add),
+            0x0f00_7000 => Some(MultiplyResult::Subtract),
+            0x0f00_b000 => Some(MultiplyResult::Product),
+            _ => None,
+        };
+        if let Some(operation) = long.or(indexed) {
+            let (second, element) = if indexed.is_some() {
+                let (register, element) = indexed_multiplier(word, second, bits)?;
+                (register, Some(element))
+            } else {
+                (second, None)
+            };
+            return Some(Op::WidenMultiply {
+                dst,
+                first,
+                second,
+                element,
+                bits,
+                upper: full && !scalar,
+                kind: WideningProduct::SaturatingDouble { scalar },
+                operation,
+            });
+        }
+    }
+    // Base ASIMD has byte operands only. The 64-bit variant requires
+    // a separate extension, so include both size bits in this mask.
+    let polynomial = word & 0xbfe0_fc00;
+    if matches!(polynomial, 0x2e20_9c00 | 0x0e20_e000) {
+        return Some(Op::PolynomialBytes {
+            dst,
+            first,
+            second,
+            full,
+            widen: polynomial == 0x0e20_e000,
+        });
+    }
     let multiply = match word & 0x9f20_fc00 {
         0x0e20_8000 => Some(MultiplyResult::Add),
         0x0e20_a000 => Some(MultiplyResult::Subtract),
@@ -651,7 +755,7 @@ pub(super) fn decode(word: u32) -> Option<Op> {
             element: None,
             bits,
             upper: full,
-            signed: field(word, 29, 1) == 0,
+            kind: WideningProduct::Regular { signed: !unsigned },
             operation,
         });
     }
@@ -677,7 +781,7 @@ pub(super) fn decode(word: u32) -> Option<Op> {
                 element: Some(element),
                 bits,
                 upper: full,
-                signed: field(word, 29, 1) == 0,
+                kind: WideningProduct::Regular { signed: !unsigned },
                 operation,
             });
         }
@@ -762,15 +866,20 @@ pub(super) fn decode(word: u32) -> Option<Op> {
             minimum: field(word, 16, 1) != 0,
         });
     }
-    let scalar_shift = word & 0xdfe0_fc00 == 0x5ee0_4400;
-    if scalar_shift || (elements >= 2 && word & 0x9f20_fc00 == 0x0e20_4400) {
+    if encoding & 0x9f20_e400 == 0x0e20_4400 {
+        let saturating = field(word, 11, 1) != 0;
+        if elements < 2 || (scalar && !saturating && bits != 64) {
+            return None;
+        }
         return Some(Op::ShiftVariable {
             dst,
             first,
             second,
             bits,
-            elements: if scalar_shift { 1 } else { elements },
-            signed: field(word, 29, 1) == 0,
+            elements: if scalar { 1 } else { elements },
+            signed: !unsigned,
+            round: field(word, 12, 1) != 0,
+            saturating,
         });
     }
     let permutation = match word & 0xbf20_bc00 {
@@ -827,13 +936,20 @@ pub(super) fn decode(word: u32) -> Option<Op> {
             upper: full,
         });
     }
-    let scalar_zero = word & 0xdfc0_0000 == 0x5ec0_0000;
-    let zero_encoding = word & 0xbf3f_fc00;
-    let unary = match if scalar_zero {
-        zero_encoding & !(1 << 28)
-    } else {
-        zero_encoding
-    } {
+    let unary = match encoding & 0xbf3f_fc00 {
+        0x0e20_3800 | 0x2e20_3800 => Some(LaneOperation::Saturating {
+            signed: !unsigned,
+            operation: Saturating::MixedAdd,
+        }),
+        0x0e20_7800 | 0x2e20_7800 => Some(LaneOperation::Saturating {
+            signed: true,
+            operation: if unsigned {
+                Saturating::Negate
+            } else {
+                Saturating::Absolute
+            },
+        }),
+        _ if scalar && bits != 64 => None,
         0x0e20_9800 => Some(LaneOperation::Equal),
         0x2e20_8800 => Some(LaneOperation::SignedAtLeast),
         0x0e20_8800 => Some(LaneOperation::SignedHigher),
@@ -851,7 +967,7 @@ pub(super) fn decode(word: u32) -> Option<Op> {
             first,
             second: None,
             bits,
-            elements: if scalar_zero { 1 } else { elements },
+            elements: if scalar { 1 } else { elements },
             operation,
         });
     }
@@ -892,7 +1008,11 @@ pub(super) fn decode(word: u32) -> Option<Op> {
         }
         0x0e20_0c00 | 0x2e20_0c00 | 0x0e20_2c00 | 0x2e20_2c00 => Some(LaneOperation::Saturating {
             signed: field(word, 29, 1) == 0,
-            subtract: field(word, 13, 1) != 0,
+            operation: if field(word, 13, 1) != 0 {
+                Saturating::Subtract
+            } else {
+                Saturating::Add
+            },
         }),
         0x2e20_8c00 => Some(LaneOperation::Equal),
         0x0e20_8c00 => Some(LaneOperation::TestBits),
@@ -912,8 +1032,12 @@ pub(super) fn decode(word: u32) -> Option<Op> {
                 minimum: field(word, 11, 1) != 0,
             })
         }
-        0x2e20_a400 if bits < 64 => Some(LaneOperation::PairwiseMax),
-        0x2e20_ac00 if bits < 64 => Some(LaneOperation::PairwiseMin),
+        0x0e20_a400 | 0x0e20_ac00 | 0x2e20_a400 | 0x2e20_ac00 if bits < 64 => {
+            Some(LaneOperation::PairwiseExtremum {
+                signed: !unsigned,
+                minimum: field(word, 11, 1) != 0,
+            })
+        }
         0x0e20_bc00 => Some(LaneOperation::PairwiseAdd),
         _ => None,
     };
@@ -949,6 +1073,7 @@ pub(super) fn decode(word: u32) -> Option<Op> {
         0x0ee0_1c00 => Some(Operation::OrNot),
         0x2e20_1c00 => Some(Operation::Xor),
         0x2e20_5800 if second == 0 => Some(Operation::Not),
+        0x2e60_5800 if second == 0 => Some(Operation::ReverseBits),
         0x2e60_1c00 => Some(Operation::Select),
         0x2ea0_1c00 => Some(Operation::InsertOne),
         0x2ee0_1c00 => Some(Operation::InsertZero),
@@ -979,10 +1104,8 @@ pub(super) fn decode(word: u32) -> Option<Op> {
         });
     }
     if word & 0xffe0_8400 == 0x6e00_0400 {
+        // INS takes only the high bits of imm4 for wider source lanes.
         let of = field(word, 11, 15);
-        if of & ((1 << size) - 1) != 0 {
-            return None;
-        }
         return Some(Op::Insert {
             dst,
             first,
@@ -992,7 +1115,8 @@ pub(super) fn decode(word: u32) -> Option<Op> {
         });
     }
     match word & 0xbfe0_fc00 {
-        0x0e00_0c00 if element == 0 && (bits < 64 || full) => Some(Op::Duplicate {
+        // DUP from a GPR uses only the lowest set bit of imm5 for size.
+        0x0e00_0c00 if bits < 64 || full => Some(Op::Duplicate {
             dst,
             first,
             element: None,
@@ -1052,22 +1176,30 @@ fn logic(operation: Operation, old: u64, left: u64, right: u64) -> u64 {
         Operation::OrNot => left | !right,
         Operation::Xor => left ^ right,
         Operation::Not => !left,
+        Operation::ReverseBits => left.reverse_bits().swap_bytes(),
         Operation::Select => (old & left) | (!old & right),
         Operation::InsertOne => (right & left) | (!right & old),
         Operation::InsertZero => (!right & left) | (right & old),
     }
 }
 
-fn saturating_lane(left: u64, right: u64, bits: u32, signed: bool, subtract: bool) -> (u64, bool) {
-    let (left, right) = if signed {
-        (
-            i128::from(sign_extend(left, bits)),
-            i128::from(sign_extend(right, bits)),
-        )
-    } else {
-        (i128::from(left), i128::from(right))
+fn saturating_lane(
+    left: u64,
+    right: u64,
+    previous: u64,
+    bits: u32,
+    signed: bool,
+    op: Saturating,
+) -> (u64, bool) {
+    let exact = match op {
+        Saturating::Add => extend_lane(left, bits, signed) + extend_lane(right, bits, signed),
+        Saturating::Subtract => extend_lane(left, bits, signed) - extend_lane(right, bits, signed),
+        Saturating::MixedAdd => {
+            extend_lane(previous, bits, signed) + extend_lane(left, bits, !signed)
+        }
+        Saturating::Absolute => extend_lane(left, bits, true).abs(),
+        Saturating::Negate => -extend_lane(left, bits, true),
     };
-    let exact = if subtract { left - right } else { left + right };
     saturate(exact, bits, signed)
 }
 
@@ -1082,6 +1214,46 @@ fn saturate(exact: i128, bits: u32, signed: bool) -> (u64, bool) {
     (result as u64, exact != result)
 }
 
+fn extend_lane(value: u64, bits: u32, signed: bool) -> i128 {
+    if signed {
+        i128::from(sign_extend(value, bits))
+    } else {
+        i128::from(value)
+    }
+}
+
+fn saturating_left(
+    value: u64,
+    bits: u32,
+    shift: u32,
+    signed_input: bool,
+    signed_output: bool,
+    fpsr: &mut u32,
+) -> u64 {
+    let value = extend_lane(value, bits, signed_input);
+    // For shifts of a lane width or more, any nonzero input saturates.
+    // Keep its sign without shifting the full magnitude out of i128.
+    let shifted = if shift >= bits {
+        value.signum() << bits
+    } else {
+        value << shift
+    };
+    let (result, saturated) = saturate(shifted, bits, signed_output);
+    if saturated {
+        *fpsr |= 1 << 27;
+    }
+    result
+}
+
+fn rounded_right(value: u64, bits: u32, shift: u32, signed: bool) -> u64 {
+    if shift > bits {
+        return 0;
+    }
+    // A shift by the lane width can still round an unsigned value to 1.
+    let extended = extend_lane(value, bits, signed);
+    ((extended + (1i128 << (shift - 1))) >> shift) as u64
+}
+
 fn lane_extremum(left: u64, right: u64, bits: u32, signed: bool, minimum: bool) -> u64 {
     let lower = if signed {
         sign_extend(left, bits) < sign_extend(right, bits)
@@ -1089,6 +1261,26 @@ fn lane_extremum(left: u64, right: u64, bits: u32, signed: bool, minimum: bool) 
         left < right
     };
     if lower == minimum { left } else { right }
+}
+
+fn doubled_product(
+    product: i64,
+    accumulator: u64,
+    bits: u32,
+    operation: MultiplyResult,
+) -> (u64, bool) {
+    // SQDMLAL and SQDMLSL saturate twice. MIN * MIN * 2 saturates
+    // before it can cancel with a negative accumulator.
+    let (product, overflow) = saturate(i128::from(product) * 2, bits, true);
+    let product = i128::from(product as i64);
+    let accumulator = i128::from(sign_extend(accumulator, bits));
+    let exact = match operation {
+        MultiplyResult::Product => return (product as u64, overflow),
+        MultiplyResult::Add => accumulator + product,
+        MultiplyResult::Subtract => accumulator - product,
+    };
+    let (value, saturated) = saturate(exact, bits, true);
+    (value, overflow || saturated)
 }
 
 fn multiply_result(product: u64, accumulator: u64, operation: MultiplyResult) -> u64 {
@@ -1115,22 +1307,42 @@ pub(super) fn step(regs: &mut Registers, op: Op) {
             });
             regs.simd[dst] = [low, if full { high } else { 0 }];
         }
-        Op::CountLeadingZeros {
+        Op::UnsignedEstimate {
+            dst,
+            source,
+            full,
+            root,
+        } => {
+            let mut result = [0; 2];
+            for i in 0..if full { 4 } else { 2 } {
+                let value = lane(regs.simd[source], i, 32);
+                put_lane(
+                    &mut result,
+                    i,
+                    32,
+                    super::float::unsigned_estimate(value, root),
+                );
+            }
+            regs.simd[dst] = result;
+        }
+        Op::CountLeading {
             dst,
             source,
             bits,
             elements,
+            signed,
         } => {
             let source = regs.simd[source];
             let mut result = [0; 2];
             for index in 0..elements {
                 let value = lane(source, index, bits);
-                put_lane(
-                    &mut result,
-                    index,
-                    bits,
-                    u64::from(value.leading_zeros() - (64 - bits)),
-                );
+                let leading = if signed {
+                    let value = sign_extend(value, bits);
+                    (value ^ (value >> 63)).leading_zeros() - 1
+                } else {
+                    value.leading_zeros()
+                };
+                put_lane(&mut result, index, bits, u64::from(leading - (64 - bits)));
             }
             regs.simd[dst] = result;
         }
@@ -1212,6 +1424,17 @@ pub(super) fn step(regs: &mut Registers, op: Op) {
                 let value = lane(source, index, bits);
                 let value = match operation {
                     ImmediateShift::Left => value << shift,
+                    ImmediateShift::SaturatingLeft {
+                        signed_input,
+                        signed_output,
+                    } => saturating_left(
+                        value,
+                        bits,
+                        shift,
+                        signed_input,
+                        signed_output,
+                        &mut regs.fpsr,
+                    ),
                     ImmediateShift::InsertLeft => {
                         let kept = lane(previous, index, bits) & ((1 << shift) - 1);
                         (value << shift) | kept
@@ -1226,13 +1449,7 @@ pub(super) fn step(regs: &mut Registers, op: Op) {
                         (sign_extend(value, bits) >> shift.min(63)) as u64
                     }
                     ImmediateShift::RoundedRight { signed } => {
-                        // Widen before adding the rounding bit, including for a 64-bit shift.
-                        let extended = if signed {
-                            i128::from(sign_extend(value, bits))
-                        } else {
-                            i128::from(value)
-                        };
-                        ((extended + (1i128 << (shift - 1))) >> shift) as u64
+                        rounded_right(value, bits, shift, signed)
                     }
                 };
                 let value = if accumulate {
@@ -1447,26 +1664,27 @@ pub(super) fn step(regs: &mut Registers, op: Op) {
                         put_lane(&mut result, index, bits, value);
                         continue;
                     }
-                    LaneOperation::Saturating { signed, subtract } => {
+                    LaneOperation::Saturating { signed, operation } => {
+                        let previous = lane(regs.simd[dst], index, bits);
                         let (value, saturated) =
-                            saturating_lane(left, right, bits, signed, subtract);
+                            saturating_lane(left, right, previous, bits, signed, operation);
                         if saturated {
                             regs.fpsr |= 1 << 27;
                         }
                         put_lane(&mut result, index, bits, value);
                         continue;
                     }
-                    LaneOperation::PairwiseMax
-                    | LaneOperation::PairwiseMin
-                    | LaneOperation::PairwiseAdd => {
+                    LaneOperation::PairwiseExtremum { .. } | LaneOperation::PairwiseAdd => {
                         let operand = if index < elements / 2 { first } else { second };
                         let position = (index * 2) % elements;
                         let a = lane(operand, position, bits);
                         let b = lane(operand, position + 1, bits);
-                        let value = match operation {
-                            LaneOperation::PairwiseAdd => a.wrapping_add(b),
-                            LaneOperation::PairwiseMin => a.min(b),
-                            _ => a.max(b),
+                        let value = if let LaneOperation::PairwiseExtremum { signed, minimum } =
+                            operation
+                        {
+                            lane_extremum(a, b, bits, signed, minimum)
+                        } else {
+                            a.wrapping_add(b)
                         };
                         put_lane(&mut result, index, bits, value);
                         continue;
@@ -1512,6 +1730,8 @@ pub(super) fn step(regs: &mut Registers, op: Op) {
             bits,
             elements,
             signed,
+            round,
+            saturating,
         } => {
             let source = regs.simd[first];
             let shifts = regs.simd[second];
@@ -1519,8 +1739,12 @@ pub(super) fn step(regs: &mut Registers, op: Op) {
             for index in 0..elements {
                 let value = lane(source, index, bits);
                 let amount = i32::from(lane(shifts, index, bits) as i8);
-                let value = if amount >= 0 {
+                let value = if amount >= 0 && saturating {
+                    saturating_left(value, bits, amount as u32, signed, signed, &mut regs.fpsr)
+                } else if amount >= 0 {
                     value.checked_shl(amount as u32).unwrap_or(0)
+                } else if round {
+                    rounded_right(value, bits, amount.unsigned_abs(), signed)
                 } else if signed {
                     (sign_extend(value, bits) >> (-amount).min(63)) as u64
                 } else {
@@ -1680,6 +1904,31 @@ pub(super) fn step(regs: &mut Registers, op: Op) {
             }
             regs.simd[dst] = result;
         }
+        Op::PolynomialBytes {
+            dst,
+            first,
+            second,
+            full,
+            widen,
+        } => {
+            // PMUL keeps the low byte. PMULL and PMULL2 widen the
+            // products of the lower and upper eight lanes respectively.
+            let start = if widen && full { 8 } else { 0 };
+            let elements = if full && !widen { 16 } else { 8 };
+            let mut result = [0; 2];
+            for i in 0..elements {
+                let left = lane(regs.simd[first], start + i, 8);
+                let right = lane(regs.simd[second], start + i, 8);
+                let mut product = 0;
+                for bit in 0..8 {
+                    if right & (1 << bit) != 0 {
+                        product ^= left << bit;
+                    }
+                }
+                put_lane(&mut result, i, if widen { 16 } else { 8 }, product);
+            }
+            regs.simd[dst] = result;
+        }
         Op::WidenMultiply {
             dst,
             first,
@@ -1687,13 +1936,18 @@ pub(super) fn step(regs: &mut Registers, op: Op) {
             element,
             bits,
             upper,
-            signed,
+            kind,
             operation,
         } => {
             let first = regs.simd[first];
             let second = regs.simd[second];
             let previous = regs.simd[dst];
-            let elements = 64 / bits;
+            let (signed, elements) = match kind {
+                WideningProduct::Regular { signed } => (signed, 64 / bits),
+                WideningProduct::SaturatingDouble { scalar } => {
+                    (true, if scalar { 1 } else { 64 / bits })
+                }
+            };
             let offset = if upper { elements } else { 0 };
             let narrow = |vector, index| {
                 let value = lane(vector, index, bits);
@@ -1709,7 +1963,19 @@ pub(super) fn step(regs: &mut Registers, op: Op) {
                 let product = narrow(first, lane_index)
                     .wrapping_mul(narrow(second, element.unwrap_or(lane_index)));
                 let accumulator = lane(previous, index, bits * 2);
-                let value = multiply_result(product, accumulator, operation);
+                let value = match kind {
+                    WideningProduct::Regular { .. } => {
+                        multiply_result(product, accumulator, operation)
+                    }
+                    WideningProduct::SaturatingDouble { .. } => {
+                        let (value, saturated) =
+                            doubled_product(product as i64, accumulator, bits * 2, operation);
+                        if saturated {
+                            regs.fpsr |= 1 << 27;
+                        }
+                        value
+                    }
+                };
                 put_lane(&mut result, index, bits * 2, value);
             }
             regs.simd[dst] = result;

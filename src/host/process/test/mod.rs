@@ -2,6 +2,14 @@ use super::*;
 use std::io::Write as _;
 
 #[test]
+fn worker_acceleration_is_opt_in() {
+    assert_eq!(CpuMode::Software.worker_arg(), None);
+    assert_eq!(CpuMode::GuestKvm.worker_arg(), Some("--kvm"));
+    assert_eq!(CpuMode::HostKvm.worker_arg(), Some("--host-kvm"));
+    assert_eq!(CpuMode::HostHvf.worker_arg(), Some("--host-hvf"));
+}
+
+#[test]
 fn worker_reports_each_host_protection_only_to_the_event_file() -> anyhow::Result<()> {
     use crate::guest::diagnostic::JsonLines;
     assert!(!crate::control::wire::EVENT_NAMES.contains(&"host.sandbox"));

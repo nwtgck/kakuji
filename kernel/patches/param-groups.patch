@@ -1,0 +1,104 @@
+--- a/kernel/params.c
++++ b/kernel/params.c
+@@ -2,6 +2,7 @@
+ /*
+  * Helpers for initial module or kernel cmdline parsing
+  * Copyright (C) 2001 Rusty Russell.
++ * Modified by Kakuji on 2026-12-26 to batch built-in sysfs parameters.
+  */
+ #include <linux/ctype.h>
+ #include <linux/device.h>
+@@ -780,28 +781,49 @@
+ 	return mk;
+ }
+ 
+-static void __init kernel_add_sysfs_param(const char *name,
+-					  const struct kernel_param *kparam,
+-					  unsigned int name_skip)
++static const struct kernel_param *__init
++kernel_add_sysfs_params(const char *name, const struct kernel_param *first,
++			unsigned int name_skip)
+ {
++	const struct kernel_param *kp;
+ 	struct module_kobject *mk;
++	unsigned int added = 0, i;
+ 	int err;
+ 
+ 	mk = lookup_or_create_module_kobject(name);
+ 	if (!mk)
+-		return;
++		return first + 1;
+ 
+-	/* We need to remove old parameters before adding more. */
++	/* Reallocation can move attributes. Unpublish any previous group. */
+ 	if (mk->mp)
+ 		sysfs_remove_group(&mk->kobj, &mk->mp->grp);
+ 
+-	/* These should not fail at boot. */
+-	err = add_sysfs_param(mk, kparam, kparam->name + name_skip);
+-	BUG_ON(err);
++	/*
++	 * Publish one group per consecutive run of visible parameters.
++	 * The prefix includes the dot. Bare names belong to core_param().
++	 */
++	for (kp = first; kp < __stop___param; kp++) {
++		if (!kp->perm)
++			continue;
++		if (name_skip) {
++			if (strncmp(first->name, kp->name, name_skip))
++				break;
++		} else if (strchr(kp->name, '.')) {
++			break;
++		}
++
++		err = add_sysfs_param(mk, kp, kp->name + name_skip);
++		BUG_ON(err);
++		added++;
++	}
+ 	err = sysfs_create_group(&mk->kobj, &mk->mp->grp);
+ 	BUG_ON(err);
+-	kobject_uevent(&mk->kobj, KOBJ_ADD);
++
++	/* Keep one add event per visible parameter, in module order. */
++	for (i = 0; i < added; i++)
++		kobject_uevent(&mk->kobj, KOBJ_ADD);
+ 	kobject_put(&mk->kobj);
++	return kp;
+ }
+ 
+ /*
+@@ -812,7 +834,7 @@
+  * The "module" name (KBUILD_MODNAME) is stored before a dot, the
+  * "parameter" name is stored behind a dot in kernel_param->name. So,
+  * extract the "module" name for all built-in kernel_param-eters,
+- * and for all who have the same, call kernel_add_sysfs_param.
++ * then register each consecutive group with kernel_add_sysfs_params().
+  */
+ static void __init param_sysfs_builtin(void)
+ {
+@@ -820,11 +842,13 @@
+ 	unsigned int name_len;
+ 	char modname[MODULE_NAME_LEN];
+ 
+-	for (kp = __start___param; kp < __stop___param; kp++) {
++	for (kp = __start___param; kp < __stop___param;) {
+ 		char *dot;
+ 
+-		if (kp->perm == 0)
++		if (kp->perm == 0) {
++			kp++;
+ 			continue;
++		}
+ 
+ 		dot = strchr(kp->name, '.');
+ 		if (!dot) {
+@@ -835,8 +859,8 @@
+ 			name_len = dot - kp->name + 1;
+ 			strscpy(modname, kp->name, name_len);
+ 		}
+-		kernel_add_sysfs_param(modname, kp, name_len);
++		kp = kernel_add_sysfs_params(modname, kp, name_len);
+ 	}
+ }
+ 
+ ssize_t __modver_version_show(const struct module_attribute *mattr,

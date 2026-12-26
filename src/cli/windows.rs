@@ -2,11 +2,7 @@
 //! services are exposed to the Linux guest.
 use super::resources::{CpuArgs, parse_disk};
 use super::{CliError, CliResult};
-use crate::host::{
-    disk::{self, DiskFs},
-    environment::GuestEnv,
-    memory,
-};
+use crate::host::{disk, environment::GuestEnv, memory, volume::UpperFs};
 use crate::image::{self, compression};
 use crate::machine;
 use clap::Args;
@@ -28,9 +24,9 @@ pub(super) struct RunArgs {
     /// Set the temporary disk size. Defaults to 256 MiB and may use real disk space.
     #[arg(long, value_name = "SIZE", value_parser = parse_disk)]
     disk: Option<u64>,
-    /// Choose the filesystem for guest changes.
+    /// Choose the filesystem for guest changes. With tmpfs, --disk caps usage of guest RAM (default: half of RAM).
     #[arg(long, value_name = "TYPE", value_enum, default_value = "ext4")]
-    disk_fs: DiskFs,
+    disk_fs: UpperFs,
     /// Write guest events as JSON Lines to a new file.
     #[arg(long, value_name = "PATH")]
     event_log: Option<PathBuf>,
@@ -64,18 +60,17 @@ fn local_image(file: File) -> CliResult<File> {
 
 pub(super) fn run(args: RunArgs) -> CliResult<u8> {
     crate::diagnostic::ensure!(!args.cpu.host_kvm, "--host-kvm requires a Linux arm64 host");
+    crate::diagnostic::ensure!(
+        !args.cpu.host_hvf,
+        "--host-hvf requires Apple silicon and macOS 15 or later"
+    );
     let env = GuestEnv::default().arguments(args.env)?;
     let file = File::open(args.source)?;
     let (file, raw) = match disk::probe(&file)? {
-        Some(DiskFs::Ext4) => (file, Some("ext4")),
-        Some(DiskFs::Btrfs) => (file, Some("btrfs")),
+        Some(fs) => (file, Some(fs)),
         None => (local_image(file)?, None),
     };
     let command = (!args.command.is_empty()).then_some(args.command);
-    let upper = match args.disk_fs {
-        DiskFs::Ext4 => "ext4",
-        DiskFs::Btrfs => "btrfs",
-    };
     let files = machine::LocalFiles {
         image: crate::host::volume::ImageSource::Local {
             file: Some(file),
@@ -84,13 +79,15 @@ pub(super) fn run(args: RunArgs) -> CliResult<u8> {
         env,
         memory: args.cpu.memory.unwrap_or_else(memory::default_guest_memory),
         guest_kvm: args.cpu.guest_kvm,
+        minimal_devices: args.cpu.minimal_devices,
         spool: tempfile::tempfile()?,
         disks: crate::host::volume::Disks {
             raw,
-            upper,
+            upper: args.disk_fs,
+            tmpfs_size: args.disk.filter(|_| args.disk_fs == UpperFs::Tmpfs),
             mode: crate::host::volume::DiskMode::Temporary,
         },
-        writable_disk: disk::create(args.disk.unwrap_or(disk::DEFAULT_DISK), args.disk_fs)?,
+        writable_disk: args.disk_fs.temporary(args.disk)?,
         event_log: args.event_log.map(File::create_new).transpose()?,
         profile: args.profile.map(File::create_new).transpose()?,
     };

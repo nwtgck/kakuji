@@ -1,24 +1,71 @@
 //! Keep the host's rounding mode unchanged. For directed rounding, the
 //! nearest result and the sign of its exact residual select adjacent values.
-use super::{INEXACT, OVERFLOW, Rounding, Size, Term, residual_sign};
+use super::{INEXACT, INPUT_DENORMAL, OVERFLOW, Rounding, Size, Term, UNDERFLOW, residual_sign};
 use std::cmp::Ordering;
+
+const RMODE: u32 = 3 << 22;
+const FZ: u32 = 1 << 24;
+const DN: u32 = 1 << 25;
+const AHP: u32 = 1 << 26;
 
 #[derive(Clone, Copy)]
 pub(super) struct Arithmetic {
     pub(super) size: Size,
     pub(super) mode: Rounding,
+    pub(super) flush: bool,
+    pub(super) default_nan: bool,
+    pub(super) alternative_half: bool,
 }
 
 impl Arithmetic {
     pub(super) fn new(size: Size, fpcr: u32) -> Option<Self> {
-        let mode = match fpcr {
+        if fpcr & !(RMODE | FZ | DN | AHP) != 0 {
+            return None;
+        }
+        let mode = match fpcr & RMODE {
             0 => Rounding::Even,
             0x400000 => Rounding::Up,
             0x800000 => Rounding::Down,
-            0xc00000 => Rounding::Zero,
-            _ => return None,
+            _ => Rounding::Zero,
         };
-        Some(Self { size, mode })
+        Some(Self {
+            size,
+            mode,
+            flush: fpcr & FZ != 0,
+            default_nan: fpcr & DN != 0,
+            alternative_half: fpcr & AHP != 0,
+        })
+    }
+
+    pub(super) fn input(self, bits: u64, flags: &mut u32) -> u64 {
+        if self.flush && self.size.subnormal(bits) {
+            *flags |= INPUT_DENORMAL;
+            bits & self.size.sign_bit()
+        } else {
+            bits
+        }
+    }
+
+    pub(super) fn output(self, bits: u64, flags: u32) -> (u64, u32) {
+        // ARM detects tininess before rounding. An inexact result that
+        // rounded to the smallest normal number must be flushed too.
+        if self.flush && (flags & UNDERFLOW != 0 || self.size.subnormal(bits)) {
+            return (bits & self.size.sign_bit(), (flags & !INEXACT) | UNDERFLOW);
+        }
+        if self.default_nan && self.size.absolute(bits) > self.size.infinity() {
+            return (self.size.infinity() | self.size.quiet_bit(), flags);
+        }
+        (bits, flags)
+    }
+
+    pub(super) fn evaluate<const N: usize>(
+        self,
+        inputs: [u64; N],
+        operation: impl FnOnce([u64; N]) -> (u64, u32),
+    ) -> (u64, u32) {
+        let mut flags = 0;
+        let (bits, raised) = operation(inputs.map(|bits| self.input(bits, &mut flags)));
+        self.output(bits, flags | raised)
     }
 
     // Compare exact and rounded magnitudes only for inexact directed

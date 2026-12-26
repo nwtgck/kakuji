@@ -174,13 +174,8 @@ fn prepare_errors_never_enter_the_binary_stream() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[test]
-fn rejected_image_leaves_tty_input_untouched() -> anyhow::Result<()> {
-    use std::io::{Seek as _, Write as _};
-
-    let dir = tempfile::tempdir()?;
-    let image = dir.path().join("image");
-    let mut tar = tar::Builder::new(File::create(&image)?);
+fn missing_layer(image: &std::path::Path) -> std::io::Result<File> {
+    let mut tar = tar::Builder::new(File::create(image)?);
     for (path, data) in [
         (
             "manifest.json",
@@ -196,7 +191,16 @@ fn rejected_image_leaves_tty_input_untouched() -> anyhow::Result<()> {
         header.set_mode(0o644);
         tar.append_data(&mut header, path, data)?;
     }
-    let archive = tar.into_inner()?;
+    tar.into_inner()
+}
+
+#[test]
+fn rejected_image_leaves_tty_input_untouched() -> anyhow::Result<()> {
+    use std::io::{Seek as _, Write as _};
+
+    let dir = tempfile::tempdir()?;
+    let image = dir.path().join("image");
+    let archive = missing_layer(&image)?;
     for large in [false, true] {
         // Padding also exercises concurrent extraction on multicore hosts.
         if large {
@@ -217,6 +221,69 @@ fn rejected_image_leaves_tty_input_untouched() -> anyhow::Result<()> {
             "{out:?}"
         );
         assert_eq!(input.stream_position()?, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn rejected_layers_never_report_guest_activity() -> anyhow::Result<()> {
+    use serde_json::Value;
+
+    let dir = tempfile::tempdir()?;
+    let image = dir.path().join("image");
+    // The command is valid. Only the second stage of the loader fails.
+    // A sparse tail makes the archive eligible for layer prefetch.
+    missing_layer(&image)?.set_len(32 << 20)?;
+    let input = dir.path().join("requests");
+    fs::write(
+        &input,
+        br#"{"jsonrpc":"2.0","id":1,"method":"hello","params":{"accept":["ndjson"]}}
+{"jsonrpc":"2.0","id":2,"method":"exec","params":{"argv":["sh"]}}
+{"jsonrpc":"2.0","id":3,"method":"events.subscribe"}
+"#,
+    )?;
+    for profile in [false, true] {
+        let events = dir.path().join(format!("events-{profile}"));
+        let timings = dir.path().join("profile");
+        let mut cmd = Command::new(KAKUJI_BIN);
+        cmd.args(["run", "--control", "stdio:", "--event-log"])
+            .arg(&events);
+        if profile {
+            cmd.arg("--profile").arg(&timings);
+        }
+        let out = cmd.arg(&image).stdin(File::open(&input)?).output()?;
+        assert_eq!(out.status.code(), Some(125), "{out:?}");
+        assert!(String::from_utf8(out.stderr)?.contains("Missing image member missing"));
+        for line in String::from_utf8(out.stdout)?.lines() {
+            // The launcher can negotiate the encoding before validation.
+            // Neither exec nor a subscription can have succeeded.
+            let reply: Value = serde_json::from_str(line)?;
+            if reply.get("result").is_some() {
+                assert_eq!(reply["id"], 1);
+                assert_eq!(reply["result"]["format"], "ndjson");
+            }
+            assert!(matches!(
+                reply["method"].as_str(),
+                None | Some("eof" | "exit")
+            ));
+        }
+        for line in fs::read_to_string(events)?.lines() {
+            assert_eq!(
+                serde_json::from_str::<Value>(line)?["event"],
+                "host.sandbox"
+            );
+        }
+        if profile {
+            let rows = fs::read_to_string(timings)?
+                .lines()
+                .map(serde_json::from_str::<Value>)
+                .collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0]["event"], "profile.start");
+            assert_eq!(rows[1]["event"], "profile.finish");
+            assert_eq!(rows[1]["instructions"], 0);
+            assert_eq!(rows[1]["setup_us"], 0);
+        }
     }
     Ok(())
 }

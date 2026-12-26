@@ -2,7 +2,7 @@
 //! A request error is an errno returned to the calling guest task.
 use super::wire::{self, EINVAL, EIO, Input, Reply};
 use super::{MAX_IO, RegularInput};
-use crate::host::mount::{Directory, Entry, Metadata, Mount, Opened};
+use crate::host::mount::{Directory, Entry, GuestOwner, Metadata, Mount, Opened, ROOT_OWNER};
 use rustix::fs::{Timespec, UTIME_NOW};
 use std::collections::BTreeMap;
 use std::os::unix::fs::FileExt as _;
@@ -96,9 +96,11 @@ impl Export {
             return Ok(Entry {
                 mount,
                 path: Vec::new(),
+                owner: ROOT_OWNER,
             });
         }
         let mut entry = self.entry(parent)?.clone();
+        entry.owner = ROOT_OWNER;
         if !entry.path.is_empty() {
             entry.path.push(b'/');
         }
@@ -106,16 +108,18 @@ impl Export {
         Ok(entry)
     }
 
-    fn remember(&mut self, entry: Entry, meta: &Metadata) -> Reply<(u64, Vec<u8>)> {
+    fn remember(&mut self, mut entry: Entry, meta: &Metadata) -> Reply<(u64, Vec<u8>)> {
         let node = entry.mount.inode(meta.inode);
         if self.nodes.len() >= MAX_NODES && !self.nodes.contains_key(&node) {
             return Err(12);
         }
+        entry.owner = meta.owner;
         self.nodes
             .entry(node)
             .and_modify(|n| {
                 n.lookups = n.lookups.saturating_add(1);
                 n.entry.path.clone_from(&entry.path);
+                n.entry.owner = meta.owner;
             })
             .or_insert(Node { entry, lookups: 1 });
         Ok((node, wire::attr(node, meta, true)))
@@ -144,6 +148,7 @@ impl Export {
                     size: 0,
                     modified: Timespec::default(),
                     link: None,
+                    owner: ROOT_OWNER,
                 },
                 false,
             ));
@@ -157,7 +162,7 @@ impl Export {
                 .next()
                 .map(|(_, h)| &h.file)
         });
-        let meta = match pinned {
+        let mut meta = match pinned {
             Some(file) => file.metadata()?,
             None => match self.directories.range((node, 0)..=(node, u64::MAX)).next() {
                 Some((_, dir)) => dir.metadata()?,
@@ -166,6 +171,12 @@ impl Export {
         };
         if entry.mount.inode(meta.inode) != node {
             return Err(ESTALE);
+        }
+        if entry.owner != meta.owner {
+            // A queue overflow may have invalidated ownership since open.
+            // The descriptor is still valid. Never reintroduce a forgotten
+            // owner into Linux's inode cache through a later fstat.
+            meta.owner = ROOT_OWNER;
         }
         Ok(wire::attr(node, &meta, false))
     }
@@ -198,7 +209,7 @@ impl Export {
             }
         }
         if valid & 1 != 0 {
-            entry.chmod(opened, input.word(68)? as u16)?;
+            entry.chmod(node, opened, input.word(68)? as u16)?;
         }
         if valid & 0x30 != 0 {
             let time = |i: usize| -> Reply<Option<Timespec>> {
@@ -216,7 +227,7 @@ impl Export {
                     tv_nsec: input.word(56 + 4 * i)? as _,
                 }))
             };
-            entry.times(opened, [time(0)?, time(1)?])?;
+            entry.times(node, opened, [time(0)?, time(1)?])?;
         }
         self.attributes(node, opened)
     }
@@ -233,7 +244,7 @@ impl Export {
         Ok(handle)
     }
 
-    fn open(&mut self, id: u64, input: &Input<'_>, create: bool) -> Reply<Vec<u8>> {
+    fn open(&mut self, id: u64, input: &Input<'_>, create: Option<GuestOwner>) -> Reply<Vec<u8>> {
         let handle = self.reserve_handle()?;
         let flags = input.word(0)?;
         let (read, write) = match flags & 3 {
@@ -242,17 +253,17 @@ impl Export {
             2 => (true, true),
             _ => return Err(EINVAL),
         };
-        let (entry, mode) = if create {
+        let (entry, mode) = if let Some(owner) = create {
             (
                 self.child(id, input.name(16)?)?,
-                Some(input.word(4)? as u16),
+                Some((input.word(4)? as u16, owner)),
             )
         } else {
             (self.entry(id)?.clone(), None)
         };
         let file = entry.open(read, write, mode)?;
         let meta = file.metadata()?;
-        let (node, mut data) = if create {
+        let (node, mut data) = if create.is_some() {
             self.remember(entry, &meta)?
         } else {
             if entry.mount.inode(meta.inode) != id {
@@ -261,7 +272,7 @@ impl Export {
             (id, Vec::new())
         };
         // Only truncate after checking the opened object's identity.
-        if !create && flags & 0x200 != 0 {
+        if create.is_none() && flags & 0x200 != 0 {
             if !write {
                 return Err(13);
             }
@@ -357,7 +368,13 @@ impl Export {
         Ok(())
     }
 
-    fn dispatch(&mut self, op: u32, node: u64, input: Input<'_>) -> Reply<Vec<u8>> {
+    fn dispatch(
+        &mut self,
+        op: u32,
+        node: u64,
+        input: Input<'_>,
+        caller: GuestOwner,
+    ) -> Reply<Vec<u8>> {
         if op == LOOKUP && node == ROOT && input.name(0)? == b"stdin" {
             return self.stdin.as_ref().ok_or(ENOENT)?.attr(true);
         }
@@ -391,14 +408,14 @@ impl Export {
                 let name = input.name(offset)?;
                 let entry = self.child(node, name)?;
                 match op {
-                    MKDIR => entry.mkdir(input.word(0)? as u16)?,
+                    MKDIR => entry.mkdir(input.word(0)? as u16, caller)?,
                     SYMLINK => entry.symlink(input.name(name.len() + 1)?)?,
                     MKNOD => {
                         let mode = input.word(0)? as u16;
                         if mode & 0o170000 != 0o100000 {
                             return Err(95);
                         }
-                        entry.open(false, true, Some(mode))?;
+                        entry.open(false, true, Some((mode, caller)))?;
                     }
                     _ => {}
                 }
@@ -417,7 +434,7 @@ impl Export {
             READLINK => return self.entry(node)?.metadata()?.link.ok_or(EINVAL),
             UNLINK | RMDIR => self.child(node, input.name(0)?)?.remove(op == RMDIR)?,
             RENAME | RENAME2 => self.rename(node, &input, op == RENAME2)?,
-            OPEN | CREATE => return self.open(node, &input, op == CREATE),
+            OPEN | CREATE => return self.open(node, &input, (op == CREATE).then_some(caller)),
             READ | WRITE | READDIR => {
                 let offset = input.long(8)?;
                 let size = input.word(16)? as usize;
@@ -580,7 +597,8 @@ impl Export {
         if let Some((entry, _, _)) = &mutation {
             entry.watch_barrier(0, &[]);
         }
-        let result = self.dispatch(op, node, input);
+        let caller = packet[24..32].try_into().expect("FUSE header uid and gid");
+        let result = self.dispatch(op, node, input, caller);
         if let Some((entry, mask, dest)) = mutation
             && result.is_ok()
         {
@@ -609,6 +627,7 @@ impl RegularInput {
                 .st_size as u64,
             modified: Timespec::default(),
             link: None,
+            owner: ROOT_OWNER,
         };
         Ok(wire::attr(STDIN, &meta, entry))
     }

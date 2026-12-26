@@ -183,6 +183,32 @@ EOF
 
 The status shows a LUKS2 mapping. After reopening the disk, `cat` prints `hello`.
 
+#### Simulate a bad disk block and recover from it
+
+Use an image with `dmsetup`, `util-linux` and GNU `coreutils`. The guest's Device Mapper makes one block fail on read. Writing a new block clears the fault.
+
+```bash
+kakuji run ./linux.tar -- sh -e <<'EOF'
+truncate -s 1M /disk.img
+disk=$(losetup --find --show /disk.img)
+dmsetup create demo --table "0 2048 dust $disk 0 4096"
+dmsetup mknodes demo
+dmsetup message demo 0 addbadblock 1
+dmsetup message demo 0 enable
+read_block() {
+  dd if=/dev/mapper/demo of=/dev/null bs=4096 skip=1 count=1 iflag=direct status=none
+}
+if read_block; then exit 1; fi
+dd if=/dev/zero of=/dev/mapper/demo bs=4096 seek=1 count=1 oflag=direct status=none
+read_block
+echo "Read succeeded"
+dmsetup remove demo
+losetup -d "$disk"
+EOF
+```
+
+The first read reports an I/O error. The second prints `Read succeeded`.
+
 #### Mount a FUSE filesystem without installing FUSE on the host
 
 Use an image with `fuse-overlayfs` and `fuse3`. The guest mounts a writable overlay on top of the original files.
@@ -375,7 +401,7 @@ kakuji run --memory 1g --image python:3.14-slim bash
 
 ### Disk space on demand
 
-By default, each guest gets a 64 GiB temporary disk for its changes. A sparse file on the host grows as you write. Use [`--disk` and `--disk-fs`](docs/usage.md#temporary-disk) to choose the capacity and filesystem independently of guest RAM.
+On Linux and macOS, each guest gets a 64 GiB temporary disk by default. A sparse file on the host grows as you write. Use [`--disk` and `--disk-fs`](docs/usage.md#temporary-disk) to choose the capacity and filesystem or keep changes in guest RAM with `--disk-fs tmpfs`.
 
 ```bash
 kakuji run --memory 1G --disk 8G --disk-fs btrfs --image alpine:3 df -h /
@@ -642,7 +668,7 @@ Diagnose a program without mixing diagnostics into its output.
 
 ## How it works
 
-Kakuji [translates Linux to safe Rust](tools/kernel-build/) at build time. By default, a [software CPU](src/machine/) executes ARM64 instructions without generating machine code at runtime. On Linux ARM64, [`--host-kvm`](docs/usage.md#kvm) runs the guest on the host's KVM device. Linux itself handles system calls, scheduling, virtual memory, filesystems and networking.
+Kakuji [translates Linux to safe Rust](tools/kernel-build/) at build time. By default, a [software CPU](src/machine/) executes ARM64 instructions without generating machine code at runtime. To run on hardware, use [`--host-kvm`](docs/usage.md#kvm) on Linux ARM64 or [`--host-hvf`](docs/usage.md#apple-hypervisor) on Apple silicon with macOS 15 or later. Linux itself handles system calls, scheduling, virtual memory, filesystems and networking.
 
 Kakuji allocates memory on demand and can return free pages to the host while the guest runs. Each guest has one virtual CPU. Some ARM64 instructions and devices are still unsupported.
 

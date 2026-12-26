@@ -1,11 +1,15 @@
-//! Guest physical memory. A zero read needs no allocation. The first write
-//! maps a private region, populated one host page at a time. Dropping a
-//! whole mapping releases it without applying advice to a borrowed slice.
+//! Guest RAM starts as shared zeroes or immutable slices of the embedded kernel.
+//! The first write makes a region private. Releasing a whole region drops
+//! its mapping and restores zeroes, even if it originally held kernel code.
 use super::Stop;
+use Backing::{Initial, Private};
 use std::borrow::Cow;
 use std::ops::Range;
 #[cfg(host_kvm)]
 use std::os::unix::fs::FileExt as _;
+
+#[cfg(any(host_hvf, all(test, not(kakuji_probe))))]
+mod hvf;
 
 // Match the board's minimum free-page reporting order (64 Linux pages).
 // CPU accesses split at 4 KiB. Device descriptors can span several regions.
@@ -25,12 +29,29 @@ pub(super) struct Ram {
     // instructions continue to use private windows directly.
     #[cfg(host_kvm)]
     shared: Option<std::fs::File>,
+    #[cfg(host_hvf)]
+    hvf: Option<Box<hvf::Sparse<applevisor::memory::Memory>>>,
 }
 
-#[derive(Default)]
 struct Region {
     version: u64,
-    mapping: Option<Mapping>,
+    backing: Backing,
+}
+
+enum Backing {
+    Private(Mapping),
+    // Either the shared zeroes or a region of the immutable kernel.
+    Initial(&'static [u8]),
+}
+
+impl Backing {
+    #[inline(always)]
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Private(bytes) => bytes,
+            Initial(bytes) => bytes,
+        }
+    }
 }
 
 impl Region {
@@ -39,17 +60,53 @@ impl Region {
     }
 }
 
+// Keep partial mappings alive even if Linux lowers the free-page reporting
+// order. The last mapping may be shorter than REGION.
+fn complete_regions(range: Range<usize>, len: usize) -> Range<usize> {
+    let end = if range.end == len {
+        len.div_ceil(REGION)
+    } else {
+        range.end / REGION
+    };
+    range.start.div_ceil(REGION).min(end)..end
+}
+
 impl Ram {
     pub fn new(len: usize) -> Self {
-        let regions = std::iter::repeat_with(Region::default)
-            .take(len.div_ceil(REGION))
+        let regions = (0..len)
+            .step_by(REGION)
+            .map(|start| Region {
+                version: 0,
+                backing: Initial(&ZERO[..(len - start).min(REGION)]),
+            })
             .collect();
         Self {
             len,
             regions,
             #[cfg(host_kvm)]
             shared: None,
+            #[cfg(host_hvf)]
+            hvf: None,
         }
+    }
+
+    // The embedded kernel is immutable. Share whole regions until the guest
+    // writes (e.g. Linux alternatives). Keep the partial tail in ordinary RAM.
+    #[cfg(not(kakuji_probe))]
+    pub fn load_image(&mut self, start: usize, image: &'static [u8]) -> Result<(), Stop> {
+        // Hardware-backed RAM has no software regions.
+        if self.regions.is_empty() || !start.is_multiple_of(REGION) {
+            return self.write(start, image);
+        }
+        if start > self.len || image.len() > self.len - start {
+            return Err(Stop::Physical(start as u64));
+        }
+        let (chunks, tail) = image.as_chunks::<REGION>();
+        for (slot, data) in self.regions[start / REGION..].iter_mut().zip(chunks) {
+            slot.invalidate();
+            slot.backing = Initial(data);
+        }
+        self.write(start + chunks.len() * REGION, tail)
     }
 
     #[cfg(host_kvm)]
@@ -64,6 +121,31 @@ impl Ram {
     #[cfg(host_kvm)]
     pub fn is_shared(&self) -> bool {
         self.shared.is_some()
+    }
+
+    #[cfg(host_hvf)]
+    pub fn hvf(
+        vm: applevisor::vm::VirtualMachineInstance<applevisor::vm::GicEnabled>,
+        len: usize,
+    ) -> Self {
+        Self {
+            len,
+            regions: Box::default(),
+            hvf: Some(Box::new(hvf::Sparse::new(vm, len))),
+        }
+    }
+
+    #[cfg(host_hvf)]
+    pub fn is_hvf(&self) -> bool {
+        self.hvf.is_some()
+    }
+
+    #[cfg(host_hvf)]
+    pub fn hvf_fault(&mut self, address: u64) -> Result<bool, Stop> {
+        match &mut self.hvf {
+            Some(ram) => ram.fault(address),
+            None => Ok(false),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -81,27 +163,29 @@ impl Ram {
     // The returned slice ends at the next region boundary or the end of RAM.
     #[inline(always)]
     pub fn window(&self, offset: usize) -> Option<&[u8]> {
-        let slot = self.regions.get(offset / REGION)?;
-        match &slot.mapping {
-            Some(bytes) => bytes.get(offset % REGION..),
-            None => self.zero(offset),
-        }
+        self.regions
+            .get(offset / REGION)?
+            .backing
+            .bytes()
+            .get(offset % REGION..)
     }
 
     #[cold]
-    fn zero(&self, offset: usize) -> Option<&[u8]> {
-        let end = (self.len - (offset & !(REGION - 1))).min(REGION);
-        ZERO.get(offset % REGION..end)
-    }
-
-    #[cold]
-    fn allocate(slot: &mut Option<Mapping>, remaining: usize) -> Result<&mut [u8], Stop> {
-        let size = remaining.min(REGION);
+    fn allocate(slot: &mut Backing) -> Result<&mut [u8], Stop> {
+        let initial = slot.bytes();
+        let size = initial.len();
         #[cfg(not(kakuji_probe))]
-        let mapping = Mapping::map_anon(size).map_err(Stop::Mapping)?;
+        let mut mapping = Mapping::map_anon(size).map_err(Stop::Mapping)?;
         #[cfg(kakuji_probe)]
-        let mapping = vec![0; size].into_boxed_slice();
-        Ok(slot.insert(mapping))
+        let mut mapping = vec![0; size].into_boxed_slice();
+        // New anonymous mappings already read as zero. Copying ZERO would
+        // fault in every host page for a single guest store.
+        if !std::ptr::eq(initial, &ZERO[..size]) {
+            mapping.copy_from_slice(initial);
+        }
+        *slot = Private(mapping);
+        let Private(bytes) = slot else { unreachable!() };
+        Ok(bytes)
     }
 
     // A translated loop can only commit to already mapped memory. Leave
@@ -110,7 +194,10 @@ impl Ram {
     #[inline(always)]
     pub fn mapped_mut<const N: usize>(&mut self, offset: usize) -> Option<&mut [u8; N]> {
         let region = self.regions.get_mut(offset / REGION)?;
-        let out = region.mapping.as_mut()?.get_mut(offset % REGION..)?.first_chunk_mut()?;
+        let Private(bytes) = &mut region.backing else {
+            return None;
+        };
+        let out = bytes.get_mut(offset % REGION..)?.first_chunk_mut()?;
         region.version = region.version.saturating_add(1);
         Some(out)
     }
@@ -121,10 +208,10 @@ impl Ram {
     pub fn window_mut(&mut self, offset: usize) -> Result<&mut [u8], Stop> {
         let region = &mut self.regions[offset / REGION];
         region.invalidate();
-        let slot = &mut region.mapping;
+        let slot = &mut region.backing;
         let bytes = match slot {
-            Some(mapping) => &mut mapping[..],
-            None => Self::allocate(slot, self.len - (offset & !(REGION - 1)))?,
+            Private(mapping) => &mut mapping[..],
+            Initial(_) => Self::allocate(slot)?,
         };
         Ok(&mut bytes[offset % REGION..])
     }
@@ -160,6 +247,12 @@ impl Ram {
                 .map_err(Stop::Mapping)?;
             return Ok(bytes);
         }
+        #[cfg(host_hvf)]
+        if let Some(ram) = &self.hvf {
+            let mut bytes = [0; N];
+            ram.read(range.start, &mut bytes)?;
+            return Ok(bytes);
+        }
         Ok(self.read(range).as_ref().try_into().expect("DMA length"))
     }
 
@@ -169,6 +262,12 @@ impl Ram {
             let mut data = vec![0; range.len()];
             file.read_exact_at(&mut data, range.start as u64)
                 .map_err(Stop::Mapping)?;
+            return Ok(Cow::Owned(data));
+        }
+        #[cfg(host_hvf)]
+        if let Some(ram) = &self.hvf {
+            let mut data = vec![0; range.len()];
+            ram.read(range.start, &mut data)?;
             return Ok(Cow::Owned(data));
         }
         Ok(self.read(range))
@@ -182,14 +281,17 @@ impl Ram {
         read: impl FnOnce(&mut [u8]) -> std::io::Result<usize>,
     ) -> Result<std::io::Result<usize>, Stop> {
         #[cfg(host_kvm)]
-        if let Some(file) = &self.shared {
+        let indirect = self.is_shared();
+        #[cfg(host_hvf)]
+        let indirect = self.is_hvf();
+        #[cfg(any(host_kvm, host_hvf))]
+        if indirect {
             let mut buf = vec![0; range.len().min(REGION)];
             let count = match read(&mut buf) {
                 Ok(n) => n,
                 Err(error) => return Ok(Err(error)),
             };
-            file.write_all_at(&buf[..count], range.start as u64)
-                .map_err(Stop::Mapping)?;
+            self.write(range.start, &buf[..count])?;
             return Ok(Ok(count));
         }
         let window = self.window_mut(range.start)?;
@@ -200,6 +302,10 @@ impl Ram {
     pub fn write(&mut self, mut offset: usize, mut bytes: &[u8]) -> Result<(), Stop> {
         if offset > self.len || bytes.len() > self.len - offset {
             return Err(Stop::Physical(offset as u64));
+        }
+        #[cfg(host_hvf)]
+        if let Some(ram) = &mut self.hvf {
+            return ram.write(offset, bytes);
         }
         #[cfg(host_kvm)]
         if let Some(file) = &self.shared {
@@ -217,9 +323,8 @@ impl Ram {
         Ok(())
     }
 
-    // Only release complete mappings inside the reported interval. Never
-    // round outwards, even when Linux changes the report order at runtime.
-    pub fn release(&mut self, range: Range<usize>) {
+    // The virtqueue validated the entire report before we release any RAM.
+    pub fn release(&mut self, range: Range<usize>) -> Result<(), Stop> {
         #[cfg(host_kvm)]
         if let Some(file) = &self.shared {
             use rustix::fs::{FallocateFlags, fallocate};
@@ -230,20 +335,17 @@ impl Ram {
                 range.start as u64,
                 range.len() as u64,
             );
-            return;
+            return Ok(());
         }
-        let start = range.start.div_ceil(REGION);
-        let end = if range.end == self.len {
-            self.regions.len()
-        } else {
-            range.end / REGION
-        };
-        if start < end {
-            for region in &mut self.regions[start..end] {
-                region.invalidate();
-                region.mapping = None;
-            }
+        #[cfg(host_hvf)]
+        if let Some(ram) = &mut self.hvf {
+            return ram.release(range);
         }
+        for region in &mut self.regions[complete_regions(range, self.len)] {
+            region.invalidate();
+            region.backing = Initial(&ZERO[..region.backing.bytes().len()]);
+        }
+        Ok(())
     }
 }
 

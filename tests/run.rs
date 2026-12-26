@@ -146,6 +146,10 @@ fn invalid_run_options_fail_before_image_lookup() -> anyhow::Result<()> {
         (&["--memory", "63M"][..], "64 MiB"),
         (&["--disk", "1025G"][..], "1 TiB"),
         (
+            &["--disk-fs", "tmpfs", "--disk-file", "unused.img"][..],
+            "--disk-fs tmpfs cannot be used with --disk-file",
+        ),
+        (
             &[
                 "--port",
                 "guest:9000=host:1000",

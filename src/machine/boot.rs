@@ -1,6 +1,6 @@
 use super::aarch64::{ENTRY, RAM, initrd_offset};
 use super::{LINUX_IMAGE, MachineError};
-use crate::host::volume::DiskMode;
+use crate::host::volume::{DiskMode, UpperFs};
 use std::io::Write as _;
 
 #[derive(Default)]
@@ -30,19 +30,31 @@ pub(super) fn initramfs(
     if init.len() + launch.len() + ports.len() + shares.len() > 24 * 1024 * 1024 {
         return Err(MachineError::Boot("initramfs too large"));
     }
+    let upper = match disks.upper {
+        UpperFs::Disk(fs) => fs.name(),
+        UpperFs::Tmpfs => "tmpfs",
+    };
+    let tmpfs_size = disks.tmpfs_size.map(u64::to_le_bytes);
     let mut bytes = Vec::with_capacity(init.len() + launch.len() + ports.len() + 1024);
     for (i, (name, mode, major, minor, data)) in [
         ("dev", 0o40755, 0, 0, &[][..]),
         ("dev/console", 0o20600, 5, 1, &[][..]),
         ("init", 0o100755, 0, 0, init.as_slice()),
         ("launch", 0o100400, 0, 0, launch),
-        ("disk-fs", 0o100400, 0, 0, disks.upper.as_bytes()),
+        ("disk-fs", 0o100400, 0, 0, upper.as_bytes()),
+        (
+            "tmpfs-size",
+            0o100400,
+            0,
+            0,
+            tmpfs_size.as_ref().map_or(&[][..], |v| &v[..]),
+        ),
         (
             "lower-fs",
             0o100400,
             0,
             0,
-            disks.raw.unwrap_or("erofs").as_bytes(),
+            disks.raw.map_or("erofs", |fs| fs.name()).as_bytes(),
         ),
         ("persistent", 0o100400, 0, 0, &[][..]),
         ("in-place", 0o100400, 0, 0, &[][..]),
@@ -61,6 +73,7 @@ pub(super) fn initramfs(
         ("TRAILER!!!", 0, 0, 0, &[][..]),
     ]
     .into_iter()
+    .filter(|(name, ..)| tmpfs_size.is_some() || *name != "tmpfs-size")
     .filter(|(name, ..)| disks.mode == DiskMode::Persistent || *name != "persistent")
     .filter(|(name, ..)| disks.mode == DiskMode::InPlace || *name != "in-place")
     .filter(|(name, ..)| disks.mode == DiskMode::Build || *name != "build-layer")
@@ -98,35 +111,63 @@ pub(super) fn initramfs(
     Ok(bytes)
 }
 
-pub(super) fn board(memory: u64, initrd: usize) -> Result<Vec<u8>, MachineError> {
-    prepare_board(crate::artifacts::bytes!("board.dtb"), memory, initrd)
+#[derive(Clone, Copy)]
+pub(super) enum Board {
+    El1,
+    El2,
+    #[cfg(host_kvm)]
+    Kvm {
+        v3: bool,
+    },
+    #[cfg(any(host_hvf, test))]
+    Hvf {
+        distributor_size: u64,
+        redistributor_size: u64,
+    },
 }
 
-pub(super) fn board_el2(memory: u64, initrd: usize) -> Result<Vec<u8>, MachineError> {
-    prepare_board(crate::artifacts::bytes!("board-el2.dtb"), memory, initrd)
-}
-
-#[cfg(host_kvm)]
-pub(super) fn kvm_board(memory: u64, initrd: usize, v3: bool) -> Result<Vec<u8>, MachineError> {
-    let template: &[u8] = if v3 {
-        crate::artifacts::bytes!("board-kvm-v3.dtb")
-    } else {
-        crate::artifacts::bytes!("board-kvm-v2.dtb")
+pub(super) fn board(
+    kind: Board,
+    memory: u64,
+    initrd: usize,
+    minimal_devices: bool,
+) -> Result<Vec<u8>, MachineError> {
+    let (template, hardware): (&[u8], bool) = match kind {
+        Board::El1 => (crate::artifacts::bytes!("board.dtb"), false),
+        Board::El2 => (crate::artifacts::bytes!("board-el2.dtb"), false),
+        #[cfg(host_kvm)]
+        Board::Kvm { v3: false } => (crate::artifacts::bytes!("board-kvm-v2.dtb"), true),
+        #[cfg(host_kvm)]
+        Board::Kvm { v3: true } => (crate::artifacts::bytes!("board-kvm-v3.dtb"), true),
+        #[cfg(any(host_hvf, test))]
+        Board::Hvf { .. } => (crate::artifacts::bytes!("board-kvm-v3.dtb"), true),
     };
-    let mut board = prepare_board(template, memory, initrd)?;
-    // Linux processes early parameters in order. Set the log level before
-    // earlycon replays the boot log, avoiding several KVM exits per byte.
-    // Errors still reach the UART and dmesg retains the complete log.
-    patch(
-        &mut board,
-        *b"earlycon=pl011,0x09000000 console=ttyAMA0,115200 loglevel=7",
-        *b"loglevel=4 earlycon=pl011,0x09000000 console=ttyAMA0,115200",
-    )?;
-    Ok(board)
-}
-
-fn prepare_board(template: &[u8], memory: u64, initrd: usize) -> Result<Vec<u8>, MachineError> {
     let mut dtb = template.to_vec();
+    #[cfg(any(host_hvf, test))]
+    if let Board::Hvf {
+        distributor_size,
+        redistributor_size,
+    } = kind
+    {
+        configure_hvf_gic(&mut dtb, distributor_size, redistributor_size)?;
+    }
+    if hardware {
+        // Linux processes early parameters in order. Set the log level before
+        // earlycon replays the boot log, avoiding several VM exits per byte.
+        // Errors still reach the UART and dmesg retains the complete log.
+        patch(
+            &mut dtb,
+            *b"earlycon=pl011,0x09000000 console=ttyAMA0,115200 loglevel=7",
+            *b"loglevel=4 earlycon=pl011,0x09000000 console=ttyAMA0,115200",
+        )?;
+    }
+    if minimal_devices {
+        patch(
+            &mut dtb,
+            *b"vt.dynamic_devices=0 mac80211_hwsim.radios=2",
+            *b"vt.dynamic_devices=1 mac80211_hwsim.radios=0",
+        )?;
+    }
     let mut seed = [0; 32];
     getrandom::fill(&mut seed).map_err(|_| MachineError::Boot("missing entropy"))?;
     // The arm64 Image header includes memory reserved for BSS beyond the file.
@@ -150,6 +191,46 @@ fn prepare_board(template: &[u8], memory: u64, initrd: usize) -> Result<Vec<u8>,
     Ok(dtb)
 }
 
+// Reserve separate address ranges above the last virtio transport. HVF
+// reserves redistributors for *all* supported vCPUs, even with just one
+// vCPU. KVM's 128 KiB slot immediately below its distributor is too small.
+#[cfg(any(host_hvf, test))]
+pub(super) const HVF_GICD: u64 = 0x1000_0000;
+#[cfg(any(host_hvf, test))]
+pub(super) const HVF_GICR: u64 = 0x2000_0000;
+
+#[cfg(any(host_hvf, test))]
+fn configure_hvf_gic(
+    board: &mut [u8],
+    distributor_size: u64,
+    redistributor_size: u64,
+) -> Result<(), MachineError> {
+    if !(0x10000..=HVF_GICR - HVF_GICD).contains(&distributor_size)
+        || !(0x20000..=RAM - HVF_GICR).contains(&redistributor_size)
+    {
+        return Err(MachineError::Boot(
+            "invalid HVF interrupt controller layout",
+        ));
+    }
+    patch(
+        board,
+        *b"interrupt-controller@3fff0000",
+        *b"interrupt-controller@10000000",
+    )?;
+    let reg = |words: [u64; 4]| -> [u8; 32] {
+        let mut bytes = [0; 32];
+        for (slot, value) in bytes.chunks_exact_mut(8).zip(words) {
+            slot.copy_from_slice(&value.to_be_bytes());
+        }
+        bytes
+    };
+    patch(
+        board,
+        reg([0x3fff_0000, 0x10000, 0x3ffd_0000, 0x20000]),
+        reg([HVF_GICD, distributor_size, HVF_GICR, redistributor_size]),
+    )
+}
+
 // Patch only unique placeholders in the fixed, build-time device tree.
 fn patch<const N: usize>(
     dtb: &mut [u8],
@@ -166,5 +247,54 @@ fn patch<const N: usize>(
             Ok(())
         }
         _ => Err(MachineError::Boot("invalid board template")),
+    }
+}
+
+#[cfg(test)]
+mod hvf_tests {
+    use super::*;
+
+    fn hvf_board(distributor_size: u64, redistributor_size: u64) -> Result<Vec<u8>, MachineError> {
+        board(
+            Board::Hvf {
+                distributor_size,
+                redistributor_size,
+            },
+            128 << 20,
+            4096,
+            false,
+        )
+    }
+
+    #[test]
+    fn hvf_reserves_the_whole_redistributor_region_below_ram() {
+        let board = hvf_board(0x10000, 32 << 20).unwrap();
+        let contains = |bytes: &[u8]| board.windows(bytes.len()).any(|s| s == bytes);
+        assert!(contains(b"arm,gic-v3"));
+        assert!(contains(b"interrupt-controller@10000000"));
+        assert!(!contains(b"interrupt-controller@3fff0000"));
+        let reg = [HVF_GICD, 0x10000, HVF_GICR, 32 << 20].map(u64::to_be_bytes);
+        assert!(contains(reg.as_flattened()));
+        let timer = [1u32, 14, 0x104, 1, 11, 0x104].map(u32::to_be_bytes);
+        assert!(contains(timer.as_flattened()));
+        // SPI cells are relative to INTID 32. The hardware receives the
+        // full device interrupt ID, including the 32 private interrupts.
+        for irq in 48..=52u32 {
+            let spi = [0, irq - 32, 4].map(u32::to_be_bytes);
+            assert!(contains(spi.as_flattened()));
+        }
+        assert!(contains(b"loglevel=4 earlycon=pl011,"));
+    }
+
+    #[test]
+    fn hvf_rejects_overlapping_or_empty_gic_regions() {
+        for (d, r) in [
+            (0, 0x20000),
+            (0x10000, 0),
+            (HVF_GICR, 0x20000),
+            (0x10000, RAM),
+        ] {
+            assert!(matches!(hvf_board(d, r), Err(MachineError::Boot(_))));
+        }
     }
 }

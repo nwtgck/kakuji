@@ -44,7 +44,8 @@
         stdout-path = "/pl011@9000000";
         // Keep the per-CPU free lists small so the buddy allocator can
         // promptly coalesce 256 KiB blocks for the reporting queue.
-        bootargs = "earlycon=pl011,0x09000000 console=ttyAMA0,115200 loglevel=7 panic=-1 page_reporting.page_reporting_order=6 page_reporting.page_reporting_delay_ms=500 sysctl.vm.percpu_pagelist_high_fraction=2048";
+        // Keep the last two parameters fixed-width for the minimal device option.
+        bootargs = "earlycon=pl011,0x09000000 console=ttyAMA0,115200 loglevel=7 panic=-1 page_reporting.page_reporting_order=6 page_reporting.page_reporting_delay_ms=500 sysctl.vm.percpu_pagelist_high_fraction=2048 vt.dynamic_devices=0 mac80211_hwsim.radios=2";
     };
     psci {
         compatible = "arm,psci-0.2";

@@ -278,6 +278,44 @@ echo "ACLs checked"
 }
 
 #[test]
+fn device_mapper_fault_is_local_to_one_block_and_repairable() -> anyhow::Result<()> {
+    let script = r#"
+truncate -s 1M /tmp/disk
+disk=$(losetup --find --show /tmp/disk)
+dmsetup create test --table "0 2048 dust $disk 0 4096"
+dmsetup mknodes test
+dev=/dev/mapper/test
+read_block() {
+    dd if="$dev" of=/tmp/read bs=4096 count=1 skip="$1" iflag=direct status=none
+}
+dmsetup message test 0 addbadblock 1
+read_block 1
+dmsetup message test 0 enable
+read_block 0
+if read_block 1; then exit 1; fi
+read_block 2
+echo repaired >/tmp/data
+truncate -s 4096 /tmp/data
+dd if=/tmp/data of="$dev" bs=4096 count=1 seek=1 oflag=direct status=none
+read_block 1
+cmp /tmp/data /tmp/read
+# Switch targets on the same disk without relying on wall clock timing.
+dmsetup reload test --table "0 2048 delay $disk 0 10"
+dmsetup resume test
+read_block 1
+cmp /tmp/data /tmp/read
+dmsetup remove test
+losetup -d "$disk"
+"#;
+    let output = runner()
+        .arg(images::custom::debian_tools()?)
+        .args(["--", "sh", "-euc", script])
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    Ok(())
+}
+
+#[test]
 fn loop_devices_are_created_on_demand_and_released_independently() -> anyhow::Result<()> {
     let script = r#"
 dir=$(mktemp -d /tmp/loops.XXXXXX)

@@ -24,7 +24,7 @@ Both Windows builds run **Linux ARM64** applications. Save a `linux/arm64` image
 
 Use `-o` with a new filename to avoid shell conversion of binary output. Docker archives can be plain, gzip or Zstandard. You can also run [raw ext4 and Btrfs images](#raw-filesystems) with a disposable writable layer.
 
-- The guest has 1 GiB of RAM by default. The temporary disk defaults to 256 MiB and may occupy its full size on the host. Change these limits with `--memory` and `--disk`.
+- The guest has 1 GiB of RAM by default. The temporary disk defaults to 256 MiB and may occupy its full size on the host. Change these limits with `--memory` and `--disk`. For small, temporary writes, [`--disk-fs tmpfs`](#temporary-disk) uses guest RAM.
 - Standard input, output and error are separate byte streams. Terminal emulation and job control are unavailable. Use pipes or files for binary data.
 - Windows supports local [`run`](../src/cli/test/resources/windows/help_kakuji_run.txt) and [`prepare`](../src/cli/test/resources/windows/help_kakuji_prepare.txt). Named images, container commands, persistent writes, host mounts, external networking, Control and the browser GUI are unavailable. The CLI rejects unsupported options.
 
@@ -269,6 +269,12 @@ Kakuji allocates host memory on demand and can return free pages while the guest
 
 Each guest has one virtual CPU. `--host-cpus` sets an upper limit on the host CPUs that can execute guest instructions at once. The default is 1. Raising the limit does not yet enable parallel execution. Host I/O threads are outside this limit.
 
+### Fewer devices at startup
+
+Use `kakuji run --minimal-devices ./app.tar uname -a` to reduce startup time. Kakuji chooses which devices to skip based on measured startup costs. When you use this option, the list can change even in minor or patch releases.
+
+This version skips creating `/dev/tty1` through `/dev/tty63` and the two virtual Wi-Fi radios. Pseudoterminals and the usual `--tty` behavior on Linux and macOS are unchanged. Leave the option off for programs like `openvt` that need a numbered console, or for programs that need a virtual wireless interface.
+
 ### KVM
 
 By default, Kakuji uses its software CPU and never opens the host's `/dev/kvm`. On Linux ARM64, use `--host-kvm` to run on the host's KVM device. This can speed up CPU-intensive work, but startup can be slower, especially inside a virtual machine. If Kakuji cannot initialize KVM, it reports the reason and exits before starting the guest. It never retries the command on another CPU.
@@ -280,22 +286,37 @@ kakuji run --kvm --image alpine:3 -- ls -l /dev/kvm
 kakuji run --host-kvm ./app.tar -- uname -a
 ```
 
-`--kvm` and `--profile` require the software CPU, so neither can be combined with `--host-kvm` on the same guest. Only the software CPU reports unsupported syscalls and selected CPU exceptions in the [event log](#guest-event-log) or over Control. It also records unsupported socket operations in the local event log. Both CPUs report network denials.
+`--kvm` and `--profile` require the software CPU. Only the software CPU reports unsupported syscalls and selected CPU exceptions in the [event log](#guest-event-log) or over Control. It also records unsupported socket operations in the local event log. All CPU backends report network denials.
+
+### Apple Hypervisor
+
+On Apple silicon with macOS 15 or later, use `--host-hvf` to run the guest on a hardware virtual CPU through Apple's Hypervisor framework.
+
+```bash
+kakuji run --host-hvf ./app.tar -- uname -m
+```
+
+The guest uses the same Linux kernel and Kakuji devices as the software CPU. External network access still requires [explicit permission](#outbound-network-access). Kakuji allocates RAM on demand and releases whole regions that Linux reports as free. Specify `--memory` in multiples of 16 KiB with this backend.
+
+If the Mac or the enclosing sandbox prevents VM creation, the command fails without retrying on another CPU. Omit `--host-hvf` to use the software CPU. The flag conflicts with `--kvm`, `--host-kvm` and `--profile`. For a local build, [sign the executable](development.md#build-on-apple-silicon) before using this flag.
 
 ## Temporary disk
 
-By default, each guest writes its changes to a temporary 64 GiB ext4 disk. Choose `--disk` and `--disk-fs` independently of `--memory` on `kakuji run`. The Docker-style `container run` uses the defaults.
+By default, each guest writes its changes to a temporary ext4 disk of 64 GiB on Linux and macOS or 256 MiB on Windows. Use `--disk` and `--disk-fs` on `kakuji run` to change the size and filesystem. The Docker-style `container run` uses the defaults.
 
 ```bash
 kakuji run --memory 1G --disk 8G ./app.tar df -h /
 kakuji run --disk 32G --disk-fs btrfs ./app.tar bash
+kakuji run --memory 1G --disk-fs tmpfs --disk 256M ./app.tar df -h /
 ```
 
-Specify 64 MiB to 1 TiB in multiples of 4 KiB, using bytes or a `K`, `M`, `G` or `T` suffix. Linux uses OverlayFS to combine the read-only image with the writable ext4 or Btrfs filesystem. The guest's `/` and `/tmp` share this space. Filesystem metadata uses part of the capacity. `/dev/shm` uses guest memory separately.
+Specify 64 MiB to 1 TiB in multiples of 4 KiB, using bytes or a `K`, `M`, `G` or `T` suffix. Linux uses OverlayFS to combine the read-only image with a writable layer. The guest's `/` and `/tmp` share this space. Filesystem metadata uses part of the capacity. `/dev/shm` uses guest memory separately.
 
 With Btrfs, you can use reflinks between files on the writable layer. A file that still lives in the read-only image cannot share its blocks with a file on the temporary disk.
 
-The host temporary directory must support sparse files. Kakuji allocates space as the disk fills, so writes can fail if the host runs out of space first. On Linux, when the host filesystem supports hole punching, the guest can return freed blocks to the host while running. On macOS and other hosts without this support, the guest can reuse the space and the host reclaims it when the guest exits.
+On Linux and macOS, ext4 and Btrfs use a sparse file in the host temporary directory. Kakuji allocates space as the disk fills, so writes can fail if the host runs out of space first. On Linux, when the host filesystem supports hole punching, the guest can return freed blocks to the host while running. On macOS and other hosts without this support, the guest can reuse the space and the host reclaims it when the guest exits.
+
+For short-lived tasks with small writes, `--disk-fs tmpfs` keeps changes in guest RAM and skips creating a writable disk. The default limit is about half the RAM visible to Linux. Use `--disk` to set a different ceiling. Files compete with applications for memory as you write them, so the guest can run out of RAM before reaching that ceiling. You cannot combine tmpfs with `--disk-file` or `--in-place`.
 
 ## Keep changes between runs
 
@@ -329,11 +350,13 @@ The short form `./data=/data` means `host:./data=guest:/data`. Guest destination
 
 Kakuji opens shared files on demand. Symlinks inside a share resolve in the guest namespace. Share only paths you intend to expose to the guest. Host shares do not support special files, hard link creation, changes of ownership, or shared memory mappings.
 
-Share the containing directory if your editor replaces files when saving. A single-file mount stays attached to the original file. On Linux hosts, guest programs can use inotify to detect host edits, even on read-only shares. On macOS hosts, use polling to detect host edits.
+Share the containing directory if your editor replaces files when saving. A single-file mount stays attached to the original file. On Linux and macOS hosts, guest programs can use inotify to detect host edits, even on read-only shares.
 
 All shares in one guest use a common budget of up to 8,192 open files and directories, capped at three quarters of the host process's file descriptor limit. Linux hosts can monitor up to 16,384 shared files or directories per guest. Deep paths, host inotify limits and guest resource limits can lower these counts.
 
-Shared files appear to belong to guest root, so a non-root user may be unable to reopen a file they created with private permissions.
+On macOS, watching a directory also uses a host file descriptor for each regular file directly inside it. Watches can use up to half the shared descriptor budget. Use polling for large directory trees or if your application needs paired rename events or notifications when a writer closes a file.
+
+Existing host files appear to belong to root in the guest. On Linux hosts with ext2, ext3, ext4, XFS, Btrfs or tmpfs, Kakuji can remember the guest user and group that created a file or directory for the lifetime of that mount. The host owner stays unchanged. This uses a separate pool of up to 16,384 inotify watches per guest, subject to the host user's inotify limit. If tracking is unavailable or events are lost, affected files appear to belong to guest root. A non-root user may then be unable to reopen a private file.
 
 ## Outbound network access
 

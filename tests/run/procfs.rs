@@ -69,6 +69,8 @@ if not pid:
 os.close(w)
 os.close(ack)
 tid = int(os.read(r, 32))
+children = '/proc/thread-self/children'
+assert open(children).read().split() == [str(pid)]
 directory = f'/proc/{pid}/task'
 assert set(os.listdir(directory)) == {str(pid), str(tid)}
 assert os.stat(directory).st_nlink == 4
@@ -92,6 +94,7 @@ assert os.stat(directory).st_nlink == 3
 os.write(ready, b'z')
 assert os.waitpid(pid, 0) == (pid, 0)
 assert not os.path.exists(directory)
+assert not open(children).read().strip()
 "#;
     let result = run(
         &images::registry::python()?,
@@ -578,7 +581,7 @@ assert str(pid) not in os.listdir(fd)
 #[test]
 fn guest_kernel_inventory_matches_uts_mounts_and_devices() -> anyhow::Result<()> {
     let script = r#"
-import os, stat
+import gzip, os, stat
 def read(path):
     with open('/proc/' + path) as f:
         return f.read()
@@ -596,6 +599,10 @@ assert read('version').startswith(u.sysname+' version '+u.release+' ')
 assert read('version').endswith(u.version+'\n')
 assert read('swaps').split() == ['Filename','Type','Size','Used','Priority']
 filesystems = {row.split()[-1] for row in read('filesystems').splitlines()}
+assert {'squashfs', 'binfmt_misc'} <= filesystems
+with gzip.open('/proc/config.gz', 'rt') as f:
+    config = set(f.read().splitlines())
+assert {'CONFIG_SQUASHFS_ZLIB=y', 'CONFIG_SQUASHFS_ZSTD=y'} <= config
 mounts = {row[1]: row[2] for row in map(str.split, read('mounts').splitlines())}
 assert mounts['/'] in filesystems and set(mounts.values()) <= filesystems
 assert mounts['/proc'] == 'proc' and mounts['/dev/pts'] == 'devpts'
@@ -613,6 +620,105 @@ for node in os.scandir('/dev'):
 if '/sys' in mounts:
     for device in os.listdir('/sys/dev/block'):
         assert int(device.split(':')[0]) in block_majors, device
+"#;
+    let result = run(
+        &images::registry::python()?,
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(result.status.success(), "{result:?}");
+    Ok(())
+}
+
+#[test]
+fn grouped_builtin_parameters_keep_values_permissions_and_write_validation() -> anyhow::Result<()> {
+    let script = r#"
+import errno, os, stat
+directory = '/sys/module/page_reporting/parameters/'
+order = directory + 'page_reporting_order'
+delay = directory + 'page_reporting_delay_ms'
+assert stat.S_IMODE(os.stat(delay).st_mode) == 0o644
+assert stat.S_IMODE(os.stat('/sys/module/mac80211_hwsim/parameters/radios').st_mode) == 0o444
+assert not os.path.exists('/sys/module/vt/parameters/dynamic_devices')
+initial = int(open(delay).read())
+with open(delay, 'w') as f:
+    print(initial + 100, file=f)
+try:
+    with open(delay, 'w') as f:
+        print('invalid', file=f)
+    raise AssertionError('invalid parameter accepted')
+except OSError as e:
+    assert e.errno == errno.EINVAL
+assert int(open(delay).read()) == initial + 100
+assert int(open(order).read()) == 6
+with open(delay, 'w') as f:
+    print(initial, file=f)
+assert int(open(delay).read()) == initial
+"#;
+    let result = run(
+        &images::registry::python()?,
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(result.status.success(), "{result:?}");
+    Ok(())
+}
+
+#[test]
+fn guest_binfmt_misc_can_register_and_remove_an_interpreter() -> anyhow::Result<()> {
+    let script = r#"
+import errno, subprocess
+from pathlib import Path
+root = Path('/proc/sys/fs/binfmt_misc')
+subprocess.run(['mount', '-t', 'binfmt_misc', 'binfmt_misc', root], check=True)
+file = Path('/tmp/sample.story')
+file.write_text('guest data')
+file.chmod(0o755)
+def unrecognized():
+    try:
+        subprocess.run([file])
+        raise AssertionError('disabled interpreter ran')
+    except OSError as e:
+        assert e.errno == errno.ENOEXEC
+unrecognized()
+(root / 'register').write_text(':story:E::story::/bin/cat:\n')
+assert subprocess.check_output([file]) == b'guest data'
+(root / 'story').write_text('-1\n')
+assert not (root / 'story').exists()
+unrecognized()
+subprocess.run(['umount', root], check=True)
+"#;
+    let result = run(
+        &images::registry::python()?,
+        &["--", "python3", "-S", "-c", script],
+        b"",
+    )?;
+    assert!(result.status.success(), "{result:?}");
+    Ok(())
+}
+
+#[test]
+fn fanotify_delivers_a_guest_descriptor_for_the_opened_file() -> anyhow::Result<()> {
+    let script = r#"
+import ctypes, os, struct
+libc = ctypes.CDLL(None, use_errno=True)
+events = libc.fanotify_init(3, os.O_RDONLY)  # FAN_CLOEXEC | FAN_NONBLOCK
+assert events >= 0, ctypes.get_errno()
+path = b'/tmp/observed'
+with open(path, 'wb') as f:
+    f.write(b'guest file')
+FAN_MARK_ADD, FAN_OPEN = 1, 0x20
+mask = ctypes.c_uint64(FAN_OPEN)
+assert libc.fanotify_mark(events, FAN_MARK_ADD, mask, -100, path) == 0, ctypes.get_errno()
+with open(path, 'rb') as f:
+    data = os.read(events, 4096)
+    mask, fd, pid = struct.unpack_from('=Qii', data, 8)
+    assert mask & FAN_OPEN and pid == os.getpid()
+    assert os.path.samestat(os.fstat(fd), os.fstat(f.fileno()))
+    assert os.read(fd, 32) == b'guest file'
+    os.close(fd)
+os.close(events)
+os.unlink(path)
 "#;
     let result = run(
         &images::registry::python()?,

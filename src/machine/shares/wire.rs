@@ -73,6 +73,7 @@ pub(super) fn attr(node: u64, meta: &Metadata, entry: bool) -> Vec<u8> {
             1
         },
     );
+    a[68..76].copy_from_slice(&meta.owner);
     word(a, 80, 4096);
     out
 }

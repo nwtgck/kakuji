@@ -8,13 +8,28 @@ use std::path::PathBuf;
 use clap::Args;
 
 use super::named_image::PullPolicy;
-use crate::host::disk::DiskFs;
 use crate::host::gui::GuiAddress;
 use crate::host::process;
+use crate::host::volume::UpperFs;
 use crate::machine::run_image;
 use crate::network::{Forward, NetworkPolicy, NetworkRule};
 
 use super::resources::{CpuArgs, parse_disk};
+
+impl CpuArgs {
+    fn mode(&self) -> process::CpuMode {
+        // Clap rejects conflicting flags on both the launcher and worker.
+        if self.host_hvf {
+            process::CpuMode::HostHvf
+        } else if self.host_kvm {
+            process::CpuMode::HostKvm
+        } else if self.guest_kvm {
+            process::CpuMode::GuestKvm
+        } else {
+            process::CpuMode::Software
+        }
+    }
+}
 
 #[derive(Args)]
 struct NetworkArgs {
@@ -66,9 +81,9 @@ pub(super) struct RunArgs {
     /// Set the disk size for guest changes (64 MiB to 1 TiB in bytes, K, M, G, or T). New disks default to 64 GiB.
     #[arg(long, value_name = "SIZE", value_parser = parse_disk)]
     disk: Option<u64>,
-    /// Choose the filesystem for guest changes. New disks default to ext4.
+    /// Choose the filesystem for guest changes. New disks default to ext4. With tmpfs, --disk caps usage of guest RAM (default: half of RAM).
     #[arg(long, value_name = "TYPE", value_enum)]
-    disk_fs: Option<DiskFs>,
+    disk_fs: Option<UpperFs>,
     /// Keep guest changes in a raw disk file. Create it if absent or reuse it as is.
     #[arg(long, value_name = "PATH")]
     disk_file: Option<PathBuf>,
@@ -143,6 +158,10 @@ pub(super) fn run(args: RunArgs) -> CliResult<u8> {
     );
     let network = NetworkPolicy::from(args.network);
     // Reject conflicting options before resolving (and possibly pulling) an image.
+    crate::diagnostic::ensure!(
+        args.disk_file.is_none() || args.disk_fs != Some(UpperFs::Tmpfs),
+        "--disk-fs tmpfs cannot be used with --disk-file"
+    );
     network.validate_forwards()?;
     process::validate_diagnostics(
         args.event_log.as_deref(),
@@ -152,12 +171,9 @@ pub(super) fn run(args: RunArgs) -> CliResult<u8> {
     let bindings = args.mounts.bindings()?;
     let env = crate::host::environment::GuestEnv::default().arguments(args.env)?;
     let executable = process::current_executable()?;
-    // A requested CPU must be ready before pulling images or opening guest outputs.
-    let cpu = if args.cpu.host_kvm {
-        process::Cpu::host_kvm(&executable, args.cpu.memory)?
-    } else {
-        process::Cpu::software(args.cpu.memory)
-    };
+    // Check host support before pulling images or opening guest outputs.
+    // Hypervisor.framework creates the actual VM in the worker process.
+    let cpu = process::Cpu::prepare(&executable, args.cpu.mode(), args.cpu.memory)?;
     let mounts = crate::host::mount::Sources::prepare(bindings)?;
     let tty =
         !args.idle && !stdio && (args.tty || (!args.no_tty && process::stdio_shares_terminal()));
@@ -178,7 +194,7 @@ pub(super) fn run(args: RunArgs) -> CliResult<u8> {
             stdin: !args.idle && !stdio,
             control,
             cpu,
-            guest_kvm: args.cpu.guest_kvm,
+            minimal_devices: args.cpu.minimal_devices,
             disk: args.disk,
             disk_fs: args.disk_fs,
             disk_file: args.disk_file,
@@ -204,8 +220,8 @@ pub(super) fn worker(args: WorkerArgs) -> CliResult<u8> {
             args.mounts,
             args.control,
             args.control_stdio,
-            args.cpu.host_kvm,
-            args.cpu.guest_kvm,
+            args.cpu.mode(),
+            args.cpu.minimal_devices,
         )?,
         command,
     )
@@ -214,6 +230,7 @@ pub(super) fn worker(args: WorkerArgs) -> CliResult<u8> {
 
 #[cfg(test)]
 mod tests {
+    use crate::host::disk::DiskFs;
     use clap::{Parser as _, error::ErrorKind};
 
     use super::super::{Cli, Command};
@@ -237,7 +254,11 @@ mod tests {
         assert_eq!(parse(&["app.tar"])?.disk_fs, None);
         assert_eq!(
             parse(&["--disk-fs", "btrfs", "app.tar"])?.disk_fs,
-            Some(DiskFs::Btrfs)
+            Some(UpperFs::Disk(DiskFs::Btrfs))
+        );
+        assert_eq!(
+            parse(&["--disk-fs", "tmpfs", "app.tar"])?.disk_fs,
+            Some(UpperFs::Tmpfs)
         );
         assert!(parse(&["--disk-fs", "unknown", "app.tar"]).is_err());
         for (flag, value) in [
@@ -275,6 +296,7 @@ mod tests {
             &["--image"][..],
             &["--disk", "1G"],
             &["--disk-fs", "ext4"],
+            &["--disk-fs", "tmpfs"],
             &["--disk-file", "delta"],
         ] {
             assert!(parse(&[&["--in-place"], other, &["rootfs"]].concat()).is_err());
@@ -305,7 +327,7 @@ mod tests {
         assert_eq!(args.source, None);
         assert_eq!(
             (args.disk, args.disk_fs),
-            (Some(64 << 30), Some(DiskFs::Ext4))
+            (Some(64 << 30), Some(UpperFs::Disk(DiskFs::Ext4)))
         );
         Ok(())
     }
@@ -336,8 +358,8 @@ mod tests {
             let args = parse(&argv)?;
             assert_eq!(args.cpu.host_cpus.get(), 1);
             assert_eq!(args.cpu.memory, None);
-            assert!(!args.cpu.host_kvm);
-            assert!(!args.cpu.guest_kvm);
+            assert_eq!(args.cpu.mode(), process::CpuMode::Software);
+            assert!(!args.cpu.minimal_devices);
         }
         for flag in ["--experimental-rust-cpu", "--cpu"] {
             let Err(error) = parse(&[flag, "app.tar"]) else {
@@ -368,11 +390,63 @@ mod tests {
         assert!(parse(&["--no-host-kvm", "app.tar"]).is_err());
         assert!(parse(&["--host-kvm", "--kvm", "app.tar"]).is_err());
         assert!(parse(&["--profile", "p.jsonl", "--host-kvm", "app.tar"]).is_err());
-        for flag in ["--host-kvm", "--kvm"] {
+        for flag in ["--host-kvm", "--kvm", "--host-hvf", "--minimal-devices"] {
             let Err(error) = Cli::try_parse_from(["kakuji", "cont", "run", flag, "ubuntu"]) else {
                 panic!("Unexpected {flag} on container run");
             };
             assert_eq!(error.kind(), ErrorKind::UnknownArgument);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn minimal_devices_is_independent_of_cpu_mode() -> anyhow::Result<()> {
+        use crate::host::process::CpuMode;
+        for (flags, mode) in [
+            (&[][..], CpuMode::Software),
+            (&["--kvm"], CpuMode::GuestKvm),
+            (&["--host-kvm"], CpuMode::HostKvm),
+            (&["--host-hvf"], CpuMode::HostHvf),
+        ] {
+            let guest = parse(&[&["--minimal-devices"][..], flags, &["app.tar"]].concat())?;
+            assert_eq!(guest.cpu.mode(), mode);
+            assert!(guest.cpu.minimal_devices);
+            let worker = Cli::try_parse_from(
+                [
+                    &["kakuji", process::RUN_WORKER_COMMAND][..],
+                    flags,
+                    &["--minimal-devices"],
+                ]
+                .concat(),
+            )?;
+            let Command::RunWorker(args) = worker.command else {
+                panic!("Expected run worker");
+            };
+            assert_eq!(args.cpu.mode(), mode);
+            assert!(args.cpu.minimal_devices);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn host_hvf_selects_one_backend_in_both_launcher_and_worker() -> anyhow::Result<()> {
+        let guest = parse(&["--host-hvf", "app.tar", "--", "echo", "--kvm"])?;
+        assert_eq!(guest.cpu.mode(), process::CpuMode::HostHvf);
+        assert_eq!(guest.command, ["echo", "--kvm"]);
+        assert_eq!(
+            parse(&["app.tar", "echo", "--host-hvf"])?.cpu.mode(),
+            process::CpuMode::Software
+        );
+        let worker = Cli::try_parse_from(["kakuji", process::RUN_WORKER_COMMAND, "--host-hvf"])?;
+        let Command::RunWorker(args) = worker.command else {
+            panic!("Expected run worker");
+        };
+        assert_eq!(args.cpu.mode(), guest.cpu.mode());
+        for conflict in [&["--kvm"][..], &["--host-kvm"], &["--profile", "p.jsonl"]] {
+            let Err(error) = parse(&[&["--host-hvf"], conflict, &["app.tar"]].concat()) else {
+                panic!("Unexpected --host-hvf with {conflict:?}");
+            };
+            assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
         }
         Ok(())
     }

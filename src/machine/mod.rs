@@ -18,9 +18,10 @@ pub(crate) struct LocalFiles {
     pub env: crate::host::environment::GuestEnv,
     pub memory: u64,
     pub guest_kvm: bool,
+    pub minimal_devices: bool,
     pub spool: std::fs::File,
     pub disks: crate::host::volume::Disks,
-    pub writable_disk: std::fs::File,
+    pub writable_disk: Option<std::fs::File>,
     pub event_log: Option<std::fs::File>,
     pub profile: Option<std::fs::File>,
 }
@@ -41,6 +42,9 @@ pub(crate) enum MachineError {
     #[cfg(host_kvm)]
     #[error("Host KVM stopped: {reason}. Guest console: {status}")]
     Kvm { reason: String, status: String },
+    #[cfg(host_hvf)]
+    #[error("Apple Hypervisor: {0}")]
+    Hvf(String),
     #[error("Initializing guest RAM: {0}")]
     InitialRam(String),
     #[error("Invalid boot data: {0}")]
@@ -90,6 +94,14 @@ enum BootDisk {
     Ready(block::Block),
     #[cfg(unix)]
     Pending(image::Stream),
+}
+
+enum BootCpu {
+    Software,
+    #[cfg(host_kvm)]
+    Kvm(crate::host::process::kvm::Bus),
+    #[cfg(host_hvf)]
+    Hvf(aarch64::hvf::Cpu),
 }
 
 fn launch_image(
@@ -189,41 +201,46 @@ fn launch_image(
     };
     let launch = crate::guest::launch(argv, env, working_dir, user, files.env, streams);
     let initrd = boot::initramfs(&launch, &files.disks, services)?;
+    let build = |kind| boot::board(kind, memory, initrd.len(), files.minimal_devices);
     let direct = || {
-        let board = if files.guest_kvm {
-            boot::board_el2(memory, initrd.len())?
+        let board = build(if files.guest_kvm {
+            boot::Board::El2
         } else {
-            boot::board(memory, initrd.len())?
-        };
+            boot::Board::El1
+        })?;
         let mut machine =
             aarch64::Interpreter::with_ram(LINUX_IMAGE, &board, &initrd, memory as usize)
                 .map_err(|e| MachineError::InitialRam(e.to_string()))?;
         if files.guest_kvm {
             machine.enable_el2();
         }
-        Ok::<_, MachineError>(machine)
+        Ok::<_, MachineError>((machine, BootCpu::Software))
     };
     #[cfg(host_kvm)]
-    let (mut machine, bus) = match files.host_kvm {
-        None => (direct()?, None),
+    let (mut machine, cpu) = match files.host_kvm {
+        None => direct()?,
         Some(devices) => {
-            let board = boot::kvm_board(memory, initrd.len(), devices.v3)?;
+            let board = build(boot::Board::Kvm { v3: devices.v3 })?;
             let bytes = ram::Ram::shared(devices.ram, memory as usize);
             let machine = aarch64::Interpreter::with_memory(LINUX_IMAGE, &board, &initrd, bytes)
                 .map_err(|e| MachineError::InitialRam(e.to_string()))?;
-            (machine, Some(devices.bus))
+            (machine, BootCpu::Kvm(devices.bus))
         }
     };
-    #[cfg(not(host_kvm))]
-    let mut machine = direct()?;
+    #[cfg(host_hvf)]
+    let (mut machine, cpu) = if files.host_hvf {
+        let (machine, cpu) = aarch64::hvf::create(memory, &initrd, build)?;
+        (machine, BootCpu::Hvf(cpu))
+    } else {
+        direct()?
+    };
+    #[cfg(not(any(host_kvm, host_hvf)))]
+    let (mut machine, cpu) = direct()?;
     drop((launch, initrd));
-    if files.disks.mode != DiskMode::InPlace {
+    if let Some(writable) = files.writable_disk {
         machine.writable_disk = Some(
-            block::Block::writable(
-                files.writable_disk,
-                files.disks.mode == DiskMode::Persistent,
-            )
-            .map_err(MachineError::Disk)?,
+            block::Block::writable(writable, files.disks.mode == DiskMode::Persistent)
+                .map_err(MachineError::Disk)?,
         );
     }
     match disk {
@@ -239,25 +256,35 @@ fn launch_image(
     if !files.mounts.is_empty() || input.is_some() {
         machine.shares = Some(Box::new(shares::Device::new(files.mounts, input)));
     }
-    #[cfg(host_kvm)]
-    let result = if let Some(bus) = bus {
+    // Hardware CPUs may skip the software validation boundary. Profiling
+    // must also count full validation in setup_us and must not emit a
+    // profile.ready record or execute any instructions for a bad layer.
+    #[cfg(unix)]
+    if diagnostics.profiling() || !matches!(cpu, BootCpu::Software) {
         machine.attach_pending()?;
-        machine.boot_kvm(console, diagnostics, bus)
-    } else {
-        machine.boot(console, diagnostics)
+    }
+    let result = match cpu {
+        BootCpu::Software => machine.boot(console, diagnostics),
+        #[cfg(host_kvm)]
+        BootCpu::Kvm(bus) => machine.boot_kvm(console, diagnostics, bus),
+        #[cfg(host_hvf)]
+        BootCpu::Hvf(cpu) => machine.boot_hvf(console, diagnostics, cpu),
     };
-    #[cfg(not(host_kvm))]
-    let result = machine.boot(console, diagnostics);
     // Even an early CPU failure must not hide a bad image.
     #[cfg(unix)]
     machine.attach_pending()?;
-    match result {
+    let status = match result {
         #[cfg(unix)]
-        Err(Stop::Loading(error)) => Err(*error),
+        Err(Stop::Loading(error)) => return Err(*error),
         Ok(code) => Ok(code),
         Err(Stop::Serial(error)) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(141),
         Err(error) => Err(machine.failure(error)),
-    }
+    };
+    // Drain observations only for validated guests. Servicing the channel
+    // on an image error could acknowledge a queued subscription at shutdown.
+    #[cfg(unix)]
+    diagnostics.service_control();
+    status
 }
 
 #[cfg(host_kvm)]

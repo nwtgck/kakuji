@@ -39,7 +39,10 @@ use super::egress;
 use super::environment;
 use super::gui::{GuiAddress, GuiListener};
 use super::terminal::Terminal;
+use super::volume::UpperFs;
 
+#[cfg(any(host_hvf, test))]
+mod hvf;
 #[cfg(host_kvm)]
 pub(crate) mod kvm;
 #[cfg(test)]
@@ -51,9 +54,45 @@ pub(crate) const RUN_WORKER_COMMAND: &str = "__run-worker";
 pub(crate) const PREPARE_WORKER_COMMAND: &str = "__prepare-worker";
 const WORKER_FD_COUNT: usize = 5;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CpuMode {
+    Software,
+    GuestKvm,
+    HostKvm,
+    HostHvf,
+}
+
+impl CpuMode {
+    fn check_target(self) -> HostResult<()> {
+        match self {
+            Self::Software | Self::GuestKvm => {}
+            Self::HostKvm => ensure!(cfg!(host_kvm), "--host-kvm requires a Linux arm64 host"),
+            Self::HostHvf => {
+                // Check both the public launcher and the internal worker
+                // before calling any framework symbol introduced in macOS 15.
+                #[cfg(host_hvf)]
+                hvf::check_version(rustix::system::uname().release().to_bytes())?;
+                #[cfg(not(host_hvf))]
+                crate::diagnostic::bail!("--host-hvf requires Apple silicon and macOS 15 or later");
+            }
+        }
+        Ok(())
+    }
+
+    fn worker_arg(self) -> Option<&'static str> {
+        match self {
+            Self::Software => None,
+            Self::GuestKvm => Some("--kvm"),
+            Self::HostKvm => Some("--host-kvm"),
+            Self::HostHvf => Some("--host-hvf"),
+        }
+    }
+}
+
 // Keep the vCPU and the memory size it was created with together. A software
-// guest never probes /dev/kvm or starts a CPU companion.
+// guest never probes a hardware backend or starts a CPU companion.
 pub(crate) struct Cpu {
+    mode: CpuMode,
     memory: u64,
     #[cfg(host_kvm)]
     accelerator: Option<(RunProcess, kvm::Devices)>,
@@ -62,29 +101,44 @@ pub(crate) struct Cpu {
 impl Cpu {
     pub(crate) fn software(memory: Option<u64>) -> Self {
         Self {
+            mode: CpuMode::Software,
             memory: memory.unwrap_or_else(super::memory::default_guest_memory),
             #[cfg(host_kvm)]
             accelerator: None,
         }
     }
 
-    // An explicit --host-kvm request must either succeed or report why it
-    // failed. If automatic selection returns, fall back to software when
-    // initialization is denied, even if /dev/kvm exists. Decide before boot.
-    #[cfg(host_kvm)]
-    pub(crate) fn host_kvm(executable: &Path, memory: Option<u64>) -> HostResult<Self> {
-        let memory = memory.unwrap_or_else(super::memory::default_guest_memory);
-        let accelerator = kvm::spawn(executable, memory)
-            .map_err(|e| e.context("Cannot initialize --host-kvm"))?;
+    // Explicit acceleration must either succeed or report why it failed.
+    // If automatic selection returns, fall back to software when initialization
+    // is denied, even if /dev/kvm exists. Decide before boot.
+    pub(crate) fn prepare(
+        executable: &Path,
+        mode: CpuMode,
+        memory: Option<u64>,
+    ) -> HostResult<Self> {
+        mode.check_target()?;
+        let memory = match mode {
+            #[cfg(host_hvf)]
+            CpuMode::HostHvf => hvf::memory(memory, super::memory::default_guest_memory)?,
+            _ => memory.unwrap_or_else(super::memory::default_guest_memory),
+        };
+        #[cfg(host_kvm)]
+        let accelerator = if mode == CpuMode::HostKvm {
+            Some(
+                kvm::spawn(executable, memory)
+                    .map_err(|e| e.context("Cannot initialize --host-kvm"))?,
+            )
+        } else {
+            None
+        };
+        #[cfg(not(host_kvm))]
+        let _ = executable;
         Ok(Self {
+            mode,
             memory,
-            accelerator: Some(accelerator),
+            #[cfg(host_kvm)]
+            accelerator,
         })
-    }
-
-    #[cfg(not(host_kvm))]
-    pub(crate) fn host_kvm(_: &Path, _: Option<u64>) -> HostResult<Self> {
-        crate::diagnostic::bail!("--host-kvm requires a Linux arm64 host");
     }
 }
 
@@ -96,9 +150,9 @@ pub(crate) struct RunOptions {
     pub(crate) tty: bool,
     pub(crate) stdin: bool,
     pub(crate) cpu: Cpu,
-    pub(crate) guest_kvm: bool,
+    pub(crate) minimal_devices: bool,
     pub(crate) disk: Option<u64>,
-    pub(crate) disk_fs: Option<DiskFs>,
+    pub(crate) disk_fs: Option<UpperFs>,
     pub(crate) disk_file: Option<PathBuf>,
     pub(crate) in_place: bool,
     pub(crate) gui: Option<GuiAddress>,
@@ -118,7 +172,7 @@ pub(crate) struct WorkerFiles {
     pub(crate) image: ImageSource,
     pub(crate) validation: Option<File>,
     pub(crate) spool: File,
-    pub(crate) writable_disk: File,
+    pub(crate) writable_disk: Option<File>,
     pub(crate) disks: Disks,
     pub(crate) stdin: File,
     pub(crate) tty: bool,
@@ -126,7 +180,10 @@ pub(crate) struct WorkerFiles {
     pub(crate) memory: u64,
     #[cfg(host_kvm)]
     pub(crate) host_kvm: Option<kvm::Devices>,
+    #[cfg(host_hvf)]
+    pub(crate) host_hvf: bool,
     pub(crate) guest_kvm: bool,
+    pub(crate) minimal_devices: bool,
     pub(crate) gui: Option<File>,
     pub(crate) event_log: Option<(File, WorkerReady)>,
     pub(crate) network_events: Option<File>,
@@ -284,7 +341,7 @@ pub(crate) fn build_layer(
         tty: false,
         stdin: false,
         cpu: Cpu::software(None),
-        guest_kvm: false,
+        minimal_devices: false,
         disk: None,
         disk_fs: None,
         disk_file: None,
@@ -312,7 +369,7 @@ fn launch_worker(
         tty,
         stdin: attach_input,
         cpu,
-        guest_kvm,
+        minimal_devices,
         disk,
         disk_fs,
         disk_file,
@@ -352,19 +409,28 @@ fn launch_worker(
     // Never bind a saved upper to an image name or digest. Choosing the
     // same lower on later runs is the caller's responsibility. Linux
     // decides whether the selected pair can be mounted together.
-    let (writable_disk, disk_fs) = match (in_place, &disk_file) {
-        (true, _) => (None, raw.or_invariant("Missing in-place filesystem")?),
+    let (writable_disk, upper) = match (in_place, &disk_file) {
+        (true, _) => (
+            None,
+            UpperFs::Disk(raw.or_invariant("Missing in-place filesystem")?),
+        ),
         (false, Some(path)) => {
-            let (file, fs) = super::disk::open(path, disk, disk_fs).map_err(|e| {
+            let selected = match disk_fs {
+                None => None,
+                Some(UpperFs::Disk(fs)) => Some(fs),
+                Some(UpperFs::Tmpfs) => crate::diagnostic::bail!("Cannot persist tmpfs"),
+            };
+            let (file, fs) = super::disk::open(path, disk, selected).map_err(|e| {
                 HostError::Io(e).context(format!("Opening guest disk {}", path.display()))
             })?;
-            (Some(file), fs)
+            (Some(file), UpperFs::Disk(fs))
         }
         (false, None) => {
-            let fs = disk_fs.unwrap_or_default();
-            let file = super::disk::create(disk.unwrap_or(super::disk::DEFAULT_DISK), fs)
+            let fs = disk_fs.unwrap_or(UpperFs::Disk(DiskFs::default()));
+            let file = fs
+                .temporary(disk)
                 .map_err(|e| HostError::Io(e).context("Creating the temporary guest disk"))?;
-            (Some(file), fs)
+            (file, fs)
         }
     };
     let event_log = match event_log {
@@ -401,12 +467,11 @@ fn launch_worker(
         .stdin(Stdio::from(OwnedFd::from(endpoint)))
         .arg(RUN_WORKER_COMMAND);
     worker.arg("--memory").arg(memory.to_string());
-    #[cfg(host_kvm)]
-    if bridge.is_some() {
-        worker.arg("--host-kvm");
+    if let Some(flag) = cpu.mode.worker_arg() {
+        worker.arg(flag);
     }
-    if guest_kvm {
-        worker.arg("--kvm");
+    if minimal_devices {
+        worker.arg("--minimal-devices");
     }
     if let Some(setup) = &external {
         worker.arg("--control");
@@ -471,19 +536,22 @@ fn launch_worker(
     drop(worker);
     let worker_ready = ready(&mut control)
         .map_err(|e| HostError::Io(e).context("Waiting for the isolated Kakuji worker"))?;
-    // An extra isolated prepare worker can overlap layer extraction with
-    // Linux boot. Keep profiling and control startup ordered: readiness and
-    // initial observations must follow successful image validation.
-    let loader = if profile.is_none()
-        && event_log.is_none()
-        && external.is_none()
+    // Idle images need no command. The streaming protocol requires one.
+    // Profiling and host KVM require a complete disk before the first
+    // instruction, but can still decompress multiple layers in parallel.
+    let overlap_boot = profile.is_none();
+    #[cfg(host_kvm)]
+    let overlap_boot = overlap_boot && bridge.is_none();
+    let loader = if !idle
         && raw.is_none()
         && let Some(image) = &image
         && crate::image::can_overlap(image)
     {
         // If the host cannot start another worker, keep the original
         // descriptors. A successful transfer is the final fallible step.
-        start_loader(executable, image, &spool).ok()
+        start_loader(executable, image, &spool, overlap_boot)
+            .ok()
+            .flatten()
     } else {
         None
     };
@@ -546,11 +614,18 @@ fn launch_worker(
             out as u8,
             err as u8,
             source,
-            encode(disk_fs),
+            match upper {
+                UpperFs::Disk(fs) => encode(fs),
+                UpperFs::Tmpfs => b't',
+            },
             raw.map_or(0, encode),
             mode as u8,
         ],
     )?;
+    if upper == UpperFs::Tmpfs {
+        // Zero leaves the size limit to Linux. No scratch image is sent.
+        io::Write::write_all(&mut control, &disk.unwrap_or(0).to_le_bytes())?;
+    }
     let staged_spool = loader
         .as_ref()
         .is_some_and(|l| l.inflater.is_some())
@@ -616,8 +691,10 @@ fn launch_worker(
         super::mount::serve(control, mounts)?;
     }
     drop(image);
-    // Start the control thread only after every worker descriptor is in
-    // place. From here on, join it on both success and failure.
+    // Start the control thread after sending every worker descriptor. It
+    // can negotiate the wire format immediately, even during extraction.
+    // The VM cannot service guest requests until it has validated the disk.
+    // From here on, join the thread on both success and failure.
     let server = match external {
         Some(setup) => Some(setup.start().map_err(HostError::Control)?),
         None => None,
@@ -705,10 +782,12 @@ fn start_inflater(
     Ok((child, ask))
 }
 
-fn start_loader(executable: &Path, image: &File, spool: &File) -> HostResult<(File, Loader)> {
-    let (read, write) = UnixStream::pair()?;
-    #[cfg(target_os = "macos")]
-    rustix::net::sockopt::set_socket_nosigpipe(&write, true)?;
+fn start_loader(
+    executable: &Path,
+    image: &File,
+    spool: &File,
+    overlap_boot: bool,
+) -> HostResult<Option<(File, Loader)>> {
     // Don't delay the Linux boot or the main extraction worker on a
     // two-core host. No image data is read by the helper until requested.
     let extra = if std::thread::available_parallelism().is_ok_and(|n| n.get() >= 3)
@@ -718,6 +797,12 @@ fn start_loader(executable: &Path, image: &File, spool: &File) -> HostResult<(Fi
     } else {
         None
     };
+    if extra.is_none() && !overlap_boot {
+        return Ok(None);
+    }
+    let (read, write) = UnixStream::pair()?;
+    #[cfg(target_os = "macos")]
+    rustix::net::sockopt::set_socket_nosigpipe(&write, true)?;
     let mode = if extra.is_some() {
         "--ahead"
     } else {
@@ -731,13 +816,13 @@ fn start_loader(executable: &Path, image: &File, spool: &File) -> HostResult<(Fi
         files.extend([spool.as_fd(), ask.as_fd()]);
     }
     send_files(&control, b'P', &files)?;
-    Ok((
+    Ok(Some((
         File::from(OwnedFd::from(read)),
         Loader {
             _primary: child,
             inflater: extra.map(|(c, _)| c),
         },
-    ))
+    )))
 }
 
 pub(crate) enum PrepareSource {
@@ -1144,33 +1229,52 @@ pub(crate) fn receive_worker_files(
     mounts: bool,
     control: bool,
     control_stdio: bool,
-    host_kvm: bool,
-    guest_kvm: bool,
+    cpu: CpuMode,
+    minimal_devices: bool,
 ) -> HostResult<WorkerFiles> {
     let tty = environment::worker_mode().or_invariant("Start a guest with kakuji run")?;
+    cpu.check_target()?;
+    let memory = memory.or_invariant("Missing memory limit from the launcher")?;
+    #[cfg(host_hvf)]
+    if cpu == CpuMode::HostHvf {
+        hvf::validate_memory(memory)?;
+    }
     #[cfg(target_os = "macos")]
     announce_worker_ready()?;
     let marker = if tty { b'T' } else { b'F' };
-    let memory = memory.or_invariant("Missing memory limit from the launcher")?;
     let [image, spool, writable_disk, stdin] = receive_files(marker)?;
     #[cfg(host_kvm)]
-    let host_kvm = if host_kvm {
+    let host_kvm = if cpu == CpuMode::HostKvm {
         Some(kvm::Devices::receive(io::stdin(), memory)?)
     } else {
         None
     };
-    #[cfg(not(host_kvm))]
-    ensure!(!host_kvm, "--host-kvm requires a Linux arm64 host");
     let mut modes = [0; 7];
     super::channel::Control.read_exact(&mut modes)?;
     let [readable, out, err, loading, fs, raw, mode] = modes;
     let decode = |fs| match fs {
-        b'e' => Some("ext4"),
-        b'b' => Some("btrfs"),
+        b'e' => Some(DiskFs::Ext4),
+        b'b' => Some(DiskFs::Btrfs),
         _ => None,
     };
+    let (upper, tmpfs_size) = if fs == b't' && mode == DiskMode::Temporary as u8 {
+        let mut bytes = [0; 8];
+        super::channel::Control.read_exact(&mut bytes)?;
+        let size = u64::from_le_bytes(bytes);
+        ensure!(
+            size == 0 || (super::disk::DISK_RANGE.contains(&size) && size.is_multiple_of(4096)),
+            "Invalid tmpfs size"
+        );
+        (UpperFs::Tmpfs, (size != 0).then_some(size))
+    } else {
+        (
+            UpperFs::Disk(decode(fs).or_invariant("Invalid guest disk filesystem")?),
+            None,
+        )
+    };
     let disks = Disks {
-        upper: decode(fs).or_invariant("Invalid guest disk filesystem")?,
+        upper,
+        tmpfs_size,
         raw: match raw {
             0 => None,
             _ if matches!(loading, 0 | 2) => {
@@ -1253,14 +1357,19 @@ pub(crate) fn receive_worker_files(
         image,
         validation,
         spool,
-        writable_disk,
+        // In single-disk modes this slot holds a spare copy of the spool.
+        writable_disk: (disks.mode != DiskMode::InPlace && upper != UpperFs::Tmpfs)
+            .then_some(writable_disk),
         disks,
         stdin,
         tty,
         memory,
         #[cfg(host_kvm)]
         host_kvm,
-        guest_kvm,
+        #[cfg(host_hvf)]
+        host_hvf: cpu == CpuMode::HostHvf,
+        guest_kvm: cpu == CpuMode::GuestKvm,
+        minimal_devices,
         event_log,
         network_events: receive_diagnostic(network_events, b'D')?,
         profile: receive_diagnostic(profile, b'S')?,

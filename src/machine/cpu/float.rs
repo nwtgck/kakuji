@@ -1,3 +1,8 @@
+#[path = "float/estimate.rs"]
+mod estimate;
+pub(super) use estimate::unsigned_estimate;
+#[path = "float/precision.rs"]
+mod precision;
 #[path = "float/rounding.rs"]
 mod rounding;
 use rounding::Arithmetic;
@@ -11,6 +16,7 @@ const DIVIDE_BY_ZERO: u32 = 1 << 1;
 const OVERFLOW: u32 = 1 << 2;
 const UNDERFLOW: u32 = 1 << 3;
 const INEXACT: u32 = 1 << 4;
+const INPUT_DENORMAL: u32 = 1 << 7;
 
 #[derive(Clone, Copy)]
 pub(super) enum Size {
@@ -80,6 +86,10 @@ impl Size {
 
     fn signaling_nan(self, bits: u64) -> bool {
         self.absolute(bits) > self.infinity() && bits & self.quiet_bit() == 0
+    }
+
+    fn subnormal(self, bits: u64) -> bool {
+        (1..(1 << self.fraction_bits())).contains(&self.absolute(bits))
     }
 
     pub(super) fn immediate(self, encoding: u64) -> u64 {
@@ -169,15 +179,7 @@ enum Operation {
         fraction: u8,
         rounding: Rounding,
     },
-    ConvertPrecision {
-        dst: usize,
-        source: usize,
-    },
-    ConvertVectorPrecision {
-        dst: usize,
-        source: usize,
-        upper: bool,
-    },
+    ConvertPrecision(precision::Conversion),
     SquareRoot {
         dst: usize,
         source: usize,
@@ -212,8 +214,12 @@ enum VectorOperation {
         rounding: Rounding,
     },
     Binary(Binary),
-    PairwiseAdd,
+    Pairwise(Binary),
     SquareRoot,
+    Estimate(estimate::Kind),
+    ReciprocalStep {
+        root: bool,
+    },
     FusedMultiply {
         subtract: bool,
     },
@@ -226,6 +232,8 @@ enum VectorComparison {
     Equal,
     AtLeast,
     Greater,
+    AbsoluteAtLeast,
+    AbsoluteGreater,
     AtMost,
     Less,
 }
@@ -246,6 +254,15 @@ enum Rounding {
 }
 
 impl Rounding {
+    fn overflow_to_infinity(self, negative: bool) -> bool {
+        match self {
+            Self::Even | Self::Away => true,
+            Self::Up => !negative,
+            Self::Down => negative,
+            Self::Zero => false,
+        }
+    }
+
     fn round(self, value: f64) -> f64 {
         match self {
             Self::Even => value.round_ties_even(),
@@ -260,6 +277,7 @@ impl Rounding {
 #[derive(Clone, Copy)]
 enum Binary {
     Multiply,
+    ExtendedMultiply,
     NegatedMultiply,
     Divide,
     Add,
@@ -295,6 +313,9 @@ pub(super) fn decode(word: u32) -> Option<Instruction> {
     {
         return Some(vector);
     }
+    if let Some(conversion) = precision::decode(word) {
+        return Some(conversion);
+    }
     let scalar_convert = simd_conversion_rounding((word & 0xdfbf_fc00) ^ 0x5000_0000);
     let scalar_difference = word & 0xffa0_fc00 == 0x7ea0_d400;
     let size = match (word >> 22)
@@ -310,21 +331,6 @@ pub(super) fn decode(word: u32) -> Option<Instruction> {
     let dst = (word & 31) as usize;
     let first = ((word >> 5) & 31) as usize;
     let second = ((word >> 16) & 31) as usize;
-    if matches!(word & 0xbfff_fc00, 0x0e61_6800 | 0x0e61_7800) {
-        return Some(Instruction {
-            word,
-            size: if word & (1 << 12) == 0 {
-                Size::Double
-            } else {
-                Size::Single
-            },
-            operation: Operation::ConvertVectorPrecision {
-                dst,
-                source: first,
-                upper: word & (1 << 30) != 0,
-            },
-        });
-    }
     let unsigned = match word >> 24 {
         0x5e | 0x7e => word & (1 << 29) != 0,
         _ => word & (1 << 16) != 0,
@@ -357,8 +363,6 @@ pub(super) fn decode(word: u32) -> Option<Instruction> {
             unsigned,
             fraction,
         }
-    } else if matches!(word & 0xffff_fc00, 0x1e22_c000 | 0x1e62_4000) {
-        Operation::ConvertPrecision { dst, source: first }
     } else if word & 0xffbf_fc00 == 0x1e21_c000 {
         Operation::SquareRoot { dst, source: first }
     } else if word & 0xffa0_fc07 == 0x1e20_2000 {
@@ -498,10 +502,36 @@ fn simd_conversion_rounding(encoding: u32) -> Option<Rounding> {
 
 fn decode_vector(word: u32) -> Option<Instruction> {
     let unsigned = word & (1 << 29) != 0;
-    let scalar_pair = word & 0xffbf_fc00 == 0x7e30_d800;
-    let scalar_compare = matches!(word & 0xffa0_fc00, 0x5e20_e400 | 0x7e20_e400 | 0x7ea0_e400);
-    let arithmetic = (word & 0xbfa0_fc00) & !(u32::from(scalar_compare) << 28);
-    let operation = match word & 0x9fbf_fc00 {
+    let extremum = Binary::Extremum {
+        minimum: word & (1 << 23) != 0,
+        prefer_number: word & (1 << 12) == 0,
+    };
+    let scalar_pair = match word & 0xffbf_fc00 {
+        0x7e30_d800 => Some(Binary::Add),
+        0x7e30_f800 | 0x7eb0_f800 | 0x7e30_c800 | 0x7eb0_c800 => Some(extremum),
+        _ => None,
+    };
+    let scalar_estimate = matches!(word & 0xffbf_fc00, 0x5ea1_d800 | 0x7ea1_d800 | 0x5ea1_f800);
+    let scalar_binary = matches!(
+        word & 0xffa0_fc00,
+        0x5e20_e400
+            | 0x7e20_e400
+            | 0x7ea0_e400
+            | 0x7e20_ec00
+            | 0x7ea0_ec00
+            | 0x5e20_dc00
+            | 0x5e20_fc00
+            | 0x5ea0_fc00
+    );
+    let arithmetic = (word & 0xbfa0_fc00) & !(u32::from(scalar_binary) << 28);
+    let unary = (word & 0x9fbf_fc00) & !(u32::from(scalar_estimate) << 28);
+    let operation = match unary {
+        0x0ea1_d800 => VectorOperation::Estimate(if unsigned {
+            estimate::Kind::ReciprocalRoot
+        } else {
+            estimate::Kind::Reciprocal
+        }),
+        0x0ea1_f800 if scalar_estimate => VectorOperation::Estimate(estimate::Kind::Exponent),
         0x0ea1_f800 if unsigned => VectorOperation::SquareRoot,
         0x0e21_d800 => VectorOperation::ConvertInt {
             unsigned,
@@ -532,25 +562,30 @@ fn decode_vector(word: u32) -> Option<Instruction> {
         }),
         _ => match arithmetic {
             0x0e20_d400 => VectorOperation::Binary(Binary::Add),
-            0x2e20_d400 => VectorOperation::PairwiseAdd,
+            0x2e20_d400 => VectorOperation::Pairwise(Binary::Add),
             0x0ea0_d400 => VectorOperation::Binary(Binary::Subtract),
             0x2e20_dc00 => VectorOperation::Binary(Binary::Multiply),
+            0x0e20_dc00 => VectorOperation::Binary(Binary::ExtendedMultiply),
+            0x0e20_fc00 | 0x0ea0_fc00 => VectorOperation::ReciprocalStep {
+                root: word & (1 << 23) != 0,
+            },
             0x2e20_fc00 => VectorOperation::Binary(Binary::Divide),
             0x2ea0_d400 => VectorOperation::Binary(Binary::AbsoluteDifference),
             0x0e20_cc00 | 0x0ea0_cc00 => VectorOperation::FusedMultiply {
                 subtract: word & (1 << 23) != 0,
             },
-            kind @ (0x0e20_f400 | 0x0ea0_f400 | 0x0e20_c400 | 0x0ea0_c400) => {
-                VectorOperation::Binary(Binary::Extremum {
-                    minimum: kind & (1 << 23) != 0,
-                    prefer_number: kind & (1 << 12) == 0,
-                })
+            0x0e20_f400 | 0x0ea0_f400 | 0x0e20_c400 | 0x0ea0_c400 => {
+                VectorOperation::Binary(extremum)
             }
             0x0e20_e400 => VectorOperation::Compare(VectorComparison::Equal),
             0x2e20_e400 => VectorOperation::Compare(VectorComparison::AtLeast),
             0x2ea0_e400 => VectorOperation::Compare(VectorComparison::Greater),
-            _ if scalar_pair => VectorOperation::PairwiseAdd,
-            _ => return None,
+            0x2e20_ec00 => VectorOperation::Compare(VectorComparison::AbsoluteAtLeast),
+            0x2ea0_ec00 => VectorOperation::Compare(VectorComparison::AbsoluteGreater),
+            0x2e20_f400 | 0x2ea0_f400 | 0x2e20_c400 | 0x2ea0_c400 => {
+                VectorOperation::Pairwise(extremum)
+            }
+            _ => VectorOperation::Pairwise(scalar_pair?),
         },
     };
     let full = word & (1 << 30) != 0;
@@ -570,7 +605,7 @@ fn decode_vector(word: u32) -> Option<Instruction> {
             first: ((word >> 5) & 31) as usize,
             second: Some(((word >> 16) & 31) as u8),
             second_element: None,
-            elements: if scalar_pair || scalar_compare {
+            elements: if scalar_pair.is_some() || scalar_binary || scalar_estimate {
                 1
             } else {
                 elements
@@ -583,6 +618,7 @@ fn decode_vector(word: u32) -> Option<Instruction> {
 fn decode_indexed(word: u32) -> Option<Instruction> {
     let operation = match word & 0xaf80_f400 {
         0x0f80_9000 => VectorOperation::Binary(Binary::Multiply),
+        0x2f80_9000 => VectorOperation::Binary(Binary::ExtendedMultiply),
         0x0f80_1000 => VectorOperation::FusedMultiply { subtract: false },
         0x0f80_5000 => VectorOperation::FusedMultiply { subtract: true },
         _ => return None,
@@ -661,6 +697,7 @@ fn decode_simd_fixed(word: u32) -> Option<Instruction> {
     let full = word & (1 << 30) != 0;
     let immediate = ((word >> 16) & 127) as u8;
     let (size, width, elements) = match immediate {
+        32..64 if scalar && full => (Size::Single, 32, 1),
         32..64 if !scalar => (Size::Single, 32, if full { 4 } else { 2 }),
         64..=127 if full => (Size::Double, 64, if scalar { 1 } else { 2 }),
         _ => return None,
@@ -707,18 +744,21 @@ pub(super) fn step(regs: &mut Registers, instruction: Instruction) -> Result<(),
             use super::vector::lane;
 
             let values = regs.simd[source];
+            let operation = Binary::Extremum {
+                minimum,
+                prefer_number,
+            };
             let pair = |left, right| {
-                extremum(
-                    size,
+                binary_operation(
+                    fp,
                     lane(values, left, 32),
                     lane(values, right, 32),
-                    minimum,
-                    prefer_number,
+                    operation,
                 )
             };
             let (low, low_flags) = pair(0, 1);
             let (high, high_flags) = pair(2, 3);
-            let (result, flags) = extremum(size, low, high, minimum, prefer_number);
+            let (result, flags) = binary_operation(fp, low, high, operation);
             regs.simd[dst] = [result, 0];
             regs.fpsr |= low_flags | high_flags | flags;
         }
@@ -773,8 +813,8 @@ pub(super) fn step(regs: &mut Registers, instruction: Instruction) -> Result<(),
                 regs.nzcv = u32::from(otherwise) << 28;
                 return Ok(());
             }
-            let left = regs.simd[first][0];
-            let right = second.map_or(0, |reg| regs.simd[reg][0]);
+            let left = fp.input(regs.simd[first][0], &mut regs.fpsr);
+            let right = fp.input(second.map_or(0, |reg| regs.simd[reg][0]), &mut regs.fpsr);
             regs.nzcv = match size.compare(left, right) {
                 Some(Ordering::Less) => 0b1000,
                 Some(Ordering::Equal) => 0b0110,
@@ -825,14 +865,8 @@ pub(super) fn step(regs: &mut Registers, instruction: Instruction) -> Result<(),
             fraction,
             rounding,
         } => {
-            let (result, flags) = convert_to_integer(
-                size,
-                regs.simd[source][0],
-                wide,
-                unsigned,
-                fraction,
-                rounding,
-            );
+            let (result, flags) =
+                convert_to_integer(fp, regs.simd[source][0], wide, unsigned, fraction, rounding);
             regs.fpsr |= flags;
             if general {
                 if let Some(target) = regs.x.get_mut(dst) {
@@ -842,38 +876,11 @@ pub(super) fn step(regs: &mut Registers, instruction: Instruction) -> Result<(),
                 regs.simd[dst] = [result, 0];
             }
         }
-        Operation::ConvertPrecision { dst, source } => {
-            let (result, flags) = convert_precision(fp, regs.simd[source][0]);
-            regs.simd[dst] = [result, 0];
-            regs.fpsr |= flags;
-        }
+        Operation::ConvertPrecision(conversion) => conversion.execute(fp, regs),
         Operation::SquareRoot { dst, source } => {
             let (result, flags) = square_root(fp, regs.simd[source][0]);
             regs.simd[dst] = [result, 0];
             regs.fpsr |= flags;
-        }
-        Operation::ConvertVectorPrecision { dst, source, upper } => {
-            use super::vector::{lane, put_lane};
-
-            let input = regs.simd[source];
-            let mut result = [0; 2];
-            let offset = if upper { 2 } else { 0 };
-            let (source_bits, target_bits, start_in, start_out) = match size {
-                Size::Single => (32, 64, offset, 0),
-                Size::Double => {
-                    if upper {
-                        result[0] = regs.simd[dst][0];
-                    }
-                    (64, 32, 0, offset)
-                }
-            };
-            for element in 0..2 {
-                let (bits, flags) =
-                    convert_precision(fp, lane(input, start_in + element, source_bits));
-                put_lane(&mut result, start_out + element, target_bits, bits);
-                regs.fpsr |= flags;
-            }
-            regs.simd[dst] = result;
         }
         Operation::Select {
             dst,
@@ -949,44 +956,60 @@ fn vector_operation(
                 unsigned,
                 fraction,
                 rounding,
-            } => convert_to_integer(size, left, wide, unsigned, fraction, rounding),
+            } => convert_to_integer(fp, left, wide, unsigned, fraction, rounding),
             VectorOperation::Binary(operation) => binary_operation(fp, left, right, operation),
-            VectorOperation::PairwiseAdd => {
+            VectorOperation::Pairwise(operation) => {
                 let pairs = elements.div_ceil(2);
                 let source = if index < pairs { first } else { second };
                 let pair = (index % pairs) * 2;
-                add(
+                binary_operation(
                     fp,
                     lane(source, pair, bits),
                     lane(source, pair + 1, bits),
-                    false,
+                    operation,
                 )
             }
             VectorOperation::SquareRoot => square_root(fp, left),
+            VectorOperation::Estimate(kind) => estimate::estimate(fp, left, kind),
+            VectorOperation::ReciprocalStep { root } => estimate::step(fp, left, right, root),
             VectorOperation::FusedMultiply { subtract } => {
                 let left = left ^ if subtract { size.sign_bit() } else { 0 };
                 fused_multiply_add(fp, left, right, lane(previous, index, bits))
             }
             VectorOperation::Round(rounding) => round_float(fp, left, rounding),
-            VectorOperation::Compare(comparison) => match size.compare(left, right) {
-                Some(order) => {
-                    let matched = match comparison {
-                        VectorComparison::Equal => order.is_eq(),
-                        VectorComparison::AtLeast => order.is_ge(),
-                        VectorComparison::Greater => order.is_gt(),
-                        VectorComparison::AtMost => order.is_le(),
-                        VectorComparison::Less => order.is_lt(),
-                    };
-                    (if matched { u64::MAX } else { 0 }, 0)
+            VectorOperation::Compare(comparison) => {
+                let left = fp.input(left, &mut flags);
+                let right = fp.input(right, &mut flags);
+                let order = match comparison {
+                    VectorComparison::AbsoluteAtLeast | VectorComparison::AbsoluteGreater => {
+                        size.compare(size.absolute(left), size.absolute(right))
+                    }
+                    _ => size.compare(left, right),
+                };
+                match order {
+                    Some(order) => {
+                        let matched = match comparison {
+                            VectorComparison::Equal => order.is_eq(),
+                            VectorComparison::AtLeast | VectorComparison::AbsoluteAtLeast => {
+                                order.is_ge()
+                            }
+                            VectorComparison::Greater | VectorComparison::AbsoluteGreater => {
+                                order.is_gt()
+                            }
+                            VectorComparison::AtMost => order.is_le(),
+                            VectorComparison::Less => order.is_lt(),
+                        };
+                        (if matched { u64::MAX } else { 0 }, 0)
+                    }
+                    None if !matches!(comparison, VectorComparison::Equal)
+                        || size.signaling_nan(left)
+                        || size.signaling_nan(right) =>
+                    {
+                        (0, INVALID)
+                    }
+                    None => (0, 0),
                 }
-                None if !matches!(comparison, VectorComparison::Equal)
-                    || size.signaling_nan(left)
-                    || size.signaling_nan(right) =>
-                {
-                    (0, INVALID)
-                }
-                None => (0, 0),
-            },
+            }
         };
         put_lane(&mut result, index, bits, value);
         flags |= exceptions;
@@ -995,24 +1018,36 @@ fn vector_operation(
 }
 
 fn binary_operation(fp: Arithmetic, left: u64, right: u64, operation: Binary) -> (u64, u32) {
-    let size = fp.size;
-    match operation {
-        Binary::Multiply => multiply(fp, left, right),
-        Binary::NegatedMultiply => {
-            let (product, flags) = multiply(fp, left, right);
-            (product ^ size.sign_bit(), flags)
+    let (bits, flags) = fp.evaluate([left, right], |[left, right]| match operation {
+        Binary::Multiply | Binary::NegatedMultiply => multiply(fp, left, right),
+        Binary::ExtendedMultiply => {
+            let size = fp.size;
+            let a = size.absolute(left);
+            let b = size.absolute(right);
+            // FMULX produces signed 2.0 for zero times infinity.
+            if (a == 0 && b == size.infinity()) || (a == size.infinity() && b == 0) {
+                (((left ^ right) & size.sign_bit()) | size.from_f64(2.0), 0)
+            } else {
+                multiply(fp, left, right)
+            }
         }
         Binary::Divide => divide(fp, left, right),
         Binary::Add => add(fp, left, right, false),
         Binary::Subtract => add(fp, left, right, true),
         Binary::AbsoluteDifference => {
             let (result, flags) = add(fp, left, right, true);
-            (size.absolute(result), flags)
+            (fp.size.absolute(result), flags)
         }
         Binary::Extremum {
             minimum,
             prefer_number,
-        } => extremum(size, left, right, minimum, prefer_number),
+        } => extremum(fp.size, left, right, minimum, prefer_number),
+    });
+    // FNMUL negates even the default NaN after the multiplication.
+    if matches!(operation, Binary::NegatedMultiply) {
+        (bits ^ fp.size.sign_bit(), flags)
+    } else {
+        (bits, flags)
     }
 }
 
@@ -1057,7 +1092,7 @@ fn convert_integer(
 }
 
 fn convert_to_integer(
-    size: Size,
+    fp: Arithmetic,
     bits: u64,
     wide: bool,
     unsigned: bool,
@@ -1066,7 +1101,7 @@ fn convert_to_integer(
 ) -> (u64, u32) {
     let mut flags = 0;
     let scale = f64::from_bits((1023 + u64::from(fraction)) << 52);
-    let value = size.to_f64(bits) * scale;
+    let value = fp.size.to_f64(fp.input(bits, &mut flags)) * scale;
     let rounded = rounding.round(value);
     let (result, upper) = match (wide, unsigned) {
         (true, true) => (rounded as u64, 18_446_744_073_709_551_616.0),
@@ -1089,17 +1124,22 @@ fn round_float(fp: Arithmetic, bits: u64, rounding: IntegralRounding) -> (u64, u
         IntegralRounding::Fixed(mode) => (mode, false),
         IntegralRounding::Current { exact } => (fp.mode, exact),
     };
-    if let Some(nan) = propagate_nan(size, bits, 0) {
-        nan
-    } else {
+    fp.evaluate([bits], |[bits]| {
+        if let Some(nan) = propagate_nan(size, bits, 0) {
+            return nan;
+        }
         let value = size.to_f64(bits);
         let result = rounding.round(value);
         let flags = if exact && value != result { INEXACT } else { 0 };
         (size.from_f64(result), flags)
-    }
+    })
 }
 
 fn square_root(fp: Arithmetic, bits: u64) -> (u64, u32) {
+    fp.evaluate([bits], |[bits]| rounded_square_root(fp, bits))
+}
+
+fn rounded_square_root(fp: Arithmetic, bits: u64) -> (u64, u32) {
     let size = fp.size;
     let bits = size.scalar(bits);
     if let Some(nan) = propagate_nan(size, bits, 0) {
@@ -1121,50 +1161,6 @@ fn square_root(fp: Arithmetic, bits: u64) -> (u64, u32) {
         && 2 * root_exponent == input_exponent;
     fp.adjust((result, if exact { 0 } else { INEXACT }), |rounded| {
         Term::from_bits(size, bits).compare_magnitude(rounded.product(rounded))
-    })
-}
-
-fn convert_precision(fp: Arithmetic, bits: u64) -> (u64, u32) {
-    let source = fp.size;
-    let target = match source {
-        Size::Single => Size::Double,
-        Size::Double => Size::Single,
-    };
-    let magnitude = source.absolute(bits);
-    if magnitude > source.infinity() {
-        let sign = if bits & source.sign_bit() != 0 {
-            target.sign_bit()
-        } else {
-            0
-        };
-        let payload = magnitude - source.infinity();
-        let payload = match source {
-            Size::Single => payload << (target.fraction_bits() - source.fraction_bits()),
-            Size::Double => payload >> (source.fraction_bits() - target.fraction_bits()),
-        };
-        let flags = if source.signaling_nan(bits) {
-            INVALID
-        } else {
-            0
-        };
-        return (
-            sign | target.infinity() | target.quiet_bit() | payload,
-            flags,
-        );
-    }
-    let value = source.to_f64(bits);
-    let result = target.from_f64(value);
-    let flags = if target.to_f64(result) == value {
-        0
-    } else if target.absolute(result) == target.infinity() {
-        OVERFLOW | INEXACT
-    } else if value.abs() < target.to_f64(1 << target.fraction_bits()) {
-        UNDERFLOW | INEXACT
-    } else {
-        INEXACT
-    };
-    Arithmetic { size: target, ..fp }.adjust((result, flags), |rounded| {
-        Term::from_bits(source, bits).compare_magnitude(rounded)
     })
 }
 
@@ -1276,6 +1272,12 @@ fn residual_sign(product: Term, addend: Term, rounded: Term) -> Ordering {
 }
 
 fn fused_multiply_add(fp: Arithmetic, left: u64, right: u64, addend: u64) -> (u64, u32) {
+    fp.evaluate([left, right, addend], |[left, right, addend]| {
+        rounded_fused(fp, left, right, addend)
+    })
+}
+
+fn rounded_fused(fp: Arithmetic, left: u64, right: u64, addend: u64) -> (u64, u32) {
     let size = fp.size;
     let nearest = nearest_fused(size, left, right, addend);
     fp.sum(nearest, left ^ right, addend, || {

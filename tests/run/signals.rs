@@ -688,13 +688,18 @@ def create():
         assert os.read(release, 1) == b'x'
         info = signal.sigtimedwait({sig}, 1)
         os._exit(71 if info and info.si_pid == os.getppid() else 91)
-    assert os.read(ready, 1) == b'r'
     results.append(child)
+    os.close(notify)
+    assert os.read(ready, 1) == b'r'
 creator = threading.Thread(target=create)
 creator.start()
 creator.join()
 os.write(finish, b'x')
 child = results[-1]
+# join() can return before Linux reparents the child. Observe its exit
+# after PDEATHSIG without reaping it, then check ownership with WNOTHREAD.
+status = os.waitid(os.P_PID, child, os.WEXITED | os.WNOWAIT)
+assert status.si_code == os.CLD_EXITED and status.si_status == 71, status
 assert os.waitpid(child, WNOTHREAD) == (child, 71 << 8)
 "#;
     let output = run(

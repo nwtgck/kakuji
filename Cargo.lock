@@ -32,6 +32,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
+name = "applevisor"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "139a0fe60afd3e8c3a42fc0265caf4eb04b84a8b760623f7a6229174c18e4e36"
+dependencies = [
+ "applevisor-sys",
+]
+
+[[package]]
+name = "applevisor-sys"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "14ae37676989768c5b21414857b782a5e513d93129cda34854f5f78c423a63be"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -478,9 +496,10 @@ dependencies = [
 
 [[package]]
 name = "kakuji"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
+ "applevisor",
  "base64",
  "cc",
  "clap",
@@ -491,6 +510,7 @@ dependencies = [
  "graviola",
  "httparse",
  "memmap2",
+ "nix",
  "portable-pty",
  "proc-macro2",
  "rustix",
