@@ -55,7 +55,7 @@ impl Distributor {
         }
     }
 
-    #[cfg(host_kvm)]
+    #[cfg(any(host_kvm, host_hvf))]
     pub fn level_lines(&self) -> u32 {
         self.lines
     }

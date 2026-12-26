@@ -25,7 +25,7 @@ fn a_cached_zero_page_observes_its_first_write_and_release_without_a_remap() {
         .write(REGION, &0x9100_0400u32.to_le_bytes())
         .unwrap(); // add x0, x0, #1
     assert_eq!(fetch(&mut cpu), (LOW + 4, 1));
-    cpu.bytes.release(REGION..2 * REGION);
+    cpu.bytes.release(REGION..2 * REGION).unwrap();
     assert_eq!(fetch(&mut cpu), (LOW, 1));
 }
 

@@ -34,6 +34,10 @@ crosvm-kvm = { path = "third-party/crosvm-kvm" }
 [target.'cfg(target_os = "macos")'.dependencies]
 nix = { version = "0.28", default-features = false, features = ["event"] }
 
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+applevisor = { version = "=1.0.0", default-features = false, features = ["macos-15-0"] }
+rustix = { version = "1", features = ["system"] }
+
 [build-dependencies]
 cc = "1"
 

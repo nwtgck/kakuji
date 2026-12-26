@@ -16,12 +16,20 @@ fn main() -> io::Result<()> {
         "no_page_cache",
         "no_decode_cache",
         "host_kvm",
+        "host_hvf",
     ] {
         println!("cargo:rustc-check-cfg=cfg({setting})");
     }
     println!("cargo:rustc-cfg=kernel_translation");
-    if target_os == "linux" && env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
-        println!("cargo:rustc-cfg=host_kvm");
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
+        if target_os == "linux" {
+            println!("cargo:rustc-cfg=host_kvm");
+        } else if target_os == "macos" {
+            println!("cargo:rustc-cfg=host_hvf");
+            // The virtual GIC requires macOS 15. Older systems must still be
+            // able to load the executable and use the default software CPU.
+            println!("cargo:rustc-link-arg=-Wl,-weak_framework,Hypervisor");
+        }
     }
     let root = PathBuf::from(
         env::var_os("CARGO_MANIFEST_DIR")

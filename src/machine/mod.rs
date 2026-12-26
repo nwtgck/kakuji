@@ -42,6 +42,9 @@ pub(crate) enum MachineError {
     #[cfg(host_kvm)]
     #[error("Host KVM stopped: {reason}. Guest console: {status}")]
     Kvm { reason: String, status: String },
+    #[cfg(host_hvf)]
+    #[error("Apple Hypervisor: {0}")]
+    Hvf(String),
     #[error("Initializing guest RAM: {0}")]
     InitialRam(String),
     #[error("Invalid boot data: {0}")]
@@ -91,6 +94,14 @@ enum BootDisk {
     Ready(block::Block),
     #[cfg(unix)]
     Pending(image::Stream),
+}
+
+enum BootCpu {
+    Software,
+    #[cfg(host_kvm)]
+    Kvm(crate::host::process::kvm::Bus),
+    #[cfg(host_hvf)]
+    Hvf(aarch64::hvf::Cpu),
 }
 
 fn launch_image(
@@ -203,21 +214,28 @@ fn launch_image(
         if files.guest_kvm {
             machine.enable_el2();
         }
-        Ok::<_, MachineError>(machine)
+        Ok::<_, MachineError>((machine, BootCpu::Software))
     };
     #[cfg(host_kvm)]
-    let (mut machine, bus) = match files.host_kvm {
-        None => (direct()?, None),
+    let (mut machine, cpu) = match files.host_kvm {
+        None => direct()?,
         Some(devices) => {
             let board = build(boot::Board::Kvm { v3: devices.v3 })?;
             let bytes = ram::Ram::shared(devices.ram, memory as usize);
             let machine = aarch64::Interpreter::with_memory(LINUX_IMAGE, &board, &initrd, bytes)
                 .map_err(|e| MachineError::InitialRam(e.to_string()))?;
-            (machine, Some(devices.bus))
+            (machine, BootCpu::Kvm(devices.bus))
         }
     };
-    #[cfg(not(host_kvm))]
-    let mut machine = direct()?;
+    #[cfg(host_hvf)]
+    let (mut machine, cpu) = if files.host_hvf {
+        let (machine, cpu) = aarch64::hvf::create(memory, &initrd, build)?;
+        (machine, BootCpu::Hvf(cpu))
+    } else {
+        direct()?
+    };
+    #[cfg(not(any(host_kvm, host_hvf)))]
+    let (mut machine, cpu) = direct()?;
     drop((launch, initrd));
     if let Some(writable) = files.writable_disk {
         machine.writable_disk = Some(
@@ -238,21 +256,20 @@ fn launch_image(
     if !files.mounts.is_empty() || input.is_some() {
         machine.shares = Some(Box::new(shares::Device::new(files.mounts, input)));
     }
-    // Count full image validation in setup_us. On a bad layer there must
-    // be no profile.ready record and no guest instructions in the profile.
+    // Hardware CPUs may skip the software validation boundary. Profiling
+    // must also count full validation in setup_us and must not emit a
+    // profile.ready record or execute any instructions for a bad layer.
     #[cfg(unix)]
-    if diagnostics.profiling() {
+    if diagnostics.profiling() || !matches!(cpu, BootCpu::Software) {
         machine.attach_pending()?;
     }
-    #[cfg(host_kvm)]
-    let result = if let Some(bus) = bus {
-        machine.attach_pending()?;
-        machine.boot_kvm(console, diagnostics, bus)
-    } else {
-        machine.boot(console, diagnostics)
+    let result = match cpu {
+        BootCpu::Software => machine.boot(console, diagnostics),
+        #[cfg(host_kvm)]
+        BootCpu::Kvm(bus) => machine.boot_kvm(console, diagnostics, bus),
+        #[cfg(host_hvf)]
+        BootCpu::Hvf(cpu) => machine.boot_hvf(console, diagnostics, cpu),
     };
-    #[cfg(not(host_kvm))]
-    let result = machine.boot(console, diagnostics);
     // Even an early CPU failure must not hide a bad image.
     #[cfg(unix)]
     machine.attach_pending()?;

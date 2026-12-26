@@ -13,6 +13,9 @@ use std::io::Write;
 #[cfg(not(kakuji_probe))]
 #[path = "batch.rs"]
 mod batch;
+#[cfg(all(any(host_hvf, test), not(kakuji_probe)))]
+#[path = "hvf.rs"]
+pub(super) mod hvf;
 #[cfg(host_kvm)]
 #[path = "kvm.rs"]
 mod kvm;
@@ -1152,6 +1155,13 @@ impl Interpreter {
         let log = String::from_utf8_lossy(&self.boot_log);
         let tail = log.lines().rev().take(4).collect::<Vec<_>>();
         let status = tail.into_iter().rev().collect::<Vec<_>>().join(" | ");
+        #[cfg(host_hvf)]
+        if self.bytes.is_hvf() {
+            return super::MachineError::Hvf(format!(
+                "{error}. Guest console: {}",
+                status.escape_default()
+            ));
+        }
         #[cfg(host_kvm)]
         if self.bytes.is_shared() {
             return super::MachineError::Kvm {

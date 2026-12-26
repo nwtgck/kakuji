@@ -36,6 +36,9 @@ pub(super) struct CpuArgs {
     /// Run the guest using the host's /dev/kvm (Linux arm64 hosts only).
     #[arg(long, conflicts_with_all = ["guest_kvm", "profile"])]
     pub(super) host_kvm: bool,
+    /// Use Hypervisor.framework on Apple silicon (macOS 15 or later). Requires a 16 KiB multiple for --memory.
+    #[arg(long, conflicts_with_all = ["host_kvm", "guest_kvm", "profile"])]
+    pub(super) host_hvf: bool,
     /// Skip devices that slow startup (currently /dev/tty1 through /dev/tty63 and virtual Wi-Fi radios).
     /// PTYs still work. The list may change in minor or patch releases.
     #[arg(long)]

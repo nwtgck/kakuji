@@ -78,6 +78,8 @@ enum Stop {
     Mapping(std::io::Error),
     #[cfg(host_kvm)]
     Kvm(std::io::Error),
+    #[cfg(host_hvf)]
+    Hvf(std::io::Error),
     #[cfg(all(unix, not(kakuji_probe)))]
     Loading(Box<MachineError>),
     #[cfg(all(unix, not(kakuji_probe)))]
@@ -100,6 +102,8 @@ impl std::fmt::Display for Stop {
             Self::Mapping(e) => write!(f, "mapping guest memory: {e}"),
             #[cfg(host_kvm)]
             Self::Kvm(e) => write!(f, "communicating with the KVM CPU: {e}"),
+            #[cfg(host_hvf)]
+            Self::Hvf(e) => write!(f, "running the Hypervisor.framework CPU: {e}"),
             #[cfg(all(unix, not(kakuji_probe)))]
             Self::ShareNotification(e) => write!(f, "reading shared filesystem notifications: {e}"),
             Self::Serial(e) => write!(f, "serial output failed: {e}"),

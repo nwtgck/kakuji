@@ -41,6 +41,8 @@ use super::gui::{GuiAddress, GuiListener};
 use super::terminal::Terminal;
 use super::volume::UpperFs;
 
+#[cfg(any(host_hvf, test))]
+mod hvf;
 #[cfg(host_kvm)]
 pub(crate) mod kvm;
 #[cfg(test)]
@@ -52,9 +54,45 @@ pub(crate) const RUN_WORKER_COMMAND: &str = "__run-worker";
 pub(crate) const PREPARE_WORKER_COMMAND: &str = "__prepare-worker";
 const WORKER_FD_COUNT: usize = 5;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CpuMode {
+    Software,
+    GuestKvm,
+    HostKvm,
+    HostHvf,
+}
+
+impl CpuMode {
+    fn check_target(self) -> HostResult<()> {
+        match self {
+            Self::Software | Self::GuestKvm => {}
+            Self::HostKvm => ensure!(cfg!(host_kvm), "--host-kvm requires a Linux arm64 host"),
+            Self::HostHvf => {
+                // Check both the public launcher and the internal worker
+                // before calling any framework symbol introduced in macOS 15.
+                #[cfg(host_hvf)]
+                hvf::check_version(rustix::system::uname().release().to_bytes())?;
+                #[cfg(not(host_hvf))]
+                crate::diagnostic::bail!("--host-hvf requires Apple silicon and macOS 15 or later");
+            }
+        }
+        Ok(())
+    }
+
+    fn worker_arg(self) -> Option<&'static str> {
+        match self {
+            Self::Software => None,
+            Self::GuestKvm => Some("--kvm"),
+            Self::HostKvm => Some("--host-kvm"),
+            Self::HostHvf => Some("--host-hvf"),
+        }
+    }
+}
+
 // Keep the vCPU and the memory size it was created with together. A software
-// guest never probes /dev/kvm or starts a CPU companion.
+// guest never probes a hardware backend or starts a CPU companion.
 pub(crate) struct Cpu {
+    mode: CpuMode,
     memory: u64,
     #[cfg(host_kvm)]
     accelerator: Option<(RunProcess, kvm::Devices)>,
@@ -63,29 +101,44 @@ pub(crate) struct Cpu {
 impl Cpu {
     pub(crate) fn software(memory: Option<u64>) -> Self {
         Self {
+            mode: CpuMode::Software,
             memory: memory.unwrap_or_else(super::memory::default_guest_memory),
             #[cfg(host_kvm)]
             accelerator: None,
         }
     }
 
-    // An explicit --host-kvm request must either succeed or report why it
-    // failed. If automatic selection returns, fall back to software when
-    // initialization is denied, even if /dev/kvm exists. Decide before boot.
-    #[cfg(host_kvm)]
-    pub(crate) fn host_kvm(executable: &Path, memory: Option<u64>) -> HostResult<Self> {
-        let memory = memory.unwrap_or_else(super::memory::default_guest_memory);
-        let accelerator = kvm::spawn(executable, memory)
-            .map_err(|e| e.context("Cannot initialize --host-kvm"))?;
+    // Explicit acceleration must either succeed or report why it failed.
+    // If automatic selection returns, fall back to software when initialization
+    // is denied, even if /dev/kvm exists. Decide before boot.
+    pub(crate) fn prepare(
+        executable: &Path,
+        mode: CpuMode,
+        memory: Option<u64>,
+    ) -> HostResult<Self> {
+        mode.check_target()?;
+        let memory = match mode {
+            #[cfg(host_hvf)]
+            CpuMode::HostHvf => hvf::memory(memory, super::memory::default_guest_memory)?,
+            _ => memory.unwrap_or_else(super::memory::default_guest_memory),
+        };
+        #[cfg(host_kvm)]
+        let accelerator = if mode == CpuMode::HostKvm {
+            Some(
+                kvm::spawn(executable, memory)
+                    .map_err(|e| e.context("Cannot initialize --host-kvm"))?,
+            )
+        } else {
+            None
+        };
+        #[cfg(not(host_kvm))]
+        let _ = executable;
         Ok(Self {
+            mode,
             memory,
-            accelerator: Some(accelerator),
+            #[cfg(host_kvm)]
+            accelerator,
         })
-    }
-
-    #[cfg(not(host_kvm))]
-    pub(crate) fn host_kvm(_: &Path, _: Option<u64>) -> HostResult<Self> {
-        crate::diagnostic::bail!("--host-kvm requires a Linux arm64 host");
     }
 }
 
@@ -97,7 +150,6 @@ pub(crate) struct RunOptions {
     pub(crate) tty: bool,
     pub(crate) stdin: bool,
     pub(crate) cpu: Cpu,
-    pub(crate) guest_kvm: bool,
     pub(crate) minimal_devices: bool,
     pub(crate) disk: Option<u64>,
     pub(crate) disk_fs: Option<UpperFs>,
@@ -128,6 +180,8 @@ pub(crate) struct WorkerFiles {
     pub(crate) memory: u64,
     #[cfg(host_kvm)]
     pub(crate) host_kvm: Option<kvm::Devices>,
+    #[cfg(host_hvf)]
+    pub(crate) host_hvf: bool,
     pub(crate) guest_kvm: bool,
     pub(crate) minimal_devices: bool,
     pub(crate) gui: Option<File>,
@@ -287,7 +341,6 @@ pub(crate) fn build_layer(
         tty: false,
         stdin: false,
         cpu: Cpu::software(None),
-        guest_kvm: false,
         minimal_devices: false,
         disk: None,
         disk_fs: None,
@@ -316,7 +369,6 @@ fn launch_worker(
         tty,
         stdin: attach_input,
         cpu,
-        guest_kvm,
         minimal_devices,
         disk,
         disk_fs,
@@ -415,12 +467,8 @@ fn launch_worker(
         .stdin(Stdio::from(OwnedFd::from(endpoint)))
         .arg(RUN_WORKER_COMMAND);
     worker.arg("--memory").arg(memory.to_string());
-    #[cfg(host_kvm)]
-    if bridge.is_some() {
-        worker.arg("--host-kvm");
-    }
-    if guest_kvm {
-        worker.arg("--kvm");
+    if let Some(flag) = cpu.mode.worker_arg() {
+        worker.arg(flag);
     }
     if minimal_devices {
         worker.arg("--minimal-devices");
@@ -1181,24 +1229,26 @@ pub(crate) fn receive_worker_files(
     mounts: bool,
     control: bool,
     control_stdio: bool,
-    host_kvm: bool,
-    guest_kvm: bool,
+    cpu: CpuMode,
     minimal_devices: bool,
 ) -> HostResult<WorkerFiles> {
     let tty = environment::worker_mode().or_invariant("Start a guest with kakuji run")?;
+    cpu.check_target()?;
+    let memory = memory.or_invariant("Missing memory limit from the launcher")?;
+    #[cfg(host_hvf)]
+    if cpu == CpuMode::HostHvf {
+        hvf::validate_memory(memory)?;
+    }
     #[cfg(target_os = "macos")]
     announce_worker_ready()?;
     let marker = if tty { b'T' } else { b'F' };
-    let memory = memory.or_invariant("Missing memory limit from the launcher")?;
     let [image, spool, writable_disk, stdin] = receive_files(marker)?;
     #[cfg(host_kvm)]
-    let host_kvm = if host_kvm {
+    let host_kvm = if cpu == CpuMode::HostKvm {
         Some(kvm::Devices::receive(io::stdin(), memory)?)
     } else {
         None
     };
-    #[cfg(not(host_kvm))]
-    ensure!(!host_kvm, "--host-kvm requires a Linux arm64 host");
     let mut modes = [0; 7];
     super::channel::Control.read_exact(&mut modes)?;
     let [readable, out, err, loading, fs, raw, mode] = modes;
@@ -1316,7 +1366,9 @@ pub(crate) fn receive_worker_files(
         memory,
         #[cfg(host_kvm)]
         host_kvm,
-        guest_kvm,
+        #[cfg(host_hvf)]
+        host_hvf: cpu == CpuMode::HostHvf,
+        guest_kvm: cpu == CpuMode::GuestKvm,
         minimal_devices,
         event_log,
         network_events: receive_diagnostic(network_events, b'D')?,
