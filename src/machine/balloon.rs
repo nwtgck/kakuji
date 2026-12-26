@@ -53,7 +53,7 @@ impl Balloon {
                 return Err(Stop::Queue(QueueError::DescriptorDirection));
             }
             for (range, _) in chain {
-                mem.data.release(range);
+                mem.data.release(range)?;
             }
             self.bus.finish(&mut mem, REPORT_QUEUE, item, 0)?;
         }

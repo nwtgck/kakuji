@@ -286,7 +286,19 @@ kakuji run --kvm --image alpine:3 -- ls -l /dev/kvm
 kakuji run --host-kvm ./app.tar -- uname -a
 ```
 
-`--kvm` and `--profile` require the software CPU, so neither can be combined with `--host-kvm` on the same guest. Only the software CPU reports unsupported syscalls and selected CPU exceptions in the [event log](#guest-event-log) or over Control. It also records unsupported socket operations in the local event log. Both CPUs report network denials.
+`--kvm` and `--profile` require the software CPU. Only the software CPU reports unsupported syscalls and selected CPU exceptions in the [event log](#guest-event-log) or over Control. It also records unsupported socket operations in the local event log. All CPU backends report network denials.
+
+### Apple Hypervisor
+
+On Apple silicon with macOS 15 or later, use `--host-hvf` to run the guest on a hardware virtual CPU through Apple's Hypervisor framework.
+
+```bash
+kakuji run --host-hvf ./app.tar -- uname -m
+```
+
+The guest uses the same Linux kernel and Kakuji devices as the software CPU. External network access still requires [explicit permission](#outbound-network-access). Kakuji allocates RAM on demand and releases whole regions that Linux reports as free. Specify `--memory` in multiples of 16 KiB with this backend.
+
+If the Mac or the enclosing sandbox prevents VM creation, the command fails without retrying on another CPU. Omit `--host-hvf` to use the software CPU. The flag conflicts with `--kvm`, `--host-kvm` and `--profile`. For a local build, [sign the executable](development.md#build-on-apple-silicon) before using this flag.
 
 ## Temporary disk
 

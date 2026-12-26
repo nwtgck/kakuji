@@ -1,5 +1,30 @@
 use super::{images, runner};
 
+#[cfg(not(host_hvf))]
+#[test]
+fn unavailable_host_hvf_fails_before_image_resolution_or_outputs() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let events = dir.path().join("events");
+    let disk = dir.path().join("disk");
+    let output = runner()
+        .args(["--host-hvf", "--event-log"])
+        .arg(&events)
+        .arg("--disk-file")
+        .arg(&disk)
+        .args(["--image", "--pull", "never", "missing-image"])
+        .output()?;
+    assert_eq!(output.status.code(), Some(125), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let error = String::from_utf8(output.stderr)?;
+    assert!(
+        error.contains("--host-hvf") && error.contains("macOS"),
+        "{error}"
+    );
+    assert!(!events.exists());
+    assert!(!disk.exists());
+    Ok(())
+}
+
 #[test]
 fn guest_kvm_is_opt_in() -> anyhow::Result<()> {
     let output = runner()

@@ -384,7 +384,7 @@ fn decoded_instructions_follow_remaps_and_reclaimed_physical_memory() {
         assert_eq!(cpu.regs.x[0], if i == 1 { 1 } else { 3 });
     }
     // Reusing a mapping must never resurrect decoded instructions.
-    cpu.bytes.release(2 * REGION..3 * REGION);
+    cpu.bytes.release(2 * REGION..3 * REGION).unwrap();
     cpu.bytes
         .write(2 * REGION, &0x9100_1c00u32.to_le_bytes())
         .unwrap();

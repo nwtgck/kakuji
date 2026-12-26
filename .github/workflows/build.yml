@@ -522,6 +522,9 @@ jobs:
 
               git --version
               cargo build --release --frozen --target "$TARGET" --bin kakuji
+              # Enable the opt-in CPU backend without adding network entitlements.
+              codesign --force --sign - --entitlements assets/macos/hypervisor.entitlements \
+                "$CARGO_TARGET_DIR/$TARGET/release/kakuji"
 
           OFFLINE
       - name: '[OFFLINE] Package portable ZIP on Linux'
@@ -605,6 +608,9 @@ jobs:
         shell: bash
         run: |
           lipo "$BINARY" -verify_arch arm64
+          codesign --verify --strict "$BINARY"
+          codesign --display --entitlements - "$BINARY" > entitlements.plist
+          test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.hypervisor' entitlements.plist)" = true
           otool -L "$BINARY" | tee libraries.txt
           awk 'NR > 1 && $1 !~ /^\/(usr\/lib|System\/Library)\// {exit 1}' libraries.txt
       - name: '[OFFLINE] Boot the guest on Linux'
@@ -656,6 +662,18 @@ jobs:
               test "$status" = 23
               test ! -s out
               test "$(cat err)" = 'prepared guest'
+
+              # A hosted runner may be a VM without nested virtualization.
+              # Exercise HVF inside the same network-denied sandbox when present.
+              if [ "$(/usr/sbin/sysctl -n kern.hv_support 2>/dev/null || true)" = 1 ]; then
+                ./kakuji run --host-hvf image.tar </dev/null >out
+                test "$(cat out)" = 'guest ready'
+                status=0
+                ./kakuji run --host-hvf image.kakuji -- /smoke prepared </dev/null >out 2>err || status=$?
+                test "$status" = 23
+                test ! -s out
+                test "$(cat err)" = 'prepared guest'
+              fi
 
           OFFLINE
 

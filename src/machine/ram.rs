@@ -8,6 +8,9 @@ use std::ops::Range;
 #[cfg(host_kvm)]
 use std::os::unix::fs::FileExt as _;
 
+#[cfg(any(host_hvf, all(test, not(kakuji_probe))))]
+mod hvf;
+
 // Match the board's minimum free-page reporting order (64 Linux pages).
 // CPU accesses split at 4 KiB. Device descriptors can span several regions.
 pub(super) const REGION: usize = 256 * 1024;
@@ -26,6 +29,8 @@ pub(super) struct Ram {
     // instructions continue to use private windows directly.
     #[cfg(host_kvm)]
     shared: Option<std::fs::File>,
+    #[cfg(host_hvf)]
+    hvf: Option<Box<hvf::Sparse<applevisor::memory::Memory>>>,
 }
 
 struct Region {
@@ -55,6 +60,17 @@ impl Region {
     }
 }
 
+// Keep partial mappings alive even if Linux lowers the free-page reporting
+// order. The last mapping may be shorter than REGION.
+fn complete_regions(range: Range<usize>, len: usize) -> Range<usize> {
+    let end = if range.end == len {
+        len.div_ceil(REGION)
+    } else {
+        range.end / REGION
+    };
+    range.start.div_ceil(REGION).min(end)..end
+}
+
 impl Ram {
     pub fn new(len: usize) -> Self {
         let regions = (0..len)
@@ -69,6 +85,8 @@ impl Ram {
             regions,
             #[cfg(host_kvm)]
             shared: None,
+            #[cfg(host_hvf)]
+            hvf: None,
         }
     }
 
@@ -103,6 +121,31 @@ impl Ram {
     #[cfg(host_kvm)]
     pub fn is_shared(&self) -> bool {
         self.shared.is_some()
+    }
+
+    #[cfg(host_hvf)]
+    pub fn hvf(
+        vm: applevisor::vm::VirtualMachineInstance<applevisor::vm::GicEnabled>,
+        len: usize,
+    ) -> Self {
+        Self {
+            len,
+            regions: Box::default(),
+            hvf: Some(Box::new(hvf::Sparse::new(vm, len))),
+        }
+    }
+
+    #[cfg(host_hvf)]
+    pub fn is_hvf(&self) -> bool {
+        self.hvf.is_some()
+    }
+
+    #[cfg(host_hvf)]
+    pub fn hvf_fault(&mut self, address: u64) -> Result<bool, Stop> {
+        match &mut self.hvf {
+            Some(ram) => ram.fault(address),
+            None => Ok(false),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -204,6 +247,12 @@ impl Ram {
                 .map_err(Stop::Mapping)?;
             return Ok(bytes);
         }
+        #[cfg(host_hvf)]
+        if let Some(ram) = &self.hvf {
+            let mut bytes = [0; N];
+            ram.read(range.start, &mut bytes)?;
+            return Ok(bytes);
+        }
         Ok(self.read(range).as_ref().try_into().expect("DMA length"))
     }
 
@@ -213,6 +262,12 @@ impl Ram {
             let mut data = vec![0; range.len()];
             file.read_exact_at(&mut data, range.start as u64)
                 .map_err(Stop::Mapping)?;
+            return Ok(Cow::Owned(data));
+        }
+        #[cfg(host_hvf)]
+        if let Some(ram) = &self.hvf {
+            let mut data = vec![0; range.len()];
+            ram.read(range.start, &mut data)?;
             return Ok(Cow::Owned(data));
         }
         Ok(self.read(range))
@@ -226,14 +281,17 @@ impl Ram {
         read: impl FnOnce(&mut [u8]) -> std::io::Result<usize>,
     ) -> Result<std::io::Result<usize>, Stop> {
         #[cfg(host_kvm)]
-        if let Some(file) = &self.shared {
+        let indirect = self.is_shared();
+        #[cfg(host_hvf)]
+        let indirect = self.is_hvf();
+        #[cfg(any(host_kvm, host_hvf))]
+        if indirect {
             let mut buf = vec![0; range.len().min(REGION)];
             let count = match read(&mut buf) {
                 Ok(n) => n,
                 Err(error) => return Ok(Err(error)),
             };
-            file.write_all_at(&buf[..count], range.start as u64)
-                .map_err(Stop::Mapping)?;
+            self.write(range.start, &buf[..count])?;
             return Ok(Ok(count));
         }
         let window = self.window_mut(range.start)?;
@@ -244,6 +302,10 @@ impl Ram {
     pub fn write(&mut self, mut offset: usize, mut bytes: &[u8]) -> Result<(), Stop> {
         if offset > self.len || bytes.len() > self.len - offset {
             return Err(Stop::Physical(offset as u64));
+        }
+        #[cfg(host_hvf)]
+        if let Some(ram) = &mut self.hvf {
+            return ram.write(offset, bytes);
         }
         #[cfg(host_kvm)]
         if let Some(file) = &self.shared {
@@ -261,9 +323,8 @@ impl Ram {
         Ok(())
     }
 
-    // Only release complete mappings inside the reported interval. Never
-    // round outwards, even when Linux changes the report order at runtime.
-    pub fn release(&mut self, range: Range<usize>) {
+    // The virtqueue validated the entire report before we release any RAM.
+    pub fn release(&mut self, range: Range<usize>) -> Result<(), Stop> {
         #[cfg(host_kvm)]
         if let Some(file) = &self.shared {
             use rustix::fs::{FallocateFlags, fallocate};
@@ -274,20 +335,17 @@ impl Ram {
                 range.start as u64,
                 range.len() as u64,
             );
-            return;
+            return Ok(());
         }
-        let start = range.start.div_ceil(REGION);
-        let end = if range.end == self.len {
-            self.regions.len()
-        } else {
-            range.end / REGION
-        };
-        if start < end {
-            for region in &mut self.regions[start..end] {
-                region.invalidate();
-                region.backing = Initial(&ZERO[..region.backing.bytes().len()]);
-            }
+        #[cfg(host_hvf)]
+        if let Some(ram) = &mut self.hvf {
+            return ram.release(range);
         }
+        for region in &mut self.regions[complete_regions(range, self.len)] {
+            region.invalidate();
+            region.backing = Initial(&ZERO[..region.backing.bytes().len()]);
+        }
+        Ok(())
     }
 }
 

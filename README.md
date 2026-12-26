@@ -668,7 +668,7 @@ Diagnose a program without mixing diagnostics into its output.
 
 ## How it works
 
-Kakuji [translates Linux to safe Rust](tools/kernel-build/) at build time. By default, a [software CPU](src/machine/) executes ARM64 instructions without generating machine code at runtime. On Linux ARM64, [`--host-kvm`](docs/usage.md#kvm) runs the guest on the host's KVM device. Linux itself handles system calls, scheduling, virtual memory, filesystems and networking.
+Kakuji [translates Linux to safe Rust](tools/kernel-build/) at build time. By default, a [software CPU](src/machine/) executes ARM64 instructions without generating machine code at runtime. To run on hardware, use [`--host-kvm`](docs/usage.md#kvm) on Linux ARM64 or [`--host-hvf`](docs/usage.md#apple-hypervisor) on Apple silicon with macOS 15 or later. Linux itself handles system calls, scheduling, virtual memory, filesystems and networking.
 
 Kakuji allocates memory on demand and can return free pages to the host while the guest runs. Each guest has one virtual CPU. Some ARM64 instructions and devices are still unsupported.
 

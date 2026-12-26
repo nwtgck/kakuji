@@ -119,6 +119,11 @@ pub(super) enum Board {
     Kvm {
         v3: bool,
     },
+    #[cfg(any(host_hvf, test))]
+    Hvf {
+        distributor_size: u64,
+        redistributor_size: u64,
+    },
 }
 
 pub(super) fn board(
@@ -127,19 +132,28 @@ pub(super) fn board(
     initrd: usize,
     minimal_devices: bool,
 ) -> Result<Vec<u8>, MachineError> {
-    let template: &[u8] = match kind {
-        Board::El1 => crate::artifacts::bytes!("board.dtb"),
-        Board::El2 => crate::artifacts::bytes!("board-el2.dtb"),
+    let (template, hardware): (&[u8], bool) = match kind {
+        Board::El1 => (crate::artifacts::bytes!("board.dtb"), false),
+        Board::El2 => (crate::artifacts::bytes!("board-el2.dtb"), false),
         #[cfg(host_kvm)]
-        Board::Kvm { v3: false } => crate::artifacts::bytes!("board-kvm-v2.dtb"),
+        Board::Kvm { v3: false } => (crate::artifacts::bytes!("board-kvm-v2.dtb"), true),
         #[cfg(host_kvm)]
-        Board::Kvm { v3: true } => crate::artifacts::bytes!("board-kvm-v3.dtb"),
+        Board::Kvm { v3: true } => (crate::artifacts::bytes!("board-kvm-v3.dtb"), true),
+        #[cfg(any(host_hvf, test))]
+        Board::Hvf { .. } => (crate::artifacts::bytes!("board-kvm-v3.dtb"), true),
     };
     let mut dtb = template.to_vec();
-    #[cfg(host_kvm)]
-    if matches!(kind, Board::Kvm { .. }) {
+    #[cfg(any(host_hvf, test))]
+    if let Board::Hvf {
+        distributor_size,
+        redistributor_size,
+    } = kind
+    {
+        configure_hvf_gic(&mut dtb, distributor_size, redistributor_size)?;
+    }
+    if hardware {
         // Linux processes early parameters in order. Set the log level before
-        // earlycon replays the boot log, avoiding several KVM exits per byte.
+        // earlycon replays the boot log, avoiding several VM exits per byte.
         // Errors still reach the UART and dmesg retains the complete log.
         patch(
             &mut dtb,
@@ -177,6 +191,46 @@ pub(super) fn board(
     Ok(dtb)
 }
 
+// Reserve separate address ranges above the last virtio transport. HVF
+// reserves redistributors for *all* supported vCPUs, even with just one
+// vCPU. KVM's 128 KiB slot immediately below its distributor is too small.
+#[cfg(any(host_hvf, test))]
+pub(super) const HVF_GICD: u64 = 0x1000_0000;
+#[cfg(any(host_hvf, test))]
+pub(super) const HVF_GICR: u64 = 0x2000_0000;
+
+#[cfg(any(host_hvf, test))]
+fn configure_hvf_gic(
+    board: &mut [u8],
+    distributor_size: u64,
+    redistributor_size: u64,
+) -> Result<(), MachineError> {
+    if !(0x10000..=HVF_GICR - HVF_GICD).contains(&distributor_size)
+        || !(0x20000..=RAM - HVF_GICR).contains(&redistributor_size)
+    {
+        return Err(MachineError::Boot(
+            "invalid HVF interrupt controller layout",
+        ));
+    }
+    patch(
+        board,
+        *b"interrupt-controller@3fff0000",
+        *b"interrupt-controller@10000000",
+    )?;
+    let reg = |words: [u64; 4]| -> [u8; 32] {
+        let mut bytes = [0; 32];
+        for (slot, value) in bytes.chunks_exact_mut(8).zip(words) {
+            slot.copy_from_slice(&value.to_be_bytes());
+        }
+        bytes
+    };
+    patch(
+        board,
+        reg([0x3fff_0000, 0x10000, 0x3ffd_0000, 0x20000]),
+        reg([HVF_GICD, distributor_size, HVF_GICR, redistributor_size]),
+    )
+}
+
 // Patch only unique placeholders in the fixed, build-time device tree.
 fn patch<const N: usize>(
     dtb: &mut [u8],
@@ -193,5 +247,54 @@ fn patch<const N: usize>(
             Ok(())
         }
         _ => Err(MachineError::Boot("invalid board template")),
+    }
+}
+
+#[cfg(test)]
+mod hvf_tests {
+    use super::*;
+
+    fn hvf_board(distributor_size: u64, redistributor_size: u64) -> Result<Vec<u8>, MachineError> {
+        board(
+            Board::Hvf {
+                distributor_size,
+                redistributor_size,
+            },
+            128 << 20,
+            4096,
+            false,
+        )
+    }
+
+    #[test]
+    fn hvf_reserves_the_whole_redistributor_region_below_ram() {
+        let board = hvf_board(0x10000, 32 << 20).unwrap();
+        let contains = |bytes: &[u8]| board.windows(bytes.len()).any(|s| s == bytes);
+        assert!(contains(b"arm,gic-v3"));
+        assert!(contains(b"interrupt-controller@10000000"));
+        assert!(!contains(b"interrupt-controller@3fff0000"));
+        let reg = [HVF_GICD, 0x10000, HVF_GICR, 32 << 20].map(u64::to_be_bytes);
+        assert!(contains(reg.as_flattened()));
+        let timer = [1u32, 14, 0x104, 1, 11, 0x104].map(u32::to_be_bytes);
+        assert!(contains(timer.as_flattened()));
+        // SPI cells are relative to INTID 32. The hardware receives the
+        // full device interrupt ID, including the 32 private interrupts.
+        for irq in 48..=52u32 {
+            let spi = [0, irq - 32, 4].map(u32::to_be_bytes);
+            assert!(contains(spi.as_flattened()));
+        }
+        assert!(contains(b"loglevel=4 earlycon=pl011,"));
+    }
+
+    #[test]
+    fn hvf_rejects_overlapping_or_empty_gic_regions() {
+        for (d, r) in [
+            (0, 0x20000),
+            (0x10000, 0),
+            (HVF_GICR, 0x20000),
+            (0x10000, RAM),
+        ] {
+            assert!(matches!(hvf_board(d, r), Err(MachineError::Boot(_))));
+        }
     }
 }

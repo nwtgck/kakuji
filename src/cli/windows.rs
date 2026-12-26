@@ -60,6 +60,10 @@ fn local_image(file: File) -> CliResult<File> {
 
 pub(super) fn run(args: RunArgs) -> CliResult<u8> {
     crate::diagnostic::ensure!(!args.cpu.host_kvm, "--host-kvm requires a Linux arm64 host");
+    crate::diagnostic::ensure!(
+        !args.cpu.host_hvf,
+        "--host-hvf requires Apple silicon and macOS 15 or later"
+    );
     let env = GuestEnv::default().arguments(args.env)?;
     let file = File::open(args.source)?;
     let (file, raw) = match disk::probe(&file)? {

@@ -104,6 +104,14 @@ cargo build --release --locked
 ./target/aarch64-apple-darwin/release/kakuji run --tty ./app.tar -- sh
 ```
 
+For [`--host-hvf`](usage.md#apple-hypervisor), build with the macOS 15 SDK or later and sign the executable after each rebuild. The release workflow does this when packaging the macOS ZIP. The entitlement enables Apple's Hypervisor framework. It grants no network access.
+
+```bash
+binary=./target/aarch64-apple-darwin/release/kakuji
+codesign --force --sign - --entitlements assets/macos/hypervisor.entitlements "$binary"
+"$binary" run --host-hvf ./app.tar -- uname -m
+```
+
 ### Cross-compile for Windows x64 and ARM64
 
 Build the Linux ARM64 guest once as above. Both Windows targets use the same artifacts. Install [LLVM-MinGW](https://github.com/mstorsjo/llvm-mingw/releases/tag/20261215) for the Linux build host and add its `bin` directory to `PATH`. The [workflow](../.github/workflows/build.yml) pins the Linux ARM64 UCRT package and verifies its checksum.

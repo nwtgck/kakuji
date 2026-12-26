@@ -4,6 +4,10 @@ Kakuji's original code uses the [MIT License](../../LICENSE). The [Linux kernel]
 
 Each ZIP includes the full terms in `LICENSES/linux/LICENSES/preferred/GPL-2.0`. Third-party components retain their own licenses, including [musl](../../LICENSES/musl-COPYRIGHT) and the [viewer](../../assets/gui/NOTICE). See the [ZIP instructions](README.txt) for notices and corresponding source.
 
+## Apple Hypervisor
+
+The macOS ARM64 build uses [`applevisor` and `applevisor-sys`](https://github.com/Impalabs/applevisor) under their MIT option. The source archive includes both crates. The ZIP includes their license files in `LICENSES/crates/`. macOS supplies Hypervisor.framework.
+
 ## Windows runtime
 
 The Windows builds use [LLVM-MinGW 20261215](https://github.com/mstorsjo/llvm-mingw/releases/tag/20261215). [LLVM's Apache 2.0 license with LLVM exceptions](../../LICENSES/windows/LLVM.txt) addresses both code embedded during compilation and combinations with GPLv2 software. See the [LLVM licensing policy](https://llvm.org/docs/DeveloperPolicy.html). CI compares the license file with the one in the compiler package.

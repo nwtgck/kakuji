@@ -470,6 +470,10 @@ fn minimal_devices_toggles_only_the_requested_boot_parameters_on_each_board() {
         Board::Kvm { v3: false },
         #[cfg(host_kvm)]
         Board::Kvm { v3: true },
+        Board::Hvf {
+            distributor_size: 0x10000,
+            redistributor_size: 32 << 20,
+        },
     ] {
         for (minimal, expected) in [
             (false, b"vt.dynamic_devices=0 mac80211_hwsim.radios=2"),
@@ -483,7 +487,7 @@ fn minimal_devices_toggles_only_the_requested_boot_parameters_on_each_board() {
 
 #[cfg(all(host_kvm, not(kakuji_probe)))]
 #[test]
-fn only_host_kvm_reduces_boot_logging_before_registering_the_early_console() {
+fn host_kvm_reduces_boot_logging_before_registering_the_early_console() {
     use super::super::boot;
     let has = |board: &[u8], option: &[u8]| board.windows(option.len()).any(|s| s == option);
     for v3 in [false, true] {

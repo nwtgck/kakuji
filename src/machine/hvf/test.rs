@@ -1,0 +1,90 @@
+use super::*;
+
+const ABORT: u64 = 0x24 << 26 | 1 << 25;
+const ISV: u64 = 1 << 24;
+const VIRTIO: u64 = 0x0a00_1000;
+
+#[test]
+fn classify_exits_before_decoding_access_size() {
+    assert_eq!(trap(0x0200_0000 | (1 << 26)), Trap::WaitForInterrupt);
+    assert_eq!(trap(0x0200_0001 | (1 << 26)), Trap::WaitForEvent);
+    assert_eq!(trap(0x5a00_0000), Trap::Hypercall);
+    assert_eq!(trap(0x8200_0006), Trap::InstructionAbort);
+    // A table walk may require a RAM mapping even when ISV is clear.
+    assert_eq!(trap(ABORT | 0x86), Trap::DataAbort);
+    assert_eq!(trap(0x5600_0000), Trap::Unknown);
+}
+
+#[test]
+fn psci_responses_match_the_single_cpu_board() {
+    assert_eq!(psci(0x8400_0000), Psci::Reply(2));
+    assert_eq!(psci(0x8400_0006), Psci::Reply(2));
+    assert_eq!(psci(0x8400_0008), Psci::PowerOff);
+    assert_eq!(psci(0x8400_0009), Psci::Reset);
+    assert_eq!(psci(0xc400_0003), Psci::Reply(u64::MAX));
+}
+
+#[test]
+fn malformed_accesses_do_not_reach_device_registers() {
+    assert!(Transfer::decode(ABORT, VIRTIO).is_none());
+    for flags in [1 << 7, 1 << 8, 1 << 10, 3 << 22] {
+        assert!(Transfer::decode(ABORT | ISV | flags, VIRTIO).is_none());
+    }
+    let word = ABORT | ISV | 2 << 22;
+    for addr in [
+        VIRTIO + 1,
+        VIRTIO - 2,
+        0x0900_1000,
+        0x0a00_5000,
+        0x1000_0000,
+        0x4000_0000,
+    ] {
+        assert!(Transfer::decode(word, addr).is_none());
+    }
+    for addr in [0x0900_0000, 0x0900_0ffc, 0x0a00_0000, 0x0a00_4ffc] {
+        assert!(Transfer::decode(word, addr).is_some());
+    }
+}
+
+#[test]
+fn stores_truncate_and_register_31_is_not_a_general_register() {
+    for (size, expect) in [(0, 0x67), (1, 0x4567), (2, 0x01234567)] {
+        let access =
+            Transfer::decode(ABORT | ISV | size << 22 | 31 << 16 | 1 << 6, VIRTIO).unwrap();
+        assert!(access.write);
+        assert_eq!(access.register, 31);
+        assert_eq!(access.store(0x89abcdef01234567), expect);
+    }
+}
+
+#[test]
+fn loads_extend_signed_values_to_the_requested_register_width() {
+    for (size, value, expected) in [
+        (0, 0x8888_8880, 0xffff_ffff_ffff_ff80),
+        (1, 0x1111_8001, 0xffff_ffff_ffff_8001),
+        (2, 0x8fff_0002, 0xffff_ffff_8fff_0002),
+    ] {
+        let signed = ABORT | ISV | size << 22 | 1 << 21 | 29 << 16;
+        let w = Transfer::decode(signed, VIRTIO).unwrap();
+        assert!(!w.write);
+        assert_eq!(w.register, 29);
+        assert_eq!(w.load(value), expected & 0xffff_ffff);
+        let x = Transfer::decode(signed | 1 << 15, VIRTIO).unwrap();
+        assert_eq!(x.load(value), expected);
+    }
+    assert_eq!(
+        Transfer::decode(ABORT | ISV, VIRTIO)
+            .unwrap()
+            .load(0x1234_56ff),
+        0xff
+    );
+}
+
+#[test]
+fn idle_wait_respects_interrupts_and_timer_masking() {
+    assert!(idle_wait(0, 1 << 17).is_zero());
+    assert!(idle_wait(5, 0).is_zero());
+    assert!(!idle_wait(1, 0).is_zero());
+    assert!(idle_wait(1, 0) < idle_wait(0, 0));
+    assert_eq!(idle_wait(7, 0), idle_wait(0, 0));
+}
