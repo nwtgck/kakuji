@@ -8,6 +8,97 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
 use super::{images, runner};
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_shared_private_file_can_be_reopened_only_by_its_guest_creator() -> anyhow::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let temp = tempfile::tempdir()?;
+    let data = temp.path().join("shared");
+    fs::create_dir(&data)?;
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o777))?;
+    // Restrict the positive test to local filesystems with reliable
+    // unlink notifications. Other filesystems retain root ownership.
+    let kind = rustix::fs::statfs(&data)?.f_type as u64;
+    if !matches!(kind, 0xef53 | 0x0102_1994 | 0x5846_5342 | 0x9123_683e) {
+        return Ok(());
+    }
+    let original = data.join("original");
+    fs::write(&original, b"host")?;
+    fs::set_permissions(&original, fs::Permissions::from_mode(0o600))?;
+    let before = fs::metadata(&original)?;
+    let script = r#"
+import errno, os
+def owner(path):
+    st = os.stat(path)
+    return st.st_uid, st.st_gid
+def forbidden(path, flags):
+    try:
+        os.open(path, flags)
+    except OSError as e:
+        assert e.errno == errno.EACCES, (path, e)
+    else:
+        raise AssertionError(path)
+os.setgroups([])
+os.setegid(2345)
+os.seteuid(1000)
+os.chdir('/shared')
+assert owner('original') == (0, 0)
+forbidden('original', os.O_RDONLY)
+fd = os.open('file', os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600)
+assert owner(fd) == (1000, 2345)
+os.close(fd)
+assert owner('file') == (1000, 2345)
+assert owner('/other/file') == (0, 0)
+forbidden('/other/file', os.O_RDONLY)
+os.chmod('file', 0o200)
+with open('file', 'wb') as f:
+    f.write(b'private')
+os.chmod('file', 0o600)
+os.rename('file', 'private')
+assert open('private', 'rb').read() == b'private'
+os.mkdir('dir', 0o700)
+assert owner('dir') == (1000, 2345)
+with open('dir/data', 'w') as f:
+    f.write('nested')
+assert os.listdir('dir') == ['data']
+with open('public', 'w') as f:
+    f.write('shared')
+os.chmod('public', 0o644)
+with open('public', 'a') as f:
+    f.write('!')
+os.seteuid(0)
+os.setegid(3333)
+os.seteuid(1234)
+forbidden('private', os.O_RDONLY)
+forbidden('private', os.O_WRONLY)
+forbidden('dir/data', os.O_RDONLY)
+forbidden('public', os.O_WRONLY)
+assert open('public').read() == 'shared!'
+"#;
+    let output = runner()
+        .current_dir(temp.path())
+        .args([
+            "--mount-rw",
+            "./shared=/shared",
+            "--mount",
+            "./shared=/other",
+        ])
+        .arg(fs::canonicalize(images::registry::python()?)?)
+        .args(["--", "python3", "-S", "-c", script])
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fs::read(&original)?, b"host");
+    assert_eq!(fs::read(data.join("private"))?, b"private");
+    assert_eq!(fs::read(data.join("dir/data"))?, b"nested");
+    for (name, mode) in [("original", 0o600), ("private", 0o600), ("dir", 0o700)] {
+        let meta = fs::metadata(data.join(name))?;
+        assert_eq!((meta.uid(), meta.gid()), (before.uid(), before.gid()));
+        assert_eq!(meta.mode() & 0o777, mode);
+    }
+    Ok(())
+}
+
 #[test]
 fn a_mount_does_not_replace_the_image_account_for_launch() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
@@ -458,16 +549,18 @@ for path, expected in [('/work/project', errno.ENOTEMPTY), ('/work/project/data'
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn inotify_on_a_read_only_mount_reports_host_writes_and_replacements() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     let data = temp.path().join("data");
     fs::create_dir(&data)?;
     fs::write(data.join("direct"), b"old")?;
+    fs::write(data.join("child"), b"old")?;
     fs::write(data.join("replace"), b"old")?;
     let script = r#"
-import ctypes, os, select, struct, time
+import ctypes, os, select, struct, sys, time
+paired_rename = sys.argv[1] == 'inotify'
 lib = ctypes.CDLL(None, use_errno=True)
 fd = lib.inotify_init1(os.O_NONBLOCK)
 assert fd >= 0, ctypes.get_errno()
@@ -482,11 +575,12 @@ directory = watch(b'/data', MODIFY | MOVED_FROM | MOVED_TO)
 direct = watch(b'/data/direct', MODIFY)
 old = watch(b'/data/replace', DELETE_SELF)
 os.write(1, b'R')
-required = {(directory, MODIFY, b'direct'), (direct, MODIFY, b''),
+required = {(directory, MODIFY, b'direct'), (direct, MODIFY, b''), (directory, MODIFY, b'child'),
             (old, DELETE_SELF, b''), (old, IGNORED, b'')}
 source = destination = 0
 deadline = time.monotonic() + 10
-while required or not source or not destination:
+# kqueue has no paired rename cookie. Both hosts must deliver the destination.
+while required or not destination or (paired_rename and not source):
     remaining = deadline - time.monotonic()
     assert remaining > 0 and select.select([fd], [], [], remaining)[0], (required, source, destination)
     data = os.read(fd, 65536)
@@ -502,9 +596,11 @@ while required or not source or not destination:
             source = cookie
         if event == (directory, MOVED_TO, b'replace'):
             destination = cookie
-assert source == destination
+if paired_rename:
+    assert source == destination
 os.close(fd)
 assert open('/data/direct', 'rb').read() == b'written'
+assert open('/data/child', 'rb').read() == b'child only'
 assert open('/data/replace', 'rb').read() == b'replaced'
 "#;
     let mut child = runner()
@@ -512,6 +608,11 @@ assert open('/data/replace', 'rb').read() == b'replaced'
         .arg(format!("{}=/data", data.display()))
         .arg(images::registry::python()?)
         .args(["--", "python3", "-S", "-c", script])
+        .arg(if cfg!(target_os = "linux") {
+            "inotify"
+        } else {
+            "kqueue"
+        })
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -531,6 +632,7 @@ assert open('/data/replace', 'rb').read() == b'replaced'
         stdout.read_exact(&mut ready)?;
         anyhow::ensure!(ready == *b"R", "Unexpected readiness marker {ready:?}");
         fs::write(data.join("direct"), b"written")?;
+        fs::write(data.join("child"), b"child only")?;
         fs::write(data.join("staging"), b"replaced")?;
         fs::rename(data.join("staging"), data.join("replace"))?;
         let start = std::time::Instant::now();

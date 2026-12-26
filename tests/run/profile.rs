@@ -1,11 +1,12 @@
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde_json::Value;
 
 use super::{images, runner};
@@ -77,6 +78,21 @@ fn reports_image_load_failure_without_claiming_a_guest_exit() -> anyhow::Result<
     Ok(())
 }
 
+// Linux can idle during boot. Wait for a new interval of idle time after
+// the shell's first output, reading only complete records from the live log.
+fn sample_after_output(path: &Path) -> Option<Value> {
+    let data = fs::read_to_string(path).ok()?;
+    let mut rows = data
+        .split_inclusive('\n')
+        .filter(|line| line.ends_with('\n'))
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok());
+    let output = rows.find(|row| row["event"] == "stdio.output")?;
+    let idle = output["idle_us"].as_u64()?;
+    rows.find(|row| {
+        row["event"] == "profile.sample" && row["idle_us"].as_u64().is_some_and(|n| n > idle)
+    })
+}
+
 #[test]
 fn can_read_a_live_profile_while_the_terminal_waits_for_input() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
@@ -96,24 +112,25 @@ fn can_read_a_live_profile_while_the_terminal_waits_for_input() -> anyhow::Resul
         .stderr(Stdio::piped())
         .spawn()?;
     let deadline = Instant::now() + Duration::from_secs(20);
+    let mut ready = [0; b"ready\r\n".len()];
+    let mut received = 0;
     let sample = loop {
-        // Read only complete records while the worker still owns the file.
-        if let Ok(data) = fs::read_to_string(&path)
-            && let Some(sample) = data
-                .split_inclusive('\n')
-                .filter(|line| line.ends_with('\n'))
-                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-                .find(|row| {
-                    row["event"] == "profile.sample"
-                        && row["idle_us"].as_u64().is_some_and(|n| n > 0)
-                })
+        if received < ready.len() {
+            let stdout = child.stdout.as_mut().context("Missing stdout")?;
+            let mut fds = [PollFd::new(stdout, PollFlags::IN)];
+            if poll(&mut fds, Some(&Timespec::default()))? > 0 {
+                received += stdout.read(&mut ready[received..])?;
+            }
+        }
+        if ready == *b"ready\r\n"
+            && let Some(sample) = sample_after_output(&path)
         {
             break sample;
         }
         if Instant::now() >= deadline || child.try_wait()?.is_some() {
             let _ = child.kill();
             let output = child.wait_with_output()?;
-            anyhow::bail!("Missing live profile sample: {output:?}");
+            anyhow::bail!("Missing ready marker or live profile sample: {ready:?} {output:?}");
         }
         std::thread::sleep(Duration::from_millis(50));
     };
@@ -127,20 +144,38 @@ fn can_read_a_live_profile_while_the_terminal_waits_for_input() -> anyhow::Resul
     let records = rows(&path)?;
     assert_eq!(records[0]["tty"], true);
     assert_eq!(records[1]["event"], "profile.ready");
-    let writes: Vec<_> = records
-        .iter()
-        .filter(|e| e["event"] == "stdio.output")
-        .collect();
-    assert_eq!(writes.len(), 2);
-    assert!(writes[0]["since_input_us"].is_null());
-    let input = records
-        .iter()
-        .rev()
-        .find(|e| e["event"] == "stdio.input")
-        .context("Missing input")?;
-    assert_eq!(
-        writes[1]["elapsed_us"].as_u64().unwrap() - input["elapsed_us"].as_u64().unwrap(),
-        writes[1]["since_input_us"]
+    // Console buffers may split a line. The profile records the first output
+    // and the first response after each delivery of input, including echo.
+    let mut first = true;
+    let mut input = None;
+    let mut responses = 0;
+    for record in &records {
+        match record["event"].as_str() {
+            Some("stdio.output") if first => {
+                assert!(record["since_input_us"].is_null());
+                first = false;
+            }
+            Some("stdio.input") => {
+                assert!(!first, "Input reached the guest before its first output");
+                input = record["elapsed_us"].as_u64();
+            }
+            Some("stdio.output") => {
+                let start = input.take().context("Output without new input")?;
+                let end = record["elapsed_us"]
+                    .as_u64()
+                    .context("Missing output time")?;
+                assert_eq!(
+                    end.checked_sub(start).context("Output before input")?,
+                    record["since_input_us"]
+                );
+                responses += 1;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        responses > 0 && input.is_none(),
+        "Missing response to input"
     );
     let last = records.last().context("Missing final record")?;
     assert_eq!(last["event"], "profile.finish");

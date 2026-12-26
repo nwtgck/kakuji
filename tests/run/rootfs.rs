@@ -121,6 +121,60 @@ assert open(path, 'rb').read() == b'usable'
 }
 
 #[test]
+fn tmpfs_upper_uses_guest_ram_without_a_second_block_device() -> anyhow::Result<()> {
+    let image = images::registry::python()?;
+    let script = r#"
+import errno, os, sys
+
+assert open('/sys/block/vda/ro').read().strip() == '1'
+assert not os.path.exists('/sys/block/vdb')
+root = os.statvfs('/')
+assert root.f_fsid == os.statvfs('/tmp').f_fsid
+assert root.f_fsid != os.statvfs('/dev/shm').f_fsid
+limit = root.f_blocks * root.f_frsize
+if int(sys.argv[1]):
+    assert limit == 64 << 20
+    with open('/tmp/file', 'xb') as f:
+        try:
+            os.posix_fallocate(f.fileno(), 0, limit + 4096)
+        except OSError as e:
+            assert e.errno == errno.ENOSPC, e
+        else:
+            raise AssertionError('tmpfs limit not enforced')
+    os.unlink('/tmp/file')
+else:
+    # Linux computes the default before releasing the initramfs.
+    total = int(open('/proc/meminfo').readline().split()[1]) * 1024
+    assert abs(2 * limit - total) < 16 << 20, (limit, total)
+
+before = os.statvfs('/').f_bavail
+with open('/tmp/file', 'xb') as f:
+    f.write(b'x' * (1 << 20))
+assert os.statvfs('/').f_bavail < before
+os.unlink('/tmp/file')
+assert os.statvfs('/').f_bavail == before
+# Copy-up, deletion and rename affect only this guest's upper.
+assert os.path.exists('/etc/issue')
+os.unlink('/etc/issue')
+assert not os.path.exists('/etc/issue')
+os.rename('/etc/profile.d', '/tmp/moved')
+assert not os.path.exists('/etc/profile.d')
+assert os.path.isdir('/tmp/moved')
+"#;
+    for (options, explicit) in [(&[][..], "0"), (&["--disk", "64M"][..], "1")] {
+        let output = runner()
+            .args(["--disk-fs", "tmpfs", "--memory", "512M"])
+            .args(options)
+            .arg(&image)
+            .args(["--", "python3", "-S", "-c", script, explicit])
+            .output()?;
+        assert!(output.status.success(), "{options:?} {output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn guest_additions_merge_with_the_image_and_disappear_at_exit() -> anyhow::Result<()> {
     let script = r#"
 import errno, os, subprocess, sys

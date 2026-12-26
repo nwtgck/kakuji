@@ -58,6 +58,11 @@ impl Diagnostics {
         }
     }
 
+    #[cfg(unix)]
+    pub(in crate::machine) fn profiling(&self) -> bool {
+        self.profile.is_some()
+    }
+
     pub(in crate::machine) fn enabled(&self) -> bool {
         // Network-only subscriptions are serviced at I/O boundaries. They
         // must not turn on per-instruction CPU observation.
@@ -72,7 +77,7 @@ impl Diagnostics {
     }
 
     #[cfg(unix)]
-    pub(super) fn service_control(&mut self) -> bool {
+    pub(in crate::machine) fn service_control(&mut self) -> bool {
         if let (Some(source), Some(log)) = (&self.network, &self.events)
             && log.enabled_for("network.denied")
         {
@@ -102,19 +107,21 @@ impl Diagnostics {
         if let Some(p) = &mut self.profile {
             p.steps(cpu, user, count);
         }
-        if user
-            && !cpu.sys.user
-            && cpu.regs.pc == cpu.sys.vbar.wrapping_add(0x400)
-            && let Some(log) = &self.events
-            && log.enabled_for("cpu.exception")
-        {
-            record_exception(cpu, log);
+        if user == cpu.sys.user {
+            return;
         }
-        if !user
-            && cpu.sys.user
-            && let Some(log) = &self.events
-            && let Some(event) = unsupported(cpu, log)
-        {
+        let Some(log) = &self.events else { return };
+        // Only publish guest events after validating the image, even if
+        // a future initramfs reaches user space before probing virtio.
+        #[cfg(unix)]
+        if cpu.pending.is_some() {
+            return;
+        }
+        if user {
+            if cpu.regs.pc == cpu.sys.vbar.wrapping_add(0x400) && log.enabled_for("cpu.exception") {
+                record_exception(cpu, log);
+            }
+        } else if let Some(event) = unsupported(cpu, log) {
             log.record(event);
         }
     }
@@ -155,8 +162,6 @@ impl Diagnostics {
     }
 
     pub(in crate::machine) fn finish(&mut self, exit: Option<u8>) {
-        #[cfg(unix)]
-        self.service_control();
         if let Some(p) = &mut self.profile {
             p.report("profile.finish", exit);
         }

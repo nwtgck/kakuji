@@ -26,6 +26,15 @@ pub(crate) enum DiskFs {
     Btrfs,
 }
 
+impl DiskFs {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Ext4 => "ext4",
+            Self::Btrfs => "btrfs",
+        }
+    }
+}
+
 pub(crate) fn create(bytes: u64, fs: DiskFs) -> io::Result<File> {
     check_capacity(bytes)?;
     let file = tempfile::tempfile()?;

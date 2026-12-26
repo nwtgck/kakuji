@@ -31,6 +31,9 @@ ureq = { version = "3", default-features = false, features = ["rustls-no-provide
 [target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
 crosvm-kvm = { path = "third-party/crosvm-kvm" }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+nix = { version = "0.28", default-features = false, features = ["event"] }
+
 [build-dependencies]
 cc = "1"
 

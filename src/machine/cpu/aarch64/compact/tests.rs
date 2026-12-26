@@ -1142,7 +1142,7 @@ fn synchronous_el0_exceptions_keep_the_faulting_pc_in_both_execution_paths() {
             cpu.regs.x[0] = 0x101;
             cpu.regs.x[1] = 0x1234;
             cpu.regs.x[2] = 0x9876;
-            cpu.regs.fpcr = 1 << 24;
+            cpu.regs.fpcr = 1 << 8; // IOE, unsupported floating-point traps.
             cpu.reservation = Some((0x101, 8));
             cpu.bytes
                 .write(0x4000, &0x9100_0463u32.to_le_bytes())

@@ -491,6 +491,7 @@ dependencies = [
  "graviola",
  "httparse",
  "memmap2",
+ "nix",
  "portable-pty",
  "proc-macro2",
  "rustix",

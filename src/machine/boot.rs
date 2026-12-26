@@ -1,6 +1,6 @@
 use super::aarch64::{ENTRY, RAM, initrd_offset};
 use super::{LINUX_IMAGE, MachineError};
-use crate::host::volume::DiskMode;
+use crate::host::volume::{DiskMode, UpperFs};
 use std::io::Write as _;
 
 #[derive(Default)]
@@ -30,19 +30,31 @@ pub(super) fn initramfs(
     if init.len() + launch.len() + ports.len() + shares.len() > 24 * 1024 * 1024 {
         return Err(MachineError::Boot("initramfs too large"));
     }
+    let upper = match disks.upper {
+        UpperFs::Disk(fs) => fs.name(),
+        UpperFs::Tmpfs => "tmpfs",
+    };
+    let tmpfs_size = disks.tmpfs_size.map(u64::to_le_bytes);
     let mut bytes = Vec::with_capacity(init.len() + launch.len() + ports.len() + 1024);
     for (i, (name, mode, major, minor, data)) in [
         ("dev", 0o40755, 0, 0, &[][..]),
         ("dev/console", 0o20600, 5, 1, &[][..]),
         ("init", 0o100755, 0, 0, init.as_slice()),
         ("launch", 0o100400, 0, 0, launch),
-        ("disk-fs", 0o100400, 0, 0, disks.upper.as_bytes()),
+        ("disk-fs", 0o100400, 0, 0, upper.as_bytes()),
+        (
+            "tmpfs-size",
+            0o100400,
+            0,
+            0,
+            tmpfs_size.as_ref().map_or(&[][..], |v| &v[..]),
+        ),
         (
             "lower-fs",
             0o100400,
             0,
             0,
-            disks.raw.unwrap_or("erofs").as_bytes(),
+            disks.raw.map_or("erofs", |fs| fs.name()).as_bytes(),
         ),
         ("persistent", 0o100400, 0, 0, &[][..]),
         ("in-place", 0o100400, 0, 0, &[][..]),
@@ -61,6 +73,7 @@ pub(super) fn initramfs(
         ("TRAILER!!!", 0, 0, 0, &[][..]),
     ]
     .into_iter()
+    .filter(|(name, ..)| tmpfs_size.is_some() || *name != "tmpfs-size")
     .filter(|(name, ..)| disks.mode == DiskMode::Persistent || *name != "persistent")
     .filter(|(name, ..)| disks.mode == DiskMode::InPlace || *name != "in-place")
     .filter(|(name, ..)| disks.mode == DiskMode::Build || *name != "build-layer")
@@ -98,35 +111,49 @@ pub(super) fn initramfs(
     Ok(bytes)
 }
 
-pub(super) fn board(memory: u64, initrd: usize) -> Result<Vec<u8>, MachineError> {
-    prepare_board(crate::artifacts::bytes!("board.dtb"), memory, initrd)
+#[derive(Clone, Copy)]
+pub(super) enum Board {
+    El1,
+    El2,
+    #[cfg(host_kvm)]
+    Kvm {
+        v3: bool,
+    },
 }
 
-pub(super) fn board_el2(memory: u64, initrd: usize) -> Result<Vec<u8>, MachineError> {
-    prepare_board(crate::artifacts::bytes!("board-el2.dtb"), memory, initrd)
-}
-
-#[cfg(host_kvm)]
-pub(super) fn kvm_board(memory: u64, initrd: usize, v3: bool) -> Result<Vec<u8>, MachineError> {
-    let template: &[u8] = if v3 {
-        crate::artifacts::bytes!("board-kvm-v3.dtb")
-    } else {
-        crate::artifacts::bytes!("board-kvm-v2.dtb")
+pub(super) fn board(
+    kind: Board,
+    memory: u64,
+    initrd: usize,
+    minimal_devices: bool,
+) -> Result<Vec<u8>, MachineError> {
+    let template: &[u8] = match kind {
+        Board::El1 => crate::artifacts::bytes!("board.dtb"),
+        Board::El2 => crate::artifacts::bytes!("board-el2.dtb"),
+        #[cfg(host_kvm)]
+        Board::Kvm { v3: false } => crate::artifacts::bytes!("board-kvm-v2.dtb"),
+        #[cfg(host_kvm)]
+        Board::Kvm { v3: true } => crate::artifacts::bytes!("board-kvm-v3.dtb"),
     };
-    let mut board = prepare_board(template, memory, initrd)?;
-    // Linux processes early parameters in order. Set the log level before
-    // earlycon replays the boot log, avoiding several KVM exits per byte.
-    // Errors still reach the UART and dmesg retains the complete log.
-    patch(
-        &mut board,
-        *b"earlycon=pl011,0x09000000 console=ttyAMA0,115200 loglevel=7",
-        *b"loglevel=4 earlycon=pl011,0x09000000 console=ttyAMA0,115200",
-    )?;
-    Ok(board)
-}
-
-fn prepare_board(template: &[u8], memory: u64, initrd: usize) -> Result<Vec<u8>, MachineError> {
     let mut dtb = template.to_vec();
+    #[cfg(host_kvm)]
+    if matches!(kind, Board::Kvm { .. }) {
+        // Linux processes early parameters in order. Set the log level before
+        // earlycon replays the boot log, avoiding several KVM exits per byte.
+        // Errors still reach the UART and dmesg retains the complete log.
+        patch(
+            &mut dtb,
+            *b"earlycon=pl011,0x09000000 console=ttyAMA0,115200 loglevel=7",
+            *b"loglevel=4 earlycon=pl011,0x09000000 console=ttyAMA0,115200",
+        )?;
+    }
+    if minimal_devices {
+        patch(
+            &mut dtb,
+            *b"vt.dynamic_devices=0 mac80211_hwsim.radios=2",
+            *b"vt.dynamic_devices=1 mac80211_hwsim.radios=0",
+        )?;
+    }
     let mut seed = [0; 32];
     getrandom::fill(&mut seed).map_err(|_| MachineError::Boot("missing entropy"))?;
     // The arm64 Image header includes memory reserved for BSS beyond the file.

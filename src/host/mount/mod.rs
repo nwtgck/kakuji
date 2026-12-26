@@ -104,7 +104,15 @@ pub(crate) fn receive() -> HostResult<Vec<Rc<Mount>>> {
 pub(crate) struct Entry {
     pub(crate) mount: Rc<Mount>,
     pub(crate) path: Vec<u8>,
+    // The identity supplied when Linux looked up this name. Recheck it
+    // before using a new host descriptor on behalf of that guest inode.
+    pub(crate) owner: GuestOwner,
 }
+
+// The two little-endian u32 fields from the guest's FUSE header. These
+// bytes are opaque to the host. Only guest Linux interprets the IDs.
+pub(crate) type GuestOwner = [u8; 8];
+pub(crate) const ROOT_OWNER: GuestOwner = [0; 8];
 
 pub(crate) struct Metadata {
     pub(crate) inode: u64,
@@ -112,19 +120,21 @@ pub(crate) struct Metadata {
     pub(crate) size: u64,
     pub(crate) modified: Timespec,
     pub(crate) link: Option<Vec<u8>>,
+    pub(crate) owner: GuestOwner,
 }
 
-type WireMetadata = (u64, u16, u64, i64, i64, Option<Vec<u8>>);
+type WireMetadata = (u64, u16, u64, i64, i64, Option<Vec<u8>>, GuestOwner);
 pub(crate) type Child = (Vec<u8>, u64, u16);
 
 impl From<WireMetadata> for Metadata {
-    fn from((inode, mode, size, tv_sec, tv_nsec, link): WireMetadata) -> Self {
+    fn from((inode, mode, size, tv_sec, tv_nsec, link, owner): WireMetadata) -> Self {
         Self {
             inode,
             mode,
             size,
             modified: Timespec { tv_sec, tv_nsec },
             link,
+            owner,
         }
     }
 }
@@ -134,6 +144,7 @@ impl Mount {
         Entry {
             mount: self.clone(),
             path: Vec::new(),
+            owner: ROOT_OWNER,
         }
         .request(if reset { WATCH_RESET } else { WATCH_READ }, 0, &[])
     }
@@ -142,6 +153,7 @@ impl Mount {
         let root = Entry {
             mount: self.clone(),
             path: Vec::new(),
+            owner: ROOT_OWNER,
         };
         serde_json::from_slice(&root.request(STATFS, 0, &[])?).map_err(|_| EIO)
     }
@@ -204,11 +216,12 @@ impl Entry {
     }
 
     pub(crate) fn open_dir(&self, inode: u64) -> Result<Directory, i32> {
-        let bytes = self.request(OPEN_DIR, inode & INODE_MASK, &[])?;
+        let bytes = self.request(OPEN_DIR, inode & INODE_MASK, &self.owner)?;
         Ok(Directory {
             entry: Self {
                 mount: self.mount.clone(),
                 path: Vec::new(),
+                owner: self.owner,
             },
             id: u64::from_le_bytes(bytes.try_into().map_err(|_| EIO)?),
             first: 0,
@@ -216,44 +229,67 @@ impl Entry {
         })
     }
 
-    pub(crate) fn open(&self, read: bool, write: bool, create: Option<u16>) -> Result<Opened, i32> {
+    pub(crate) fn open(
+        &self,
+        read: bool,
+        write: bool,
+        create: Option<(u16, GuestOwner)>,
+    ) -> Result<Opened, i32> {
         if (write || create.is_some()) && !self.mount.writable {
             return Err(EROFS);
         }
         let flags = u64::from(read) * READ | u64::from(write) * WRITE;
-        let op = if create.is_some() { CREATE } else { OPEN };
-        let bytes = self.request(op, flags | u64::from(create.unwrap_or_default()) << 16, &[])?;
+        let (op, mode, owner) = match create {
+            Some((mode, creator)) => (CREATE, mode, creator),
+            None => (OPEN, 0, self.owner),
+        };
+        let bytes = self.request(op, flags | u64::from(mode) << 16, &owner)?;
+        let mut entry = self.clone();
+        let bytes = if op == CREATE {
+            let (id, assigned) = bytes.split_at_checked(8).ok_or(EIO)?;
+            entry.owner = assigned.try_into().map_err(|_| EIO)?;
+            id
+        } else {
+            &bytes
+        };
         let id = u64::from_le_bytes(bytes.try_into().map_err(|_| EIO)?);
         let [file] = super::process::receive_files(b'M').map_err(|_| EIO)?;
-        Ok(Opened {
-            entry: self.clone(),
-            file,
-            id,
-        })
+        Ok(Opened { entry, file, id })
     }
 
-    pub(crate) fn chmod(&self, file: Option<&Opened>, mode: u16) -> Result<(), i32> {
+    pub(crate) fn chmod(&self, node: u64, file: Option<&Opened>, mode: u16) -> Result<(), i32> {
         self.check_write()?;
-        self.attributes(file, CHMOD, &mode.to_le_bytes())
+        self.attributes(node, file, CHMOD, &mode.to_le_bytes())
     }
 
     pub(crate) fn times(
         &self,
+        node: u64,
         file: Option<&Opened>,
         times: [Option<Timespec>; 2],
     ) -> Result<(), i32> {
         self.check_write()?;
         let values = times.map(|t| t.map(|t| (t.tv_sec, t.tv_nsec)));
-        self.attributes(file, TIMES, &serde_json::to_vec(&values).map_err(|_| EIO)?)
+        self.attributes(
+            node,
+            file,
+            TIMES,
+            &serde_json::to_vec(&values).map_err(|_| EIO)?,
+        )
     }
 
-    fn attributes(&self, file: Option<&Opened>, op: u8, data: &[u8]) -> Result<(), i32> {
-        self.request(op, file.map_or(0, |file| file.id), data)
-            .map(drop)
+    fn attributes(&self, node: u64, file: Option<&Opened>, op: u8, data: &[u8]) -> Result<(), i32> {
+        if let Some(file) = file {
+            return self.request(op, file.id, data).map(drop);
+        }
+        let mut extra = (node & INODE_MASK).to_le_bytes().to_vec();
+        extra.extend(self.owner);
+        extra.extend_from_slice(data);
+        self.request(op, 0, &extra).map(drop)
     }
 
-    pub(crate) fn mkdir(&self, mode: u16) -> Result<(), i32> {
-        self.request(MKDIR, u64::from(mode), &[]).map(drop)
+    pub(crate) fn mkdir(&self, mode: u16, creator: GuestOwner) -> Result<(), i32> {
+        self.request(MKDIR, u64::from(mode), &creator).map(drop)
     }
     pub(crate) fn symlink(&self, target: &[u8]) -> Result<(), i32> {
         self.request(SYMLINK, 0, target).map(drop)
@@ -349,7 +385,7 @@ impl Opened {
         Ok(())
     }
     pub(crate) fn metadata(&self) -> Result<Metadata, i32> {
-        server::file_metadata(&self.file)
+        server::file_metadata(&self.file, self.entry.owner)
             .map(Into::into)
             .map_err(server::errno)
     }
@@ -376,6 +412,7 @@ fn mounted_file_reports_the_first_host_write_count() -> anyhow::Result<()> {
     file.set_len(size)?;
     fcntl_add_seals(&file, SealFlags::GROW)?;
     let entry = Entry {
+        owner: ROOT_OWNER,
         mount: Rc::new(Mount {
             index: 0,
             handle_limit: 1,

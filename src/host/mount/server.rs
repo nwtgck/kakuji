@@ -9,6 +9,12 @@ use rustix::io::Errno;
 
 use super::*;
 
+mod owner;
+
+#[cfg(any(target_os = "macos", all(target_os = "linux", test)))]
+mod macos_watch;
+#[cfg(target_os = "macos")]
+use macos_watch as watch;
 #[cfg(target_os = "linux")]
 mod watch;
 
@@ -120,11 +126,12 @@ pub(in crate::host) fn serve(mut socket: UnixStream, sources: Sources) -> HostRe
         .spawn(move || {
             let mut server = Server {
                 sources,
+                owners: owner::Owners::default(),
                 limit,
                 next: 1,
                 open: BTreeMap::new(),
                 directories: BTreeMap::new(),
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 watches: watch::Watches::default(),
             };
             if send(&mut socket, &data).is_ok() {
@@ -142,6 +149,7 @@ pub(super) fn errno(error: io::Error) -> i32 {
         62 => 40,
         63 => 36,
         66 => 39,
+        70 => 116, // ESTALE, including a replaced inode during watch setup.
         45 | 102 => 95,
         1..=34 => code,
         _ => EIO,
@@ -172,9 +180,10 @@ fn send(socket: &mut UnixStream, bytes: &[u8]) -> io::Result<()> {
 }
 
 struct Server {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     watches: watch::Watches,
     sources: Sources,
+    owners: owner::Owners,
     limit: usize,
     next: u64,
     // Keep operations on an open file tied to its inode across renames.
@@ -185,7 +194,7 @@ struct Server {
 impl Server {
     fn run(&mut self, socket: &mut UnixStream) -> io::Result<()> {
         loop {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             self.watches.wait(socket)?;
             let mut header = [0; 14];
             socket.read_exact(&mut header)?;
@@ -226,11 +235,14 @@ impl Server {
             op,
             WATCH_ADD | WATCH_DEL | WATCH_READ | WATCH_BARRIER | WATCH_RESET
         ) {
-            #[cfg(target_os = "linux")]
+            #[cfg(target_os = "macos")]
+            self.watches
+                .budget(self.limit, self.open.len() + self.directories.len());
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             return self
                 .watches
                 .dispatch(&self.sources, index, op, param, path, extra);
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             return Err(Errno::OPNOTSUPP.into());
         }
         if !source.writable
@@ -241,10 +253,13 @@ impl Server {
         {
             return Err(Errno::ROFS.into());
         }
-        if (op == OPEN_DIR || (source.writable && matches!(op, OPEN | CREATE)))
-            && self.open.len() + self.directories.len() >= self.limit
-        {
-            return Err(Errno::MFILE.into());
+        if op == OPEN_DIR || (source.writable && matches!(op, OPEN | CREATE)) {
+            let used = self.open.len() + self.directories.len();
+            #[cfg(target_os = "macos")]
+            let used = used + self.watches.descriptors();
+            if used >= self.limit {
+                return Err(Errno::MFILE.into());
+            }
         }
         let data = match op {
             STATFS => {
@@ -260,9 +275,13 @@ impl Server {
                     s.f_frsize,
                 ])?
             }
-            LOOKUP => serde_json::to_vec(&source.lookup(path)?)?,
+            LOOKUP => {
+                let (st, link) = source.lookup(path)?;
+                let owner = self.owners.lookup(index, &st);
+                serde_json::to_vec(&metadata(st, link, owner)?)?
+            }
             OPEN_DIR => {
-                let dir = source.open_dir(path, param)?;
+                let dir = source.open_dir(path, param, &mut self.owners, index, extra)?;
                 let id = self.next;
                 self.next = id.checked_add(1).ok_or(Errno::MFILE)?;
                 self.directories.insert(id, (index, dir));
@@ -280,7 +299,9 @@ impl Server {
                             u64::from_le_bytes(extra.try_into().map_err(|_| Errno::INVAL)?);
                         serde_json::to_vec(&listing.read(offset)?)?
                     }
-                    STAT_DIR => serde_json::to_vec(&metadata(listing.dir.stat()?, None)?)?,
+                    STAT_DIR => {
+                        serde_json::to_vec(&metadata(listing.dir.stat()?, None, listing.owner)?)?
+                    }
                     SYNC_DIR => {
                         fs::fsync(listing.dir.fd()?)?;
                         Vec::new()
@@ -293,36 +314,59 @@ impl Server {
                 }
             }
             OPEN | CREATE => {
+                let owner: GuestOwner = extra.try_into().map_err(|_| Errno::INVAL)?;
                 let write = param & WRITE != 0;
                 if write && !source.writable {
                     return Err(Errno::ROFS.into());
                 }
-                let file = source.open(
+                let (file, st) = source.open(
                     path,
                     param & READ != 0,
                     write,
                     (op == CREATE).then_some((param >> 16) as u16),
                 )?;
+                let owner = if op == CREATE {
+                    self.owners.created(index, &file, owner)
+                } else {
+                    if self.owners.lookup(index, &st) != owner {
+                        return Err(Errno::STALE.into());
+                    }
+                    owner
+                };
                 let mut id = 0;
                 if source.writable {
                     id = self.next;
                     self.next = id.checked_add(1).ok_or(Errno::MFILE)?;
                     self.open.insert(id, (index, file.try_clone()?));
                 }
-                return Ok((id.to_le_bytes().to_vec(), Some(file)));
+                let mut reply = id.to_le_bytes().to_vec();
+                if op == CREATE {
+                    reply.extend(owner);
+                }
+                return Ok((reply, Some(file)));
             }
             CHMOD | TIMES | SYNC => {
                 let pinned;
-                let file = if param == 0 {
-                    pinned = source.for_attributes(path)?;
-                    &pinned
+                let (file, extra) = if param == 0 {
+                    let (expected, extra) = extra.split_at_checked(16).ok_or(Errno::INVAL)?;
+                    let inode = u64::from_le_bytes(expected[..8].try_into().expect("inode"));
+                    let owner = &expected[8..];
+                    pinned = source.for_attributes(path, owner != ROOT_OWNER)?;
+                    let st = fs::fstat(&pinned)?;
+                    if st.st_ino as u64 & INODE_MASK != inode
+                        || self.owners.lookup(index, &st) != owner
+                    {
+                        return Err(Errno::STALE.into());
+                    }
+                    (&pinned, extra)
                 } else {
-                    &self
+                    let file = &self
                         .open
                         .get(&param)
                         .filter(|(owner, _)| *owner == index)
                         .ok_or(Errno::BADF)?
-                        .1
+                        .1;
+                    (file, extra)
                 };
                 match op {
                     CHMOD => {
@@ -365,7 +409,13 @@ impl Server {
             MKDIR | REMOVE | RMDIR | RENAME | SYMLINK => {
                 let (parent, name) = source.parent(path)?;
                 match op {
-                    MKDIR => fs::mkdirat(&parent, name, Mode::from_raw_mode((param & 0o777) as _))?,
+                    MKDIR => self.owners.mkdir(
+                        index,
+                        &parent,
+                        name,
+                        Mode::from_raw_mode((param & 0o777) as _),
+                        extra.try_into().map_err(|_| Errno::INVAL)?,
+                    )?,
                     REMOVE => fs::unlinkat(&parent, name, AtFlags::empty())?,
                     RMDIR => fs::unlinkat(&parent, name, AtFlags::REMOVEDIR)?,
                     RENAME => {
@@ -399,11 +449,11 @@ fn validate(path: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn file_metadata(file: &File) -> io::Result<WireMetadata> {
-    metadata(fs::fstat(file)?, None)
+pub(super) fn file_metadata(file: &File, owner: GuestOwner) -> io::Result<WireMetadata> {
+    metadata(fs::fstat(file)?, None, owner)
 }
 
-fn metadata(st: fs::Stat, link: Option<Vec<u8>>) -> io::Result<WireMetadata> {
+fn metadata(st: fs::Stat, link: Option<Vec<u8>>, owner: GuestOwner) -> io::Result<WireMetadata> {
     let mode = st.st_mode as u16 & 0o170777;
     if !matches!(mode & 0o170000, 0o040000 | 0o100000 | 0o120000) {
         return Err(Errno::ACCESS.into());
@@ -415,6 +465,7 @@ fn metadata(st: fs::Stat, link: Option<Vec<u8>>) -> io::Result<WireMetadata> {
         st.st_mtime as i64,
         st.st_mtime_nsec as i64,
         link,
+        owner,
     ))
 }
 
@@ -447,7 +498,7 @@ impl Source {
         Ok((parent, name))
     }
 
-    fn lookup(&self, path: &[u8]) -> io::Result<WireMetadata> {
+    fn lookup(&self, path: &[u8]) -> io::Result<(fs::Stat, Option<Vec<u8>>)> {
         let (st, link) = if path.is_empty() {
             (fs::fstat(&self.root)?, None)
         } else {
@@ -460,10 +511,10 @@ impl Source {
             };
             (st, link)
         };
-        metadata(st, link)
+        Ok((st, link))
     }
 
-    fn for_attributes(&self, path: &[u8]) -> io::Result<File> {
+    fn for_attributes(&self, path: &[u8], guest_created: bool) -> io::Result<File> {
         if path.is_empty() {
             return self.root.try_clone();
         }
@@ -472,12 +523,17 @@ impl Source {
         if !matches!(mode & 0o170000, 0o100000 | 0o040000) {
             return Err(Errno::OPNOTSUPP.into());
         }
-        let file = File::from(fs::openat(
-            &parent,
-            name,
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY,
-            Mode::empty(),
-        )?);
+        let flags = OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY;
+        let file = File::from(
+            match fs::openat(&parent, name, flags | OFlags::RDONLY, Mode::empty()) {
+                // A guest can remove its own read permission and restore it
+                // later. Verify the opened descriptor before any mutation.
+                Err(Errno::ACCESS) if guest_created && mode & 0o170000 == 0o100000 => {
+                    fs::openat(&parent, name, flags | OFlags::WRONLY, Mode::empty())?
+                }
+                result => result?,
+            },
+        );
         let meta = file.metadata()?;
         if !meta.is_file() && !meta.is_dir() {
             return Err(Errno::ACCESS.into());
@@ -485,7 +541,13 @@ impl Source {
         Ok(file)
     }
 
-    fn open(&self, path: &[u8], read: bool, write: bool, create: Option<u16>) -> io::Result<File> {
+    fn open(
+        &self,
+        path: &[u8],
+        read: bool,
+        write: bool,
+        create: Option<u16>,
+    ) -> io::Result<(File, fs::Stat)> {
         let file = if path.is_empty() {
             if self.directory {
                 return Err(Errno::ISDIR.into());
@@ -516,13 +578,21 @@ impl Source {
                 Mode::from_raw_mode((create.unwrap_or_default() & 0o777) as _),
             )?)
         };
-        if !file.metadata()?.is_file() {
+        let st = fs::fstat(&file)?;
+        if st.st_mode & 0o170000 != 0o100000 {
             return Err(Errno::ACCESS.into());
         }
-        Ok(file)
+        Ok((file, st))
     }
 
-    fn open_dir(&self, path: &[u8], expected: u64) -> io::Result<Listing> {
+    fn open_dir(
+        &self,
+        path: &[u8],
+        expected: u64,
+        owners: &mut owner::Owners,
+        index: u8,
+        expected_owner: &[u8],
+    ) -> io::Result<Listing> {
         // A dup of the root descriptor would share its directory offset.
         let (parent, name) = if path.is_empty() {
             (self.root.try_clone()?, b".".as_slice())
@@ -537,10 +607,16 @@ impl Source {
         )?;
         // A host rename may have replaced the original directory. Verify the
         // descriptor we are about to enumerate instead of checking the path.
-        if fs::fstat(&dir)?.st_ino as u64 & INODE_MASK != expected {
+        let st = fs::fstat(&dir)?;
+        if st.st_ino as u64 & INODE_MASK != expected {
             return Err(Errno::NOENT.into());
         }
+        let owner = owners.lookup(index, &st);
+        if owner != expected_owner {
+            return Err(Errno::STALE.into());
+        }
         Ok(Listing {
+            owner,
             dir: Dir::new(dir)?,
             position: 0,
             furthest: 0,
@@ -549,6 +625,7 @@ impl Source {
 }
 
 struct Listing {
+    owner: GuestOwner,
     dir: Dir,
     position: u64,
     furthest: u64,
@@ -604,14 +681,15 @@ fn handle_budget_reserves_descriptors_and_reuses_released_slots() -> anyhow::Res
     let inode = fs::fstat(&sources.0[0].root)?.st_ino as u64 & INODE_MASK;
     let mut server = Server {
         sources,
+        owners: owner::Owners::default(),
         limit: 1,
         next: 1,
         open: BTreeMap::new(),
         directories: BTreeMap::new(),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         watches: watch::Watches::default(),
     };
-    let (handle, _) = server.dispatch(0, OPEN, READ, b"input", &[])?;
+    let (handle, _) = server.dispatch(0, OPEN, READ, b"input", &ROOT_OWNER)?;
     let error = server.dispatch(0, OPEN_DIR, inode, b"", &[]).unwrap_err();
     assert_eq!(errno(error), 24);
     server.dispatch(
@@ -621,7 +699,7 @@ fn handle_budget_reserves_descriptors_and_reuses_released_slots() -> anyhow::Res
         b"",
         &[],
     )?;
-    let (dir, _) = server.dispatch(0, OPEN_DIR, inode, b"", &[])?;
+    let (dir, _) = server.dispatch(0, OPEN_DIR, inode, b"", &ROOT_OWNER)?;
     let error = server
         .dispatch(0, CREATE, WRITE, b"unopened", &[])
         .unwrap_err();
@@ -634,6 +712,6 @@ fn handle_budget_reserves_descriptors_and_reuses_released_slots() -> anyhow::Res
         b"",
         &[],
     )?;
-    server.dispatch(0, OPEN, READ, b"input", &[])?;
+    server.dispatch(0, OPEN, READ, b"input", &ROOT_OWNER)?;
     Ok(())
 }

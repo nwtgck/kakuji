@@ -11,6 +11,35 @@ fn guest_kvm_is_opt_in() -> anyhow::Result<()> {
 }
 
 #[test]
+fn minimal_devices_keeps_the_console_and_pty_on_both_software_boards() -> anyhow::Result<()> {
+    let image = images::registry::python()?;
+    let script = r#"
+import os, pty, sys
+assert os.path.exists('/dev/kvm') == bool(int(sys.argv[1]))
+assert os.path.exists('/dev/tty0') and os.path.exists('/dev/console')
+assert not any(os.path.exists(f'/dev/tty{i}') for i in range(1, 64))
+assert not os.listdir('/sys/class/ieee80211')
+assert not os.path.exists('/sys/class/net/wlan0')
+assert not os.path.exists('/sys/class/net/wlan1')
+master, slave = pty.openpty()
+assert os.isatty(slave)
+os.write(master, b'hello\n')
+assert os.read(slave, 6) == b'hello\n'
+"#;
+    for (options, el2) in [(&[][..], "0"), (&["--kvm"][..], "1")] {
+        let output = runner()
+            .args(["--minimal-devices", "--disk-fs", "tmpfs"])
+            .args(options)
+            .arg(&image)
+            .args(["--", "python3", "-S", "-c", script, el2])
+            .output()?;
+        assert!(output.status.success(), "{options:?} {output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn guest_kvm_runs_arm64_and_exits_for_mmio() -> anyhow::Result<()> {
     // Use Linux's arm64 KVM UAPI directly, without a guest compiler or KVM tools.
     let script = r#"

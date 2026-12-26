@@ -419,7 +419,8 @@ fn retained_guest_memory() {
 #[cfg(not(kakuji_probe))]
 #[test]
 fn initrd_fits_both_boot_layouts() {
-    use super::super::{MachineError, boot::board};
+    use super::super::{MachineError, boot};
+    let board = |memory, initrd| boot::board(boot::Board::El1, memory, initrd, false);
 
     // Look up each property before patching. RAM size can equal the initrd address.
     let template = crate::artifacts::bytes!("board.dtb");
@@ -458,18 +459,43 @@ fn initrd_fits_both_boot_layouts() {
     ));
 }
 
+#[cfg(not(kakuji_probe))]
+#[test]
+fn minimal_devices_toggles_only_the_requested_boot_parameters_on_each_board() {
+    use super::super::boot::{Board, board};
+    for kind in [
+        Board::El1,
+        Board::El2,
+        #[cfg(host_kvm)]
+        Board::Kvm { v3: false },
+        #[cfg(host_kvm)]
+        Board::Kvm { v3: true },
+    ] {
+        for (minimal, expected) in [
+            (false, b"vt.dynamic_devices=0 mac80211_hwsim.radios=2"),
+            (true, b"vt.dynamic_devices=1 mac80211_hwsim.radios=0"),
+        ] {
+            let dtb = board(kind, 128 << 20, 4096, minimal).unwrap();
+            assert!(dtb.windows(expected.len()).any(|p| p == expected));
+        }
+    }
+}
+
 #[cfg(all(host_kvm, not(kakuji_probe)))]
 #[test]
 fn only_host_kvm_reduces_boot_logging_before_registering_the_early_console() {
     use super::super::boot;
     let has = |board: &[u8], option: &[u8]| board.windows(option.len()).any(|s| s == option);
     for v3 in [false, true] {
-        let board = boot::kvm_board(128 << 20, 4096, v3).unwrap();
+        let board = boot::board(boot::Board::Kvm { v3 }, 128 << 20, 4096, false).unwrap();
         assert!(has(&board, b"loglevel=4 earlycon=pl011,"));
         assert!(!has(&board, b"loglevel=7"));
     }
-    for build in [boot::board, boot::board_el2] {
-        assert!(has(&build(128 << 20, 4096).unwrap(), b"loglevel=7"));
+    for kind in [boot::Board::El1, boot::Board::El2] {
+        assert!(has(
+            &boot::board(kind, 128 << 20, 4096, false).unwrap(),
+            b"loglevel=7"
+        ));
     }
 }
 
@@ -477,22 +503,30 @@ fn only_host_kvm_reduces_boot_logging_before_registering_the_early_console() {
 #[test]
 fn linux_batches_match_single_steps_until_first_user_instruction() {
     let disks = crate::host::volume::Disks {
-        upper: "ext4",
+        upper: crate::host::volume::UpperFs::Disk(crate::host::disk::DiskFs::Ext4),
+        tmpfs_size: None,
         raw: None,
         mode: crate::host::volume::DiskMode::Temporary,
     };
     let initrd = super::super::boot::initramfs(&[], &disks, Default::default()).unwrap();
-    let dtb = super::super::boot::board(128 << 20, initrd.len()).unwrap();
-    let new = || {
-        let mut cpu = Interpreter::new(super::super::LINUX_IMAGE, &dtb, &initrd);
+    let dtb = super::super::boot::board(
+        super::super::boot::Board::El1,
+        128 << 20,
+        initrd.len(),
+        false,
+    )
+    .unwrap();
+    // Compare the production image mapping with an eager copy, including
+    // the code Linux patches before entering user mode.
+    let image = super::super::LINUX_IMAGE;
+    let mut slow = Interpreter::new(image, &dtb, &initrd);
+    let mut fast = Interpreter::with_ram(image, &dtb, &initrd, 128 << 20).unwrap();
+    for cpu in [&mut slow, &mut fast] {
         cpu.attach(super::super::block::Block::from_image(
             crate::image::disk::test_disk(),
         ));
         cpu.console = Some(test_console());
-        cpu
-    };
-    let mut slow = new();
-    let mut fast = new();
+    }
     let mut code = batch::Code::new();
     // Vary the first few dispatch boundaries and then check regularly until
     // Linux enters /init. The final batch must stop at the change of EL.
