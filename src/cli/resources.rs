@@ -36,7 +36,8 @@ pub(super) struct CpuArgs {
     /// Run the guest using the host's /dev/kvm (Linux arm64 hosts only).
     #[arg(long, conflicts_with_all = ["guest_kvm", "profile"])]
     pub(super) host_kvm: bool,
-    /// Skip creating /dev/tty1 through /dev/tty63 and simulated Wi-Fi radios at boot. PTYs still work.
+    /// Skip devices that slow startup (currently /dev/tty1 through /dev/tty63 and virtual Wi-Fi radios).
+    /// PTYs still work. The list may change in minor or patch releases.
     #[arg(long)]
     pub(super) minimal_devices: bool,
 }

@@ -271,7 +271,9 @@ Each guest has one virtual CPU. `--host-cpus` sets an upper limit on the host CP
 
 ### Fewer devices at startup
 
-Use `kakuji run --minimal-devices ./app.tar uname -a` to skip creating `/dev/tty1` through `/dev/tty63` and the two virtual Wi-Fi radios at startup. Leave this option off for programs that need a numbered console, such as `openvt`, or a virtual wireless interface. Pseudoterminals and the usual `--tty` behavior on Linux and macOS are unchanged.
+Use `kakuji run --minimal-devices ./app.tar uname -a` to reduce startup time. Kakuji chooses which devices to skip based on measured startup costs. When you use this option, the list can change even in minor or patch releases.
+
+This version skips creating `/dev/tty1` through `/dev/tty63` and the two virtual Wi-Fi radios. Pseudoterminals and the usual `--tty` behavior on Linux and macOS are unchanged. Leave the option off for programs like `openvt` that need a numbered console, or for programs that need a virtual wireless interface.
 
 ### KVM
 
