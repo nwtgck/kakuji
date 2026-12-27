@@ -1,6 +1,6 @@
 //! Exactly one thread owns the vCPU. It also performs all device DMA, only
 //! between calls to run(). The helper thread can only interrupt the vCPU.
-use super::{Psci, Transfer, Trap, idle_wait, psci, trap};
+use super::{Psci, Transfer, Trap, debug_lock_resume_pc, idle_wait, psci, trap};
 use crate::machine::aarch64::{Diagnostics, ENTRY, Interpreter, RAM};
 use crate::machine::console::Console;
 use crate::machine::{LINUX_IMAGE, MachineError, Stop, boot, console, ram::Ram, shares};
@@ -67,9 +67,14 @@ pub(in crate::machine) fn create(
         .map_err(setup("Setting the GIC distributor address"))?;
     gic.set_redistributor_base(boot::HVF_GICR)
         .map_err(setup("Setting the GIC redistributor address"))?;
-    let vm = VirtualMachine::with_gic(config, gic).map_err(setup(
-        "Creating the VM with GICv3 requires macOS 15 or later on Apple silicon and a binary signed with the com.apple.security.hypervisor entitlement",
-    ))?;
+    let vm = VirtualMachine::with_gic(config, gic).map_err(|error| {
+        let mut message = format!("Creating the VM with GICv3: {error}");
+        if error == HypervisorError::Denied {
+            let executable = crate::host::process::current_executable().ok();
+            message.push_str(&super::signing_hint(executable.as_deref()));
+        }
+        MachineError::Hvf(message)
+    })?;
 
     // Applevisor creates the VM, then its GIC. Query the installed layout
     // before creating any vCPUs or mapping guest RAM.
@@ -180,7 +185,7 @@ impl Cpu {
             .map_err(runtime("Pending the virtual timer interrupt"))
     }
 
-    fn mmio(&self, machine: &mut Interpreter, esr: u64, address: u64) -> Result<(), Stop> {
+    fn x_register(index: usize) -> Option<Reg> {
         // Encoding 31 is the zero register, never SP or the PC.
         const X: [Reg; 31] = [
             Reg::X0,
@@ -215,23 +220,26 @@ impl Cpu {
             Reg::X29,
             Reg::X30,
         ];
+        X.get(index).copied()
+    }
+
+    fn read_x(&self, index: usize) -> Result<u64, Stop> {
+        match Self::x_register(index) {
+            None => Ok(0),
+            Some(r) => self.vcpu.get_reg(r).map_err(runtime("Reading a register")),
+        }
+    }
+
+    fn mmio(&self, machine: &mut Interpreter, esr: u64, address: u64) -> Result<(), Stop> {
         let access = Transfer::decode(esr, address).ok_or(Stop::Device(address))?;
-        let reg = X.get(access.register).copied();
         let write = if access.write {
-            let value = match reg {
-                None => 0,
-                Some(r) => self
-                    .vcpu
-                    .get_reg(r)
-                    .map_err(runtime("Reading a device store"))?,
-            };
-            Some(access.store(value))
+            Some(access.store(self.read_x(access.register)?))
         } else {
             None
         };
         let value = machine.device(address, access.bytes, write)?;
         if !access.write
-            && let Some(r) = reg
+            && let Some(r) = Self::x_register(access.register)
         {
             self.vcpu
                 .set_reg(r, access.load(value))
@@ -274,11 +282,23 @@ impl Cpu {
                 return Ok(Next::Poll(idle_wait(self.timer_control()?, self.lines)));
             }
             Trap::WaitForEvent => self.advance()?,
-            Trap::Unknown => {
+            Trap::DebugLockWrite(_) | Trap::Unknown => {
                 let pc = self
                     .vcpu
                     .get_reg(Reg::PC)
                     .map_err(runtime("Reading the exception PC"))?;
+                if let Trap::DebugLockWrite(source) = kind {
+                    let pstate = self
+                        .vcpu
+                        .get_reg(Reg::CPSR)
+                        .map_err(runtime("Reading PSTATE"))?;
+                    if let Some(next) = debug_lock_resume_pc(pc, pstate, self.read_x(source)?) {
+                        self.vcpu
+                            .set_reg(Reg::PC, next)
+                            .map_err(runtime("Advancing PC"))?;
+                        return Ok(Next::Run);
+                    }
+                }
                 return Err(Stop::Hvf(io::Error::other(format!(
                     "Unexpected exception at PC {pc:#x}, ESR {esr:#x}, IPA {address:#x}"
                 ))));
