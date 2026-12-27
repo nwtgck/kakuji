@@ -5,6 +5,23 @@ const ISV: u64 = 1 << 24;
 const VIRTIO: u64 = 0x0a00_1000;
 
 #[test]
+fn signing_hint_matches_the_local_build_without_printing_host_paths() {
+    for profile in ["release", "debug"] {
+        let binary = format!("target/aarch64-apple-darwin/{profile}/kakuji");
+        let path = std::path::Path::new("/Users/Local User/kakuji").join(&binary);
+        let hint = signing_hint(Some(&path));
+        let command = format!(
+            "codesign --force --sign - --entitlements assets/macos/hypervisor.entitlements {binary}"
+        );
+        assert!(hint.lines().any(|line| line == command));
+        assert!(!hint.contains("/Users/"));
+    }
+    let fallback = signing_hint(None);
+    assert!(fallback.contains("/path/to/kakuji"));
+    assert_eq!(signing_hint(Some("/custom/path/$app".as_ref())), fallback);
+}
+
+#[test]
 fn classify_exits_before_decoding_access_size() {
     assert_eq!(trap(0x0200_0000 | (1 << 26)), Trap::WaitForInterrupt);
     assert_eq!(trap(0x0200_0001 | (1 << 26)), Trap::WaitForEvent);
@@ -13,6 +30,42 @@ fn classify_exits_before_decoding_access_size() {
     // A table walk may require a RAM mapping even when ISV is clear.
     assert_eq!(trap(ABORT | 0x86), Trap::DataAbort);
     assert_eq!(trap(0x5600_0000), Trap::Unknown);
+}
+
+#[test]
+fn linux_clears_both_debug_locks_and_resumes_at_isb() {
+    // clear_os_lock(): mov x8, xzr / msr osdlr_el1, x8 / msr oslar_el1, x8 / isb.
+    let mut pc = 0xffff_8000_8001_bae4;
+    let mut x = [u64::MAX; 31];
+    x[8] = 0;
+    for esr in [0x6228_0506, 0x6228_0500] {
+        let Trap::DebugLockWrite(source) = trap(esr) else {
+            panic!("Unexpected trap for ESR {esr:#x}");
+        };
+        pc = debug_lock_resume_pc(pc, 0x3c5, x[source]).unwrap();
+    }
+    assert_eq!(pc, 0xffff_8000_8001_baec);
+}
+
+#[test]
+fn debug_lock_handling_is_limited_to_el1_clear_operations() {
+    assert_eq!(trap(0x6228_0406), Trap::DebugLockWrite(0));
+    assert_eq!(trap(0x6228_07e0), Trap::DebugLockWrite(31));
+    for esr in [
+        0x6228_0507, // MRS OSDLR_EL1
+        0x6228_0501, // MRS OSLAR_EL1
+        0x6228_0502, // different CRm
+        0x622a_0500, // different op2
+        0x6028_0506, // wrong instruction length
+        0x6238_0506, // different op0
+    ] {
+        assert_eq!(trap(esr), Trap::Unknown);
+    }
+    assert_eq!(debug_lock_resume_pc(0, 4, 0), Some(4));
+    assert_eq!(debug_lock_resume_pc(0, 0x3c5, 1), None);
+    for mode in [0, 8, 9, 0x14, 0x15] {
+        assert_eq!(debug_lock_resume_pc(0, mode, 0), None);
+    }
 }
 
 #[test]

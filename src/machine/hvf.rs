@@ -11,11 +11,30 @@ mod test;
 
 use std::time::Duration;
 
+fn signing_hint(executable: Option<&std::path::Path>) -> String {
+    // Only put known Cargo output paths in a command intended for pasting.
+    // A custom executable path may contain private information or shell syntax.
+    let binary = [
+        "target/aarch64-apple-darwin/release/kakuji",
+        "target/aarch64-apple-darwin/debug/kakuji",
+    ]
+    .into_iter()
+    .find(|path| executable.is_some_and(|exe| exe.ends_with(path)))
+    .unwrap_or("/path/to/kakuji");
+    format!(
+        "\nThe executable may lack the com.apple.security.hypervisor entitlement.\n\
+         For a local build, run this from the Kakuji repository root after each rebuild (adjust the binary path if needed).\n\
+         codesign --force --sign - --entitlements assets/macos/hypervisor.entitlements {binary}\n\
+         If the entitlement is already present, check whether the host allows VM creation."
+    )
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Trap {
     WaitForInterrupt,
     WaitForEvent,
     Hypercall,
+    DebugLockWrite(usize),
     InstructionAbort,
     DataAbort,
     Unknown,
@@ -26,10 +45,28 @@ fn trap(syndrome: u64) -> Trap {
         0x01 if syndrome & 1 == 0 => Trap::WaitForInterrupt,
         0x01 => Trap::WaitForEvent,
         0x16 => Trap::Hypercall,
+        0x18 => {
+            // ESR for MSR S2_0_C1_C{0,3}_4, Xt. Only Rt varies. Check
+            // the direction, instruction length and reserved bits too.
+            const OSLAR_EL1: u64 = 0x6228_0400;
+            const OSDLR_EL1: u64 = 0x6228_0406;
+            const RT: u64 = 31 << 5;
+            match syndrome & !RT {
+                OSLAR_EL1 | OSDLR_EL1 => Trap::DebugLockWrite(((syndrome & RT) >> 5) as usize),
+                _ => Trap::Unknown,
+            }
+        }
         0x20 => Trap::InstructionAbort,
         0x24 => Trap::DataAbort,
         _ => Trap::Unknown,
     }
+}
+
+// Linux clears both debug locks when bringing a CPU online. The vCPU
+// interface exposes neither lock. Model an already unlocked CPU and accept
+// only the idempotent clear from AArch64 EL1t or EL1h.
+fn debug_lock_resume_pc(pc: u64, pstate: u64, value: u64) -> Option<u64> {
+    (matches!(pstate & 0x1f, 4 | 5) && value == 0).then_some(pc.wrapping_add(4))
 }
 
 // PSCI 0.2, one CPU, no migration. HVF returns from an HVC with PC

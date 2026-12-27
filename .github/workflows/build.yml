@@ -665,7 +665,10 @@ jobs:
 
               # A hosted runner may be a VM without nested virtualization.
               # Exercise HVF inside the same network-denied sandbox when present.
-              if [ "$(/usr/sbin/sysctl -n kern.hv_support 2>/dev/null || true)" = 1 ]; then
+              if ! hv_support=$(/usr/sbin/sysctl -n kern.hv_support); then
+                echo '::warning::Skipping the Apple Hypervisor boot test because kern.hv_support could not be read.'
+              elif [ "$hv_support" = 1 ]; then
+                echo 'Booting with --host-hvf (kern.hv_support=1)'
                 ./kakuji run --host-hvf image.tar </dev/null >out
                 test "$(cat out)" = 'guest ready'
                 status=0
@@ -673,6 +676,8 @@ jobs:
                 test "$status" = 23
                 test ! -s out
                 test "$(cat err)" = 'prepared guest'
+              else
+                echo "::notice::Skipped the Apple Hypervisor boot test (kern.hv_support=$hv_support). Only the software CPU booted."
               fi
 
           OFFLINE
