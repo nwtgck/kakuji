@@ -5,15 +5,14 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, IoSlice, IoSliceMut, IsTerminal as _, Read as _, Seek as _};
 use std::mem::MaybeUninit;
-use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-use rustix::fs::{Mode, OFlags};
+use rustix::fs::{FileType, OFlags};
 use rustix::io::{Errno, retry_on_intr};
 use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
@@ -32,12 +31,15 @@ pub(crate) struct StreamModes {
     pub(crate) readable_input: bool,
     pub(crate) output: [OutputMode; 2],
 }
-use crate::network::{NetworkPolicy, Transport};
+use crate::host::policy::{FileReplaceHostPolicy, NetworkHostPolicy};
 
 use super::disk::DiskFs;
 use super::egress;
 use super::environment;
+use super::files;
 use super::gui::{GuiAddress, GuiListener};
+use super::policy::images::BuildStepHostPolicy;
+use super::policy::storage::{DiskHostPolicy, StorageHostPolicy};
 use super::terminal::Terminal;
 use super::volume::UpperFs;
 
@@ -45,6 +47,9 @@ use super::volume::UpperFs;
 mod hvf;
 #[cfg(host_kvm)]
 pub(crate) mod kvm;
+mod storage;
+use storage::OpenStorage;
+pub(crate) use storage::{RunImage, ValidatedStorage, prepare_storage};
 #[cfg(test)]
 mod test;
 
@@ -63,18 +68,33 @@ pub(crate) enum CpuMode {
 }
 
 impl CpuMode {
-    fn check_target(self) -> HostResult<()> {
+    // Only static constraints belong in a preview. Probing the current
+    // OS version or a CPU device is an execution-time operation.
+    pub(crate) fn validate(self, memory: Option<u64>) -> HostResult<()> {
         match self {
             Self::Software | Self::GuestKvm => {}
             Self::HostKvm => ensure!(cfg!(host_kvm), "--host-kvm requires a Linux arm64 host"),
             Self::HostHvf => {
-                // Check both the public launcher and the internal worker
-                // before calling any framework symbol introduced in macOS 15.
                 #[cfg(host_hvf)]
-                hvf::check_version(rustix::system::uname().release().to_bytes())?;
+                if let Some(bytes) = memory {
+                    hvf::validate_memory(bytes)?;
+                }
                 #[cfg(not(host_hvf))]
                 crate::diagnostic::bail!("--host-hvf requires Apple silicon and macOS 15 or later");
             }
+        }
+        #[cfg(not(host_hvf))]
+        let _ = memory;
+        Ok(())
+    }
+
+    fn check_target(self) -> HostResult<()> {
+        self.validate(None)?;
+        // Check both launcher and worker before calling any framework
+        // symbol introduced in macOS 15.
+        #[cfg(host_hvf)]
+        if self == Self::HostHvf {
+            hvf::check_version(rustix::system::uname().release().to_bytes())?;
         }
         Ok(())
     }
@@ -151,14 +171,9 @@ pub(crate) struct RunOptions {
     pub(crate) stdin: bool,
     pub(crate) cpu: Cpu,
     pub(crate) minimal_devices: bool,
-    pub(crate) disk: Option<u64>,
-    pub(crate) disk_fs: Option<UpperFs>,
-    pub(crate) disk_file: Option<PathBuf>,
-    pub(crate) in_place: bool,
+    pub(crate) storage: ValidatedStorage,
     pub(crate) gui: Option<GuiAddress>,
-    pub(crate) event_log: Option<PathBuf>,
-    pub(crate) profile: Option<PathBuf>,
-    pub(crate) network: NetworkPolicy,
+    pub(crate) network_host_policy: NetworkHostPolicy,
 }
 
 pub(crate) use super::volume::{DiskMode, Disks, ImageSource};
@@ -299,7 +314,7 @@ fn worker_output(fd: std::os::fd::BorrowedFd<'_>) -> (Stdio, OutputMode) {
 
 #[cfg(target_os = "linux")]
 fn private_pipe_writer(fd: std::os::fd::BorrowedFd<'_>) -> Option<OwnedFd> {
-    use rustix::fs::{FileType, fstat, open};
+    use rustix::fs::{Mode, fstat, open};
     use std::os::fd::AsRawFd as _;
 
     let original = fstat(fd).ok()?;
@@ -318,7 +333,7 @@ fn private_pipe_writer(fd: std::os::fd::BorrowedFd<'_>) -> Option<OwnedFd> {
 
 pub(crate) fn run_worker(
     executable: &Path,
-    image: Option<&Path>,
+    image: RunImage,
     argv: &[OsString],
     options: RunOptions,
 ) -> HostResult<u8> {
@@ -328,11 +343,25 @@ pub(crate) fn run_worker(
 // One RUN instruction, isolated like a noninteractive command. Only the
 // private worker gets the builder's layer descriptor as its stdout.
 pub(crate) fn build_layer(
+    host_policy: BuildStepHostPolicy,
     executable: &Path,
-    image: &Path,
+    image: File,
     command: &[OsString],
     layer: File,
 ) -> HostResult<u8> {
+    let BuildStepHostPolicy::Isolated {
+        disk_bytes,
+        disk_fs,
+        memory,
+    } = host_policy;
+    let storage_host_policy = StorageHostPolicy {
+        disk: DiskHostPolicy::Temporary {
+            size: Some(disk_bytes),
+            fs: UpperFs::Disk(disk_fs),
+        },
+        events: None,
+        profile: None,
+    };
     let options = RunOptions {
         idle: false,
         control: None,
@@ -340,23 +369,24 @@ pub(crate) fn build_layer(
         mounts: super::mount::Sources::default(),
         tty: false,
         stdin: false,
-        cpu: Cpu::software(None),
+        cpu: Cpu::software(memory),
         minimal_devices: false,
-        disk: None,
-        disk_fs: None,
-        disk_file: None,
-        in_place: false,
+        storage: prepare_storage(storage_host_policy)?,
         gui: None,
-        event_log: None,
-        profile: None,
-        network: NetworkPolicy::default(),
+        network_host_policy: NetworkHostPolicy::OFFLINE,
     };
-    launch_worker(executable, Some(image), command, options, Some(layer))
+    launch_worker(
+        executable,
+        RunImage::Stored(image),
+        command,
+        options,
+        Some(layer),
+    )
 }
 
 fn launch_worker(
     executable: &Path,
-    image: Option<&Path>,
+    image: RunImage,
     argv: &[OsString],
     options: RunOptions,
     layer: Option<File>,
@@ -370,81 +400,31 @@ fn launch_worker(
         stdin: attach_input,
         cpu,
         minimal_devices,
-        disk,
-        disk_fs,
-        disk_file,
-        in_place,
+        storage,
         gui,
-        event_log,
-        profile,
-        network,
+        network_host_policy,
     } = options;
     ensure!(!idle || external.is_some(), "Idle guests require control");
-    ensure!(image.is_some() || idle, "A guest command requires an image");
-    // Reject non-raw in-place inputs before starting a decompressor,
-    // publishing a socket, or creating any output files.
-    let (image, raw) = if in_place {
-        let path = image.or_invariant("Missing source for --in-place")?;
-        let (file, fs) = super::disk::in_place(path)
-            .map_err(|e| HostError::Io(e).context(format!("Opening {}", path.display())))?;
-        (Some(file), Some(fs))
-    } else {
-        let image = image.map(open_image).transpose()?;
-        let raw = match &image {
-            Some(file) => super::disk::probe(file)
-                .map_err(|e| HostError::Io(e).context("Inspecting the guest image"))?,
-            None => None,
-        };
-        (image, raw)
-    };
+    ensure!(
+        !matches!(image, RunImage::Empty) || idle,
+        "A guest command requires an image"
+    );
+    let storage = storage.bind(image)?;
     let gui = gui.map(GuiListener::bind).transpose()?;
     let mut external = external
         .map(|config| config.bind(idle))
         .transpose()
         .map_err(HostError::Control)?;
-    let image = match image {
-        Some(file) if raw.is_none() => Some(local_archive(executable, file)?),
-        other => other,
-    };
-    // Never bind a saved upper to an image name or digest. Choosing the
-    // same lower on later runs is the caller's responsibility. Linux
-    // decides whether the selected pair can be mounted together.
-    let (writable_disk, upper) = match (in_place, &disk_file) {
-        (true, _) => (
-            None,
-            UpperFs::Disk(raw.or_invariant("Missing in-place filesystem")?),
-        ),
-        (false, Some(path)) => {
-            let selected = match disk_fs {
-                None => None,
-                Some(UpperFs::Disk(fs)) => Some(fs),
-                Some(UpperFs::Tmpfs) => crate::diagnostic::bail!("Cannot persist tmpfs"),
-            };
-            let (file, fs) = super::disk::open(path, disk, selected).map_err(|e| {
-                HostError::Io(e).context(format!("Opening guest disk {}", path.display()))
-            })?;
-            (Some(file), UpperFs::Disk(fs))
-        }
-        (false, None) => {
-            let fs = disk_fs.unwrap_or(UpperFs::Disk(DiskFs::default()));
-            let file = fs
-                .temporary(disk)
-                .map_err(|e| HostError::Io(e).context("Creating the temporary guest disk"))?;
-            (file, fs)
-        }
-    };
-    let event_log = match event_log {
-        // Duplicate the launcher's stream before PTY redirection. Reopening
-        // /dev/stderr as a path can fail for pipes and Unix sockets.
-        Some(path) if path.as_os_str() == "/dev/stderr" => {
-            let fd = io::stderr().as_fd().try_clone_to_owned().map_err(|e| {
-                HostError::Io(e).context("Duplicating stderr for the guest event log")
-            })?;
-            Some(File::from(fd))
-        }
-        path => diagnostic_file(path, "event log")?,
-    };
-    let profile = diagnostic_file(profile, "profile")?;
+    let OpenStorage {
+        image,
+        raw,
+        writable_disk,
+        upper,
+        tmpfs_size,
+        mode,
+        event_log,
+        profile,
+    } = storage.open(executable, layer.is_some())?;
     // Keep the worker's descriptor packet fixed-size. Raw disks use no
     // spool, and in-place mounts have no separate changes disk either.
     let spool = if raw.is_some() {
@@ -488,32 +468,12 @@ fn launch_worker(
     if profile.is_some() {
         worker.arg("--profile");
     }
-    for rule in &network.rules {
-        let option = match rule.transport {
-            Some(Transport::Tcp) => "--allow-tcp",
-            Some(Transport::Udp) => "--allow-udp",
-            None => "--allow-net",
-        };
-        worker.arg(option).arg(rule.to_string());
-    }
-    for rule in &network.forwards {
-        worker.arg("--port").arg(rule.to_string());
-    }
     if mounts.enabled() {
         worker.arg("--mounts");
     }
     if !argv.is_empty() {
         worker.arg("--").args(argv);
     }
-    let mode = if in_place {
-        DiskMode::InPlace
-    } else if disk_file.is_some() {
-        DiskMode::Persistent
-    } else if layer.is_some() {
-        DiskMode::Build
-    } else {
-        DiskMode::Temporary
-    };
     let outputs = if let Some(layer) = layer {
         let (stderr, err) = worker_output(rustix::stdio::stderr());
         worker.stdout(layer).stderr(stderr);
@@ -622,11 +582,15 @@ fn launch_worker(
             },
             raw.map_or(0, encode),
             mode as u8,
+            network_host_policy.enabled() as u8,
         ],
     )?;
     if upper == UpperFs::Tmpfs {
         // Zero leaves the size limit to Linux. No scratch image is sent.
-        io::Write::write_all(&mut control, &disk.unwrap_or(0).to_le_bytes())?;
+        io::Write::write_all(&mut control, &tmpfs_size.unwrap_or(0).to_le_bytes())?;
+    }
+    if network_host_policy.enabled() {
+        egress::send_guest_ports(&mut control, &network_host_policy)?;
     }
     let staged_spool = loader
         .as_ref()
@@ -659,21 +623,22 @@ fn launch_worker(
         // worker writes the log, using the same clock as the guest events.
         send_files(&control, worker_ready.worker, &[file.as_fd()])?;
     }
-    let denials = if network.egress_enabled() && (event_log.is_some() || external.is_some()) {
-        let (send, receive) = UnixDatagram::pair()?;
-        send.set_nonblocking(true)?;
-        receive.set_nonblocking(true)?;
-        send_files(&control, b'D', &[receive.as_fd()])?;
-        Some(egress::Denials {
-            send,
-            log: event_log.is_some(),
-            subscription: external
-                .as_mut()
-                .map(|service| service.network_subscription()),
-        })
-    } else {
-        None
-    };
+    let denials =
+        if network_host_policy.egress_enabled() && (event_log.is_some() || external.is_some()) {
+            let (send, receive) = UnixDatagram::pair()?;
+            send.set_nonblocking(true)?;
+            receive.set_nonblocking(true)?;
+            send_files(&control, b'D', &[receive.as_fd()])?;
+            Some(egress::Denials {
+                send,
+                log: event_log.is_some(),
+                subscription: external
+                    .as_mut()
+                    .map(|service| service.network_subscription()),
+            })
+        } else {
+            None
+        };
     drop(event_log);
     if let Some(file) = profile {
         send_files(&control, b'S', &[file.as_fd()])?;
@@ -684,8 +649,8 @@ fn launch_worker(
     } else {
         None
     };
-    if network.enabled() {
-        let worker = egress::open(network, denials, mounts.remaining_descriptors())
+    if network_host_policy.enabled() {
+        let worker = egress::open(network_host_policy, denials, mounts.remaining_descriptors())
             .map_err(|e| e.context("Starting the network broker"))?;
         send_files(&control, b'N', &[worker.as_fd()])?;
     }
@@ -737,7 +702,67 @@ fn launch_worker(
     }
 }
 
-fn spawn_prepare(executable: &Path, mode: Option<&str>) -> HostResult<(UnixStream, RunProcess)> {
+// Private roles can use the same descriptor count for different purposes.
+// The command flag, transfer marker and expected layout must agree.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub(crate) enum PrepareRole {
+    Tar = b'P',
+    Stored = b'R',
+    Unpack = b'U',
+    Stream = b'L',
+    Ahead = b'A',
+    Inflate = b'I',
+}
+
+impl PrepareRole {
+    // None is a caller-provided stream (stdin or an output such as a
+    // pipeline), which need not be a regular file or a Unix socket.
+    fn layout(self) -> &'static [Option<FileType>] {
+        const FILE: Option<FileType> = Some(FileType::RegularFile);
+        const SOCKET: Option<FileType> = Some(FileType::Socket);
+        match self {
+            Self::Stored => &[FILE, None],
+            Self::Unpack => &[None, FILE],
+            Self::Tar => &[FILE, FILE, None],
+            Self::Stream | Self::Inflate => &[FILE, FILE, SOCKET],
+            Self::Ahead => &[FILE, FILE, SOCKET, FILE, SOCKET],
+        }
+    }
+
+    fn receive<const N: usize>(self, socket: impl AsFd) -> HostResult<[File; N]> {
+        if N != self.layout().len() {
+            return Err(HostError::DescriptorCount);
+        }
+        let files = receive_files_from(socket, self as u8)?;
+        for (file, kind) in files.iter().zip(self.layout()) {
+            if let Some(kind) = kind {
+                check_kind(file, *kind)?;
+            }
+        }
+        Ok(files)
+    }
+
+    fn flag(self) -> Option<&'static str> {
+        match self {
+            Self::Tar => None,
+            Self::Stored => Some("--stored"),
+            Self::Unpack => Some("--unpack"),
+            Self::Stream => Some("--stream"),
+            Self::Ahead => Some("--ahead"),
+            Self::Inflate => Some("--inflate"),
+        }
+    }
+}
+
+fn spawn_prepare(
+    executable: &Path,
+    role: PrepareRole,
+    files: &[BorrowedFd<'_>],
+) -> HostResult<RunProcess> {
+    if files.len() != role.layout().len() {
+        return Err(HostError::DescriptorCount);
+    }
     let (mut control, endpoint) = UnixStream::pair()
         .map_err(|e| HostError::Io(e).context("Creating worker control socket"))?;
     let mut worker = command(executable);
@@ -746,10 +771,13 @@ fn spawn_prepare(executable: &Path, mode: Option<&str>) -> HostResult<(UnixStrea
         .stdin(Stdio::from(OwnedFd::from(endpoint)))
         .stdout(Stdio::null())
         .arg(PREPARE_WORKER_COMMAND);
-    if let Some(mode) = mode {
+    if let Some(mode) = role.flag() {
         // The run worker reports loader errors from its metadata channel.
         // A cancelled guest closing that channel should not print a second error.
-        if matches!(mode, "--stream" | "--ahead" | "--inflate") {
+        if matches!(
+            role,
+            PrepareRole::Stream | PrepareRole::Ahead | PrepareRole::Inflate
+        ) {
             worker.stderr(Stdio::null());
         }
         worker.arg(mode);
@@ -762,7 +790,8 @@ fn spawn_prepare(executable: &Path, mode: Option<&str>) -> HostResult<(UnixStrea
     drop(worker);
     ready(&mut control)
         .map_err(|e| HostError::Io(e).context("Waiting for the isolated Kakuji worker"))?;
-    Ok((control, child))
+    send_files(&control, role as u8, files)?;
+    Ok(child)
 }
 
 fn start_inflater(
@@ -775,10 +804,9 @@ fn start_inflater(
     for socket in [&ask, &reply] {
         rustix::net::sockopt::set_socket_nosigpipe(socket, true)?;
     }
-    let (control, child) = spawn_prepare(executable, Some("--inflate"))?;
-    send_files(
-        &control,
-        b'P',
+    let child = spawn_prepare(
+        executable,
+        PrepareRole::Inflate,
         &[image.as_fd(), scratch.as_fd(), reply.as_fd()],
     )?;
     Ok((child, ask))
@@ -805,19 +833,26 @@ fn start_loader(
     let (read, write) = UnixStream::pair()?;
     #[cfg(target_os = "macos")]
     rustix::net::sockopt::set_socket_nosigpipe(&write, true)?;
-    let mode = if extra.is_some() {
-        "--ahead"
-    } else {
-        "--stream"
-    };
-    let (control, child) = spawn_prepare(executable, Some(mode))?;
-    let mut files = vec![image.as_fd(), spool.as_fd(), write.as_fd()];
     // The extra descriptor reads from the same spool without disturbing
     // the sequential writer. Transfer the complete set in one message.
-    if let Some((_, ask)) = &extra {
-        files.extend([spool.as_fd(), ask.as_fd()]);
-    }
-    send_files(&control, b'P', &files)?;
+    let child = match &extra {
+        Some((_, ask)) => spawn_prepare(
+            executable,
+            PrepareRole::Ahead,
+            &[
+                image.as_fd(),
+                spool.as_fd(),
+                write.as_fd(),
+                spool.as_fd(),
+                ask.as_fd(),
+            ],
+        )?,
+        None => spawn_prepare(
+            executable,
+            PrepareRole::Stream,
+            &[image.as_fd(), spool.as_fd(), write.as_fd()],
+        )?,
+    };
     Ok(Some((
         File::from(OwnedFd::from(read)),
         Loader {
@@ -829,18 +864,18 @@ fn start_loader(
 
 pub(crate) enum PrepareSource {
     Stdin,
-    Tar(PathBuf),
-    Stored(PathBuf),
+    Tar(File),
+    Stored(File),
 }
 
-pub(crate) enum PrepareOutput {
-    Path(PathBuf),
+pub(crate) enum PrepareOutput<T = FileReplaceHostPolicy> {
+    Path(T),
     Stream(File),
 }
 
-impl PrepareOutput {
-    // Compare file identities before staging the output or copying redirected
-    // stdin. Two different paths can refer to the same archive.
+impl PrepareOutput<files::ReplacementTarget> {
+    // Compare the selected identities before staging output or consuming
+    // redirected stdin. The parent stays pinned until publication.
     fn check_input(&self, input: impl AsFd) -> HostResult<()> {
         let input = rustix::fs::fstat(input)?;
         if rustix::fs::FileType::from_raw_mode(input.st_mode) != rustix::fs::FileType::RegularFile {
@@ -848,14 +883,9 @@ impl PrepareOutput {
         }
         let output = match self {
             Self::Stream(file) => rustix::fs::fstat(file)?,
-            Self::Path(path) => match rustix::fs::stat(path) {
-                Ok(info) => info,
-                Err(rustix::io::Errno::NOENT) => return Ok(()),
-                Err(error) => {
-                    return Err(
-                        HostError::Os(error).context(format!("Checking {}", path.display()))
-                    );
-                }
+            Self::Path(target) => match target.stat()? {
+                Some(info) => info,
+                None => return Ok(()),
             },
         };
         ensure!(
@@ -871,15 +901,21 @@ pub(crate) fn prepare_worker(
     source: PrepareSource,
     output: PrepareOutput,
 ) -> HostResult<u8> {
-    let image = match &source {
-        PrepareSource::Tar(path) | PrepareSource::Stored(path) => {
-            let image = open_image(path)?;
+    let output = match output {
+        PrepareOutput::Stream(file) => PrepareOutput::Stream(file),
+        PrepareOutput::Path(host_policy) => {
+            PrepareOutput::Path(files::bind_replacement(host_policy)?)
+        }
+    };
+    let stored = matches!(source, PrepareSource::Stored(_));
+    let image = match source {
+        PrepareSource::Tar(image) => {
             output.check_input(&image)?;
-            if matches!(source, PrepareSource::Tar(_)) {
-                local_archive(executable, image)?
-            } else {
-                image
-            }
+            local_archive(executable, image)?
+        }
+        PrepareSource::Stored(image) => {
+            output.check_input(&image)?;
+            image
         }
         PrepareSource::Stdin => {
             output.check_input(io::stdin())?;
@@ -891,39 +927,41 @@ pub(crate) fn prepare_worker(
             stage_archive(executable, stdin, tempfile::tempfile()?)?
         }
     };
-    let (output, staged) = match output {
-        PrepareOutput::Stream(output) => (output, None),
-        PrepareOutput::Path(path) => {
-            let parent = path
-                .parent()
-                .filter(|path| !path.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-            let mut staged = super::staged::StagedFile::new_in(parent)
-                .map_err(|e| HostError::Io(e).context("Creating prepared image output"))?;
-            (staged.file().try_clone()?, Some((staged, path)))
+    let start = |file: &File| {
+        if stored {
+            return spawn_prepare(
+                executable,
+                PrepareRole::Stored,
+                &[image.as_fd(), file.as_fd()],
+            );
+        }
+        let spool =
+            tempfile::tempfile().map_err(|e| HostError::Io(e).context("Creating rootfs spool"))?;
+        spawn_prepare(
+            executable,
+            PrepareRole::Tar,
+            &[image.as_fd(), spool.as_fd(), file.as_fd()],
+        )
+    };
+    let (mut child, staged) = match output {
+        PrepareOutput::Stream(file) => (start(&file)?, None),
+        PrepareOutput::Path(target) => {
+            // Keep the spelling for diagnostics. Publication still uses
+            // only the directory and name bound before reading the image.
+            let path = target.path().to_owned();
+            let mut target = target
+                .stage()
+                .map_err(|e| HostError::Io(e).context(format!("Staging {}", path.display())))?;
+            (start(target.file())?, Some((target, path)))
         }
     };
-    let mode = matches!(source, PrepareSource::Stored(_)).then_some("--stored");
-    let (control, mut child) = spawn_prepare(executable, mode)?;
-    match source {
-        PrepareSource::Tar(_) | PrepareSource::Stdin => {
-            let spool = tempfile::tempfile()
-                .map_err(|e| HostError::Io(e).context("Creating rootfs spool"))?;
-            send_files(
-                &control,
-                b'P',
-                &[image.as_fd(), spool.as_fd(), output.as_fd()],
-            )?;
-        }
-        PrepareSource::Stored(_) => send_files(&control, b'P', &[image.as_fd(), output.as_fd()])?,
-    }
-    drop((control, image, output));
+    drop(image);
     let code = worker_status(&mut child)?;
     if code == 0
-        && let Some((staged, path)) = staged
+        && let Some((target, path)) = staged
     {
-        staged
-            .publish(&path)
+        target
+            .publish()
             .map_err(|e| HostError::Io(e).context(format!("Publishing {}", path.display())))?;
     }
     Ok(code)
@@ -945,9 +983,12 @@ pub(crate) fn stage_archive(
     input: impl AsFd,
     mut output: File,
 ) -> HostResult<File> {
-    let (control, mut worker) = spawn_prepare(executable, Some("--unpack"))?;
-    send_files(&control, b'P', &[input.as_fd(), output.as_fd()])?;
-    drop((input, control));
+    let mut worker = spawn_prepare(
+        executable,
+        PrepareRole::Unpack,
+        &[input.as_fd(), output.as_fd()],
+    )?;
+    drop(input);
     let code = worker_status(&mut worker)?;
     ensure!(
         code == 0,
@@ -955,83 +996,6 @@ pub(crate) fn stage_archive(
     );
     output.rewind()?;
     Ok(output)
-}
-
-// Compare destinations for spellings like "x" and "./x" before creating
-// either output. Resolve only the parent, since the file may not exist.
-fn destination(path: &Path) -> io::Result<PathBuf> {
-    let Some(name) = path.file_name() else {
-        return Err(io::ErrorKind::InvalidInput.into());
-    };
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    parent.canonicalize().map(|dir| dir.join(name))
-}
-
-// Catch existing outputs and missing directories before pulling an image or
-// creating the other log. Never unlink a user path to roll back a failure.
-// The actual open must still use create_new even after this early check.
-pub(crate) fn validate_diagnostics(
-    event_log: Option<&Path>,
-    profile: Option<&Path>,
-    disk_file: Option<&Path>,
-) -> HostResult<()> {
-    let event_log = event_log.filter(|p| p.as_os_str() != "/dev/stderr");
-    let mut outputs = Vec::new();
-    for (path, kind) in [(event_log, "event log"), (profile, "profile")] {
-        let Some(path) = path else { continue };
-        let diagnostic = |error| {
-            HostError::Io(error).context(format!("Creating guest {kind} {}", path.display()))
-        };
-        match std::fs::symlink_metadata(path) {
-            Ok(_) => return Err(diagnostic(io::ErrorKind::AlreadyExists.into())),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(diagnostic(error)),
-        }
-        let output = destination(path).map_err(diagnostic)?;
-        ensure!(
-            !outputs.contains(&output),
-            "Use separate paths for --event-log and --profile"
-        );
-        outputs.push(output);
-    }
-    if let Some(path) = disk_file
-        && !outputs.is_empty()
-    {
-        ensure!(
-            !outputs.contains(&destination(path)?),
-            "Use separate paths for --disk-file and diagnostics"
-        );
-    }
-    Ok(())
-}
-
-// Only the launcher resolves host paths. Never overwrite an image, follow
-// an existing symlink or open an existing FIFO for diagnostics.
-fn diagnostic_file(path: Option<PathBuf>, kind: &str) -> HostResult<Option<File>> {
-    path.map(|path| {
-        File::options()
-            .append(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|e| {
-                HostError::Io(e).context(format!("Creating guest {kind} {}", path.display()))
-            })
-    })
-    .transpose()
-}
-
-fn open_image(path: &Path) -> HostResult<File> {
-    rustix::fs::open(
-        path,
-        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::empty(),
-    )
-    .map(File::from)
-    .map_err(|e| HostError::Os(e).context(format!("Opening {}", path.display())))
 }
 
 fn worker_status(child: &mut RunProcess) -> HostResult<u8> {
@@ -1149,18 +1113,26 @@ fn readiness_byte(reader: &mut (impl io::Read + AsFd), timeout: Duration) -> io:
 }
 
 pub(super) fn receive_files<const N: usize>(kind: u8) -> HostResult<[File; N]> {
-    let (marker, files) = receive_file_list(N)?;
+    receive_files_from(io::stdin(), kind)
+}
+
+// The launcher selects the access mode when opening each resource.
+// fstat also works in a worker whose host policy denies F_GETFL.
+fn check_kind(file: &File, expected: FileType) -> HostResult<()> {
+    ensure!(
+        FileType::from_raw_mode(rustix::fs::fstat(file)?.st_mode) == expected,
+        "Invalid worker descriptor type (expected {expected:?})"
+    );
+    Ok(())
+}
+
+fn receive_files_from<const N: usize>(socket: impl AsFd, kind: u8) -> HostResult<[File; N]> {
+    let (marker, files) = receive_file_list_from(socket)?;
     ensure!(marker == kind, "Invalid worker descriptor message");
-    files
-        .try_into()
-        .map_err(|_: Vec<File>| HostError::DescriptorCount)
+    Ok(files)
 }
 
-fn receive_file_list(count: usize) -> HostResult<(u8, Vec<File>)> {
-    receive_file_list_from(io::stdin(), count)
-}
-
-fn receive_file_list_from(socket: impl AsFd, count: usize) -> HostResult<(u8, Vec<File>)> {
+fn receive_file_list_from<const N: usize>(socket: impl AsFd) -> HostResult<(u8, [File; N])> {
     let mut byte = [0];
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(WORKER_FD_COUNT))];
     let mut ancillary = RecvAncillaryBuffer::new(&mut space);
@@ -1184,16 +1156,17 @@ fn receive_file_list_from(socket: impl AsFd, count: usize) -> HostResult<(u8, Ve
                 .intersects(ReturnFlags::TRUNC | ReturnFlags::CTRUNC),
         "Invalid worker descriptor message"
     );
-    let mut fds = Vec::with_capacity(count);
-    for message in ancillary.drain() {
-        let RecvAncillaryMessage::ScmRights(received) = message else {
-            crate::diagnostic::bail!("Unexpected ancillary worker message");
-        };
-        fds.extend(received.map(File::from));
-    }
-    if fds.len() != count {
+    // send_files uses exactly one SCM_RIGHTS record. Reject a different
+    // layout before taking any descriptors out of rustix's owning iterator.
+    let mut messages = ancillary.drain();
+    let Some(RecvAncillaryMessage::ScmRights(mut received)) = messages.next() else {
+        crate::diagnostic::bail!("Unexpected ancillary worker message");
+    };
+    if received.len() != N || messages.next().is_some() {
         return Err(HostError::DescriptorCount);
     }
+    let fds =
+        std::array::from_fn(|_| File::from(received.next().expect("checked descriptor count")));
     #[cfg(target_os = "macos")]
     for fd in &fds {
         rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC)?;
@@ -1212,14 +1185,14 @@ fn announce_worker_ready() -> HostResult<()> {
     Ok(())
 }
 
-pub(crate) fn receive_prepare_files<const N: usize>() -> HostResult<[File; N]> {
+pub(crate) fn receive_prepare_files<const N: usize>(role: PrepareRole) -> HostResult<[File; N]> {
     ensure!(
         environment::worker_mode() == Some(false),
         "Prepare an image with kakuji prepare"
     );
     #[cfg(target_os = "macos")]
     announce_worker_ready()?;
-    receive_files(b'P')
+    role.receive(io::stdin())
 }
 
 pub(crate) fn receive_worker_files(
@@ -1227,7 +1200,6 @@ pub(crate) fn receive_worker_files(
     gui: bool,
     event_log: bool,
     profile: bool,
-    network: NetworkPolicy,
     mounts: bool,
     control: bool,
     control_stdio: bool,
@@ -1251,9 +1223,10 @@ pub(crate) fn receive_worker_files(
     } else {
         None
     };
-    let mut modes = [0; 7];
+    let mut modes = [0; 8];
     super::channel::Control.read_exact(&mut modes)?;
-    let [readable, out, err, loading, fs, raw, mode] = modes;
+    let [readable, out, err, loading, fs, raw, mode, network] = modes;
+    ensure!(readable <= 1 && network <= 1, "Invalid worker I/O mode");
     let decode = |fs| match fs {
         b'e' => Some(DiskFs::Ext4),
         b'b' => Some(DiskFs::Btrfs),
@@ -1274,6 +1247,12 @@ pub(crate) fn receive_worker_files(
             None,
         )
     };
+    let (ports, outbound) = if network != 0 {
+        let (ports, outbound) = egress::receive_guest_ports(super::channel::Control)?;
+        (Some(ports), outbound)
+    } else {
+        (None, false)
+    };
     let disks = Disks {
         upper,
         tmpfs_size,
@@ -1292,6 +1271,24 @@ pub(crate) fn receive_worker_files(
             _ => crate::diagnostic::bail!("Invalid guest disk mode"),
         },
     };
+    if raw == 0 {
+        check_kind(&spool, FileType::RegularFile)?;
+    }
+    let writable_disk = if disks.mode == DiskMode::InPlace || upper == UpperFs::Tmpfs {
+        // In single-disk modes this slot holds a spare copy of the spool.
+        None
+    } else {
+        check_kind(&writable_disk, FileType::RegularFile)?;
+        Some(writable_disk)
+    };
+    check_kind(
+        &image,
+        if loading == 1 {
+            FileType::Socket
+        } else {
+            FileType::RegularFile
+        },
+    )?;
     let image = match loading {
         0 => ImageSource::Local {
             file: Some(image),
@@ -1320,23 +1317,25 @@ pub(crate) fn receive_worker_files(
     ];
     let validation = if tty || matches!(image, ImageSource::Streaming(_)) {
         let [sender] = receive_files(b'V')?;
+        check_kind(&sender, FileType::Socket)?;
         Some(sender)
     } else {
         None
     };
     let env = environment::GuestEnv::receive(super::channel::Control)
         .map_err(|e| e.context("Receiving guest environment"))?;
-    let network_events = network.egress_enabled() && (event_log || control);
+    let network_events = outbound && (event_log || control);
     let (control, observations) = if control {
         let [socket, observations] = receive_files(b'C')?;
+        check_kind(&socket, FileType::Socket)?;
+        check_kind(&observations, FileType::Socket)?;
         ensure!(!control_stdio || !tty, "Invalid terminal for stdio control");
         (Some(socket), Some(observations))
     } else {
         (None, None)
     };
     let event_log = if event_log {
-        let (byte, files) = receive_file_list(1)?;
-        let [file] = files.try_into().map_err(|_| HostError::DescriptorCount)?;
+        let (byte, [file]) = receive_file_list_from(io::stdin())?;
         let ready = WorkerReady::parse(byte)?;
         #[cfg(host_kvm)]
         let ready = WorkerReady {
@@ -1359,9 +1358,7 @@ pub(crate) fn receive_worker_files(
         image,
         validation,
         spool,
-        // In single-disk modes this slot holds a spare copy of the spool.
-        writable_disk: (disks.mode != DiskMode::InPlace && upper != UpperFs::Tmpfs)
-            .then_some(writable_disk),
+        writable_disk,
         disks,
         stdin,
         tty,
@@ -1373,10 +1370,10 @@ pub(crate) fn receive_worker_files(
         guest_kvm: cpu == CpuMode::GuestKvm,
         minimal_devices,
         event_log,
-        network_events: receive_diagnostic(network_events, b'D')?,
-        profile: receive_diagnostic(profile, b'S')?,
-        gui: receive_gui_channel(gui)?,
-        ports: receive_ports(network)?,
+        network_events: receive_optional(network_events, b'D', FileType::Socket)?,
+        profile: receive_optional(profile, b'S', FileType::RegularFile)?,
+        gui: receive_optional(gui, b'G', FileType::Socket)?,
+        ports: receive_ports(ports)?,
         mounts: if mounts {
             super::mount::receive()?
         } else {
@@ -1385,27 +1382,20 @@ pub(crate) fn receive_worker_files(
     })
 }
 
-fn receive_diagnostic(enabled: bool, marker: u8) -> HostResult<Option<File>> {
+fn receive_optional(enabled: bool, marker: u8, kind: FileType) -> HostResult<Option<File>> {
     if !enabled {
         return Ok(None);
     }
-    let [file] =
-        receive_files(marker).map_err(|e| e.context("Receiving the guest diagnostic file"))?;
+    let [file] = receive_files(marker)?;
+    check_kind(&file, kind)?;
     Ok(Some(file))
 }
 
-fn receive_ports(policy: NetworkPolicy) -> HostResult<Option<(File, Vec<u8>)>> {
-    if !policy.enabled() {
+fn receive_ports(ports: Option<Vec<u8>>) -> HostResult<Option<(File, Vec<u8>)>> {
+    let Some(ports) = ports else {
         return Ok(None);
-    }
+    };
     let [file] = receive_files(b'N')?;
-    Ok(Some((file, egress::guest_ports(policy))))
-}
-
-fn receive_gui_channel(enabled: bool) -> HostResult<Option<File>> {
-    if !enabled {
-        return Ok(None);
-    }
-    let [file] = receive_files(b'G').map_err(|e| e.context("Receiving the GUI bridge"))?;
-    Ok(Some(file))
+    check_kind(&file, FileType::Socket)?;
+    Ok(Some((file, ports)))
 }

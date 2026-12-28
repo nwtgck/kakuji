@@ -1,0 +1,3 @@
+- Define permissions by host resource and operation. Keep CLI syntax and formatting in `cli`.
+- Guest access here means access to the host through the guest. Leave guest-only policy to Linux.
+- Keep declarations together here. Put validation and authorization in separate files and host I/O in the resource owner.

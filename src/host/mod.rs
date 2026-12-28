@@ -1,6 +1,8 @@
 mod error;
 #[cfg(windows)]
 mod file;
+pub(crate) mod files;
+pub(crate) mod policy;
 #[cfg(windows)]
 pub(crate) use file::FileExt;
 #[cfg(unix)]
@@ -28,6 +30,8 @@ pub(crate) mod mount;
 pub(crate) mod process;
 #[cfg(unix)]
 pub(crate) mod staged;
+#[cfg(unix)]
+pub(crate) use staged::validate_output_path;
 #[cfg(unix)]
 mod tcp;
 #[cfg(unix)]

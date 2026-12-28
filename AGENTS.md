@@ -11,3 +11,10 @@
 - Omit `Result` if no failure reaches the caller. Otherwise use a narrow error type like `PageError` and prefer an exhaustive `match` so new variants require a decision. Tests may return `anyhow::Result`.
 - Scrutinize `?` like a panic. Use it only if every failure, including any future variant, should end the enclosing operation here. A guest errno must not abort the guest.
 - For diagnostics only, use `#[error(transparent)] Anyhow(anyhow::Error)` without `#[from]`. Convert explicitly with `.map_err(MyError::Anyhow)?`.
+- Use imports that keep the role clear at the call site. Qualify generic operations with the owning module, e.g. `files::open`. Avoid glob imports and aliases that hide a policy type.
+
+## Host policy
+
+- Implement `CliCommand` for each public command. Split permissions from ordinary input in `build_host_policy_and_input` without host I/O. Route the command through `launcher.dispatch`.
+- Use `*HostPolicy` for permissions and `host_policy` or `*_host_policy` at decisions and calls. Keep ordinary inputs, reports and open handles distinct.
+- Policies describe and check permissions. Pass only the required policy to each host operation. Preview the same policy without execution-only inputs.

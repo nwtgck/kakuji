@@ -18,7 +18,7 @@ mod network;
 pub use cli::CliFailure;
 
 #[doc(hidden)]
-pub fn run_cli() -> Result<u8, CliFailure> {
+pub fn run_cli() -> Result<std::process::ExitCode, CliFailure> {
     cli::run_cli().map_err(CliFailure::from)
 }
 

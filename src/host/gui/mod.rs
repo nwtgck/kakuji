@@ -25,6 +25,12 @@ const DISPLAY_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct GuiAddress(SocketAddr);
 
+impl GuiAddress {
+    pub(crate) fn bind_address(self) -> SocketAddr {
+        self.0
+    }
+}
+
 impl FromStr for GuiAddress {
     type Err = &'static str;
 

@@ -12,7 +12,7 @@ fn refuse_symlinks_and_permissive_registry_directories() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("registry");
     let guard = lock(&root)?;
-    assert_eq!(guard.metadata()?.mode() & 0o777, 0o700);
+    assert_eq!(guard.file.metadata()?.mode() & 0o777, 0o700);
     drop(guard);
     let link = tmp.path().join("redirect");
     symlink(&root, &link)?;
@@ -23,16 +23,48 @@ fn refuse_symlinks_and_permissive_registry_directories() -> anyhow::Result<()> {
 }
 
 #[test]
+fn cleanup_uses_the_open_registry_even_if_its_path_changes() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("registry");
+    let moved = tmp.path().join("moved");
+    let guard = lock(&root)?;
+    let id = "f".repeat(64);
+    let mut registration = Registration::reserve(guard, &id)?;
+    registration.release_directory()?;
+    fs::rename(&root, &moved)?;
+    fs::create_dir(&root)?;
+    fs::write(root.join(&id), "other")?;
+    drop(registration);
+    assert!(!moved.join(&id).exists());
+    assert_eq!(fs::read(root.join(&id))?, b"other");
+    Ok(())
+}
+
+#[test]
+fn failed_setup_does_not_remove_a_replacement_record() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("registry");
+    let guard = lock(&root)?;
+    let id = "a".repeat(64);
+    let registration = Registration::reserve(guard, &id)?;
+    fs::rename(&registration.paths.record, root.join("moved"))?;
+    fs::write(&registration.paths.record, "other")?;
+    drop(registration);
+    assert_eq!(fs::read(root.join(id))?, b"other");
+    Ok(())
+}
+
+#[test]
 fn a_locked_record_reserves_a_name_before_launch_and_is_reclaimed_after_exit() -> anyhow::Result<()>
 {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("registry");
-    let _guard = lock(&root)?;
+    let guard = lock(&root)?;
     let paths = Paths::new(&root, &"f".repeat(64));
     let mut owner = File::create_new(&paths.record)?;
     owner.lock()?;
     writeln!(owner, "test\nalpine:3")?;
-    let entries = records(&root)?;
+    let entries = records(&guard)?;
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].info.name.as_deref(), Some("test"));
     assert!(!entries[0].running());
@@ -41,9 +73,9 @@ fn a_locked_record_reserves_a_name_before_launch_and_is_reclaimed_after_exit() -
     // and cleanup must not delete unrelated files.
     symlink(&paths.record, &paths.control)?;
     fs::write(&paths.stop, "keep")?;
-    assert!(!records(&root)?[0].running());
+    assert!(!records(&guard)?[0].running());
     drop(owner);
-    assert!(records(&root)?.is_empty());
+    assert!(records(&guard)?.is_empty());
     assert!(!paths.record.exists());
     assert!(paths.control.is_symlink());
     assert_eq!(fs::read(&paths.stop)?, b"keep");
@@ -62,7 +94,7 @@ fn only_a_complete_publication_can_mark_a_guest_ready() {
 fn a_short_name_takes_precedence_over_an_id_prefix_but_ambiguous_ids_fail() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("registry");
-    let _guard = lock(&root)?;
+    let guard = lock(&root)?;
     let mut owners = Vec::new();
     for (prefix, name) in [("aa", ""), ("ab", ""), ("ff", "a")] {
         let id = prefix.repeat(32);
@@ -71,10 +103,10 @@ fn a_short_name_takes_precedence_over_an_id_prefix_but_ambiguous_ids_fail() -> a
         writeln!(owner, "{name}\nalpine:3")?;
         owners.push(owner);
     }
-    assert_eq!(select(records(&root)?, "a")?.info.id, "ff".repeat(32));
-    assert_eq!(select(records(&root)?, "aa")?.info.id, "aa".repeat(32));
+    assert_eq!(select(records(&guard)?, "a")?.info.id, "ff".repeat(32));
+    assert_eq!(select(records(&guard)?, "aa")?.info.id, "aa".repeat(32));
     owners.pop();
-    assert!(select(records(&root)?, "a").is_err());
-    assert!(select(records(&root)?, "").is_err());
+    assert!(select(records(&guard)?, "a").is_err());
+    assert!(select(records(&guard)?, "").is_err());
     Ok(())
 }

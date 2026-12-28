@@ -41,6 +41,8 @@ mod guest_runc;
 mod guest_systemd;
 #[path = "run/guest_tracing.rs"]
 mod guest_tracing;
+#[path = "run/host_access.rs"]
+mod host_access;
 #[path = "run/image_filesystems.rs"]
 mod image_filesystems;
 #[path = "run/image_transfer.rs"]

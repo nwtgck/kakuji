@@ -7,12 +7,12 @@ fn gateway(rules: &[&str]) -> Result<Gateway, &'static str> {
         .iter()
         .map(|rule| rule.parse())
         .collect::<Result<_, _>>()?;
-    let policy = NetworkPolicy {
-        rules,
-        ..NetworkPolicy::default()
-    };
-    assert_eq!(guest_ports(policy.clone()), &[OUTBOUND, 0, 0]);
-    Ok(Gateway::new(policy))
+    let host_policy = NetworkHostPolicy::new(rules, vec![]).unwrap();
+    assert_eq!(
+        guest_ports(&host_policy).collect::<Vec<_>>(),
+        [[OUTBOUND, 0, 0]]
+    );
+    Ok(Gateway::new(host_policy))
 }
 
 fn query(name: &str, kind: u16) -> Vec<u8> {
@@ -111,10 +111,9 @@ fn host_checks_the_entire_address_and_port_for_each_request() -> Result<(), &'st
 
 #[test]
 fn even_allow_all_rejects_unknown_aliases_and_local_literal_addresses() {
-    let mut gw = Gateway::new(NetworkPolicy {
-        rules: vec![crate::network::NetworkRule::ALL],
-        ..NetworkPolicy::default()
-    });
+    let mut gw = Gateway::new(
+        NetworkHostPolicy::new(vec![crate::network::NetworkRule::ALL], vec![]).unwrap(),
+    );
     for ip in [
         "127.0.0.1",
         "127.0.0.2",
@@ -147,19 +146,22 @@ fn udp_checks_name_port_and_protocol_before_opening_a_socket() -> io::Result<()>
 
     let (send, recv) = UnixDatagram::pair()?;
     recv.set_read_timeout(Some(Duration::from_secs(2)))?;
-    let mut gw = Gateway::new(NetworkPolicy {
-        rules: vec![
-            "one.example.test:443"
-                .parse::<NetworkRule>()
-                .unwrap()
-                .for_transport(Transport::Tcp),
-            "*.example.test:123"
-                .parse::<NetworkRule>()
-                .unwrap()
-                .for_transport(Transport::Udp),
-        ],
-        ..NetworkPolicy::default()
-    });
+    let mut gw = Gateway::new(
+        NetworkHostPolicy::new(
+            vec![
+                "one.example.test:443"
+                    .parse::<NetworkRule>()
+                    .unwrap()
+                    .for_transport(Transport::Tcp),
+                "*.example.test:123"
+                    .parse::<NetworkRule>()
+                    .unwrap()
+                    .for_transport(Transport::Udp),
+            ],
+            vec![],
+        )
+        .unwrap(),
+    );
     gw.denials = Some(Denials {
         send,
         log: true,

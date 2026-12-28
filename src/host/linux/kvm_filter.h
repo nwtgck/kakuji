@@ -33,7 +33,8 @@ static const struct sock_filter kvm_filter[] = {
         ALLOW_VALUE(KVM_SET_ONE_REG),
         ALLOW_VALUE(KVM_IRQ_LINE),
         ALLOW_VALUE(KVM_RUN)),
-    /* Kvm::new() opens the fixed path /dev/kvm. No creation or truncation. */
+    /* Kvm::new_with_path() opens the pinned /dev/kvm via /proc/self/fd.
+     * No creation or truncation. */
     CHECK_ARG(openat, 2, ALLOW_VALUE(O_RDWR | O_CLOEXEC),
                          ALLOW_VALUE(O_RDWR | O_CLOEXEC | O_LARGEFILE)),
     ALLOW(memfd_create),

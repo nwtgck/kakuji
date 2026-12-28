@@ -2,26 +2,19 @@
 //! resolves host names. Open regular files are transferred once, so reads
 //! and writes do not copy their payloads through the launcher.
 use crate::host::HostResult;
+use crate::host::policy::mount::ShareModeHostPolicy;
 mod server;
 
 use super::channel::Control;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::FileExt as _;
-use std::path::PathBuf;
 use std::rc::Rc;
 
 use rustix::fs::Timespec;
 
-pub(crate) use server::Sources;
 pub(super) use server::serve;
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Binding {
-    pub(crate) source: PathBuf,
-    pub(crate) destination: Vec<u8>,
-    pub(crate) writable: bool,
-}
+pub(crate) use server::{Sources, prepare};
 
 const INODE_MASK: u64 = (1 << 56) - 1;
 const MAX_PATH: usize = 4096;
@@ -75,15 +68,19 @@ pub(crate) struct Mount {
     index: u8,
     pub(crate) handle_limit: usize,
     pub(crate) target: Vec<u8>,
-    pub(crate) writable: bool,
+    pub(crate) host_policy: ShareModeHostPolicy,
     pub(crate) directory: bool,
     pub(crate) root_inode: u64,
 }
 
 pub(crate) fn receive() -> HostResult<Vec<Rc<Mount>>> {
     let data = reply().map_err(io::Error::from_raw_os_error)?;
+    decode_mounts(&data)
+}
+
+fn decode_mounts(data: &[u8]) -> HostResult<Vec<Rc<Mount>>> {
     let (handle_limit, targets): (usize, Vec<(Vec<u8>, bool, bool, u64)>) =
-        serde_json::from_slice(&data)?;
+        serde_json::from_slice(data)?;
     targets
         .into_iter()
         .enumerate()
@@ -92,7 +89,11 @@ pub(crate) fn receive() -> HostResult<Vec<Rc<Mount>>> {
                 index: i.try_into()?,
                 handle_limit,
                 target,
-                writable,
+                host_policy: if writable {
+                    ShareModeHostPolicy::ReadWrite
+                } else {
+                    ShareModeHostPolicy::ReadOnly
+                },
                 directory,
                 root_inode,
             }))
@@ -186,7 +187,7 @@ impl Entry {
     }
 
     pub(crate) fn check_write(&self) -> Result<(), i32> {
-        if self.mount.writable {
+        if self.mount.host_policy.allows_write() {
             Ok(())
         } else {
             Err(EROFS)
@@ -235,7 +236,7 @@ impl Entry {
         write: bool,
         create: Option<(u16, GuestOwner)>,
     ) -> Result<Opened, i32> {
-        if (write || create.is_some()) && !self.mount.writable {
+        if (write || create.is_some()) && !self.mount.host_policy.allows_write() {
             return Err(EROFS);
         }
         let flags = u64::from(read) * READ | u64::from(write) * WRITE;
@@ -342,7 +343,7 @@ impl Directory {
     }
 
     pub(crate) fn sync(&self) -> Result<(), i32> {
-        if self.entry.mount.writable {
+        if self.entry.mount.host_policy.allows_write() {
             self.entry.request(SYNC_DIR, self.id, &[])?;
         }
         Ok(())
@@ -374,6 +375,8 @@ impl Opened {
         self.file.read_at(out, offset).map_err(server::errno)
     }
     pub(crate) fn write(&self, offset: u64, data: &[u8]) -> Result<usize, i32> {
+        // The launcher has already checked this route's host policy.
+        // A read-only share can only hand us a read-only descriptor.
         // A second write may fail after the first one reached a host limit.
         // Return the first count so the guest advances its file position.
         self.file.write_at(data, offset).map_err(server::errno)
@@ -417,7 +420,7 @@ fn mounted_file_reports_the_first_host_write_count() -> anyhow::Result<()> {
             index: 0,
             handle_limit: 1,
             target: b"/test".to_vec(),
-            writable: true,
+            host_policy: ShareModeHostPolicy::ReadWrite,
             directory: false,
             root_inode: 1,
         }),

@@ -170,7 +170,9 @@ fn launch_image(
         let (port_stream, mappings) = files.ports.unzip();
         let mut targets = Vec::new();
         for mount in &files.mounts {
-            targets.push(4 | u8::from(mount.writable) | (u8::from(mount.directory) << 1));
+            targets.push(
+                4 | u8::from(mount.host_policy.allows_write()) | (u8::from(mount.directory) << 1),
+            );
             targets.extend_from_slice(&mount.target);
             targets.push(0);
         }

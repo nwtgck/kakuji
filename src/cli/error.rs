@@ -25,6 +25,11 @@ pub(crate) enum CliError {
     Os(#[from] rustix::io::Errno),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    #[cfg(unix)]
+    #[error(transparent)]
+    InvalidContainerImage(clap::Error),
+    #[error("Writing the host access report")]
+    PolicyOutput(#[source] std::io::Error),
     #[error(transparent)]
     Diagnostic(#[from] crate::diagnostic::DiagnosticError),
     #[cfg(unix)]
@@ -44,8 +49,8 @@ impl CliError {
             #[cfg(unix)]
             Self::Control(e) => e.diagnostic_trace(),
             #[cfg(unix)]
-            Self::Os(_) => None,
-            Self::Range(_) | Self::Io(_) => None,
+            Self::Os(_) | Self::InvalidContainerImage(_) => None,
+            Self::Range(_) | Self::Io(_) | Self::PolicyOutput(_) => None,
         }
     }
 }

@@ -8,7 +8,18 @@
 - [Guest mounts and FUSE](#mount-a-directory-inside-the-guest), [disk images](#mount-a-disk-image), [namespaces and cgroups](#use-namespaces-and-cgroups) and [TUN/TAP](#create-a-virtual-network-interface-inside-a-guest)
 - [Control and exec](#run-another-command-in-a-guest), [stdio](#control-a-guest-over-standard-input-and-output) and [the browser GUI](#browser-gui)
 - [Event log](#guest-event-log) and [profiling](#guest-profiling)
-- [CLI help](#cli-help)
+- [Host access preview](#preview-host-access) and [CLI help](#cli-help)
+
+## Preview host access
+
+Put `--show-policy` before the command to see what Kakuji and the guest may access on the host. The preview exits before it opens the image, connects to a registry, or starts the guest.
+
+```bash
+kakuji --show-policy run --image alpine:3
+kakuji --show-policy=json run --mount ./project=/src ./app.tar
+```
+
+Both output formats can change in minor releases. See [Host resource policy](host-resource-policy.md) for examples and the meaning of each entry.
 
 ## Windows
 

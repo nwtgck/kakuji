@@ -34,7 +34,7 @@ pub(super) fn answer(query: &[u8], resolver: &mut Gateway) -> Option<Vec<u8>> {
     let name = normalize_name(&name)?;
     let (code, address) = if [c0, c1] != [0, 1] {
         (4, None) // NOTIMP
-    } else if !resolver.policy.allows_lookup(&name) {
+    } else if !resolver.host_policy.allows_lookup(&name) {
         if let Some(channel) = resolver
             .denials
             .as_ref()

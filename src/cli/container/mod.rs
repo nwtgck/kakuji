@@ -1,4 +1,4 @@
-use crate::cli::CliResult;
+use crate::cli::policy::{CommandLauncher, CommandOutcome, HostOperation, HostPolicyReport};
 mod build;
 mod cp;
 mod env_file;
@@ -14,6 +14,8 @@ mod sessions;
 mod stop;
 
 use clap::{Args, Subcommand};
+use serde_json::json;
+use std::io::{self, Write};
 
 #[derive(Args)]
 pub(super) struct ContainerArgs {
@@ -47,20 +49,31 @@ enum Command {
     Rmi(rmi::RmiArgs),
 }
 
-pub(super) fn dispatch(args: ContainerArgs) -> CliResult<u8> {
+pub(super) fn dispatch(args: ContainerArgs, launcher: CommandLauncher) -> CommandOutcome {
     match args.command {
-        Command::Build(args) => build::build(args),
-        Command::Pull(args) => pull::pull(args),
-        Command::Run(args) => run::run(args),
-        Command::Ps(args) => ps::ps(args),
-        Command::Exec(args) => exec::exec(args),
-        Command::Cp(args) => cp::cp(args),
-        Command::Stop(args) => stop::stop(args),
-        Command::Save(args) => save::save(args),
-        Command::Load(args) => load::load(args),
-        Command::Images(args) => images::images(args),
-        Command::Rmi(args) => rmi::rmi(args),
+        Command::Build(args) => launcher.dispatch(args),
+        Command::Pull(args) => launcher.dispatch(args),
+        Command::Run(args) => launcher.dispatch(args),
+        Command::Ps(args) => launcher.dispatch(args),
+        Command::Exec(args) => launcher.dispatch(args),
+        Command::Cp(args) => launcher.dispatch(&args),
+        Command::Stop(args) => launcher.dispatch(args),
+        Command::Save(args) => launcher.dispatch(args),
+        Command::Load(args) => launcher.dispatch(args),
+        Command::Images(args) => launcher.dispatch(args),
+        Command::Rmi(args) => launcher.dispatch(args),
     }
+}
+
+pub(super) fn closed_input(report: &mut HostPolicyReport<impl Write>) -> io::Result<()> {
+    report.add(
+        HostOperation::STDIN_CLOSED.at(
+            json!({"path":"/dev/null","access":"read"}),
+            "noninteractive input",
+            "command",
+        ),
+        format_args!("Use /dev/null for the command's input."),
+    )
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -75,6 +88,7 @@ mod tests {
 
     use super::super::{Cli, Command as TopCommand};
     use super::*;
+    use crate::cli::policy::CliCommand;
 
     #[test]
     fn container_and_cont_accept_pull_and_run() -> anyhow::Result<()> {
@@ -101,9 +115,12 @@ mod tests {
             let Command::Run(args) = args.command else {
                 panic!("Expected container run");
             };
-            let (image, command) = run::split_command(&args.image_and_command)?;
-            assert_eq!(image.to_string(), "docker.io/library/alpine:3");
-            assert_eq!(command, ["ls", "-l"]);
+            let request = args.build_host_policy_and_input()?;
+            assert_eq!(
+                request.host_policy.image.reference.to_string(),
+                "docker.io/library/alpine:3"
+            );
+            assert_eq!(request.input.as_slice(), ["ls", "-l"]);
         }
         Ok(())
     }
@@ -119,9 +136,12 @@ mod tests {
         let Command::Run(args) = args.command else {
             panic!("Expected container run");
         };
-        let (image, command) = run::split_command(&args.image_and_command)?;
-        assert_eq!(image.to_string(), "localhost:5000/alpine:latest");
-        assert_eq!(command, ["echo", "-n"]);
+        let request = args.build_host_policy_and_input()?;
+        assert_eq!(
+            request.host_policy.image.reference.to_string(),
+            "localhost:5000/alpine:latest"
+        );
+        assert_eq!(request.input.as_slice(), ["echo", "-n"]);
         Ok(())
     }
 
@@ -150,21 +170,31 @@ mod tests {
                 let Command::Run(args) = args.command else {
                     panic!("Expected container run");
                 };
-                let (_, command) = run::split_command(&args.image_and_command)?;
-                assert_eq!(command, expected);
+                let request = args.build_host_policy_and_input()?;
+                assert_eq!(request.input.as_slice(), expected);
             }
         }
         Ok(())
     }
 
     #[test]
-    fn container_run_reports_invalid_images_as_cli_errors() {
-        let Err(error) = run::split_command(&["./invalid".into(), "--help".into()]) else {
+    fn container_run_reports_invalid_images_as_cli_errors() -> anyhow::Result<()> {
+        let cli = Cli::try_parse_from(["kakuji", "cont", "run", "./invalid", "--help"])?;
+        let TopCommand::Container(ContainerArgs {
+            command: Command::Run(args),
+        }) = cli.command
+        else {
+            panic!("Expected container run");
+        };
+        let Err(crate::cli::CliError::InvalidContainerImage(error)) =
+            args.build_host_policy_and_input()
+        else {
             panic!("Expected invalid image");
         };
         assert_eq!(error.kind(), ErrorKind::ValueValidation);
         assert_eq!(error.exit_code(), 2);
         assert!(error.to_string().contains("<IMAGE>"));
+        Ok(())
     }
 
     #[test]

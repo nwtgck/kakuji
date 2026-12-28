@@ -18,7 +18,8 @@ use super::super::archive::{
     member_size,
 };
 use super::challenge::Bearer;
-use super::reference::{DOCKER_HUB, ImageReference, digest_hex};
+use super::reference::{ImageReference, digest_hex};
+use super::selection::AuthorizedDownload;
 
 mod curl;
 
@@ -84,9 +85,9 @@ impl Blob {
 }
 
 impl Registry {
-    pub(super) fn new(reference: &ImageReference) -> ImageResult<Self> {
+    pub(super) fn new(request: &AuthorizedDownload) -> ImageResult<Self> {
         Self::with_transport(
-            reference,
+            request.reference(),
             graviola::util::is_cpu_supported(),
             crate::host::environment::use_curl(),
         )
@@ -116,10 +117,7 @@ impl Registry {
                 "This CPU does not support built-in registry TLS. Set KAKUJI_USE_CURL=1 to use the host curl command for image pulls."
             );
         };
-        let host = match reference.registry.as_str() {
-            DOCKER_HUB => "registry-1.docker.io",
-            host => host,
-        };
+        let host = reference.endpoint();
         Ok(Self {
             agent: builder.build().new_agent(),
             endpoint: format!("https://{host}"),
@@ -128,10 +126,11 @@ impl Registry {
 
     pub(super) fn download(
         &self,
-        reference: &ImageReference,
+        request: &AuthorizedDownload,
         output: impl Write,
         progress: &mut dyn Write,
     ) -> ImageResult<String> {
+        let reference = request.reference();
         let mut repository = Repository {
             registry: self,
             name: &reference.repository,

@@ -1,33 +1,55 @@
+use super::named_image::PullPolicy;
+use super::policy::{
+    CliCommand, CommandRequest, ErrorStdout, ExecutionPermit, RunInput,
+    commands::{MainStreamHostPolicy, RunHostPolicy, RunImageHostPolicy},
+    streams,
+};
 #[cfg(test)]
 use super::resources::parse_memory;
-use crate::cli::CliError;
-use crate::cli::CliResult;
+use super::resources::{CpuArgs, parse_disk};
+use super::{CliError, CliResult};
+use crate::control::Endpoint;
+use crate::host::gui::GuiAddress;
+use crate::host::volume::UpperFs;
+use crate::host::{
+    environment, mount,
+    policy::{
+        AccelerationHostPolicy, EnvironmentHostPolicy, NetworkHostPolicy, StdioHostPolicy,
+        storage::StorageHostPolicy,
+    },
+    process,
+};
+use crate::image::registry;
+use crate::machine::run_image;
+use crate::network::{Forward, NetworkRule, Transport};
+use clap::Args;
 use std::ffi::OsString;
 use std::path::PathBuf;
-
-use clap::Args;
-
-use super::named_image::PullPolicy;
-use crate::host::gui::GuiAddress;
-use crate::host::process;
-use crate::host::volume::UpperFs;
-use crate::machine::run_image;
-use crate::network::{Forward, NetworkPolicy, NetworkRule, Transport};
-
-use super::resources::{CpuArgs, parse_disk};
+use std::process::ExitCode;
 
 impl CpuArgs {
-    fn mode(&self) -> process::CpuMode {
+    fn acceleration_host_policy(&self) -> AccelerationHostPolicy {
         // Clap rejects conflicting flags on both the launcher and worker.
         if self.host_hvf {
-            process::CpuMode::HostHvf
+            AccelerationHostPolicy::Hvf
         } else if self.host_kvm {
-            process::CpuMode::HostKvm
-        } else if self.guest_kvm {
-            process::CpuMode::GuestKvm
+            AccelerationHostPolicy::Kvm
         } else {
-            process::CpuMode::Software
+            AccelerationHostPolicy::None
         }
+    }
+
+    fn mode(&self) -> process::CpuMode {
+        cpu_mode(self.acceleration_host_policy(), self.guest_kvm)
+    }
+}
+
+fn cpu_mode(host_policy: AccelerationHostPolicy, guest_kvm: bool) -> process::CpuMode {
+    match host_policy {
+        AccelerationHostPolicy::Hvf => process::CpuMode::HostHvf,
+        AccelerationHostPolicy::Kvm => process::CpuMode::HostKvm,
+        AccelerationHostPolicy::None if guest_kvm => process::CpuMode::GuestKvm,
+        AccelerationHostPolicy::None => process::CpuMode::Software,
     }
 }
 
@@ -50,26 +72,27 @@ struct NetworkArgs {
     port: Vec<Forward>,
 }
 
-impl From<NetworkArgs> for NetworkPolicy {
-    fn from(args: NetworkArgs) -> Self {
-        let mut rules = args.allow_net;
-        for (transport, destinations) in [
-            (Transport::Tcp, args.allow_tcp),
-            (Transport::Udp, args.allow_udp),
-        ] {
+impl NetworkArgs {
+    fn host_policy(self) -> CliResult<NetworkHostPolicy> {
+        let NetworkArgs {
+            allow_net: mut rules,
+            allow_tcp,
+            allow_udp,
+            allow_net_all,
+            port: forwards,
+        } = self;
+        for (transport, destinations) in [(Transport::Tcp, allow_tcp), (Transport::Udp, allow_udp)]
+        {
             rules.extend(
                 destinations
                     .into_iter()
                     .map(|rule| rule.for_transport(transport)),
             );
         }
-        if args.allow_net_all {
+        if allow_net_all {
             rules.push(NetworkRule::ALL);
         }
-        Self {
-            rules,
-            forwards: args.port,
-        }
+        Ok(NetworkHostPolicy::new(rules, forwards)?)
     }
 }
 
@@ -112,7 +135,7 @@ pub(super) struct RunArgs {
     /// Accept guest commands at a Unix path, loopback PORT or IP:PORT, stdio:, http://IP:PORT or http+unix:PATH.
     /// Anyone who can connect can run commands and access shared files.
     #[arg(long, value_name = "ENDPOINT")]
-    control: Option<crate::control::Endpoint>,
+    control: Option<Endpoint>,
     /// Wait for control requests without a main command. Omit SOURCE for an empty guest.
     #[arg(long, requires = "control", conflicts_with_all = ["command", "tty"])]
     idle: bool,
@@ -153,78 +176,150 @@ pub(super) struct WorkerArgs {
     profile: bool,
     #[arg(long)]
     mounts: bool,
-    #[command(flatten)]
-    network: NetworkArgs,
     #[arg(last = true, num_args = 1..)]
     command: Vec<OsString>,
 }
 
-pub(super) fn run(args: RunArgs) -> CliResult<u8> {
-    // Claim both protocol descriptors before starting helpers, pulling an
-    // image or issuing diagnostics (including when stderr aliases stdout).
-    let stdio = matches!(args.control, Some(crate::control::Endpoint::Stdio));
-    let control = match args.control {
-        Some(crate::control::Endpoint::Stdio) => Some(crate::control::Config::Stdio {
-            output: super::output::reserve_stdout()?,
-            input: super::output::reserve_stdin()?,
-        }),
-        Some(endpoint) => Some(crate::control::Config::Socket(endpoint)),
-        None => None,
-    };
-    crate::diagnostic::ensure!(
-        !stdio || !args.tty,
-        "Use a separate control socket with --tty"
-    );
-    let network = NetworkPolicy::from(args.network);
-    // Reject conflicting options before resolving (and possibly pulling) an image.
-    crate::diagnostic::ensure!(
-        args.disk_file.is_none() || args.disk_fs != Some(UpperFs::Tmpfs),
-        "--disk-fs tmpfs cannot be used with --disk-file"
-    );
-    network.validate_forwards()?;
-    process::validate_diagnostics(
-        args.event_log.as_deref(),
-        args.profile.as_deref(),
-        args.disk_file.as_deref(),
-    )?;
-    let bindings = args.mounts.bindings()?;
-    let env = crate::host::environment::GuestEnv::default().arguments(args.env)?;
-    let executable = process::current_executable()?;
-    // Check host support before pulling images or opening guest outputs.
-    // Hypervisor.framework creates the actual VM in the worker process.
-    let cpu = process::Cpu::prepare(&executable, args.cpu.mode(), args.cpu.memory)?;
-    let mounts = crate::host::mount::Sources::prepare(bindings)?;
-    let tty =
-        !args.idle && !stdio && (args.tty || (!args.no_tty && process::stdio_shares_terminal()));
-    let path = match args.source {
-        Some(source) if args.image => Some(args.pull.resolve_name(&executable, &source)?),
-        Some(source) => Some(PathBuf::from(source)),
-        None => None,
-    };
-    process::run_worker(
-        &executable,
-        path.as_deref(),
-        &args.command,
-        process::RunOptions {
+impl CliCommand for RunArgs {
+    const NAME: &'static str = "run";
+    type HostPolicy = RunHostPolicy;
+    type Input = RunInput;
+
+    fn stdout_on_error(&self) -> ErrorStdout {
+        if matches!(self.control, Some(Endpoint::Stdio)) {
+            ErrorStdout::Control
+        } else {
+            ErrorStdout::Ordinary
+        }
+    }
+
+    fn build_host_policy_and_input(self) -> CliResult<CommandRequest<Self>> {
+        let RunArgs {
+            image,
+            pull,
             env,
-            mounts,
             tty,
-            idle: args.idle,
-            stdin: !args.idle && !stdio,
-            control,
+            no_tty,
             cpu,
-            minimal_devices: args.cpu.minimal_devices,
-            disk: args.disk,
-            disk_fs: args.disk_fs,
-            disk_file: args.disk_file,
-            in_place: args.in_place,
-            gui: args.gui,
-            event_log: args.event_log,
-            profile: args.profile,
+            disk,
+            disk_fs,
+            disk_file,
+            in_place,
+            control,
+            idle,
+            gui,
+            event_log,
+            profile,
             network,
-        },
-    )
-    .map_err(CliError::Host)
+            mounts,
+            source,
+            command,
+        } = self;
+        let stdio = matches!(control, Some(Endpoint::Stdio));
+        crate::diagnostic::ensure!(!stdio || !tty, "Use a separate control socket with --tty");
+        let storage_host_policy =
+            StorageHostPolicy::new(disk, disk_fs, disk_file, in_place, event_log, profile)?;
+        let network_host_policy = network.host_policy()?;
+        let shares_host_policy = mounts.host_policy()?;
+        let environment_host_policy = EnvironmentHostPolicy::new(env)?;
+        cpu.mode().validate(cpu.memory)?;
+        let image_host_policy = match source {
+            Some(name) if image => RunImageHostPolicy::Stored(pull.host_policy(&name)?),
+            Some(path) => RunImageHostPolicy::Local(storage_host_policy.local_image(path.into())),
+            None => RunImageHostPolicy::Empty,
+        };
+        let streams_host_policy = if idle {
+            MainStreamHostPolicy::Idle
+        } else if stdio {
+            MainStreamHostPolicy::ControlStream
+        } else {
+            MainStreamHostPolicy::Attached(StdioHostPolicy::auto(tty, no_tty))
+        };
+        Ok(CommandRequest {
+            host_policy: RunHostPolicy {
+                image: image_host_policy,
+                environment: environment_host_policy,
+                streams: streams_host_policy,
+                control,
+                gui,
+                acceleration: cpu.acceleration_host_policy(),
+                memory: cpu.memory,
+                storage: storage_host_policy,
+                shares: shares_host_policy,
+                network: network_host_policy,
+            },
+            input: RunInput {
+                command,
+                guest_kvm: cpu.guest_kvm,
+                minimal_devices: cpu.minimal_devices,
+            },
+        })
+    }
+
+    fn execute(
+        _execution: ExecutionPermit,
+        host_policy: RunHostPolicy,
+        input: RunInput,
+    ) -> CliResult<ExitCode> {
+        // Claim both protocol descriptors before starting helpers, pulling
+        // images or issuing diagnostics (even when stderr aliases stdout).
+        let control = match host_policy.control {
+            Some(Endpoint::Stdio) => Some(crate::control::Config::Stdio {
+                output: crate::cli::output::reserve_stdout()?,
+                input: crate::cli::output::reserve_stdin()?,
+            }),
+            Some(endpoint) => Some(crate::control::Config::Socket(endpoint)),
+            None => None,
+        };
+        let storage = process::prepare_storage(host_policy.storage)?;
+        let env = environment::resolve(host_policy.environment, environment::GuestEnv::default())?;
+        let executable = process::current_executable()?;
+        let cpu = process::Cpu::prepare(
+            &executable,
+            cpu_mode(host_policy.acceleration, input.guest_kvm),
+            host_policy.memory,
+        )?;
+        let mounts = mount::prepare(host_policy.shares)?;
+        let (idle, tty, stdin) = match host_policy.streams {
+            MainStreamHostPolicy::Attached(stdio_host_policy) => (
+                false,
+                streams::tty(&stdio_host_policy)?,
+                stdio_host_policy.stdin(),
+            ),
+            MainStreamHostPolicy::ControlStream => (false, false, false),
+            MainStreamHostPolicy::Idle => (true, false, false),
+        };
+        let image = match host_policy.image {
+            RunImageHostPolicy::Local(file_host_policy) => {
+                process::RunImage::Local(file_host_policy)
+            }
+            RunImageHostPolicy::Stored(image_host_policy) => {
+                let (_, file) = registry::resolve(image_host_policy, &executable)?;
+                process::RunImage::Stored(file)
+            }
+            RunImageHostPolicy::Empty => process::RunImage::Empty,
+        };
+        process::run_worker(
+            &executable,
+            image,
+            &input.command,
+            process::RunOptions {
+                env,
+                mounts,
+                tty,
+                idle,
+                stdin,
+                control,
+                cpu,
+                minimal_devices: input.minimal_devices,
+                storage,
+                gui: host_policy.gui,
+                network_host_policy: host_policy.network,
+            },
+        )
+        .map(ExitCode::from)
+        .map_err(CliError::Host)
+    }
 }
 
 pub(super) fn worker(args: WorkerArgs) -> CliResult<u8> {
@@ -235,7 +330,6 @@ pub(super) fn worker(args: WorkerArgs) -> CliResult<u8> {
             args.gui,
             args.event_log,
             args.profile,
-            args.network.into(),
             args.mounts,
             args.control,
             args.control_stdio,
@@ -268,14 +362,73 @@ mod tests {
     }
 
     #[test]
+    fn selection_does_not_promote_command_arguments_to_host_access() -> anyhow::Result<()> {
+        let run = parse(&[
+            "./missing.tar",
+            "--",
+            "other-app",
+            "--image",
+            "--mount-rw",
+            "./data=/data",
+            "--in-place",
+            "--env",
+            "TOKEN",
+            "--control",
+            "stdio:",
+        ])?
+        .build_host_policy_and_input()?;
+        assert!(matches!(
+            run.host_policy.image,
+            RunImageHostPolicy::Local(_)
+        ));
+        assert!(run.host_policy.shares.entries().is_empty());
+        assert!(matches!(
+            run.host_policy.storage.disk,
+            crate::host::policy::storage::DiskHostPolicy::Temporary { .. }
+        ));
+        assert!(run.host_policy.environment.inherited().next().is_none());
+        assert!(run.host_policy.control.is_none());
+        assert!(matches!(
+            run.host_policy.streams,
+            MainStreamHostPolicy::Attached(_)
+        ));
+        assert_eq!(
+            run.input.command.first(),
+            Some(&OsString::from("other-app"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn idle_and_stdio_control_exclude_direct_guest_streams() -> anyhow::Result<()> {
+        let idle = parse(&["--control", "1234", "--idle"])?.build_host_policy_and_input()?;
+        assert!(matches!(idle.host_policy.image, RunImageHostPolicy::Empty));
+        assert!(matches!(
+            idle.host_policy.streams,
+            MainStreamHostPolicy::Idle
+        ));
+        let control = parse(&["--control", "stdio:", "app.tar"])?.build_host_policy_and_input()?;
+        assert!(matches!(
+            control.host_policy.streams,
+            MainStreamHostPolicy::ControlStream
+        ));
+        assert!(
+            parse(&["--control", "stdio:", "--tty", "app.tar"])?
+                .build_host_policy_and_input()
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn all_destinations_has_two_equivalent_spellings() -> anyhow::Result<()> {
         for args in [
             &["--allow-net-all", "app.tar"][..],
             &["--allow-net", "**", "app.tar"],
         ] {
-            let policy = NetworkPolicy::from(parse(args)?.network);
-            assert_eq!(policy.rules.len(), 1);
-            assert_eq!(policy.rules[0].to_string(), "**");
+            let policy = parse(args)?.network.host_policy()?;
+            assert_eq!(policy.rules().len(), 1);
+            assert_eq!(policy.rules()[0].to_string(), "**");
         }
         let Err(error) = parse(&["--allow-net", "*", "app.tar"]) else {
             panic!("A bare * is not a valid destination");
@@ -289,22 +442,21 @@ mod tests {
         use crate::network::Destination;
         use Transport::{Tcp, Udp};
 
-        let policy = NetworkPolicy::from(
-            parse(&[
-                "--allow-tcp",
-                "**.example.test:443",
-                "--allow-udp",
-                "*.example.test:53",
-                "--allow-udp",
-                "192.0.2.0/24:443",
-                "--allow-tcp",
-                "198.51.100.7",
-                "--allow-net",
-                "example.test:80",
-                "app.tar",
-            ])?
-            .network,
-        );
+        let policy = parse(&[
+            "--allow-tcp",
+            "**.example.test:443",
+            "--allow-udp",
+            "*.example.test:53",
+            "--allow-udp",
+            "192.0.2.0/24:443",
+            "--allow-tcp",
+            "198.51.100.7",
+            "--allow-net",
+            "example.test:80",
+            "app.tar",
+        ])?
+        .network
+        .host_policy()?;
         for (name, port, tcp, udp) in [
             ("example.test", 80, true, true),
             ("api.example.test", 443, true, false),
@@ -337,7 +489,7 @@ mod tests {
             ("--allow-tcp", Transport::Tcp, Transport::Udp),
             ("--allow-udp", Transport::Udp, Transport::Tcp),
         ] {
-            let policy = NetworkPolicy::from(parse(&[option, "**", "app.tar"])?.network);
+            let policy = parse(&[option, "**", "app.tar"])?.network.host_policy()?;
             for peer in [
                 Destination::Name("example.test", 443),
                 Destination::Ip("192.0.2.10:53".parse()?),
@@ -528,7 +680,7 @@ mod tests {
                 ]
                 .concat(),
             )?;
-            let Command::RunWorker(args) = worker.command else {
+            let Command::Worker(crate::cli::WorkerCommand::RunWorker(args)) = worker.command else {
                 panic!("Expected run worker");
             };
             assert_eq!(args.cpu.mode(), mode);
@@ -547,7 +699,7 @@ mod tests {
             process::CpuMode::Software
         );
         let worker = Cli::try_parse_from(["kakuji", process::RUN_WORKER_COMMAND, "--host-hvf"])?;
-        let Command::RunWorker(args) = worker.command else {
+        let Command::Worker(crate::cli::WorkerCommand::RunWorker(args)) = worker.command else {
             panic!("Expected run worker");
         };
         assert_eq!(args.cpu.mode(), guest.cpu.mode());
@@ -610,6 +762,39 @@ mod tests {
     }
 
     #[test]
+    fn host_routes_are_not_worker_arguments() -> anyhow::Result<()> {
+        for flag in [
+            "--allow-net",
+            "--allow-tcp",
+            "--allow-udp",
+            "--allow-net-all",
+            "--port",
+            "--mount",
+            "--mount-rw",
+            "--disk-file",
+            "--in-place",
+        ] {
+            let Err(error) = Cli::try_parse_from(["kakuji", process::RUN_WORKER_COMMAND, flag])
+            else {
+                panic!("unexpected launcher argument {flag} on worker");
+            };
+            assert_eq!(error.kind(), ErrorKind::UnknownArgument);
+        }
+        let cli = Cli::try_parse_from([
+            "kakuji",
+            process::RUN_WORKER_COMMAND,
+            "--",
+            "echo",
+            "--allow-net-all",
+        ])?;
+        let Command::Worker(crate::cli::WorkerCommand::RunWorker(args)) = cli.command else {
+            panic!("expected a run worker");
+        };
+        assert_eq!(args.command, ["echo", "--allow-net-all"]);
+        Ok(())
+    }
+
+    #[test]
     fn worker_parses_host_cpus_before_the_guest_command() -> anyhow::Result<()> {
         let cli = Cli::try_parse_from([
             "kakuji",
@@ -622,7 +807,7 @@ mod tests {
             "echo",
             "--host-cpus=1",
         ])?;
-        let Command::RunWorker(args) = cli.command else {
+        let Command::Worker(crate::cli::WorkerCommand::RunWorker(args)) = cli.command else {
             panic!("Expected a run worker");
         };
         assert_eq!(args.cpu.host_cpus.get(), 3);

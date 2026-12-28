@@ -1,25 +1,50 @@
-use std::io::{self, Write as _};
+use std::io::{self, Write};
+use std::process::ExitCode;
 
 use clap::Args;
 
 use crate::cli::CliResult;
-use crate::image::registry::ImageStore;
+use crate::cli::policy::{CliCommand, CommandRequest, ExecutionPermit};
+use crate::host::policy::images::ImageRemovalHostPolicy;
+use crate::image::registry::{self, ImageRemovalTarget};
 
 #[derive(Args)]
 pub(super) struct RmiArgs {
     /// Local image name, digest reference or unambiguous image ID.
     #[arg(required = true, value_name = "IMAGE")]
-    images: Vec<String>,
+    images: Vec<ImageRemovalTarget>,
     /// Allow an image ID to remove all of its references.
     #[arg(short, long)]
     force: bool,
 }
 
-pub(super) fn rmi(args: RmiArgs) -> CliResult<u8> {
-    let messages = ImageStore::open()?.remove(&args.images, args.force)?;
-    let mut stdout = io::stdout().lock();
-    for message in messages {
-        writeln!(stdout, "{message}")?;
+impl CliCommand for RmiArgs {
+    const NAME: &'static str = "container rmi";
+    type HostPolicy = ImageRemovalHostPolicy;
+    type Input = ();
+
+    fn build_host_policy_and_input(self) -> CliResult<CommandRequest<Self>> {
+        let Self { images, force } = self;
+        let host_policy = ImageRemovalHostPolicy {
+            images,
+            all_references: force,
+        };
+        Ok(CommandRequest {
+            host_policy,
+            input: (),
+        })
     }
-    Ok(0)
+
+    fn execute(
+        _execution: ExecutionPermit,
+        host_policy: Self::HostPolicy,
+        (): Self::Input,
+    ) -> CliResult<ExitCode> {
+        let messages = registry::remove(host_policy)?;
+        let mut stdout = io::stdout().lock();
+        for message in messages {
+            writeln!(stdout, "{message}")?;
+        }
+        Ok(ExitCode::SUCCESS)
+    }
 }

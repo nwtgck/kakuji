@@ -9,7 +9,22 @@ use serde_json::json;
 use std::fs::File;
 use std::time::{Duration, Instant};
 
-include!(crate::artifacts::artifact_path!("observation.rs"));
+// The generated Linux layout supplies constants. Keep diagnostic writers and
+// control channels out of its imports, and export only the data we consume.
+mod layout {
+    #![no_implicit_prelude]
+
+    use ::core::prelude::rust_2024::*;
+    include!(crate::artifacts::artifact_path!("observation.rs"));
+
+    pub(super) const TASK_PID: u64 = PID;
+    pub(super) const TASK_TGID: u64 = TGID;
+    pub(super) const PT_REGS_SIZE: u64 = REGS_SIZE;
+    pub(super) const PT_REGS_SYSCALL_NO: u64 = SYSCALL_NO;
+    pub(super) const PT_REGS_ORIG_X0: u64 = ORIG_X0;
+    pub(super) const PER_CPU_ENTRY_TASK: u64 = ENTRY_TASK;
+    pub(super) const SYSCALL_NAMES: &[Option<&str>] = SYSCALLS;
+}
 
 pub(in crate::machine) struct Diagnostics {
     events: Option<JsonLines>,
@@ -185,14 +200,14 @@ fn unsupported(cpu: &Interpreter, log: &JsonLines) -> Option<serde_json::Value> 
     if !log.enabled_for(event) {
         return None;
     }
-    let regs = cpu.sys.sp_el1.checked_sub(REGS_SIZE)?;
-    let syscall = regs.checked_add(SYSCALL_NO)?;
+    let regs = cpu.sys.sp_el1.checked_sub(layout::PT_REGS_SIZE)?;
+    let syscall = regs.checked_add(layout::PT_REGS_SYSCALL_NO)?;
     let nr = u32::from_le_bytes(cpu.inspect_as(syscall, Access::Read, false)?);
     if nr == u32::MAX {
         // NO_SYSCALL on interrupt and fault returns.
         return None;
     }
-    let name = SYSCALLS.get(nr as usize).copied().flatten();
+    let name = layout::SYSCALL_NAMES.get(nr as usize).copied().flatten();
     let (pid, tid) = current_task(cpu)?;
     let elapsed = log.start.elapsed().as_micros();
     match (result, name) {
@@ -202,7 +217,7 @@ fn unsupported(cpu: &Interpreter, log: &JsonLines) -> Option<serde_json::Value> 
         })),
         (EAFNOSUPPORT, Some("socket")) => {
             // Linux replaced x0 with the result, but restored x1 and x2.
-            let orig_x0 = regs.checked_add(ORIG_X0)?;
+            let orig_x0 = regs.checked_add(layout::PT_REGS_ORIG_X0)?;
             let family = u64::from_le_bytes(cpu.inspect_as(orig_x0, Access::Read, false)?) as i32;
             Some(json!({
                 "event":event, "elapsed_us":elapsed, "pid":pid, "tid":tid,
@@ -228,10 +243,10 @@ fn current_task(cpu: &Interpreter) -> Option<(u32, u32)> {
         cpu.inspect_as(va, Access::Read, false)
             .map(u32::from_le_bytes)
     };
-    let entry = ENTRY_TASK.wrapping_add(cpu.sys.tpidr);
+    let entry = layout::PER_CPU_ENTRY_TASK.wrapping_add(cpu.sys.tpidr);
     let task = u64::from_le_bytes(cpu.inspect_as(entry, Access::Read, false)?);
-    let tid = read32(task.checked_add(PID)?)?;
-    let pid = read32(task.checked_add(TGID)?)?;
+    let tid = read32(task.checked_add(layout::TASK_PID)?)?;
+    let pid = read32(task.checked_add(layout::TASK_TGID)?)?;
     (pid > 0 && tid > 0).then_some((pid, tid))
 }
 
@@ -319,7 +334,7 @@ impl Profile {
             steps: 0,
             user_steps: 0,
             faults: 0,
-            calls: vec![Calls::default(); SYSCALLS.len() + 1],
+            calls: vec![Calls::default(); layout::SYSCALL_NAMES.len() + 1],
             inputs: 0,
             outputs: [0; 3],
             input_us: None,
@@ -361,7 +376,7 @@ impl Profile {
             match cpu.sys.esr >> 26 {
                 0x15 => {
                     let nr = cpu.regs.x[8] as u32 as usize;
-                    let index = nr.min(SYSCALLS.len());
+                    let index = nr.min(layout::SYSCALL_NAMES.len());
                     self.calls[index].count += 1;
                     Mode::Syscall(index)
                 }
@@ -396,7 +411,7 @@ impl Profile {
             .filter(|(_, c)| c.count != 0)
             .map(|(i, c)| {
                 json!({
-                    "number":(i < SYSCALLS.len()).then_some(i), "name":SYSCALLS.get(i),
+                    "number":(i < layout::SYSCALL_NAMES.len()).then_some(i), "name":layout::SYSCALL_NAMES.get(i),
                     "calls":c.count, "time_us":c.duration.as_micros(),
                 })
             })

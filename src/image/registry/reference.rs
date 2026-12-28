@@ -15,6 +15,25 @@ pub(crate) struct ImageReference {
 }
 
 impl ImageReference {
+    pub(crate) fn endpoint(&self) -> &str {
+        match self.registry.as_str() {
+            DOCKER_HUB => "registry-1.docker.io",
+            host => host,
+        }
+    }
+
+    pub(crate) fn repository(&self) -> &str {
+        &self.repository
+    }
+
+    pub(crate) fn selector(&self) -> &str {
+        &self.selector
+    }
+
+    pub(crate) fn qualified_repository(&self) -> String {
+        format!("{}/{}", self.registry, self.repository)
+    }
+
     // Docker archive tags use familiar names. Storage keys always include
     // the registry and the full repository path.
     pub(super) fn familiar_name(&self) -> String {

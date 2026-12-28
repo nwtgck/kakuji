@@ -1,5 +1,6 @@
 //! Copy between the caller's filesystem and a running container. Only the
 //! client opens host paths. Control receives guest paths and file contents.
+use std::process::ExitCode;
 mod guest;
 mod local;
 #[cfg(test)]
@@ -9,11 +10,16 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
+use super::sessions;
 use crate::cli::CliResult;
+use crate::cli::policy::{CliCommand, CommandRequest, ExecutionPermit};
 use crate::diagnostic::{bail, ensure};
+use crate::host::policy::session::{
+    CopyPathHostPolicy, SessionControlHostPolicy, SessionCopyHostPolicy,
+};
 use clap::Args;
 use guest::Guest;
-use local::Local;
+use local::{Anchor, CopyRoot, Destination, Local, Source};
 
 #[derive(Args)]
 pub(super) struct CpArgs {
@@ -120,48 +126,84 @@ fn child_name<'a>(
     Ok(None)
 }
 
-pub(super) fn cp(args: CpArgs) -> CliResult<u8> {
-    let source = operand(&args.source)?;
-    let destination = operand(&args.destination)?;
-    let (name, local, remote, upload) = match (&source, &destination) {
-        (Operand::Local(local), Operand::Container(name, remote)) => (name, local, remote, true),
-        (Operand::Container(name, remote), Operand::Local(local)) => (name, local, remote, false),
-        _ => bail!("Specify one local path and one CONTAINER:PATH"),
-    };
+impl<'a> CliCommand for &'a CpArgs {
+    const NAME: &'static str = "container cp";
+    type HostPolicy = SessionCopyHostPolicy<'a>;
+    type Input = PathBuf;
 
-    let mut guest = Guest::new(super::sessions::connect(name)?)?;
-    let local = Argument::new(local);
-    let remote = Argument::new(remote);
-    let (parent, name) = local::anchor(local.path)?;
-    let entry = Local::new(&parent, name);
-    let host = entry.stat()?;
-    let container = guest.stat(remote.path)?;
-    if upload {
-        let Some(from) = host else {
-            bail!("Local source does not exist");
-        };
-        match child_name(&local, &remote, from, container)? {
-            Some(child) => {
-                let dest = remote.path.join(child);
-                let to = guest.stat(&dest)?;
-                upload_entry(&mut guest, entry, from, &dest, to, 0)?;
+    fn build_host_policy_and_input(self) -> CliResult<CommandRequest<Self>> {
+        let CpArgs {
+            source,
+            destination,
+        } = self;
+        let (name, path_host_policy, guest) = match (operand(source)?, operand(destination)?) {
+            (Operand::Local(host), Operand::Container(name, guest)) => {
+                (name, CopyPathHostPolicy::ReadTree(host), guest)
             }
-            None => upload_entry(&mut guest, entry, from, remote.path, container, 0)?,
-        }
-    } else {
-        let Some(from) = container else {
-            bail!("Container source does not exist");
-        };
-        match child_name(&remote, &local, from, host)? {
-            Some(child) => {
-                let dir = entry.open_directory()?;
-                let dest = Local::new(&dir, child);
-                download_entry(&mut guest, remote.path, from, dest, dest.stat()?, 0, 0)?;
+            (Operand::Container(name, guest), Operand::Local(host)) => {
+                (name, CopyPathHostPolicy::PublishTree(host), guest)
             }
-            None => download_entry(&mut guest, remote.path, from, entry, host, 0, 0)?,
-        }
+            _ => bail!("Specify one local path and one CONTAINER:PATH"),
+        };
+        let host_policy = SessionCopyHostPolicy {
+            session: SessionControlHostPolicy::new(name),
+            host: path_host_policy,
+        };
+        Ok(CommandRequest {
+            host_policy,
+            input: guest,
+        })
     }
-    Ok(0)
+
+    fn execute(
+        execution: ExecutionPermit,
+        host_policy: Self::HostPolicy,
+        input: Self::Input,
+    ) -> CliResult<ExitCode> {
+        let mut guest = Guest::new(sessions::connect(host_policy.session, &execution)?)?;
+        let remote = Argument::new(&input);
+        match local::open(host_policy.host)? {
+            CopyRoot::Source(source) => upload(&mut guest, source, remote)?,
+            CopyRoot::Destination(destination) => download(&mut guest, destination, remote)?,
+        }
+        Ok(ExitCode::SUCCESS)
+    }
+}
+
+fn upload(guest: &mut Guest, anchor: Anchor<'_, Source>, remote: Argument<'_>) -> CliResult<()> {
+    let entry = anchor.entry();
+    let Some(from) = entry.stat()? else {
+        bail!("Local source does not exist");
+    };
+    let container = guest.stat(remote.path)?;
+    match child_name(&anchor.argument, &remote, from, container)? {
+        Some(child) => {
+            let dest = remote.path.join(child);
+            let to = guest.stat(&dest)?;
+            upload_entry(guest, entry, from, &dest, to, 0)
+        }
+        None => upload_entry(guest, entry, from, remote.path, container, 0),
+    }
+}
+
+fn download(
+    guest: &mut Guest,
+    anchor: Anchor<'_, Destination>,
+    remote: Argument<'_>,
+) -> CliResult<()> {
+    let entry = anchor.entry();
+    let host = entry.stat()?;
+    let Some(from) = guest.stat(remote.path)? else {
+        bail!("Container source does not exist");
+    };
+    match child_name(&remote, &anchor.argument, from, host)? {
+        Some(child) => {
+            let dir = entry.open_directory()?;
+            let dest = dir.child(child)?;
+            download_entry(guest, remote.path, from, dest, dest.stat()?, 0, 0)
+        }
+        None => download_entry(guest, remote.path, from, entry, host, 0, 0),
+    }
 }
 
 fn temporary_name() -> CliResult<String> {
@@ -176,7 +218,7 @@ const MAX_NAMES: usize = 16 * 1024 * 1024;
 
 fn upload_entry(
     guest: &mut Guest,
-    source: Local<'_>,
+    source: Local<'_, Source>,
     from: Node,
     destination: &Path,
     to: Option<Node>,
@@ -192,14 +234,14 @@ fn upload_entry(
             if to.is_none() {
                 guest.mkdir(destination)?;
             }
-            for entry in rustix::fs::Dir::read_from(&dir)? {
+            for entry in dir.entries()? {
                 let entry = entry?;
                 let name = entry.file_name().to_bytes();
                 if matches!(name, b"." | b"..") {
                     continue;
                 }
                 let name = OsStr::from_bytes(name);
-                let child = Local::new(&dir, name);
+                let child = dir.child(name)?;
                 let Some(from) = child.stat()? else {
                     bail!("Local source disappeared");
                 };
@@ -220,7 +262,7 @@ fn download_entry(
     guest: &mut Guest,
     source: &Path,
     from: Node,
-    destination: Local<'_>,
+    destination: Local<'_, Destination>,
     to: Option<Node>,
     depth: usize,
     buffered: usize,
@@ -236,13 +278,12 @@ fn download_entry(
                 destination.mkdir()?;
             }
             let dir = destination.open_directory()?;
-            for name in listing.split_inclusive(|&b| b == 0) {
-                let name = local::entry_name(name)?;
-                let child = source.join(name);
+            for record in listing.split_inclusive(|&b| b == 0) {
+                let dest = dir.listed(record)?;
+                let child = source.join(dest.name());
                 let Some(from) = guest.stat(&child)? else {
                     bail!("Container source disappeared");
                 };
-                let dest = Local::new(&dir, name);
                 download_entry(
                     guest,
                     &child,
@@ -254,7 +295,7 @@ fn download_entry(
                 )?;
             }
             if to.is_none() {
-                local::chmod(&dir, mode)?;
+                dir.chmod(mode)?;
             }
             Ok(())
         }

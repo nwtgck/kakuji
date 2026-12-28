@@ -1,13 +1,11 @@
-use crate::cli::{CliError, CliResult};
+use super::{CliError, CliResult};
 use crate::diagnostic::{bail, ensure};
-use std::ffi::OsString;
-use std::os::unix::ffi::OsStrExt as _;
-use std::path::PathBuf;
-
+use crate::host::policy::mount::{ShareModeHostPolicy, ShareRouteHostPolicy, SharesHostPolicy};
 use anyhow::Context as _;
 use clap::Args;
-
-use crate::host::mount::Binding;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::Path;
 
 #[derive(Args)]
 pub(super) struct MountArgs {
@@ -20,16 +18,22 @@ pub(super) struct MountArgs {
 }
 
 impl MountArgs {
-    pub(super) fn bindings(self) -> CliResult<Vec<Binding>> {
-        self.mount
+    pub(super) fn host_policy(self) -> CliResult<SharesHostPolicy> {
+        let Self { mount, mount_rw } = self;
+        let bindings = mount
             .into_iter()
-            .map(|v| parse_mount(v, false))
-            .chain(self.mount_rw.into_iter().map(|v| parse_mount(v, true)))
-            .collect()
+            .map(|v| parse_mount(v, ShareModeHostPolicy::ReadOnly))
+            .chain(
+                mount_rw
+                    .into_iter()
+                    .map(|v| parse_mount(v, ShareModeHostPolicy::ReadWrite)),
+            )
+            .collect::<CliResult<_>>()?;
+        Ok(SharesHostPolicy::new(bindings)?)
     }
 }
 
-fn parse_mount(value: OsString, writable: bool) -> CliResult<Binding> {
+fn parse_mount(value: OsString, mode: ShareModeHostPolicy) -> CliResult<ShareRouteHostPolicy> {
     let split = value
         .as_bytes()
         .iter()
@@ -42,7 +46,7 @@ fn parse_mount(value: OsString, writable: bool) -> CliResult<Binding> {
             .strip_prefix(b"host:")
             .context("Use guest:/path=host:PATH for a reverse mount")
             .map_err(CliError::Anyhow)?;
-        binding(host, guest, writable)?;
+        binding(host, guest, mode)?;
         bail!("Guest-to-host mounts are not supported");
     }
     ensure!(
@@ -52,21 +56,21 @@ fn parse_mount(value: OsString, writable: bool) -> CliResult<Binding> {
     binding(
         left.strip_prefix(b"host:").unwrap_or(left),
         right.strip_prefix(b"guest:").unwrap_or(right),
-        writable,
+        mode,
     )
 }
 
 // Docker-style bind mounts have different defaults and syntax from run.
-pub(super) fn volume(value: OsString) -> CliResult<Binding> {
+pub(super) fn volume(value: OsString) -> CliResult<ShareRouteHostPolicy> {
     let mut fields = value.as_bytes().split(|&c| c == b':');
     let source = fields.next().unwrap_or_default();
     let destination = fields
         .next()
         .context("Use HOST_PATH:GUEST_PATH[:ro|rw] for a bind mount")
         .map_err(CliError::Anyhow)?;
-    let writable = match fields.next() {
-        None | Some(b"rw") => true,
-        Some(b"ro") => false,
+    let mode = match fields.next() {
+        None | Some(b"rw") => ShareModeHostPolicy::ReadWrite,
+        Some(b"ro") => ShareModeHostPolicy::ReadOnly,
         _ => bail!("The volume mode must be ro or rw"),
     };
     ensure!(
@@ -77,67 +81,84 @@ pub(super) fn volume(value: OsString) -> CliResult<Binding> {
         source.contains(&b'/') || matches!(source, b"." | b".."),
         "Named volumes are not supported. Use a host path such as ./data"
     );
-    binding(source, destination, writable)
+    binding(source, destination, mode)
 }
 
-fn binding(host: &[u8], guest: &[u8], writable: bool) -> CliResult<Binding> {
-    ensure!(!host.is_empty(), "Missing mount source");
-    ensure!(
-        guest.starts_with(b"/") && guest.len() < 4096,
-        "Use an absolute guest mount path shorter than 4096 bytes"
-    );
-    let mut destination = Vec::new();
-    for name in guest.split(|&b| b == b'/').filter(|p| !p.is_empty()) {
-        ensure!(
-            name.len() <= 255 && !matches!(name, b"." | b".."),
-            "Invalid guest mount path component"
-        );
-        if !destination.is_empty() {
-            destination.push(b'/');
-        }
-        destination.extend_from_slice(name);
-    }
-    ensure!(
-        !destination.is_empty(),
-        "Mounting over the guest root is not supported"
-    );
-    ensure!(
-        !matches!(
-            destination.split(|&b| b == b'/').next(),
-            Some(b"dev" | b"proc" | b"sys" | b"init")
-        ) && destination != b"tmp",
-        "Cannot mount over a reserved guest path"
-    );
-    Ok(Binding {
-        source: PathBuf::from(std::ffi::OsStr::from_bytes(host)),
-        destination,
-        writable,
-    })
+fn binding(
+    host: &[u8],
+    guest: &[u8],
+    mode: ShareModeHostPolicy,
+) -> CliResult<ShareRouteHostPolicy> {
+    Ok(ShareRouteHostPolicy::new(
+        Path::new(OsStr::from_bytes(host)),
+        Path::new(OsStr::from_bytes(guest)),
+        mode,
+    )?)
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
+    use ShareModeHostPolicy::{ReadOnly, ReadWrite};
 
     #[test]
     fn short_and_explicit_mounts_agree() -> anyhow::Result<()> {
-        let short = parse_mount("./data=/data".into(), false)?;
-        let full = parse_mount("host:./data=guest:/data/".into(), false)?;
+        let short = parse_mount("./data=/data".into(), ReadOnly)?;
+        let full = parse_mount("host:./data=guest:/data/".into(), ReadOnly)?;
         assert_eq!(short, full);
         assert_eq!(short, volume("./data:/data:ro".into())?);
-        assert!(!short.writable);
-        assert!(volume("./data:/data".into())?.writable);
+        assert_eq!(short.source().mode(), ReadOnly);
+        assert_eq!(volume("./data:/data".into())?.source().mode(), ReadWrite);
         assert_eq!(
             volume("./data:/data:rw".into())?,
-            parse_mount("./data=/data".into(), true)?
+            parse_mount("./data=/data".into(), ReadWrite)?
         );
         Ok(())
     }
 
     #[test]
+    fn share_selection_keeps_each_route_and_its_own_access() -> anyhow::Result<()> {
+        let args = MountArgs {
+            mount: vec!["./project=/src".into()],
+            mount_rw: vec!["./project=/work".into(), "./project/dist=/out".into()],
+        };
+        let bindings = args.host_policy()?;
+        let [src, work, out] = bindings.entries() else {
+            panic!("expected three independent shares");
+        };
+        assert_eq!(src.source().host(), work.source().host());
+        assert_eq!(src.guest(), Path::new("/src"));
+        assert_eq!(src.source().mode(), ReadOnly);
+        assert_eq!(work.guest(), Path::new("/work"));
+        assert_eq!(work.source().mode(), ReadWrite);
+        assert_eq!(out.source().host(), src.source().host().join("dist"));
+        assert_eq!(out.guest(), Path::new("/out"));
+        assert_eq!(out.source().mode(), ReadWrite);
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_guest_targets_are_rejected_before_opening_host_sources() {
+        for (first, second) in [
+            ("/data", "/data/"),
+            ("/data", "/data//files"),
+            ("/data/files", "/data"),
+        ] {
+            let args = MountArgs {
+                mount: vec![format!("./missing-a={first}").into()],
+                mount_rw: vec![format!("./missing-b={second}").into()],
+            };
+            let Err(error) = args.host_policy() else {
+                panic!("accepted overlapping guest paths {first} and {second}");
+            };
+            assert_eq!(error.to_string(), "Guest mount paths must not overlap");
+        }
+    }
+
+    #[test]
     fn reverse_mounts_have_a_direction_error() {
-        for writable in [false, true] {
-            let error = parse_mount("guest:/data=host:./data".into(), writable).unwrap_err();
+        for mode in [ReadOnly, ReadWrite] {
+            let error = parse_mount("guest:/data=host:./data".into(), mode).unwrap_err();
             assert_eq!(error.to_string(), "Guest-to-host mounts are not supported");
         }
     }
@@ -156,7 +177,7 @@ mod test {
             "a=host:/data",
             "guest:/data=./path",
         ] {
-            assert!(parse_mount(value.into(), false).is_err(), "{value}");
+            assert!(parse_mount(value.into(), ReadOnly).is_err(), "{value}");
         }
         for value in [
             "./data",

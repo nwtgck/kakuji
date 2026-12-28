@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{Read as _, Write as _};
+use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
@@ -140,7 +140,7 @@ impl Guest {
         self.action(path, FileAction::Chmod(mode))
     }
 
-    pub(super) fn download(&mut self, path: &Path, file: &mut File) -> CliResult<()> {
+    pub(super) fn download(&mut self, path: &Path, file: &mut impl Write) -> CliResult<()> {
         self.stream(path, FileAction::Read, |data| {
             file.write_all(data)?;
             Ok(())
@@ -161,7 +161,7 @@ impl Guest {
         }
     }
 
-    fn write(&mut self, handle: u64, mut file: File) -> CliResult<()> {
+    fn write(&mut self, handle: u64, mut file: impl Read) -> CliResult<()> {
         let mut buffer = [0; CHUNK];
         loop {
             let n = file.read(&mut buffer)?;
@@ -186,7 +186,7 @@ impl Guest {
 
     // The streaming fs.write operation truncates an existing path. Use a
     // new, exclusive handle so a failed copy never truncates the target.
-    pub(super) fn upload(&mut self, path: &Path, file: File, mode: u16) -> CliResult<()> {
+    pub(super) fn upload(&mut self, path: &Path, file: impl Read, mode: u16) -> CliResult<()> {
         let temporary = path.with_file_name(temporary_name()?);
         let open = Resource::Open {
             path: temporary.as_os_str().as_bytes().to_vec(),

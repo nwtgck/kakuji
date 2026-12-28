@@ -1,3 +1,4 @@
+mod boundary;
 #[cfg(unix)]
 mod help;
 #[cfg(unix)]

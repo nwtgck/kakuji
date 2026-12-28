@@ -1,10 +1,14 @@
+use crate::cli::policy::{CliCommand, CommandRequest, ExecutionPermit, streams};
 use crate::cli::{CliError, CliResult};
 use crate::diagnostic::{bail, ensure};
+use crate::host::policy::StdioHostPolicy;
+use crate::host::policy::session::DirectTerminalHostPolicy;
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, Write as _};
+use std::io::{self, Write};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::ffi::OsStringExt as _;
+use std::process::ExitCode;
 
 use anyhow::Context as _;
 use clap::Args;
@@ -15,7 +19,6 @@ use rustix::io::{Errno, read, write};
 use crate::control::Endpoint;
 use crate::control::bridge::{CHUNK, Size};
 use crate::control::wire::{self, Fd, Format, Message};
-use crate::host::process;
 use crate::host::terminal::{RawInput, window_size};
 
 #[derive(Args)]
@@ -40,22 +43,50 @@ fn terminal_size() -> Option<Size> {
     })
 }
 
-pub(super) fn exec(args: ExecArgs) -> CliResult<u8> {
-    let tty = args.tty || (!args.no_tty && process::stdio_shares_terminal());
-    let socket = args
-        .endpoint
-        .connect()
-        .context("Connecting to the guest")
-        .map_err(CliError::Anyhow)?;
-    execute(socket, args.command, tty, true)
+impl CliCommand for ExecArgs {
+    const NAME: &'static str = "exec";
+    type HostPolicy = DirectTerminalHostPolicy;
+    type Input = Vec<OsString>;
+
+    fn build_host_policy_and_input(self) -> CliResult<CommandRequest<Self>> {
+        let ExecArgs {
+            tty,
+            no_tty,
+            endpoint,
+            command,
+        } = self;
+        let host_policy = DirectTerminalHostPolicy {
+            endpoint: endpoint.into_direct()?,
+            streams: StdioHostPolicy::auto(tty, no_tty),
+        };
+        Ok(CommandRequest {
+            host_policy,
+            input: command,
+        })
+    }
+
+    fn execute(
+        _execution: ExecutionPermit,
+        host_policy: Self::HostPolicy,
+        input: Self::Input,
+    ) -> CliResult<ExitCode> {
+        let tty = streams::tty(&host_policy.streams)?;
+        let socket = host_policy
+            .endpoint
+            .connect()
+            .context("Connecting to the guest")
+            .map_err(CliError::Anyhow)?;
+        run_connected(socket, input, tty, host_policy.streams).map(ExitCode::from)
+    }
 }
 
-pub(super) fn execute(
+pub(super) fn run_connected(
     socket: File,
     command: Vec<OsString>,
     tty: bool,
-    interactive: bool,
+    streams_host_policy: StdioHostPolicy,
 ) -> CliResult<u8> {
+    let interactive = streams_host_policy.stdin();
     let size = tty.then(|| terminal_size().unwrap_or(Size { rows: 24, cols: 80 }));
     let argv = command.into_iter().map(OsString::into_vec).collect();
     let mut incoming = Incoming::default();

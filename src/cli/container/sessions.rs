@@ -4,19 +4,25 @@
 use std::fs::{self, DirBuilder, File, Metadata, TryLockError};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use rustix::fs::{Mode, OFlags, open};
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, fstat, open, openat, statat, unlinkat};
 use sha2::{Digest, Sha256};
 
 use crate::cli::CliResult;
-use crate::control::{Config, Endpoint};
+use crate::control::{Config, DirectEndpoint};
 use crate::diagnostic::{bail, ensure};
 use crate::host::data_dir;
 use crate::image::registry::ImageReference;
+
+use crate::cli::policy::ExecutionPermit;
+use crate::host::policy::session::{
+    SessionControlHostPolicy, SessionDirectoryHostPolicy, SessionListingHostPolicy,
+    SessionRegistrationHostPolicy, SessionStopHostPolicy,
+};
 
 pub(super) fn name(value: &str) -> Result<String, String> {
     if value.len() <= 255
@@ -43,15 +49,26 @@ fn namespace_key(directory: &Path) -> String {
     hex(&hash[..16])
 }
 
-fn directory() -> CliResult<PathBuf> {
-    // Unix sockets have a short path limit, even if HOME or XDG_DATA_HOME is
-    // very long. /tmp is local to this machine, including for a shared HOME.
+fn directory_path(
+    host_policy: &SessionDirectoryHostPolicy,
+    _execution: &ExecutionPermit,
+) -> CliResult<PathBuf> {
     let key = namespace_key(&data_dir::persistent()?);
     let uid = rustix::process::geteuid().as_raw();
-    Ok(PathBuf::from(format!("/tmp/kakuji-{uid}-{key}")))
+    Ok(PathBuf::from(format!(
+        "{}/kakuji-{uid}-{key}",
+        host_policy.parent()
+    )))
 }
 
-fn lock(dir: &Path) -> CliResult<File> {
+// Lookup and reservation always use the checked directory. Only Unix socket
+// operations also need the matching pathname.
+struct LockedDirectory<'a> {
+    path: &'a Path,
+    file: File,
+}
+
+fn lock(dir: &Path) -> CliResult<LockedDirectory<'_>> {
     match DirBuilder::new().mode(0o700).create(dir) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -71,7 +88,10 @@ fn lock(dir: &Path) -> CliResult<File> {
     // Serialize only registration, lookup and cleanup. No guest operation
     // or connection handshake may hold this lock.
     root.lock()?;
-    Ok(root)
+    Ok(LockedDirectory {
+        path: dir,
+        file: root,
+    })
 }
 
 fn identity(metadata: &Metadata) -> (u64, u64) {
@@ -100,43 +120,100 @@ impl Paths {
         }
     }
 
-    fn remove(&self, owner: &File) -> io::Result<()> {
-        if identity(&fs::symlink_metadata(&self.record)?) == identity(&owner.metadata()?) {
-            for path in [&self.control, &self.stop] {
-                if socket(path).is_some() {
-                    fs::remove_file(path)?;
-                }
-            }
-            fs::remove_file(&self.record)?;
+    // Unix sockets need a pathname for bind/connect. Keep file operations
+    // and cleanup relative to the directory whose ownership was checked.
+    // Compare identities before removal. These checks cannot make a later
+    // unlink atomic against concurrent changes by other host programs.
+    fn remove(
+        &self,
+        root: &File,
+        owner: &File,
+        control: Option<Identity>,
+        stop: Option<Identity>,
+    ) -> io::Result<()> {
+        let name = self.record.file_name().expect("container ID");
+        let current = statat(root, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let held = fstat(owner)?;
+        if (current.st_dev, current.st_ino) != (held.st_dev, held.st_ino) {
+            return Ok(());
         }
+        for (socket, expected) in [(&self.control, control), (&self.stop, stop)] {
+            let Some(identity) = expected else { continue };
+            let leaf = socket.file_name().expect("container socket");
+            if let Ok(st) = statat(root, leaf, AtFlags::SYMLINK_NOFOLLOW)
+                && FileType::from_raw_mode(st.st_mode) == FileType::Socket
+                && st.st_uid == rustix::process::geteuid().as_raw()
+                && (st.st_dev as u64, st.st_ino as u64) == identity
+            {
+                unlinkat(root, leaf, AtFlags::empty())?;
+            }
+        }
+        unlinkat(root, name, AtFlags::empty())?;
         Ok(())
     }
 }
 
+type Identity = (u64, u64);
+
 pub(super) struct Registration {
-    root: PathBuf,
+    root: File,
     paths: Paths,
     owner: File,
+    stop: Option<Identity>,
+    directory_locked: bool,
+}
+
+impl Registration {
+    fn reserve(directory: LockedDirectory<'_>, id: &str) -> CliResult<Self> {
+        let paths = Paths::new(directory.path, id);
+        let owner = File::from(openat(
+            &directory.file,
+            id,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::RUSR | Mode::WUSR,
+        )?);
+        // Own the record immediately so failed setup cleans up just the files
+        // acquired so far, including failures after binding the stop socket.
+        let registration = Self {
+            root: directory.file,
+            paths,
+            owner,
+            stop: None,
+            directory_locked: true,
+        };
+        registration.owner.lock()?;
+        Ok(registration)
+    }
+
+    fn release_directory(&mut self) -> io::Result<()> {
+        self.root.unlock()?;
+        self.directory_locked = false;
+        Ok(())
+    }
 }
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        if let Ok(_guard) = lock(&self.root) {
-            let _ = self.paths.remove(&self.owner);
+        if self.directory_locked || self.root.lock().is_ok() {
+            // The live control listener removes its own socket. Only the
+            // stop socket belongs to this registration.
+            let _ = self.paths.remove(&self.root, &self.owner, None, self.stop);
         }
     }
 }
 
 pub(super) fn register(
-    name: Option<String>,
+    host_policy: SessionRegistrationHostPolicy,
+    execution: &ExecutionPermit,
     image: &ImageReference,
 ) -> CliResult<Option<(Registration, Config)>> {
-    let root = directory()?;
-    let _guard = lock(&root)?;
+    let root = directory_path(&host_policy.directory, execution)?;
+    let name = host_policy.name;
+    let guard = lock(&root)?;
     let mut bytes = [0; 32];
     getrandom::fill(&mut bytes).map_err(io::Error::other)?;
     let id = hex(&bytes);
-    for other in records(&root)? {
+    for other in records(&guard)? {
         if let Some(name) = name.as_ref() {
             ensure!(
                 other.info.name.as_ref() != Some(name),
@@ -148,25 +225,18 @@ pub(super) fn register(
             );
         }
     }
-    let paths = Paths::new(&root, &id);
-    let mut owner = File::options()
-        .mode(0o600)
-        .create_new(true)
-        .write(true)
-        .open(&paths.record)?;
-    owner.lock()?;
+    let mut registration = Registration::reserve(guard, &id)?;
     // Store only CLI-validated single-line identifiers. Never persist
     // arguments, environment variables, mount paths or other guest data.
     writeln!(
-        owner,
+        registration.owner,
         "{}\n{}",
         name.as_deref().unwrap_or(""),
         image.familiar()
     )?;
-    let stop = match UnixDatagram::bind(&paths.stop) {
+    let stop = match UnixDatagram::bind(&registration.paths.stop) {
         Ok(stop) => stop,
         Err(error) => {
-            paths.remove(&owner)?;
             // Some hosts prohibit Unix sockets entirely. Preserve a plain
             // foreground run there, without claiming it can be discovered.
             // Directory validation and all other errors stay fatal.
@@ -184,19 +254,21 @@ pub(super) fn register(
             return Err(error.into());
         }
     };
-    stop.set_nonblocking(true)?;
-    let Some((dev, ino)) = socket(&paths.stop) else {
+    let Some((dev, ino)) = socket(&registration.paths.stop) else {
         bail!("Missing private stop socket");
     };
-    let mut marker = owner.try_clone()?;
+    registration.stop = Some((dev, ino));
+    stop.set_nonblocking(true)?;
+    let mut marker = registration.owner.try_clone()?;
     let config = Config::Container {
-        socket: paths.control.clone(),
+        socket: registration.paths.control.clone(),
         stop,
         // Complete the record only after guest init confirms that the main
         // command is running. Both socket identities are pinned to this run.
         ready: Box::new(move |(device, inode)| writeln!(marker, "{device} {inode} {dev} {ino}")),
     };
-    Ok(Some((Registration { root, paths, owner }, config)))
+    registration.release_directory()?;
+    Ok(Some((registration, config)))
 }
 
 pub(super) struct Info {
@@ -242,24 +314,29 @@ fn ready(line: &str) -> Option<[(u64, u64); 2]> {
 
 // Caller holds the directory lock. A stale record is reclaimed here even
 // after a launcher crash, before another run can claim the same name.
-fn records(dir: &Path) -> CliResult<Vec<Record>> {
+fn records(directory: &LockedDirectory<'_>) -> CliResult<Vec<Record>> {
+    let root = &directory.file;
     let mut active = Vec::new();
-    for entry in fs::read_dir(dir)? {
+    for entry in Dir::read_from(root)? {
         let entry = entry?;
-        let Ok(id) = entry.file_name().into_string() else {
+        let Ok(id) = entry.file_name().to_str() else {
             continue;
         };
         if id.len() != 64
             || !id
                 .bytes()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-            || !entry.file_type()?.is_file()
         {
             continue;
         }
-        let paths = Paths::new(dir, &id);
-        let owner = File::from(open(
-            &paths.record,
+        let mode = statat(root, id, AtFlags::SYMLINK_NOFOLLOW)?.st_mode;
+        if FileType::from_raw_mode(mode) != FileType::RegularFile {
+            continue;
+        }
+        let paths = Paths::new(directory.path, id);
+        let owner = File::from(openat(
+            root,
+            id,
             OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
         )?);
@@ -270,12 +347,24 @@ fn records(dir: &Path) -> CliResult<Vec<Record>> {
         {
             continue;
         }
-        if released(&owner)? {
-            paths.remove(&owner)?;
+        let stale = released(&owner)?;
+        let mut contents = String::new();
+        let read = (&owner).take(4096).read_to_string(&mut contents);
+        if stale {
+            // Incomplete records do not establish ownership of a socket.
+            let sockets = read
+                .ok()
+                .and_then(|_| contents.splitn(3, '\n').nth(2))
+                .and_then(ready);
+            paths.remove(
+                root,
+                &owner,
+                sockets.map(|ids| ids[0]),
+                sockets.map(|ids| ids[1]),
+            )?;
             continue;
         }
-        let mut contents = String::new();
-        (&owner).take(4096).read_to_string(&mut contents)?;
+        read?;
         let mut lines = contents.splitn(3, '\n');
         let (Some(label), Some(image), Some(state)) = (lines.next(), lines.next(), lines.next())
         else {
@@ -285,7 +374,7 @@ fn records(dir: &Path) -> CliResult<Vec<Record>> {
             continue;
         }
         let info = Info {
-            id,
+            id: id.to_owned(),
             image: image.to_owned(),
             name: (!label.is_empty()).then(|| label.to_owned()),
         };
@@ -299,10 +388,13 @@ fn records(dir: &Path) -> CliResult<Vec<Record>> {
     Ok(active)
 }
 
-pub(super) fn list() -> CliResult<Vec<Info>> {
-    let root = directory()?;
-    let _guard = lock(&root)?;
-    let mut running: Vec<_> = records(&root)?
+pub(super) fn list(
+    host_policy: SessionListingHostPolicy,
+    execution: &ExecutionPermit,
+) -> CliResult<Vec<Info>> {
+    let root = directory_path(&host_policy.directory, execution)?;
+    let guard = lock(&root)?;
+    let mut running: Vec<_> = records(&guard)?
         .into_iter()
         .filter(Record::running)
         .map(|r| r.info)
@@ -311,10 +403,14 @@ pub(super) fn list() -> CliResult<Vec<Info>> {
     Ok(running)
 }
 
-fn find(container: &str) -> CliResult<Record> {
-    let root = directory()?;
-    let _guard = lock(&root)?;
-    let record = select(records(&root)?, container)?;
+fn find(
+    host_policy: &SessionDirectoryHostPolicy,
+    execution: &ExecutionPermit,
+    container: &str,
+) -> CliResult<Record> {
+    let root = directory_path(host_policy, execution)?;
+    let guard = lock(&root)?;
+    let record = select(records(&guard)?, container)?;
     ensure!(record.running(), "Container {container:?} is not ready");
     Ok(record)
 }
@@ -341,9 +437,13 @@ fn select(mut entries: Vec<Record>, container: &str) -> CliResult<Record> {
     Ok(record)
 }
 
-pub(super) fn connect(container: &str) -> CliResult<File> {
-    let record = find(container)?;
-    let connection = Endpoint::Unix(record.paths.control.clone()).connect()?;
+pub(super) fn connect(
+    host_policy: SessionControlHostPolicy<impl AsRef<str>>,
+    execution: &ExecutionPermit,
+) -> CliResult<File> {
+    let container = host_policy.container.as_ref();
+    let record = find(&host_policy.directory, execution, container)?;
+    let connection = DirectEndpoint::Unix(record.paths.control.clone()).connect()?;
     ensure!(
         record.running() && !released(&record.owner)?,
         "Container {container:?} is no longer running"
@@ -351,8 +451,19 @@ pub(super) fn connect(container: &str) -> CliResult<File> {
     Ok(connection)
 }
 
-pub(super) fn stop(container: &str, seconds: u32) -> CliResult<()> {
-    let record = find(container)?;
+pub(super) fn stop(
+    host_policy: SessionStopHostPolicy,
+    execution: &ExecutionPermit,
+    seconds: u32,
+) -> impl Iterator<Item = (String, CliResult<()>)> {
+    host_policy.containers.into_iter().map(move |container| {
+        let result = find(&host_policy.directory, execution, &container)
+            .and_then(|record| request_stop(record, &container, seconds));
+        (container, result)
+    })
+}
+
+fn request_stop(record: Record, container: &str, seconds: u32) -> CliResult<()> {
     let sender = UnixDatagram::unbound()?;
     sender.connect(&record.paths.stop)?;
     ensure!(

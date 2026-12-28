@@ -38,7 +38,7 @@ impl Operation {
                 let sigma = |x: u64| x.rotate_right(1) ^ x.rotate_right(8) ^ (x >> 7);
                 [lo.wrapping_add(sigma(hi)), hi.wrapping_add(sigma(first[0]))]
             }
-            Self::Schedule1 => std::array::from_fn(|i| {
+            Self::Schedule1 => core::array::from_fn(|i| {
                 let x = first[i];
                 let sigma = x.rotate_right(19) ^ x.rotate_right(61) ^ (x >> 6);
                 dst[i].wrapping_add(sigma).wrapping_add(second[i])

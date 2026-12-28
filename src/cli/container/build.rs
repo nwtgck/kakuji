@@ -1,5 +1,6 @@
 //! A single-stage build consumes immutable base layers and writes new
 //! Docker layers. No host shell, daemon, or writable context is involved.
+use std::process::ExitCode;
 mod context;
 mod dockerfile;
 mod ignore;
@@ -8,7 +9,6 @@ mod layer;
 mod test;
 
 use std::ffi::OsString;
-use std::fs::File;
 use std::io::{self, Seek};
 use std::path::{Component, Path, PathBuf};
 
@@ -16,13 +16,17 @@ use clap::Args;
 use serde_json::{Value, json};
 
 use super::Platform;
-use crate::cli::{CliError, CliResult, named_image::Fetch};
+use crate::cli::policy::{
+    CliCommand, CommandRequest, ExecutionPermit, commands::ImageBuildHostPolicy,
+};
+use crate::cli::{CliError, CliResult};
 use crate::diagnostic::{bail, ensure};
 use crate::guest::layer as wire;
+use crate::host::policy::images::BuildStepHostPolicy;
 use crate::host::process;
 use crate::image::{
     BuildImage, ImageError,
-    registry::{ImageReference, ImageStore},
+    registry::{self, ImageReference},
 };
 use context::Context;
 use dockerfile::{Instruction, Sources, Vars};
@@ -50,93 +54,109 @@ pub(super) struct BuildArgs {
     context: PathBuf,
 }
 
-pub(super) fn build(args: BuildArgs) -> CliResult<u8> {
-    let Platform::LinuxArm64 = args.platform;
-    let mut tags = Vec::new();
-    for image in args.tags {
-        let name = image.familiar();
-        ensure!(!name.contains('@'), "Expected a tag, not a digest: {name}");
-        if !tags.contains(&name) {
-            tags.push(name);
+impl CliCommand for BuildArgs {
+    const NAME: &'static str = "container build";
+    type HostPolicy = ImageBuildHostPolicy;
+    type Input = Vars;
+
+    fn build_host_policy_and_input(self) -> CliResult<CommandRequest<Self>> {
+        let Self {
+            tags: images,
+            args,
+            file,
+            context,
+            pull,
+            platform: Platform::LinuxArm64,
+        } = self;
+        let host_policy = ImageBuildHostPolicy::new(context, file, pull, images)?;
+        let mut overrides = Vars::new();
+        for argument in &args {
+            let (key, value) = assignment(argument)?;
+            overrides.insert(key.to_owned(), value.to_owned());
         }
-    }
-    let mut overrides = Vars::new();
-    for argument in &args.args {
-        let (key, value) = assignment(argument)?;
-        overrides.insert(key.to_owned(), value.to_owned());
+        Ok(CommandRequest {
+            host_policy,
+            input: overrides,
+        })
     }
 
-    let (source, context) = if args.context == Path::new("-") {
-        ensure!(
-            args.file.is_none(),
-            "Use either -f FILE with a context directory or - for a Dockerfile on stdin"
-        );
-        (context::text(io::stdin().lock())?, None)
-    } else {
-        let context = Context::open(&args.context, args.file.as_deref())?;
-        let source = match args.file {
-            Some(path) if path == Path::new("-") => context::text(io::stdin().lock())?,
-            Some(path) => context::text(File::open(path)?)?,
-            None => context.dockerfile()?,
-        };
-        (source, Some(context))
-    };
-    let steps = dockerfile::parse(&source)?;
-    let executable = process::current_executable()?;
-    let store = ImageStore::open()?;
-    let mut globals = Vars::new();
-    let mut stage = None;
-    for step in steps {
-        let line = step.line;
-        let result = (|| -> CliResult<()> {
-            match step.instruction {
-                Instruction::Arg(word) if stage.is_none() => {
-                    let declaration = word.expand(&globals)?;
-                    declare(&mut globals, &declaration, &overrides, &Vars::new())?;
-                }
-                Instruction::From(word) => {
-                    let name = word.expand(&globals)?;
-                    let image = if name == "scratch" {
-                        BuildImage::scratch()
-                    } else {
-                        let base = name.parse::<ImageReference>()?;
-                        let fetch = if args.pull {
-                            Fetch::Refresh
-                        } else {
-                            Fetch::IfMissing
+    fn execute(
+        _execution: ExecutionPermit,
+        host_policy: Self::HostPolicy,
+        overrides: Self::Input,
+    ) -> CliResult<ExitCode> {
+        let ImageBuildHostPolicy {
+            context: context_host_policy,
+            base: base_host_policy,
+            step: step_host_policy,
+            publication: publication_host_policy,
+        } = host_policy;
+        let (source, context) = context::read(context_host_policy)?;
+        let mut base_host_policy = Some(base_host_policy);
+        let steps = dockerfile::parse(&source)?;
+        let executable = process::current_executable()?;
+        let mut globals = Vars::new();
+        let mut stage = None;
+        for step in steps {
+            let line = step.line;
+            let result = (|| -> CliResult<()> {
+                match step.instruction {
+                    Instruction::Arg(word) if stage.is_none() => {
+                        let declaration = word.expand(&globals)?;
+                        declare(&mut globals, &declaration, &overrides, &Vars::new())?;
+                    }
+                    Instruction::From(word) => {
+                        let Some(fetch_host_policy) = base_host_policy.take() else {
+                            bail!("Build supports a single FROM")
                         };
-                        fetch.resolve(&executable, &base)?;
-                        store.build_base(&base)?
-                    };
-                    stage = Some(Stage::new(image)?);
+                        let name = word.expand(&globals)?;
+                        let image = if name == "scratch" {
+                            BuildImage::scratch()
+                        } else {
+                            let base = name.parse::<ImageReference>()?;
+                            let image_host_policy = fetch_host_policy.for_image(base);
+                            registry::base(image_host_policy, &executable)?
+                        };
+                        stage = Some(Stage::new(image)?);
+                    }
+                    step => {
+                        let Some(stage) = &mut stage else {
+                            bail!("Missing FROM")
+                        };
+                        stage.step(
+                            step,
+                            context.as_ref(),
+                            &overrides,
+                            &globals,
+                            &executable,
+                            step_host_policy,
+                        )?;
+                    }
                 }
-                step => {
-                    let Some(stage) = &mut stage else {
-                        bail!("Missing FROM")
-                    };
-                    stage.step(step, context.as_ref(), &overrides, &globals, &executable)?;
-                }
+                Ok(())
+            })();
+            if let Err(error) = result {
+                return Err(CliError::Anyhow(
+                    anyhow::Error::new(error).context(format!("Dockerfile:{line}")),
+                ));
             }
-            Ok(())
-        })();
-        if let Err(error) = result {
-            return Err(CliError::Anyhow(
-                anyhow::Error::new(error).context(format!("Dockerfile:{line}")),
-            ));
         }
+        let Some(mut stage) = stage else {
+            bail!("Missing FROM")
+        };
+        let mut tar = tempfile::tempfile()?;
+        let config = stage.image.config.clone();
+        stage
+            .image
+            .write(&mut tar, &config, &publication_host_policy.tags)?;
+        tar.rewind()?;
+        let saved =
+            registry::publish(publication_host_policy, &executable, tar, &mut io::stderr())?;
+        for name in saved {
+            eprintln!("Successfully tagged {name}");
+        }
+        Ok(ExitCode::SUCCESS)
     }
-    let Some(mut stage) = stage else {
-        bail!("Missing FROM")
-    };
-    let mut tar = tempfile::tempfile()?;
-    let config = stage.image.config.clone();
-    stage.image.write(&mut tar, &config, &tags)?;
-    tar.rewind()?;
-    let saved = store.load(&executable, tar, &mut io::stderr())?;
-    for name in saved {
-        eprintln!("Successfully tagged {name}");
-    }
-    Ok(0)
 }
 
 fn assignment(text: &str) -> CliResult<(&str, &str)> {
@@ -249,6 +269,7 @@ impl Stage {
         overrides: &Vars,
         globals: &Vars,
         executable: &Path,
+        step_host_policy: BuildStepHostPolicy,
     ) -> CliResult<()> {
         let mut vars = self.args.clone();
         vars.extend(self.env.clone());
@@ -311,13 +332,18 @@ impl Stage {
                 let mut config = self.image.config.clone();
                 config.remove("Entrypoint");
                 config.insert("Env".into(), environment(&vars));
-                let mut input = tempfile::NamedTempFile::new()?;
-                self.image.write(input.as_file_mut(), &config, &[])?;
+                let mut input = tempfile::tempfile()?;
+                self.image.write(&mut input, &config, &[])?;
+                input.rewind()?;
                 let changes = tempfile::tempfile()?;
-                let status =
-                    process::build_layer(executable, input.path(), &argv, changes.try_clone()?)?;
+                let status = process::build_layer(
+                    step_host_policy,
+                    executable,
+                    input,
+                    &argv,
+                    changes.try_clone()?,
+                )?;
                 ensure!(status == 0, "RUN exited with status {status}");
-                drop(input);
                 let mut layer = Layer::new(&mut self.image)?;
                 layer.changes(changes)?;
                 if let Some(data) = layer.finish()? {

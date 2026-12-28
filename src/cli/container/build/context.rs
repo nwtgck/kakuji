@@ -2,7 +2,7 @@
 //! context one component at a time, with no symlink traversal at any step.
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::Read;
+use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
@@ -18,8 +18,10 @@ use super::{
 use crate::cli::CliResult;
 use crate::diagnostic::{bail, ensure};
 use crate::guest::layer as wire;
+use crate::host::files;
+use crate::host::policy::images::{BuildContextReadHostPolicy, DockerfileReadHostPolicy};
 
-pub(super) fn text(input: impl Read) -> CliResult<String> {
+fn text(input: impl Read) -> CliResult<String> {
     let mut source = String::new();
     input
         .take(dockerfile::LIMIT as u64 + 1)
@@ -29,6 +31,32 @@ pub(super) fn text(input: impl Read) -> CliResult<String> {
         "Build text exceeds 2 MiB"
     );
     Ok(source)
+}
+
+pub(super) fn read(
+    host_policy: BuildContextReadHostPolicy,
+) -> CliResult<(String, Option<Context>)> {
+    let (path, dockerfile_host_policy) = match host_policy {
+        BuildContextReadHostPolicy::Stdin => return Ok((text(io::stdin().lock())?, None)),
+        BuildContextReadHostPolicy::Directory { root, dockerfile } => (root, dockerfile),
+    };
+    // No separate path argument can override the selected context. Beneath
+    // its descriptor each component is opened with NOFOLLOW.
+    let root = File::from(fs::open(
+        &path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    let rules = match specific_rules(&root, &path, &dockerfile_host_policy)? {
+        Some(rules) => rules,
+        None => ignore_file(&root, OsStr::new(".dockerignore"))?.unwrap_or_default(),
+    };
+    let source = match dockerfile_host_policy {
+        DockerfileReadHostPolicy::InContext => text(regular(&root, OsStr::new("Dockerfile"))?)?,
+        DockerfileReadHostPolicy::Stdin => text(io::stdin().lock())?,
+        DockerfileReadHostPolicy::File(file_host_policy) => text(files::open(&file_host_policy)?)?,
+    };
+    Ok((source, Some(Context { root, rules })))
 }
 
 pub(super) struct Context {
@@ -68,15 +96,17 @@ fn ignore_file(dir: &File, name: &OsStr) -> CliResult<Option<Ignore>> {
 fn specific_rules(
     root: &File,
     path: &Path,
-    dockerfile: Option<&Path>,
+    dockerfile_host_policy: &DockerfileReadHostPolicy,
 ) -> CliResult<Option<Ignore>> {
-    let Some(file) = dockerfile else {
-        return ignore_file(root, OsStr::new("Dockerfile.dockerignore"));
+    let file = match dockerfile_host_policy {
+        DockerfileReadHostPolicy::InContext => {
+            return ignore_file(root, OsStr::new("Dockerfile.dockerignore"));
+        }
+        DockerfileReadHostPolicy::Stdin => return Ok(None),
+        DockerfileReadHostPolicy::File(file_host_policy) => {
+            file_host_policy.path().canonicalize()?
+        }
     };
-    if file == Path::new("-") {
-        return Ok(None);
-    }
-    let file = file.canonicalize()?;
     let root_path = path.canonicalize()?;
     let Ok(relative) = file.strip_prefix(root_path) else {
         return Ok(None);
@@ -94,23 +124,6 @@ fn specific_rules(
 }
 
 impl Context {
-    pub(super) fn open(path: &Path, dockerfile: Option<&Path>) -> CliResult<Self> {
-        let root = File::open(path)?;
-        ensure!(
-            root.metadata()?.is_dir(),
-            "Build context must be a directory"
-        );
-        let rules = match specific_rules(&root, path, dockerfile)? {
-            Some(rules) => rules,
-            None => ignore_file(&root, OsStr::new(".dockerignore"))?.unwrap_or_default(),
-        };
-        Ok(Self { root, rules })
-    }
-
-    pub(super) fn dockerfile(&self) -> CliResult<String> {
-        text(regular(&self.root, OsStr::new("Dockerfile"))?)
-    }
-
     pub(super) fn copy(
         &self,
         layer: &mut Layer<'_>,

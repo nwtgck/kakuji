@@ -1,6 +1,6 @@
 use super::*;
 use std::fs;
-use std::io::Write as _;
+use std::io::{self, Write as _};
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 
 #[test]
@@ -73,8 +73,10 @@ fn failed_copy_preserves_file_and_success_leaves_other_hard_links_untouched() ->
     let other = root.path().join("other");
     fs::write(&path, b"old")?;
     fs::hard_link(&path, &other)?;
-    let (parent, name) = local::anchor(&path)?;
-    let entry = Local::new(&parent, name);
+    let CopyRoot::Destination(parent) = local::open(CopyPathHostPolicy::PublishTree(&path))? else {
+        panic!("Expected a writable destination");
+    };
+    let entry = parent.entry();
     let result = entry.replace(0o600, |file| {
         file.write_all(b"incomplete")?;
         Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into())
@@ -90,12 +92,51 @@ fn failed_copy_preserves_file_and_success_leaves_other_hard_links_untouched() ->
 }
 
 #[test]
+fn copy_does_not_publish_or_clean_up_another_file_at_its_staging_name() -> anyhow::Result<()> {
+    for interrupted in [false, true] {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("output");
+        fs::write(&path, b"old")?;
+        let CopyRoot::Destination(parent) = local::open(CopyPathHostPolicy::PublishTree(&path))?
+        else {
+            panic!("Expected a writable destination");
+        };
+        let mut replacement = None;
+        let result = parent.entry().replace(0o600, |file| {
+            file.write_all(b"new")?;
+            let staging = fs::read_dir(root.path())?
+                .map(|entry| entry.unwrap().path())
+                .find(|path| {
+                    path.file_name()
+                        .unwrap()
+                        .as_bytes()
+                        .starts_with(b".kakuji-cp-")
+                })
+                .expect("copy staging file");
+            fs::rename(&staging, root.path().join("moved"))?;
+            fs::write(&staging, b"other")?;
+            replacement = Some(staging);
+            if interrupted {
+                return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+            }
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path)?, b"old");
+        assert_eq!(fs::read(replacement.unwrap())?, b"other");
+    }
+    Ok(())
+}
+
+#[test]
 fn local_descent_rejects_a_link_swapped_in_after_stat() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let path = root.path().join("output");
     fs::create_dir(&path)?;
-    let (dir, name) = local::anchor(&path)?;
-    let entry = Local::new(&dir, name);
+    let CopyRoot::Source(dir) = local::open(CopyPathHostPolicy::ReadTree(&path))? else {
+        panic!("Expected a read-only source");
+    };
+    let entry = dir.entry();
     assert!(matches!(entry.stat()?, Some(Node::Directory(_))));
     fs::remove_dir(&path)?;
     symlink("..", &path)?;

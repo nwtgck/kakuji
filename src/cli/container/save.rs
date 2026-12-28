@@ -1,17 +1,23 @@
 use std::io::{self, IsTerminal as _};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::process::ExitCode;
 
 use super::Platform;
+use crate::cli::policy::{
+    CliCommand, CommandRequest, ExecutionPermit, commands::ImageExportHostPolicy,
+};
 use crate::cli::{CliResult, output};
 use crate::diagnostic::ensure;
-use crate::image::registry::{ImageStore, Selection};
+use crate::host::files;
+use crate::host::policy::ArchiveWriteHostPolicy;
+use crate::image::registry::{self, ImageSelector, SaveOutput};
 use clap::Args;
 
 #[derive(Args)]
 pub(super) struct SaveArgs {
     /// Local image name. Omit the tag to save all local tags in the repository.
     #[arg(required = true, value_name = "IMAGE")]
-    images: Vec<Selection>,
+    images: Vec<ImageSelector>,
     /// Write the tar to FILE instead of standard output.
     #[arg(short, long, value_name = "FILE")]
     output: Option<PathBuf>,
@@ -20,23 +26,48 @@ pub(super) struct SaveArgs {
     platform: Platform,
 }
 
-pub(super) fn save(args: SaveArgs) -> CliResult<u8> {
-    let Platform::LinuxArm64 = args.platform;
-    if let Some(path) = args.output.filter(|p| p != Path::new("-")) {
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let mut staged = crate::host::staged::StagedFile::new_in(parent)?;
-        ImageStore::open()?.save(&args.images, staged.file())?;
-        staged.publish(&path)?;
-    } else {
-        ensure!(
-            !io::stdout().is_terminal(),
-            "Use -o FILE or redirect standard output to save an image archive"
-        );
-        let output = output::reserve_stdout()?;
-        ImageStore::open()?.save(&args.images, output)?;
+impl CliCommand for SaveArgs {
+    const NAME: &'static str = "container save";
+    type HostPolicy = ImageExportHostPolicy;
+    type Input = ();
+
+    fn build_host_policy_and_input(self) -> CliResult<CommandRequest<Self>> {
+        let Self {
+            platform: Platform::LinuxArm64,
+            images,
+            output,
+        } = self;
+        let host_policy = ImageExportHostPolicy::new(images, output)?;
+        Ok(CommandRequest {
+            host_policy,
+            input: (),
+        })
     }
-    Ok(0)
+
+    fn execute(
+        _execution: ExecutionPermit,
+        host_policy: Self::HostPolicy,
+        (): Self::Input,
+    ) -> CliResult<ExitCode> {
+        let ImageExportHostPolicy {
+            source: source_host_policy,
+            output: output_host_policy,
+        } = host_policy;
+        match output_host_policy {
+            ArchiveWriteHostPolicy::Replace(file_host_policy) => {
+                let mut staged = files::stage(file_host_policy)?;
+                registry::save(source_host_policy, SaveOutput::Staged(staged.file()))?;
+                staged.publish()?;
+            }
+            ArchiveWriteHostPolicy::Stdout => {
+                ensure!(
+                    !io::stdout().is_terminal(),
+                    "Use -o FILE or redirect standard output to save an image archive"
+                );
+                let output = output::reserve_stdout()?;
+                registry::save(source_host_policy, SaveOutput::Stream(output))?;
+            }
+        }
+        Ok(ExitCode::SUCCESS)
+    }
 }

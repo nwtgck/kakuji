@@ -1,14 +1,15 @@
-use std::fs::File;
-use std::io::{self, IsTerminal as _, Write as _};
-use std::path::{Path, PathBuf};
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
 
 use clap::Args;
 
 use super::Platform;
 use crate::cli::CliResult;
-use crate::diagnostic::ensure;
+use crate::cli::policy::{CliCommand, CommandRequest, ExecutionPermit};
+use crate::host::policy::images::ImageImportHostPolicy;
 use crate::host::process;
-use crate::image::registry::ImageStore;
+use crate::image::registry;
 
 #[derive(Args)]
 pub(super) struct LoadArgs {
@@ -23,25 +24,37 @@ pub(super) struct LoadArgs {
     platform: Platform,
 }
 
-pub(super) fn load(args: LoadArgs) -> CliResult<u8> {
-    let Platform::LinuxArm64 = args.platform;
-    let executable = process::current_executable()?;
-    let store = ImageStore::open()?;
-    let (mut stderr, mut sink) = (io::stderr(), io::sink());
-    let progress: &mut dyn io::Write = if args.quiet { &mut sink } else { &mut stderr };
-    let tags = if let Some(path) = args.input.filter(|p| p != Path::new("-")) {
-        store.load(&executable, File::open(path)?, progress)?
-    } else {
-        let stdin = io::stdin().lock();
-        ensure!(
-            !stdin.is_terminal(),
-            "Use -i FILE or pipe a Docker image archive to standard input"
-        );
-        store.load(&executable, stdin, progress)?
-    };
-    let mut stdout = io::stdout().lock();
-    for tag in tags {
-        writeln!(stdout, "Loaded image: {tag}")?;
+impl CliCommand for LoadArgs {
+    const NAME: &'static str = "container load";
+    type HostPolicy = ImageImportHostPolicy;
+    type Input = bool;
+
+    fn build_host_policy_and_input(self) -> CliResult<CommandRequest<Self>> {
+        let Self {
+            platform: Platform::LinuxArm64,
+            input,
+            quiet,
+        } = self;
+        let host_policy = ImageImportHostPolicy::new(input);
+        Ok(CommandRequest {
+            host_policy,
+            input: quiet,
+        })
     }
-    Ok(0)
+
+    fn execute(
+        _execution: ExecutionPermit,
+        host_policy: Self::HostPolicy,
+        quiet: Self::Input,
+    ) -> CliResult<ExitCode> {
+        let executable = process::current_executable()?;
+        let (mut stderr, mut sink) = (io::stderr(), io::sink());
+        let progress: &mut dyn io::Write = if quiet { &mut sink } else { &mut stderr };
+        let tags = registry::load(host_policy, &executable, progress)?;
+        let mut stdout = io::stdout().lock();
+        for tag in tags {
+            writeln!(stdout, "Loaded image: {tag}")?;
+        }
+        Ok(ExitCode::SUCCESS)
+    }
 }

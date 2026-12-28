@@ -1,9 +1,10 @@
-use crate::cli::CliResult;
-use std::io;
-
 use clap::Args;
+use std::process::ExitCode;
 
-use super::named_image;
+use crate::cli::CliResult;
+use crate::cli::named_image::{self, PullOutput};
+use crate::cli::policy::{CliCommand, CommandRequest, ExecutionPermit};
+use crate::host::policy::images::{NamedImageHostPolicy, RegistryFetchHostPolicy};
 use crate::image::registry::ImageReference;
 
 #[derive(Args)]
@@ -13,10 +14,27 @@ pub(super) struct PullArgs {
     image: ImageReference,
 }
 
-pub(super) fn pull(args: PullArgs) -> CliResult<u8> {
-    named_image::pull(&args.image, &mut io::stderr())?;
-    println!("{}", args.image);
-    Ok(0)
+impl CliCommand for PullArgs {
+    const NAME: &'static str = "pull";
+    type HostPolicy = NamedImageHostPolicy;
+    type Input = ();
+
+    fn build_host_policy_and_input(self) -> CliResult<CommandRequest<Self>> {
+        let Self { image } = self;
+        let host_policy = RegistryFetchHostPolicy::Refresh.for_image(image);
+        Ok(CommandRequest {
+            host_policy,
+            input: (),
+        })
+    }
+
+    fn execute(
+        _execution: ExecutionPermit,
+        host_policy: Self::HostPolicy,
+        (): Self::Input,
+    ) -> CliResult<ExitCode> {
+        named_image::pull(host_policy, PullOutput::Kakuji)
+    }
 }
 
 #[cfg(test)]

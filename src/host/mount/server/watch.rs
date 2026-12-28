@@ -192,7 +192,7 @@ impl Watches {
                 return Ok((bytes, None));
             }
             WATCH_BARRIER => {
-                if !sources.0[index as usize].writable {
+                if !sources.0[index as usize].host_policy.allows_write() {
                     return Err(Errno::ROFS.into());
                 }
                 if !extra.is_empty() {

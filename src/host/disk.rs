@@ -1,13 +1,13 @@
 //! Provide a sparse volume for the guest's OverlayFS upper and work
 //! directories. Linux owns all filesystem operations after boot.
 #[cfg(unix)]
-use rustix::fs::{Mode, OFlags};
+use super::staged::Destination;
 use std::fs::File;
 use std::fs::TryLockError;
 use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::{FileExt, MetadataExt};
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 use std::path::Path;
 
 #[cfg(unix)]
@@ -99,10 +99,7 @@ pub(crate) fn probe(file: &File) -> io::Result<Option<DiskFs>> {
 }
 
 #[cfg(unix)]
-fn exclusive(path: &Path) -> io::Result<File> {
-    let flags =
-        OFlags::RDWR | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::NOCTTY;
-    let file = File::from(rustix::fs::open(path, flags, Mode::empty())?);
+fn exclusive(file: File) -> io::Result<File> {
     file.try_lock().map_err(lock_error)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(
@@ -116,8 +113,8 @@ fn exclusive(path: &Path) -> io::Result<File> {
 // TODO: consider tar archives and prepared images once their changes
 // can be written back safely. Never initialize or resize the source.
 #[cfg(unix)]
-pub(crate) fn in_place(path: &Path) -> io::Result<(File, DiskFs)> {
-    let file = exclusive(path)?;
+pub(super) fn in_place(file: File) -> io::Result<(File, DiskFs)> {
+    let file = exclusive(file)?;
     let bytes = file.metadata()?.len();
     if bytes.is_multiple_of(512)
         && let Some(fs) = identify(&file, bytes)?
@@ -131,13 +128,13 @@ pub(crate) fn in_place(path: &Path) -> io::Result<(File, DiskFs)> {
 }
 
 #[cfg(unix)]
-pub(crate) fn open(
-    path: &Path,
+pub(super) fn open(
+    path: &Destination,
     size: Option<u64>,
     fs: Option<DiskFs>,
 ) -> io::Result<(File, DiskFs)> {
-    let file = match exclusive(path) {
-        Ok(file) => file,
+    let file = match path.existing_disk() {
+        Ok(file) => exclusive(file)?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return create_persistent(path, size.unwrap_or(DEFAULT_DISK), fs.unwrap_or_default());
         }
@@ -167,21 +164,15 @@ pub(crate) fn open(
 }
 
 #[cfg(unix)]
-fn create_persistent(path: &Path, bytes: u64, fs: DiskFs) -> io::Result<(File, DiskFs)> {
+fn create_persistent(path: &Destination, bytes: u64, fs: DiskFs) -> io::Result<(File, DiskFs)> {
     check_capacity(bytes)?;
     // Format a private file in the same directory, then publish it
     // without replacing any file created by a racing launcher.
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let new = tempfile::Builder::new()
-        .prefix(".kakuji-")
-        .tempfile_in(parent)?;
-    new.as_file().try_lock().map_err(lock_error)?;
-    format(new.as_file(), bytes, fs)?;
-    new.as_file().sync_all()?;
-    let file = new.persist_noclobber(path).map_err(|e| e.error)?;
+    let file = path.new_disk(|file| {
+        file.try_lock().map_err(lock_error)?;
+        format(file, bytes, fs)?;
+        file.sync_all()
+    })?;
     Ok((file, fs))
 }
 

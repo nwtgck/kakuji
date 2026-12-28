@@ -1,12 +1,18 @@
 use crate::cli::{CliError, CliResult};
 use std::io::{self, IsTerminal as _};
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use anyhow::Context as _;
 use clap::Args;
 
 use super::named_image::PullPolicy;
-use crate::host::process::{self, PrepareOutput, PrepareSource};
+use super::policy::commands::{PrepareHostPolicy, PrepareSourceHostPolicy};
+use super::policy::{CliCommand, CommandRequest, ErrorStdout, ExecutionPermit};
+use crate::host::files;
+use crate::host::policy::{ArchiveReadHostPolicy, ArchiveWriteHostPolicy};
+use crate::host::process::{self, PrepareOutput, PrepareRole, PrepareSource};
+use crate::image::registry;
 
 #[derive(Args)]
 pub(super) struct PrepareArgs {
@@ -24,30 +30,81 @@ pub(super) struct PrepareArgs {
     output: Option<PathBuf>,
 }
 
-pub(super) fn prepare(args: PrepareArgs) -> CliResult<u8> {
-    let output = match args.output {
-        Some(path) => PrepareOutput::Path(path),
-        None => {
-            crate::diagnostic::ensure!(
-                !io::stdout().is_terminal(),
-                "Use -o FILE or redirect standard output to save the prepared image"
-            );
-            PrepareOutput::Stream(
-                super::output::reserve_stdout()
-                    .context("Reserving stdout for the prepared image")
-                    .map_err(CliError::Anyhow)?,
-            )
+impl CliCommand for PrepareArgs {
+    const NAME: &'static str = "prepare";
+    type HostPolicy = PrepareHostPolicy;
+    type Input = ();
+
+    fn stdout_on_error(&self) -> ErrorStdout {
+        if self.output.is_none() {
+            ErrorStdout::PreparedImage
+        } else {
+            ErrorStdout::Ordinary
         }
-    };
-    let executable = process::current_executable()?;
-    let source = match args.source {
-        Some(name) if args.image => {
-            PrepareSource::Stored(args.pull.resolve_name(&executable, name.as_os_str())?)
-        }
-        Some(path) if path.as_os_str() != "-" => PrepareSource::Tar(path),
-        _ => PrepareSource::Stdin,
-    };
-    process::prepare_worker(&executable, source, output).map_err(CliError::Host)
+    }
+
+    fn build_host_policy_and_input(self) -> CliResult<CommandRequest<Self>> {
+        let PrepareArgs {
+            image,
+            pull,
+            source,
+            output,
+        } = self;
+        let source_host_policy = match source {
+            Some(name) if image => {
+                PrepareSourceHostPolicy::Stored(pull.host_policy(name.as_os_str())?)
+            }
+            source => PrepareSourceHostPolicy::local(source),
+        };
+        Ok(CommandRequest {
+            host_policy: PrepareHostPolicy::new(source_host_policy, output)?,
+            input: (),
+        })
+    }
+
+    fn execute(
+        _execution: ExecutionPermit,
+        host_policy: Self::HostPolicy,
+        (): (),
+    ) -> CliResult<ExitCode> {
+        let output = match host_policy.output {
+            ArchiveWriteHostPolicy::Replace(file_host_policy) => {
+                PrepareOutput::Path(file_host_policy)
+            }
+            ArchiveWriteHostPolicy::Stdout => {
+                check_stdout()?;
+                PrepareOutput::Stream(
+                    super::output::reserve_stdout()
+                        .context("Reserving stdout for the prepared image")
+                        .map_err(CliError::Anyhow)?,
+                )
+            }
+        };
+        let executable = process::current_executable()?;
+        let source = match host_policy.input {
+            PrepareSourceHostPolicy::Stored(image_host_policy) => {
+                let (_, file) = registry::resolve(image_host_policy, &executable)?;
+                PrepareSource::Stored(file)
+            }
+            PrepareSourceHostPolicy::Archive(ArchiveReadHostPolicy::File(file_host_policy)) => {
+                PrepareSource::Tar(files::open_image(file_host_policy)?)
+            }
+            PrepareSourceHostPolicy::Archive(ArchiveReadHostPolicy::Stdin) => PrepareSource::Stdin,
+        };
+        process::prepare_worker(&executable, source, output)
+            .map(ExitCode::from)
+            .map_err(CliError::Host)
+    }
+}
+
+pub(super) fn check_stdout() -> CliResult<()> {
+    // Do not reserve an interactive terminal, even when rejecting an image
+    // name. The caller must still see this diagnostic on that terminal.
+    crate::diagnostic::ensure!(
+        !io::stdout().is_terminal(),
+        "Use -o FILE or redirect standard output to save the prepared image"
+    );
+    Ok(())
 }
 
 #[derive(Args)]
@@ -66,36 +123,63 @@ pub(super) struct WorkerArgs {
 }
 
 pub(super) fn worker(args: WorkerArgs) -> CliResult<u8> {
-    if args.unpack {
-        let [image, output] = process::receive_prepare_files()?;
-        crate::image::compression::unpack(image, output)
-            .context("Reading Docker archive")
-            .map_err(CliError::Anyhow)?;
-    } else if args.inflate {
-        let [image, scratch, reply] = process::receive_prepare_files()?;
-        crate::image::inflate(image, scratch, reply)
-            .context("Inflating the next layer")
-            .map_err(CliError::Anyhow)?;
-    } else if args.ahead {
-        let [image, spool, channel, scratch, ask] = process::receive_prepare_files()?;
-        crate::image::stream_with_ahead(image, spool, channel, Some([scratch, ask]))
-            .context("Streaming image metadata")
-            .map_err(CliError::Anyhow)?;
-    } else if args.stream {
-        let [image, spool, channel] = process::receive_prepare_files()?;
-        crate::image::stream_image(image, spool, channel)
-            .context("Streaming image metadata")
-            .map_err(CliError::Anyhow)?;
-    } else if args.stored {
-        let [image, output] = process::receive_prepare_files()?;
-        crate::image::copy_prepared(image, output)
-            .context("Writing the stored Kakuji image")
-            .map_err(CliError::Anyhow)?;
+    let WorkerArgs {
+        stored,
+        stream,
+        ahead,
+        inflate,
+        unpack,
+    } = args;
+    let role = if unpack {
+        PrepareRole::Unpack
+    } else if inflate {
+        PrepareRole::Inflate
+    } else if ahead {
+        PrepareRole::Ahead
+    } else if stream {
+        PrepareRole::Stream
+    } else if stored {
+        PrepareRole::Stored
     } else {
-        let [image, spool, output] = process::receive_prepare_files()?;
-        crate::image::prepare(image, spool, output)
-            .context("Preparing the local Docker image")
-            .map_err(CliError::Anyhow)?;
+        PrepareRole::Tar
+    };
+    match role {
+        PrepareRole::Unpack => {
+            let [image, output] = process::receive_prepare_files(role)?;
+            crate::image::compression::unpack(image, output)
+                .context("Reading Docker archive")
+                .map_err(CliError::Anyhow)?;
+        }
+        PrepareRole::Inflate => {
+            let [image, scratch, reply] = process::receive_prepare_files(role)?;
+            crate::image::inflate(image, scratch, reply)
+                .context("Inflating the next layer")
+                .map_err(CliError::Anyhow)?;
+        }
+        PrepareRole::Ahead => {
+            let [image, spool, channel, scratch, ask] = process::receive_prepare_files(role)?;
+            crate::image::stream_with_ahead(image, spool, channel, Some([scratch, ask]))
+                .context("Streaming image metadata")
+                .map_err(CliError::Anyhow)?;
+        }
+        PrepareRole::Stream => {
+            let [image, spool, channel] = process::receive_prepare_files(role)?;
+            crate::image::stream_image(image, spool, channel)
+                .context("Streaming image metadata")
+                .map_err(CliError::Anyhow)?;
+        }
+        PrepareRole::Stored => {
+            let [image, output] = process::receive_prepare_files(role)?;
+            crate::image::copy_prepared(image, output)
+                .context("Writing the stored Kakuji image")
+                .map_err(CliError::Anyhow)?;
+        }
+        PrepareRole::Tar => {
+            let [image, spool, output] = process::receive_prepare_files(role)?;
+            crate::image::prepare(image, spool, output)
+                .context("Preparing the local Docker image")
+                .map_err(CliError::Anyhow)?;
+        }
     }
     Ok(0)
 }

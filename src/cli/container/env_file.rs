@@ -1,17 +1,21 @@
+use crate::cli::policy::ExecutionPermit;
 use crate::cli::{CliError, CliResult};
 use crate::diagnostic::ensure;
-use std::fs::File;
+use crate::host::policy::session::EnvironmentFilesHostPolicy;
 use std::io::{BufRead, BufReader, Read as _};
-use std::path::PathBuf;
 
 use anyhow::Context as _;
 
 use crate::host::environment::GuestEnv;
 
-pub(super) fn read(paths: &[PathBuf]) -> CliResult<GuestEnv> {
+pub(super) fn read(
+    host_policy: EnvironmentFilesHostPolicy,
+    _execution: &ExecutionPermit,
+) -> CliResult<GuestEnv> {
     let mut env = GuestEnv::default();
-    for path in paths {
-        let file = File::open(path)
+    for file_host_policy in host_policy.paths {
+        let path = file_host_policy.path();
+        let file = crate::host::files::open(&file_host_policy)
             .with_context(|| format!("Opening {}", path.display()))
             .map_err(CliError::Anyhow)?;
         parse(BufReader::new(file), &mut env)

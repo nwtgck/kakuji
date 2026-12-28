@@ -33,7 +33,7 @@ impl Operation {
             Self::Hash2 => rounds(n, d, m).1,
             Self::Schedule0 => {
                 let next = [d[1], d[2], d[3], n[0]];
-                std::array::from_fn(|i| {
+                core::array::from_fn(|i| {
                     let x = next[i];
                     d[i].wrapping_add(x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3))
                 })

@@ -1,18 +1,27 @@
-use crate::cli::CliResult;
-use crate::diagnostic::ensure;
+use crate::cli::policy::{
+    CliCommand, CommandRequest, ExecutionPermit, commands::ContainerRunHostPolicy, streams,
+};
+use crate::cli::{CliError, CliResult};
+use crate::host::policy::EnvironmentHostPolicy;
+use crate::host::policy::{
+    FileReadHostPolicy, NetworkHostPolicy, StdioHostPolicy,
+    images::RegistryFetchHostPolicy,
+    mount::SharesHostPolicy,
+    session::{EnvironmentFilesHostPolicy, SessionRegistrationHostPolicy},
+    storage::StorageHostPolicy,
+};
 use std::ffi::OsString;
-use std::io::{self, IsTerminal as _};
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::str::FromStr as _;
 
 use clap::{Args, ValueEnum, builder::TypedValueParser as _, error::ErrorKind};
 
-use crate::host::process::{self, RunOptions};
-use crate::image::registry::ImageReference;
-use crate::network::{Forward, NetworkPolicy, parse_publish};
+use crate::host::{environment, mount, process};
+use crate::image::registry::{self, ImageReference};
+use crate::network::{Forward, parse_publish};
 
-use super::super::named_image::Fetch;
-use super::Platform;
+use super::{Platform, env_file, sessions};
 
 #[derive(Clone, Copy, ValueEnum)]
 enum PullPolicy {
@@ -68,84 +77,111 @@ pub(super) struct RunArgs {
     #[arg(short = 'v', long, value_name = "HOST_PATH:GUEST_PATH[:ro|rw]")]
     volume: Vec<OsString>,
     #[arg(trailing_var_arg = true, required = true, value_name = "IMAGE", num_args = 1..)]
-    pub(super) image_and_command: Vec<OsString>,
+    image_and_command: Vec<OsString>,
 }
 
-pub(super) fn split_command(
-    args: &[OsString],
-) -> clap::error::Result<(ImageReference, &[OsString])> {
-    let (image, command) = args
-        .split_first()
-        .ok_or_else(|| clap::Error::raw(ErrorKind::MissingRequiredArgument, "Missing image"))?;
-    // Use clap's normal validation and exit status for the image name only.
-    let image = ImageReference::from_str.parse_ref(
-        &clap::Command::new("run").override_usage(USAGE),
-        Some(&clap::Arg::new("IMAGE").required(true)),
-        image,
-    )?;
-    let command = match command {
-        [separator, rest @ ..] if separator == "--" => rest,
-        _ => command,
-    };
-    Ok((image, command))
-}
+impl CliCommand for RunArgs {
+    const NAME: &'static str = "container run";
+    type HostPolicy = ContainerRunHostPolicy;
+    type Input = std::vec::IntoIter<OsString>;
 
-pub(super) fn run(args: RunArgs) -> CliResult<u8> {
-    let (image, command) = match split_command(&args.image_and_command) {
-        Ok(parsed) => parsed,
-        Err(error) => {
-            error.print()?;
-            return Ok(u8::try_from(error.exit_code())?);
-        }
-    };
-    let Platform::LinuxArm64 = args.platform;
-    let env = super::env_file::read(&args.env_file)?.arguments(args.env)?;
-    ensure!(
-        !args.tty || !args.interactive || io::stdin().is_terminal(),
-        "The input device is not a TTY"
-    );
-    let bindings: Vec<_> = args
-        .volume
-        .into_iter()
-        .map(super::super::mount::volume)
-        .collect::<CliResult<_>>()?;
-    let mounts = crate::host::mount::Sources::prepare(bindings)?;
-    let executable = process::current_executable()?;
-    let fetch = match args.pull {
-        PullPolicy::Missing => Fetch::IfMissing,
-        PullPolicy::Always => Fetch::Refresh,
-        PullPolicy::Never => Fetch::LocalOnly,
-    };
-    let path = fetch.resolve(&executable, &image)?;
-    // Only container run opts into discovery. Never register a plain
-    // kakuji run, even with --image or --control. Its guest must stay
-    // private to the caller and the control endpoint they explicitly chose.
-    let (_registration, control) = super::sessions::register(args.name, &image)?.unzip();
-    process::run_worker(
-        &executable,
-        Some(&path),
-        command,
-        RunOptions {
+    fn build_host_policy_and_input(self) -> CliResult<CommandRequest<Self>> {
+        let Self {
+            name,
+            interactive,
+            tty,
             env,
-            mounts,
-            tty: args.tty,
-            idle: false,
-            stdin: args.interactive,
-            cpu: process::Cpu::software(None),
-            minimal_devices: false,
-            disk: None,
-            disk_fs: None,
-            disk_file: None,
-            in_place: false,
-            gui: None,
-            control,
-            event_log: None,
-            profile: None,
-            network: NetworkPolicy {
-                forwards: args.publish,
-                ..NetworkPolicy::default()
+            env_file,
+            pull,
+            platform: Platform::LinuxArm64,
+            publish,
+            volume,
+            image_and_command,
+        } = self;
+        // Consume just IMAGE and the optional separator. Guest arguments
+        // stay in their original allocation, including non-UTF-8 strings.
+        let mut command = image_and_command.into_iter();
+        let image = command.next().ok_or_else(|| {
+            CliError::InvalidContainerImage(clap::Error::raw(
+                ErrorKind::MissingRequiredArgument,
+                "Missing image",
+            ))
+        })?;
+        let image = ImageReference::from_str
+            .parse_ref(
+                &clap::Command::new("run").override_usage(USAGE),
+                Some(&clap::Arg::new("IMAGE").required(true)),
+                &image,
+            )
+            .map_err(CliError::InvalidContainerImage)?;
+        if command.as_slice().first().is_some_and(|arg| arg == "--") {
+            command.next();
+        }
+        let fetch_host_policy = match pull {
+            PullPolicy::Missing => RegistryFetchHostPolicy::IfMissing,
+            PullPolicy::Always => RegistryFetchHostPolicy::Refresh,
+            PullPolicy::Never => RegistryFetchHostPolicy::LocalOnly,
+        };
+        let bindings = volume
+            .into_iter()
+            .map(crate::cli::mount::volume)
+            .collect::<CliResult<_>>()?;
+        let network_host_policy = NetworkHostPolicy::new(Vec::new(), publish)?;
+        let shares_host_policy = SharesHostPolicy::new(bindings)?;
+        // Only container run opts into discovery. Never register a plain
+        // kakuji run, even with --image or --control. Its guest must stay
+        // private to the caller and the control endpoint they explicitly chose.
+        let host_policy = ContainerRunHostPolicy {
+            image: fetch_host_policy.for_image(image),
+            registration: SessionRegistrationHostPolicy::new(name),
+            streams: StdioHostPolicy::container(tty, interactive),
+            files: EnvironmentFilesHostPolicy {
+                paths: env_file.into_iter().map(FileReadHostPolicy::new).collect(),
             },
-        },
-    )
-    .map_err(crate::cli::CliError::Host)
+            environment: EnvironmentHostPolicy::new(env)?,
+            shares: shares_host_policy,
+            network: network_host_policy,
+            storage: StorageHostPolicy::default(),
+        };
+        Ok(CommandRequest {
+            host_policy,
+            input: command,
+        })
+    }
+
+    fn execute(
+        execution: ExecutionPermit,
+        host_policy: Self::HostPolicy,
+        command: Self::Input,
+    ) -> CliResult<ExitCode> {
+        let storage = process::prepare_storage(host_policy.storage)?;
+        let file_env = env_file::read(host_policy.files, &execution)?;
+        let env = environment::resolve(host_policy.environment, file_env)?;
+        let tty = streams::tty(&host_policy.streams)?;
+        let mounts = mount::prepare(host_policy.shares)?;
+        let executable = process::current_executable()?;
+        let (image, file) = registry::resolve(host_policy.image, &executable)?;
+        let (_registration, control) =
+            sessions::register(host_policy.registration, &execution, &image)?.unzip();
+        process::run_worker(
+            &executable,
+            process::RunImage::Stored(file),
+            command.as_slice(),
+            process::RunOptions {
+                env,
+                mounts,
+                tty,
+                idle: false,
+                stdin: host_policy.streams.stdin(),
+                cpu: process::Cpu::software(None),
+                minimal_devices: false,
+                storage,
+                gui: None,
+                control,
+                network_host_policy: host_policy.network,
+            },
+        )
+        .map(ExitCode::from)
+        .map_err(CliError::Host)
+    }
 }

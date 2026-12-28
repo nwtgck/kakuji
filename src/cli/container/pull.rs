@@ -1,11 +1,12 @@
-use crate::cli::CliResult;
-use std::io::{self, Write};
-
 use clap::Args;
+use std::process::ExitCode;
 
+use crate::cli::CliResult;
+use crate::cli::named_image::{self, PullOutput};
+use crate::cli::policy::{CliCommand, CommandRequest, ExecutionPermit};
+use crate::host::policy::images::{NamedImageHostPolicy, RegistryFetchHostPolicy};
 use crate::image::registry::ImageReference;
 
-use super::super::named_image;
 use super::Platform;
 
 #[derive(Args)]
@@ -21,14 +22,29 @@ pub(super) struct PullArgs {
     quiet: bool,
 }
 
-pub(super) fn pull(args: PullArgs) -> CliResult<u8> {
-    let Platform::LinuxArm64 = args.platform;
-    let (mut stderr, mut sink) = (io::stderr(), io::sink());
-    let progress: &mut dyn Write = if args.quiet { &mut sink } else { &mut stderr };
-    let digest = named_image::pull(&args.image, progress)?;
-    if !args.quiet {
-        println!("Digest: {digest}");
+impl CliCommand for PullArgs {
+    const NAME: &'static str = "container pull";
+    type HostPolicy = NamedImageHostPolicy;
+    type Input = bool;
+
+    fn build_host_policy_and_input(self) -> CliResult<CommandRequest<Self>> {
+        let Self {
+            image,
+            platform: Platform::LinuxArm64,
+            quiet,
+        } = self;
+        let host_policy = RegistryFetchHostPolicy::Refresh.for_image(image);
+        Ok(CommandRequest {
+            host_policy,
+            input: quiet,
+        })
     }
-    println!("{}", args.image);
-    Ok(0)
+
+    fn execute(
+        _execution: ExecutionPermit,
+        host_policy: Self::HostPolicy,
+        quiet: Self::Input,
+    ) -> CliResult<ExitCode> {
+        named_image::pull(host_policy, PullOutput::Container { quiet })
+    }
 }

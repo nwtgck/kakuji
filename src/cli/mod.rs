@@ -12,6 +12,7 @@ mod mount;
 #[cfg(unix)]
 mod named_image;
 mod output;
+mod policy;
 #[cfg(unix)]
 mod prepare;
 #[cfg(unix)]
@@ -23,15 +24,16 @@ mod run;
 mod test;
 
 use clap::{ArgAction, Args, Parser, Subcommand};
+use std::process::ExitCode;
 
 #[cfg(windows)]
 mod windows;
 #[cfg(unix)]
-use self::prepare::{PrepareArgs, prepare};
+use self::prepare::PrepareArgs;
 #[cfg(unix)]
-use self::run::{RunArgs, WorkerArgs, run};
+use self::run::{RunArgs, WorkerArgs};
 #[cfg(windows)]
-use windows::{PrepareArgs, RunArgs, prepare, run};
+use windows::{PrepareArgs, RunArgs};
 
 use crate::artifacts::VERSION;
 
@@ -55,6 +57,10 @@ struct Cli {
 struct GlobalArgs {
     #[arg(long, action = ArgAction::Version, help = "Print version")]
     version: Option<bool>,
+    /// Show what the command may access on the host, then exit. Use --show-policy=json for JSON. Both formats may change incompatibly in minor releases.
+    #[arg(long, num_args = 0..=1, require_equals = true, value_name = "FORMAT",
+          default_missing_value = "text", hide_possible_values = true)]
+    show_policy: Option<policy::HostPolicyFormat>,
 }
 
 #[derive(Subcommand)]
@@ -85,9 +91,16 @@ enum Command {
     #[cfg_attr(windows, doc = "Write a prepared Kakuji image from a Docker tar.")]
     Prepare(PrepareArgs),
     #[cfg(unix)]
+    #[command(flatten)]
+    Worker(WorkerCommand),
+}
+
+// Internal entry points receive resources selected by a public command.
+#[cfg(unix)]
+#[derive(Subcommand)]
+enum WorkerCommand {
     #[command(name = crate::host::process::RUN_WORKER_COMMAND, hide = true)]
     RunWorker(WorkerArgs),
-    #[cfg(unix)]
     #[command(name = crate::host::process::PREPARE_WORKER_COMMAND, hide = true)]
     PrepareWorker(prepare::WorkerArgs),
     #[cfg(host_kvm)]
@@ -98,27 +111,23 @@ enum Command {
     },
 }
 
-pub(crate) fn run_cli() -> CliResult<u8> {
-    let Cli {
-        global_args: _global_args,
-        command,
-    } = Cli::parse();
+pub(crate) fn run_cli() -> CliResult<ExitCode> {
+    policy::launch()
+}
+
+fn dispatch(command: Command, launcher: policy::CommandLauncher) -> policy::CommandOutcome {
     match command {
-        Command::Run(args) => run(args),
+        Command::Run(args) => launcher.dispatch(args),
         #[cfg(unix)]
-        Command::Exec(args) => exec::exec(args),
+        Command::Exec(args) => launcher.dispatch(args),
         #[cfg(unix)]
-        Command::Control(args) => control::dispatch(args),
+        Command::Control(args) => control::dispatch(args, launcher),
         #[cfg(unix)]
-        Command::Pull(args) => pull::pull(args),
+        Command::Pull(args) => launcher.dispatch(args),
         #[cfg(unix)]
-        Command::Container(args) => container::dispatch(args),
-        Command::Prepare(args) => prepare(args),
+        Command::Container(args) => container::dispatch(args, launcher),
+        Command::Prepare(args) => launcher.dispatch(args),
         #[cfg(unix)]
-        Command::RunWorker(args) => run::worker(args),
-        #[cfg(unix)]
-        Command::PrepareWorker(args) => prepare::worker(args),
-        #[cfg(host_kvm)]
-        Command::KvmCpu { memory } => Ok(crate::host::process::kvm::run(memory)?),
+        Command::Worker(command) => launcher.worker(command),
     }
 }
