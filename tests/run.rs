@@ -97,6 +97,8 @@ mod tun;
 mod udp;
 #[path = "run/vectored_io.rs"]
 mod vectored_io;
+#[path = "run/vnc.rs"]
+mod vnc;
 
 const KAKUJI_BIN: &str = env!("CARGO_BIN_EXE_kakuji");
 

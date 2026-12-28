@@ -5,6 +5,8 @@
 //! These are Kakuji's own checks. We intentionally do not introduce OS
 //! sandboxes to implement them. Available OS protections are additional.
 use std::ffi::{OsStr, OsString};
+#[cfg(unix)]
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 mod files;
@@ -29,6 +31,15 @@ pub(crate) enum AccelerationHostPolicy {
     None,
     Kvm,
     Hvf,
+}
+
+/// Permit a single display listener on this host address. Only HTTP
+/// permits the viewer to exchange clipboard text and receive guest audio.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GuiListenerHostPolicy {
+    Http(SocketAddr),
+    Vnc(SocketAddr),
 }
 
 /// Read one caller-selected file. Only shared paths and directory

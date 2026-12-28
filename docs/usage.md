@@ -6,7 +6,7 @@
 - [Commands and terminals](#commands-and-terminals), [environment variables](#guest-environment-variables), [memory and CPUs](#memory-and-cpus), [temporary disks](#temporary-disk) and [keeping changes](#keep-changes-between-runs)
 - [Host files](#share-host-files), [outbound access](#outbound-network-access) and [port forwarding](#port-forwarding)
 - [Guest mounts and FUSE](#mount-a-directory-inside-the-guest), [disk images](#mount-a-disk-image), [namespaces and cgroups](#use-namespaces-and-cgroups) and [TUN/TAP](#create-a-virtual-network-interface-inside-a-guest)
-- [Control and exec](#run-another-command-in-a-guest), [stdio](#control-a-guest-over-standard-input-and-output) and [the browser GUI](#browser-gui)
+- [Control and exec](#run-another-command-in-a-guest), [stdio](#control-a-guest-over-standard-input-and-output), [browser GUI](#browser-gui) and [VNC](#vnc)
 - [Event log](#guest-event-log) and [profiling](#guest-profiling)
 - [Host access preview](#preview-host-access) and [CLI help](#cli-help)
 
@@ -37,7 +37,7 @@ Use `-o` with a new filename to avoid shell conversion of binary output. Docker 
 
 - The guest has 1 GiB of RAM by default. The temporary disk defaults to 256 MiB and may occupy its full size on the host. Change these limits with `--memory` and `--disk`. For small, temporary writes, [`--disk-fs tmpfs`](#temporary-disk) uses guest RAM.
 - Standard input, output and error are separate byte streams. Terminal emulation and job control are unavailable. Use pipes or files for binary data.
-- Windows supports local [`run`](../src/cli/test/resources/windows/help_kakuji_run.txt) and [`prepare`](../src/cli/test/resources/windows/help_kakuji_prepare.txt). Named images, container commands, persistent writes, host mounts, external networking, Control and the browser GUI are unavailable. The CLI rejects unsupported options.
+- Windows supports local [`run`](../src/cli/test/resources/windows/help_kakuji_run.txt) and [`prepare`](../src/cli/test/resources/windows/help_kakuji_prepare.txt). Named images, container commands, persistent writes, host mounts, external networking, Control, the browser GUI and VNC are unavailable. The CLI rejects unsupported options.
 
 ## Local images
 
@@ -667,6 +667,24 @@ Kakuji serves the embedded viewer over plain HTTP without authentication. The [a
 The viewer supports copying and pasting plain text between the browser and the guest. Copying in the guest can replace the browser's clipboard. On browsers that enforce the `clipboard-read` permissions policy, focusing the viewer alone does not share your clipboard with the guest.
 
 For a wland image that serves its own viewer on port 8080, run `kakuji run --port 59080=8080 ./wland.tar -- l3afpad` and open `http://127.0.0.1:59080/`.
+
+## VNC
+
+On Linux and macOS, use `--vnc` instead of `--gui` to open a Wayland app in a VNC client. Kakuji provides the VNC server, so the guest image only needs the app and its dependencies.
+
+```bash
+kakuji run --vnc 5900 ./firefox.tar -- firefox-esr
+```
+
+Connect to `127.0.0.1` on TCP port `5900`. Use `--vnc 0` to let the host pick a free port and print the address. You can also specify an IP address and port, such as `--vnc '[::1]:5900'`. This does not grant the guest [outbound network access](#outbound-network-access).
+
+**Keep the listener on loopback.** Kakuji's VNC server does not authenticate clients or encrypt traffic. Anyone who can connect can view and control the guest.
+
+Disconnecting leaves the app running. A new viewer takes over the session when it connects. The desktop is fixed at 1280×720.
+
+Click a window to bring it to the front. If your VNC client forwards the shortcuts, use `Alt+Tab` to cycle through windows and `Alt+Shift+Tab` to go back. Minimizing a window moves it behind the others.
+
+VNC supports a mouse and a US keyboard layout. For host IME input, sound or clipboard sharing, use the [browser GUI](#browser-gui).
 
 ## Guest event log
 

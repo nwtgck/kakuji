@@ -43,6 +43,8 @@ Options:
           Wait for control requests without a main command. Omit SOURCE for an empty guest
       --gui <PORT_OR_ADDRESS>
           Serve the guest GUI over HTTP. Anyone who can connect can control it
+      --vnc <PORT_OR_ADDRESS>
+          Serve the guest GUI over VNC without authentication or encryption. Cannot be combined with --gui
       --event-log <PATH>
           Write guest events as JSON Lines to a new file or /dev/stderr
       --profile <PATH>

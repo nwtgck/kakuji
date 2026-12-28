@@ -31,13 +31,13 @@ pub(crate) struct StreamModes {
     pub(crate) readable_input: bool,
     pub(crate) output: [OutputMode; 2],
 }
-use crate::host::policy::{FileReplaceHostPolicy, NetworkHostPolicy};
+use crate::host::policy::{FileReplaceHostPolicy, GuiListenerHostPolicy, NetworkHostPolicy};
 
 use super::disk::DiskFs;
 use super::egress;
 use super::environment;
 use super::files;
-use super::gui::{GuiAddress, GuiListener};
+use super::gui::GuiListener;
 use super::policy::images::BuildStepHostPolicy;
 use super::policy::storage::{DiskHostPolicy, StorageHostPolicy};
 use super::terminal::Terminal;
@@ -172,7 +172,7 @@ pub(crate) struct RunOptions {
     pub(crate) cpu: Cpu,
     pub(crate) minimal_devices: bool,
     pub(crate) storage: ValidatedStorage,
-    pub(crate) gui: Option<GuiAddress>,
+    pub(crate) gui_host_policy: Option<GuiListenerHostPolicy>,
     pub(crate) network_host_policy: NetworkHostPolicy,
 }
 
@@ -373,7 +373,7 @@ pub(crate) fn build_layer(
         cpu: Cpu::software(memory),
         minimal_devices: false,
         storage: prepare_storage(storage_host_policy)?,
-        gui: None,
+        gui_host_policy: None,
         network_host_policy: NetworkHostPolicy::OFFLINE,
     };
     launch_worker(
@@ -402,7 +402,7 @@ fn launch_worker(
         cpu,
         minimal_devices,
         storage,
-        gui,
+        gui_host_policy,
         network_host_policy,
     } = options;
     ensure!(!idle || external.is_some(), "Idle guests require control");
@@ -411,7 +411,7 @@ fn launch_worker(
         "A guest command requires an image"
     );
     let storage = storage.bind(image)?;
-    let gui = gui.map(GuiListener::bind).transpose()?;
+    let gui = gui_host_policy.map(GuiListener::bind).transpose()?;
     let mut external = external
         .map(|config| config.bind(idle))
         .transpose()
@@ -644,14 +644,16 @@ fn launch_worker(
     if let Some(file) = profile {
         send_files(&control, b'S', &[file.as_fd()])?;
     }
-    let _gui_server = if let Some((listener, launcher, guest)) = gui {
-        // Lossy audio must never block the worker or compete with the
-        // reliable display and input channel for buffer space.
-        let (playback, audio) = UnixDatagram::pair()?;
-        playback.set_nonblocking(true)?;
-        audio.set_nonblocking(true)?;
-        send_files(&control, b'G', &[guest.as_fd(), playback.as_fd()])?;
-        Some(listener.serve(launcher, audio)?)
+    let _gui_server = if let Some((listener, guest)) = gui {
+        // The worker serves a Wayland display in both modes. Only a viewer
+        // with sound support gets a playback device on the virtual board.
+        if let Some(playback) = guest.playback {
+            send_files(&control, b'G', &[guest.display.as_fd()])?;
+            send_files(&control, b'A', &[playback.as_fd()])?;
+        } else {
+            send_files(&control, b'R', &[guest.display.as_fd()])?;
+        }
+        Some(listener.serve()?)
     } else {
         None
     };
@@ -1355,10 +1357,14 @@ pub(crate) fn receive_worker_files(
     let network_events = receive_optional(network_events, b'D', FileType::Socket)?;
     let profile = receive_optional(profile, b'S', FileType::RegularFile)?;
     let (gui, playback) = if gui {
-        let [display, playback] = receive_files(b'G')?;
+        let (marker, [display]) = receive_file_list_from(io::stdin())?;
         check_kind(&display, FileType::Socket)?;
-        check_kind(&playback, FileType::Socket)?;
-        (Some(display), Some(playback))
+        let playback = match marker {
+            b'G' => receive_optional(true, b'A', FileType::Socket)?,
+            b'R' => None,
+            _ => crate::diagnostic::bail!("Invalid guest display descriptor"),
+        };
+        (Some(display), playback)
     } else {
         (None, None)
     };

@@ -509,6 +509,7 @@ dependencies = [
  "getrandom 0.4.4",
  "graviola",
  "httparse",
+ "lz4_flex",
  "memmap2",
  "nix",
  "portable-pty",

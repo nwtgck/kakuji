@@ -14,8 +14,8 @@ use crate::host::volume::UpperFs;
 use crate::host::{
     environment, mount,
     policy::{
-        AccelerationHostPolicy, EnvironmentHostPolicy, NetworkHostPolicy, StdioHostPolicy,
-        storage::StorageHostPolicy,
+        AccelerationHostPolicy, EnvironmentHostPolicy, GuiListenerHostPolicy, NetworkHostPolicy,
+        StdioHostPolicy, storage::StorageHostPolicy,
     },
     process,
 };
@@ -150,6 +150,13 @@ pub(super) struct RunArgs {
     /// Serve the guest GUI over HTTP. Anyone who can connect can control it.
     #[arg(long = "gui", value_name = "PORT_OR_ADDRESS")]
     gui_bind_address: Option<GuiAddress>,
+    /// Serve the guest GUI over VNC without authentication or encryption. Cannot be combined with --gui.
+    #[arg(
+        long = "vnc",
+        value_name = "PORT_OR_ADDRESS",
+        conflicts_with = "gui_bind_address"
+    )]
+    vnc_bind_address: Option<GuiAddress>,
     /// Write guest events as JSON Lines to a new file or /dev/stderr.
     #[arg(long = "event-log", value_name = "PATH")]
     event_log_path: Option<PathBuf>,
@@ -216,6 +223,7 @@ impl CliCommand for RunArgs {
             control_endpoint,
             start_idle,
             gui_bind_address,
+            vnc_bind_address,
             event_log_path,
             profile_path,
             network_args,
@@ -237,6 +245,9 @@ impl CliCommand for RunArgs {
             profile_path,
         )?;
         let network_host_policy = network_args.host_policy()?;
+        let gui_host_policy = gui_bind_address
+            .map(|address| GuiListenerHostPolicy::Http(address.bind_address()))
+            .or(vnc_bind_address.map(|address| GuiListenerHostPolicy::Vnc(address.bind_address())));
         let shares_host_policy = mount_args.host_policy()?;
         let environment_host_policy = EnvironmentHostPolicy::new(guest_env_specs)?;
         cpu_args.mode().validate(cpu_args.guest_memory_bytes)?;
@@ -260,7 +271,7 @@ impl CliCommand for RunArgs {
                 environment: environment_host_policy,
                 streams: streams_host_policy,
                 control: control_endpoint,
-                gui: gui_bind_address,
+                gui: gui_host_policy,
                 acceleration: cpu_args.acceleration_host_policy(),
                 memory: cpu_args.guest_memory_bytes,
                 storage: storage_host_policy,
@@ -332,7 +343,7 @@ impl CliCommand for RunArgs {
                 cpu,
                 minimal_devices: input.minimal_devices,
                 storage,
-                gui: host_policy.gui,
+                gui_host_policy: host_policy.gui,
                 network_host_policy: host_policy.network,
             },
         )
@@ -394,6 +405,8 @@ mod tests {
             "TOKEN",
             "--control",
             "stdio:",
+            "--vnc",
+            "5900",
         ])?
         .build_host_policy_and_input()?;
         assert!(matches!(
@@ -407,6 +420,7 @@ mod tests {
         ));
         assert!(run.host_policy.environment.inherited().next().is_none());
         assert!(run.host_policy.control.is_none());
+        assert!(run.host_policy.gui.is_none());
         assert!(matches!(
             run.host_policy.streams,
             MainStreamHostPolicy::Attached(_)
@@ -416,6 +430,38 @@ mod tests {
             Some(&OsString::from("other-app"))
         );
         Ok(())
+    }
+
+    #[test]
+    fn vnc_uses_gui_address_syntax() -> anyhow::Result<()> {
+        for value in ["0", "5900", "192.0.2.7:5901", "[::1]:5900"] {
+            let vnc = parse(&["--vnc", value, "app.tar"])?.build_host_policy_and_input()?;
+            let http = parse(&["--gui", value, "app.tar"])?.build_host_policy_and_input()?;
+            let Some(GuiListenerHostPolicy::Vnc(vnc)) = vnc.host_policy.gui else {
+                panic!("Expected a VNC endpoint");
+            };
+            let Some(GuiListenerHostPolicy::Http(http)) = http.host_policy.gui else {
+                panic!("Expected an HTTP endpoint");
+            };
+            assert_eq!(vnc, http);
+        }
+        for value in ["65536", "localhost:5900", "vnc://127.0.0.1:5900"] {
+            assert!(parse(&["--vnc", value, "app.tar"]).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vnc_and_gui_cannot_share_a_guest() {
+        for args in [
+            ["--gui", "0", "--vnc", "5900", "app.tar"],
+            ["--vnc", "0", "--gui", "8080", "app.tar"],
+        ] {
+            let Err(error) = parse(&args) else {
+                panic!("Unexpected simultaneous GUI endpoints");
+            };
+            assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+        }
     }
 
     #[test]

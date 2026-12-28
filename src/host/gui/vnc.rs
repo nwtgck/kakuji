@@ -1,0 +1,285 @@
+//! One VNC desktop per active client. The guest compositor, applications and
+//! Wayland sockets outlive the viewer. HTTP clients never enter this module.
+mod updates;
+
+use std::io::{self, Read};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::io::Errno;
+
+use super::bridge::{GuiChannel, PACKET_CAPACITY};
+use super::rfb::{MAX_RFB_INPUT, RfbClient, RfbEvent};
+use super::scene::{MAX_COMMAND_BATCH, Scene};
+use super::session::{DisplayEvent, DisplaySession};
+use super::{REQUEST_TIMEOUT, VNC_HEIGHT, VNC_WIDTH, retry, write_pending};
+use updates::Updates;
+
+pub(super) fn run(
+    listener: TcpListener,
+    mut channel: GuiChannel,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    let mut display = DisplaySession::default();
+    let mut handshake = None;
+    let mut viewer = None;
+    let mut packet = [0; PACKET_CAPACITY];
+    while !stop.load(Ordering::Relaxed) {
+        channel.flush_pending()?;
+        // A probe or an incomplete handshake must not take over the display.
+        // Keep at most one incoming candidate alongside the current viewer.
+        if let Some(stream) = crate::host::tcp::accept(&listener)? {
+            handshake = Some((Peer::new(stream), Instant::now() + REQUEST_TIMEOUT));
+        }
+        if let Some((mut peer, deadline)) = handshake.take()
+            && Instant::now() < deadline
+        {
+            match peer.handshake() {
+                Ok(true) => {
+                    display.attach();
+                    viewer = Some(Viewer::new(peer));
+                }
+                Ok(false) => handshake = Some((peer, deadline)),
+                Err(_) => {}
+            }
+        }
+        display.flush(&mut channel, false)?;
+        if let Some(active) = &mut viewer
+            && !display.has_pending(false)
+            && active.read_input(display.input_buffer()).is_err()
+        {
+            display.detach();
+            viewer = None;
+        }
+        // A continuous stream of pointer events must leave room to read
+        // guest updates on the same turn.
+        if display.input_pending() {
+            display.flush(&mut channel, false)?;
+        }
+        // Drain even when the TCP send buffer is full. Only the latest scene
+        // and one in-flight update are needed for an arbitrarily slow client.
+        for _ in 0..32 {
+            if display.input_pending() {
+                break;
+            }
+            let Some(data) = channel.try_receive(&mut packet)? else {
+                break;
+            };
+            let event = display.event(data);
+            let Some(active) = &mut viewer else { continue };
+            match event {
+                Some(DisplayEvent::Bytes(data)) => {
+                    if active
+                        .scene
+                        .feed_bytes(data, display.input_buffer())
+                        .is_ok()
+                    {
+                        continue;
+                    }
+                }
+                Some(DisplayEvent::Close | DisplayEvent::End) => {}
+                None => continue,
+            }
+            display.detach();
+            viewer = None;
+        }
+        if let Some(active) = &mut viewer
+            && active.update().is_err()
+        {
+            display.detach();
+            viewer = None;
+        }
+        display.flush(&mut channel, false)?;
+        let mut bridge = PollFlags::empty();
+        if channel.has_pending() || (!display.draining() && display.has_pending(false)) {
+            bridge |= PollFlags::OUT;
+        }
+        if !display.input_pending() {
+            bridge |= PollFlags::IN;
+        }
+        let mut fds = [
+            PollFd::new(&listener, PollFlags::IN),
+            PollFd::new(&channel, bridge),
+            PollFd::new(&listener, PollFlags::empty()),
+            PollFd::new(&listener, PollFlags::empty()),
+        ];
+        let mut n = 2;
+        if let Some((peer, _)) = &handshake {
+            fds[n] = peer.poll_fd(true);
+            n += 1;
+        }
+        if let Some(active) = &viewer
+            && (!display.has_pending(false) || !active.peer.output.is_empty())
+        {
+            fds[n] = active.peer.poll_fd(!display.has_pending(false));
+            n += 1;
+        }
+        // Check for guest shutdown even when no client or bridge is active.
+        let timeout = Timespec {
+            tv_sec: 0,
+            tv_nsec: 50_000_000,
+        };
+        match poll(&mut fds[..n], Some(&timeout)) {
+            Ok(_) | Err(Errno::INTR) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+struct Peer {
+    stream: TcpStream,
+    protocol: RfbClient,
+    input: Vec<u8>,
+    output: Vec<u8>,
+    sent: usize,
+}
+
+impl Peer {
+    fn new(stream: TcpStream) -> Self {
+        let mut output = Vec::new();
+        let protocol = RfbClient::new(&mut output);
+        Self {
+            stream,
+            protocol,
+            input: Vec::new(),
+            output,
+            sent: 0,
+        }
+    }
+
+    fn poll_fd(&self, read: bool) -> PollFd<'_> {
+        let mut interest = PollFlags::empty();
+        if read {
+            interest |= PollFlags::IN;
+        }
+        if !self.output.is_empty() {
+            interest |= PollFlags::OUT;
+        }
+        PollFd::new(&self.stream, interest)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        write_pending(&mut self.stream, &mut self.output, &mut self.sent)
+    }
+
+    fn handshake(&mut self) -> io::Result<bool> {
+        let ready = self.receive(|event| match event {
+            RfbEvent::Ready => Ok(true),
+            RfbEvent::Request { .. } | RfbEvent::Keys(_) | RfbEvent::Pointer { .. } => {
+                Err(io::ErrorKind::InvalidData.into())
+            }
+        })?;
+        self.flush()?;
+        Ok(ready)
+    }
+
+    // Consume all complete messages from a bounded read. Keep bytes after
+    // ClientInit for the viewer in case the first request was pipelined.
+    fn receive(
+        &mut self,
+        mut process: impl FnMut(RfbEvent) -> io::Result<bool>,
+    ) -> io::Result<bool> {
+        let mut buf = [0; 1024];
+        let limit = buf.len().min(MAX_RFB_INPUT - self.input.len());
+        if limit == 0 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        match self.stream.read(&mut buf[..limit]) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => self.input.extend_from_slice(&buf[..n]),
+            Err(e) if retry(&e) => {}
+            Err(e) => return Err(e),
+        }
+        let mut offset = 0;
+        let mut ready = false;
+        while offset < self.input.len() {
+            let (n, event) = self
+                .protocol
+                .consume(&self.input[offset..], &mut self.output)?;
+            if n == 0 {
+                break;
+            }
+            offset += n;
+            if let Some(event) = event
+                && process(event)?
+            {
+                ready = true;
+                break;
+            }
+        }
+        self.input.drain(..offset);
+        Ok(ready)
+    }
+}
+
+struct Viewer {
+    peer: Peer,
+    scene: Scene,
+    updates: Updates,
+}
+
+impl Viewer {
+    fn new(peer: Peer) -> Self {
+        Self {
+            peer,
+            scene: Scene::new(VNC_WIDTH, VNC_HEIGHT),
+            updates: Updates::default(),
+        }
+    }
+
+    fn read_input(&mut self, commands: &mut Vec<u8>) -> io::Result<()> {
+        self.peer.receive(|event| {
+            match event {
+                RfbEvent::Ready => return Err(io::ErrorKind::InvalidData.into()),
+                RfbEvent::Request { incremental, area } => self.updates.request(incremental, area),
+                RfbEvent::Keys(keys) => {
+                    for (code, down) in keys {
+                        self.scene.key(code, down, commands);
+                    }
+                }
+                RfbEvent::Pointer {
+                    x,
+                    y,
+                    buttons,
+                    horizontal,
+                    vertical,
+                } => {
+                    self.scene.pointer(x, y, buttons, commands);
+                    if horizontal != 0 || vertical != 0 {
+                        self.scene.wheel(horizontal, vertical, commands);
+                    }
+                }
+            }
+            if commands.len() > MAX_COMMAND_BATCH {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(false)
+        })?;
+        Ok(())
+    }
+
+    fn update(&mut self) -> io::Result<()> {
+        self.peer.flush()?;
+        if !self.peer.output.is_empty() || !self.updates.requested() {
+            return Ok(());
+        }
+        if let Some(rect) = self.updates.take(self.scene.take_damage()) {
+            let areas = if rect.width == 0 || rect.height == 0 {
+                &[]
+            } else {
+                std::slice::from_ref(&rect)
+            };
+            self.peer
+                .protocol
+                .encode(self.scene.framebuffer(), areas, &mut self.peer.output)?;
+            self.peer.flush()?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod test;

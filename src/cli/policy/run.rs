@@ -75,7 +75,7 @@ impl DescribeHostPolicy for RunHostPolicy {
             environment,
             streams,
             control,
-            gui,
+            gui: gui_host_policy,
             acceleration,
             memory,
             storage,
@@ -101,8 +101,8 @@ impl DescribeHostPolicy for RunHostPolicy {
         storage::describe_storage(report, storage)?;
         shares(report, shares_host_policy, false)?;
         report.network(network, false)?;
-        if let Some(address) = gui {
-            report.gui(address)?;
+        if let Some(gui_host_policy) = gui_host_policy {
+            report.gui(gui_host_policy)?;
         }
         if let Some(endpoint) = control {
             report.control(endpoint)?;

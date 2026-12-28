@@ -659,7 +659,7 @@ Run a Wayland app directly from a standard `linux/arm64` image. This example use
 kakuji run --gui 8080 ./firefox.tar -- firefox-esr
 ```
 
-Open the printed URL in your browser. The [viewer](docs/usage.md#browser-gui) listens on `127.0.0.1` by default.
+Open the printed URL in your [browser](docs/usage.md#browser-gui). To use a [VNC client](docs/usage.md#vnc) instead, replace `--gui 8080` with `--vnc 5900`. In either mode, Kakuji listens on `127.0.0.1` by default.
 
 ## Observability
 

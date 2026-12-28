@@ -1,20 +1,21 @@
 use super::super::GuiListener;
 use super::super::bridge::{PACKET_CAPACITY, Packet};
 use super::{MAX_PACKET, MAX_UNACKED, Playback};
+use crate::host::policy::GuiListenerHostPolicy;
 use std::io::{self, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::net::UnixDatagram;
 use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(3);
 
 #[test]
 fn only_the_active_display_can_request_playback() -> anyhow::Result<()> {
-    let (listener, launcher, mut guest) = GuiListener::bind("0".parse().unwrap())?;
-    let address = listener.0.local_addr()?;
-    let (audio, source) = UnixDatagram::pair()?;
-    audio.set_nonblocking(true)?;
-    let _server = listener.serve(launcher, audio)?;
+    let (listener, worker) =
+        GuiListener::bind(GuiListenerHostPolicy::Http("127.0.0.1:0".parse()?))?;
+    let mut guest = worker.display;
+    let address = listener.tcp.local_addr()?;
+    let source = worker.playback.unwrap();
+    let _server = listener.serve()?;
     let origin = format!("http://{address}");
     let tag = "0123456789abcdef0123456789abcdef";
     let path = format!("/audio?viewer={tag}");

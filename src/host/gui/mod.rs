@@ -1,9 +1,13 @@
-use crate::host::{HostError, HostResult};
+use crate::host::{HostError, HostResult, policy::GuiListenerHostPolicy};
 mod audio;
 pub(crate) mod bridge;
 mod http;
+mod rfb;
+mod scene;
 mod session;
+mod vnc;
 mod websocket;
+mod wland;
 
 use std::io::{self, Read as _, Write as _};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
@@ -24,6 +28,8 @@ use self::http::{MAX_HEADER, Response, Route, ViewerTag, WebSocketRoute, header_
 use self::session::{DisplayEvent, DisplaySession};
 use self::websocket::{ClientAction, ClientDecoder, RecordEncoder};
 
+const VNC_WIDTH: u16 = 1280;
+const VNC_HEIGHT: u16 = 720;
 const MAX_HTTP_CONNECTIONS: usize = 16;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const DISPLAY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -50,21 +56,60 @@ impl FromStr for GuiAddress {
     }
 }
 
-pub(super) struct GuiListener(TcpListener);
+enum Transport {
+    Http(UnixDatagram),
+    Vnc,
+}
+
+pub(super) struct GuiListener {
+    tcp: TcpListener,
+    channel: GuiChannel,
+    transport: Transport,
+}
+
+pub(super) struct GuiWorker {
+    pub(super) display: GuiChannel,
+    pub(super) playback: Option<UnixDatagram>,
+}
 
 impl GuiListener {
-    pub(super) fn bind(address: GuiAddress) -> HostResult<(Self, GuiChannel, GuiChannel)> {
-        let listener = TcpListener::bind(address.0).map_err(|e| {
-            HostError::Io(e).context(format!("Opening GUI listener on {}", address.0))
+    pub(super) fn bind(gui_host_policy: GuiListenerHostPolicy) -> HostResult<(Self, GuiWorker)> {
+        let (name, address) = match gui_host_policy {
+            GuiListenerHostPolicy::Http(address) => ("GUI", address),
+            GuiListenerHostPolicy::Vnc(address) => ("VNC", address),
+        };
+        let tcp = TcpListener::bind(address).map_err(|e| {
+            HostError::Io(e).context(format!("Opening {name} listener on {address}"))
         })?;
-        listener.set_nonblocking(true)?;
+        tcp.set_nonblocking(true)?;
         let (launcher, worker) = crate::framed::FramedChannel::pair()
             .map_err(|e| HostError::Io(e).context("Creating the GUI bridge"))?;
-        Ok((Self(listener), GuiChannel(launcher), GuiChannel(worker)))
+        let (transport, playback) = match gui_host_policy {
+            GuiListenerHostPolicy::Http(_) => {
+                // Lossy audio must never block the worker or compete with the
+                // reliable display and input channel for buffer space.
+                let (source, audio) = UnixDatagram::pair()?;
+                source.set_nonblocking(true)?;
+                audio.set_nonblocking(true)?;
+                (Transport::Http(audio), Some(source))
+            }
+            GuiListenerHostPolicy::Vnc(_) => (Transport::Vnc, None),
+        };
+        Ok((
+            Self {
+                tcp,
+                channel: GuiChannel(launcher),
+                transport,
+            },
+            GuiWorker {
+                display: GuiChannel(worker),
+                playback,
+            },
+        ))
     }
 
-    pub(super) fn serve(self, channel: GuiChannel, audio: UnixDatagram) -> HostResult<GuiServer> {
-        let address = self.0.local_addr()?;
+    pub(super) fn serve(self) -> HostResult<GuiServer> {
+        let address = self.tcp.local_addr()?;
         let mut url_address = address;
         if address.ip().is_unspecified() {
             url_address.set_ip(if address.is_ipv4() {
@@ -73,21 +118,29 @@ impl GuiListener {
                 Ipv6Addr::LOCALHOST.into()
             });
         }
+        let announcement = match self.transport {
+            Transport::Http(_) => format!("GUI at http://{url_address}/"),
+            Transport::Vnc => format!("VNC at {url_address}"),
+        };
         let stopped = Arc::new(AtomicBool::new(false));
         let stop = stopped.clone();
         let thread = thread::Builder::new()
             .name("kakuji-gui".into())
             .spawn(move || {
-                let mut server = Server {
-                    listener: self.0,
-                    address,
-                    channel,
-                    audio: Some(audio),
-                    pending: Vec::new(),
-                    viewer: None,
-                    display: DisplaySession::default(),
+                let result = match self.transport {
+                    Transport::Http(audio) => Server {
+                        listener: self.tcp,
+                        address,
+                        channel: self.channel,
+                        audio: Some(audio),
+                        pending: Vec::new(),
+                        viewer: None,
+                        display: DisplaySession::default(),
+                    }
+                    .run(&stop),
+                    Transport::Vnc => vnc::run(self.tcp, self.channel, &stop),
                 };
-                if let Err(error) = server.run(&stop)
+                if let Err(error) = result
                     && !matches!(
                         error.kind(),
                         io::ErrorKind::UnexpectedEof
@@ -99,7 +152,7 @@ impl GuiListener {
                 }
             })
             .map_err(|e| HostError::Io(e).context("Starting the GUI server"))?;
-        eprintln!("GUI at http://{url_address}/");
+        eprintln!("{announcement}");
         Ok(GuiServer {
             stopped,
             thread: Some(thread),
@@ -233,19 +286,22 @@ impl Server {
     fn receive_guest(&mut self) -> io::Result<()> {
         let mut buffer = [0; PACKET_CAPACITY];
         for _ in 0..32 {
-            if self.viewer.as_ref().is_some_and(Viewer::has_pending_client) {
+            if !self.display.draining()
+                && self.viewer.as_ref().is_some_and(Viewer::has_pending_client)
+            {
                 break;
             }
             let Some(packet) = self.channel.try_receive(&mut buffer)? else {
                 break;
             };
+            let event = self.display.event(packet);
             let Some(viewer) = &mut self.viewer else {
                 continue;
             };
             if viewer.closed {
                 continue;
             }
-            match self.display.event(packet) {
+            match event {
                 Some(DisplayEvent::Bytes(data)) => {
                     let before = viewer.to_browser.len();
                     if let Err(error) = viewer.encoder.encode(data, &mut viewer.to_browser) {
@@ -306,14 +362,15 @@ impl Server {
         }
         let mut bridge_events = PollFlags::empty();
         if self.channel.has_pending()
-            || self
-                .display
-                .has_pending(self.viewer.as_ref().is_some_and(|v| v.closed))
+            || (!self.display.draining()
+                && self
+                    .display
+                    .has_pending(self.viewer.as_ref().is_some_and(|v| v.closed)))
         {
             bridge_events |= PollFlags::OUT;
         }
         if let Some(viewer) = &self.viewer {
-            if !viewer.has_pending_client() {
+            if !viewer.has_pending_client() || self.display.draining() {
                 bridge_events |= PollFlags::IN;
             }
             let mut events = PollFlags::empty();
@@ -550,12 +607,12 @@ mod tests {
 
     #[test]
     fn listener_serves_ui_and_relays_the_same_origin_viewer() -> anyhow::Result<()> {
-        let (listener, launcher, mut guest) = GuiListener::bind("0".parse().unwrap())?;
-        let address = listener.0.local_addr()?;
+        let (listener, worker) =
+            GuiListener::bind(GuiListenerHostPolicy::Http("127.0.0.1:0".parse()?))?;
+        let mut guest = worker.display;
+        let address = listener.tcp.local_addr()?;
         assert!(address.ip().is_loopback());
-        let (audio, _source) = UnixDatagram::pair()?;
-        audio.set_nonblocking(true)?;
-        let _server = listener.serve(launcher, audio)?;
+        let _server = listener.serve()?;
 
         let connect = || -> io::Result<TcpStream> {
             let stream = TcpStream::connect(address)?;
@@ -672,10 +729,12 @@ mod tests {
 
     #[test]
     fn simultaneous_upgrades_leave_the_last_accepted_viewer_in_control() -> anyhow::Result<()> {
-        let (listener, channel, _guest) = GuiListener::bind("0".parse().unwrap())?;
-        let address = listener.0.local_addr()?;
+        let (listener, _worker) =
+            GuiListener::bind(GuiListenerHostPolicy::Http("127.0.0.1:0".parse()?))?;
+        let channel = listener.channel;
+        let address = listener.tcp.local_addr()?;
         let mut server = Server {
-            listener: listener.0,
+            listener: listener.tcp,
             address,
             channel,
             audio: None,
@@ -714,10 +773,13 @@ mod tests {
 
     #[test]
     fn slow_viewer_stops_guest_reads_until_output_drains() -> anyhow::Result<()> {
-        let (listener, mut channel, mut guest) = GuiListener::bind("0".parse().unwrap())?;
-        let address = listener.0.local_addr()?;
+        let (listener, worker) =
+            GuiListener::bind(GuiListenerHostPolicy::Http("127.0.0.1:0".parse()?))?;
+        let mut guest = worker.display;
+        let mut channel = listener.channel;
+        let address = listener.tcp.local_addr()?;
         let _browser = TcpStream::connect(address)?;
-        let stream = crate::host::tcp::accept(&listener.0)?.unwrap();
+        let stream = crate::host::tcp::accept(&listener.tcp)?.unwrap();
         let mut display = DisplaySession::default();
         display.attach();
         display.flush(&mut channel, false)?;
@@ -726,7 +788,7 @@ mod tests {
         viewer.written = MAX_PAYLOAD - 1;
         assert!(!viewer.can_read_client(&display));
         let mut server = Server {
-            listener: listener.0,
+            listener: listener.tcp,
             address,
             channel,
             audio: None,

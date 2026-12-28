@@ -23,6 +23,7 @@ base64 = "0.23"
 filedescriptor = "0.8.3"
 graviola = "=0.4.6"
 httparse = "1"
+lz4_flex = { version = "0.11.7", default-features = false, features = ["std", "safe-decode", "safe-encode", "checked-decode"] }
 portable-pty = "0.9.0"
 rustix = { version = "1", features = ["event", "fs", "net", "process", "stdio", "termios"] }
 rustls-graviola = { version = "=0.4.6", path = "third-party/rustls-graviola" }

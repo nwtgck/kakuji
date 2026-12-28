@@ -193,7 +193,7 @@ impl CliCommand for RunArgs {
                 cpu: process::Cpu::software(None),
                 minimal_devices: false,
                 storage,
-                gui: None,
+                gui_host_policy: None,
                 control,
                 network_host_policy: host_policy.network,
             },
