@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::os::fd::BorrowedFd;
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags};
@@ -8,9 +9,46 @@ use rustix::event::{PollFd, PollFlags};
 use super::Side;
 use super::channel::{Channel, MAX_DATAGRAM, Packet};
 
-const MAX_ASSOCIATIONS: usize = 64;
+pub(crate) const MAX_ASSOCIATIONS: usize = 64;
 const MAX_PENDING: usize = 16;
-const IDLE: Duration = Duration::from_secs(60);
+pub(crate) const IDLE: Duration = Duration::from_secs(60);
+
+pub(crate) trait RedirectUdp: Send {
+    fn socket(&self) -> BorrowedFd<'_>;
+    // Both methods use the application's original (source, destination).
+    fn receive(&mut self) -> io::Result<Option<(SocketAddrV4, SocketAddrV4, &[u8])>>;
+    fn reply(
+        &mut self,
+        source: SocketAddrV4,
+        destination: SocketAddrV4,
+        data: &[u8],
+    ) -> io::Result<usize>;
+}
+
+struct Flow {
+    source: SocketAddrV4,
+    target: SocketAddrV4,
+    last_seen: Instant,
+}
+
+// Keep busy outbound flows out of the fixed port and DNS queues. Even
+// maximum-sized datagrams cost less than 1 MiB per end.
+#[derive(Default)]
+pub(crate) struct UdpQueue(VecDeque<(u32, SocketAddrV4, Vec<u8>)>);
+
+impl UdpQueue {
+    pub(crate) fn full(&self) -> bool {
+        self.0.len() >= MAX_PENDING
+    }
+
+    pub(crate) fn push(&mut self, id: u32, peer: SocketAddrV4, data: &[u8]) -> bool {
+        if !self.full() && data.len() <= MAX_DATAGRAM {
+            self.0.push_back((id, peer, data.to_vec()));
+            return true;
+        }
+        false
+    }
+}
 
 pub(super) struct Datagrams {
     listeners: Vec<(UdpSocket, u16)>,
@@ -20,6 +58,10 @@ pub(super) struct Datagrams {
     questions: BTreeMap<u32, Incoming>,
     outgoing: BTreeMap<(u32, u16), Outgoing>,
     pending: VecDeque<(u32, u16, Vec<u8>)>,
+    pub(super) redirect: Option<Box<dyn RedirectUdp>>,
+    pub(super) udp: UdpQueue,
+    udp_turn: bool,
+    flows: BTreeMap<u32, Flow>,
     side: Side,
     next: u32,
     targets: BTreeMap<u16, SocketAddr>,
@@ -38,7 +80,7 @@ struct Outgoing {
 
 // UDP forwarding is best-effort. A dropped datagram must not reserve a
 // socket or extend an idle route. Retry only interruptions before delivery.
-fn sent(size: usize, mut send: impl FnMut() -> io::Result<usize>) -> bool {
+pub(crate) fn sent(size: usize, mut send: impl FnMut() -> io::Result<usize>) -> bool {
     loop {
         match send() {
             Ok(count) => return count == size,
@@ -46,6 +88,19 @@ fn sent(size: usize, mut send: impl FnMut() -> io::Result<usize>) -> bool {
             Err(_) => return false,
         }
     }
+}
+
+// A connected UDP socket accepts only replies from the selected peer.
+pub(crate) fn connect(target: SocketAddr) -> io::Result<UdpSocket> {
+    let bind = if target.is_ipv4() {
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+    } else {
+        SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+    };
+    let socket = UdpSocket::bind(bind)?;
+    socket.set_nonblocking(true)?;
+    socket.connect(target)?;
+    Ok(socket)
 }
 
 impl Datagrams {
@@ -57,6 +112,10 @@ impl Datagrams {
             questions: BTreeMap::new(),
             outgoing: BTreeMap::new(),
             pending: VecDeque::new(),
+            redirect: None,
+            udp: UdpQueue::default(),
+            udp_turn: false,
+            flows: BTreeMap::new(),
             side,
             next: side.first_id(),
         }
@@ -130,18 +189,10 @@ impl Datagrams {
         if self.outgoing.len() >= MAX_ASSOCIATIONS {
             return;
         }
-        let bind = if target.is_ipv4() {
-            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
-        } else {
-            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
-        };
-        let Ok(socket) = UdpSocket::bind(bind) else {
+        let Ok(socket) = connect(target) else {
             return;
         };
-        if socket.set_nonblocking(true).is_err()
-            || socket.connect(target).is_err()
-            || !sent(data.len(), || socket.send(data))
-        {
+        if !sent(data.len(), || socket.send(data)) {
             return;
         }
         self.outgoing.insert(
@@ -154,6 +205,16 @@ impl Datagrams {
     }
 
     pub(super) fn flush_one(&mut self, channel: &mut Channel) -> io::Result<bool> {
+        if (self.pending.is_empty() || self.udp_turn)
+            && let Some((id, target, data)) = self.udp.0.front()
+        {
+            if !Packet::Udp(*target, data).send(channel, *id)? {
+                return Ok(false);
+            }
+            self.udp.0.pop_front();
+            self.udp_turn = false;
+            return Ok(true);
+        }
         let Some((id, port, data)) = self.pending.front() else {
             return Ok(false);
         };
@@ -161,6 +222,7 @@ impl Datagrams {
             return Ok(false);
         }
         self.pending.pop_front();
+        self.udp_turn = true;
         Ok(true)
     }
 
@@ -170,6 +232,69 @@ impl Datagrams {
         }
         while self.flush_one(channel)? {}
         Ok(())
+    }
+
+    pub(super) fn collect_udp(&mut self) {
+        let Some(redirect) = &mut self.redirect else {
+            return;
+        };
+        let now = Instant::now();
+        self.flows
+            .retain(|_, flow| now.duration_since(flow.last_seen) < IDLE);
+        for _ in 0..MAX_PENDING {
+            if self.udp.full() {
+                break;
+            }
+            let Ok(Some((source, target, data))) = redirect.receive() else {
+                break;
+            };
+            if data.len() > MAX_DATAGRAM {
+                continue;
+            }
+            let id = if let Some((&id, flow)) = self
+                .flows
+                .iter_mut()
+                .find(|(_, flow)| flow.source == source && flow.target == target)
+            {
+                flow.last_seen = now;
+                id
+            } else {
+                let id = self.next;
+                if !self.side.owns(id) || id == 0 {
+                    continue;
+                }
+                self.next = id.wrapping_add(1);
+                // A denied or unanswered destination must not prevent the
+                // next request. IDs are never reused, even after eviction.
+                if self.flows.len() >= MAX_ASSOCIATIONS
+                    && let Some((&oldest, _)) = self.flows.iter().min_by_key(|(_, f)| f.last_seen)
+                {
+                    self.flows.remove(&oldest);
+                }
+                self.flows.insert(
+                    id,
+                    Flow {
+                        source,
+                        target,
+                        last_seen: now,
+                    },
+                );
+                id
+            };
+            self.udp.push(id, target, data);
+        }
+    }
+
+    pub(super) fn deliver(&mut self, id: u32, target: SocketAddrV4, data: &[u8]) {
+        let now = Instant::now();
+        if let Some(flow) = self.flows.get_mut(&id)
+            && flow.target == target
+            && now.duration_since(flow.last_seen) < IDLE
+            && let Some(redirect) = &mut self.redirect
+            && sent(data.len(), || redirect.reply(flow.source, target, data))
+        {
+            flow.last_seen = now;
+        }
     }
 
     fn collect(&mut self, buffer: &mut [u8]) {
@@ -255,7 +380,19 @@ impl Datagrams {
     }
 
     pub(super) fn has_pending(&self) -> bool {
-        !self.pending.is_empty()
+        !self.pending.is_empty() || !self.udp.0.is_empty()
+    }
+
+    pub(super) fn udp_deadline(&self) -> Option<Instant> {
+        self.flows.values().map(|flow| flow.last_seen + IDLE).min()
+    }
+
+    pub(super) fn poll_udp<'a>(&'a self, fds: &mut Vec<PollFd<'a>>) {
+        if let Some(redirect) = &self.redirect
+            && !self.udp.full()
+        {
+            fds.push(PollFd::from_borrowed_fd(redirect.socket(), PollFlags::IN));
+        }
     }
 
     pub(super) fn poll_fds<'a>(&'a self, fds: &mut Vec<PollFd<'a>>) {
@@ -384,3 +521,7 @@ fn failed_udp_writes_do_not_create_or_refresh_a_route() -> io::Result<()> {
     assert!(relay.outgoing.is_empty());
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "datagram/test.rs"]
+mod test;

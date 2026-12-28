@@ -1,5 +1,5 @@
 //! The ordinary Linux local and main tables take priority over the uplink.
-//! Only TCP has an uplink. Its destination policy lives in the launcher.
+//! Only TCP and UDP have an uplink. Destination policy lives in the launcher.
 use super::GATEWAY;
 use super::netlink::{CREATE, Message, Netlink};
 use std::io;
@@ -30,18 +30,23 @@ pub(super) fn install() -> io::Result<()> {
         msg.attr(7, &GATEWAY.octets()); // RTA_PREFSRC
     });
     net.send(route)?;
-    rule(&net, 40000, LOOKUP)?;
-    rule(&net, 40001, PROHIBIT)
+    rule(&net, 40000, Some(super::TCP))?;
+    rule(&net, 40001, Some(super::UDP))?;
+    rule(&net, 40002, None)
 }
 
-fn rule(net: &Netlink, priority: u32, action: u8) -> io::Result<()> {
+fn rule(net: &Netlink, priority: u32, protocol: Option<u8>) -> io::Result<()> {
     let mut rule = Message::default();
-    let table = if action == LOOKUP { UPLINK } else { 0 };
+    let (action, table) = if protocol.is_some() {
+        (LOOKUP, UPLINK)
+    } else {
+        (PROHIBIT, 0)
+    };
     let header = [IPV4, 0, 0, 0, table, 0, 0, action, 0, 0, 0, 0];
     rule.push(ADD_RULE, CREATE, true, &header, |msg| {
         msg.attr(6, &priority.to_ne_bytes()); // FRA_PRIORITY
-        if action == LOOKUP {
-            msg.attr(22, &[6]); // FRA_IP_PROTO = IPPROTO_TCP
+        if let Some(protocol) = protocol {
+            msg.attr(22, &[protocol]); // FRA_IP_PROTO
         }
     });
     net.send(rule)

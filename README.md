@@ -439,11 +439,14 @@ cat results/copy
 
 ### Network
 
-Outbound connections are denied by default. Each guest has its own loopback interface. Allow outbound TCP to selected destinations or forward individual TCP or UDP ports.
+Outbound traffic is denied by default. Each guest has its own loopback interface. You can allow outbound TCP or UDP to selected destinations and forward individual ports.
 
 ```bash
-# Allow one destination
+# Allow both TCP and UDP to one destination
 kakuji run --allow-net example.com:443 --image alpine:3 sh
+
+# Allow TCP only
+kakuji run --allow-tcp example.com:443 --image alpine:3 sh
 
 # Serve a guest directory at http://127.0.0.1:8080 on the host
 kakuji run --port 8080=8000 --image python:3.14-slim python3 -m http.server 8000 --directory /tmp

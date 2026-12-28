@@ -1,5 +1,5 @@
 //! Reply only with private per-guest aliases. Host name resolution happens
-//! at TCP connection time after rechecking the name and port together.
+//! only after checking the protocol, name and port together.
 use super::{Denial, Gateway};
 use crate::network::normalize_name;
 

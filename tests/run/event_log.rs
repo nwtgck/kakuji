@@ -206,6 +206,8 @@ except socket.gaierror:
     pass
 else:
     raise AssertionError('unexpected DNS answer')
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+    client.sendto(b'private marker', ('allowed.test', 443))
 with socket.socket() as client:
     assert client.connect_ex(('allowed.test', 80)) == errno.ECONNREFUSED
 with socket.socket() as client:
@@ -217,8 +219,10 @@ with socket.create_connection(('localhost',int(sys.argv[1])), timeout=5) as clie
 "#;
     let output = runner()
         .args([
-            "--allow-net",
+            "--allow-tcp",
             "allowed.test:443",
+            "--allow-udp",
+            "allowed.test:80",
             "--allow-net",
             &format!("localhost:{port}"),
             "--event-log",
@@ -240,6 +244,10 @@ with socket.create_connection(('localhost',int(sys.argv[1])), timeout=5) as clie
     assert!(denied.iter().any(|e| e["protocol"] == "tcp"
         && e["host"] == "allowed.test"
         && e["port"] == 80
+        && e["reason"] == "policy"));
+    assert!(denied.iter().any(|e| e["protocol"] == "udp"
+        && e["host"] == "allowed.test"
+        && e["port"] == 443
         && e["reason"] == "policy"));
     assert!(denied.iter().any(|e| e["protocol"] == "tcp"
         && e["host"] == "198.18.0.254"

@@ -2,7 +2,8 @@
 //! No guest routing table, DNS result or hint about a previous check is trusted.
 use super::denial::Denial;
 use super::relay::{self, Pending};
-use crate::network::{Destination, NetworkPolicy, is_reserved};
+use crate::network::{Destination, NetworkPolicy, Transport, is_reserved};
+use rustix::event::PollFd;
 use std::collections::BTreeMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, ToSocketAddrs};
@@ -13,11 +14,13 @@ use std::time::{Duration, Instant};
 mod dns;
 #[cfg(test)]
 mod test;
+mod udp;
 
 pub(super) struct Gateway {
     policy: NetworkPolicy,
     names: BTreeMap<String, Ipv4Addr>,
     aliases: BTreeMap<Ipv4Addr, String>,
+    udp: udp::Peers,
     pub(super) denials: Option<super::Denials>,
 }
 
@@ -27,16 +30,17 @@ impl Gateway {
             policy,
             names: BTreeMap::new(),
             aliases: BTreeMap::new(),
+            udp: udp::Peers::default(),
             denials: None,
         }
     }
 
-    fn authorize(&self, peer: SocketAddrV4) -> Option<Destination<'_>> {
+    fn authorize(&self, transport: Transport, peer: SocketAddrV4) -> Option<Destination<'_>> {
         let destination = match self.aliases.get(peer.ip()) {
             Some(name) => Destination::Name(name, peer.port()),
             None => Destination::Ip(peer),
         };
-        if self.policy.allows(destination) {
+        if self.policy.allows(transport, destination) {
             return Some(destination);
         }
         if let Some(channel) = self.denials.as_ref().and_then(super::Denials::active) {
@@ -48,9 +52,10 @@ impl Gateway {
                     &ip
                 }
             };
-            Denial::Tcp {
-                host,
-                port: peer.port(),
+            let port = peer.port();
+            match transport {
+                Transport::Tcp => Denial::Tcp { host, port },
+                Transport::Udp => Denial::Udp { host, port },
             }
             .send(channel);
         }
@@ -78,30 +83,61 @@ impl relay::Gateway for Gateway {
     }
 
     fn start(&self, peer: SocketAddrV4) -> io::Result<Pending> {
-        let name = match self.authorize(peer) {
+        let name = match self.authorize(Transport::Tcp, peer) {
             Some(Destination::Name(name, _)) => Some(name.to_owned()),
             Some(Destination::Ip(_)) => None,
             None => return Err(io::ErrorKind::PermissionDenied.into()),
         };
 
-        // A blocking host resolver must never stall other guests or forwarded
-        // ports. The relay polls for EOF, which also wakes it on a worker panic.
-        let (ready, notify) = UnixStream::pair()?;
-        let (tx, result) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("kakuji-dial".into())
-            .spawn(move || {
-                let _ = tx.send(match name {
-                    Some(name) => dial_name(&name, peer.port()),
-                    None => dial(std::iter::once(peer.into())),
-                });
-                drop(notify);
-            })?;
-        Ok(Pending { ready, result })
+        background(move || match name {
+            Some(name) => dial(addresses(&name, peer.port())?),
+            None => dial(std::iter::once(peer.into())),
+        })
+    }
+
+    fn send_udp(&mut self, id: u32, peer: SocketAddrV4, data: &[u8]) {
+        // An ID is only a return route. Even an existing socket must never
+        // stand in for authorizing the packet's requested destination.
+        if self.authorize(Transport::Udp, peer).is_some() {
+            self.udp.send(
+                id,
+                peer,
+                self.aliases.get(peer.ip()).map(String::as_str),
+                data,
+            );
+        }
+    }
+
+    fn collect_udp(&mut self, buffer: &mut [u8], packets: &mut relay::UdpQueue) {
+        self.udp.collect(buffer, packets);
+    }
+
+    fn poll_udp<'a>(&'a self, fds: &mut Vec<PollFd<'a>>, receive: bool) {
+        self.udp.poll_fds(fds, receive);
+    }
+
+    fn udp_deadline(&self) -> Option<Instant> {
+        self.udp.deadline()
     }
 }
 
-fn dial_name(name: &str, port: u16) -> io::Result<TcpStream> {
+// A blocking host resolver must never stall other connections or forwarded
+// ports. The relay polls for EOF, which also wakes it on a worker panic.
+fn background<T: Send + 'static>(
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<Pending<T>> {
+    let (ready, notify) = UnixStream::pair()?;
+    let (tx, result) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("kakuji-dial".into())
+        .spawn(move || {
+            let _ = tx.send(work());
+            drop(notify);
+        })?;
+    Ok(Pending { ready, result })
+}
+
+fn addresses(name: &str, port: u16) -> io::Result<impl Iterator<Item = SocketAddr>> {
     // Keep host aliases such as localhost usable. Dotted DNS names are absolute.
     let query = if name.contains('.') {
         format!("{name}.")
@@ -111,7 +147,7 @@ fn dial_name(name: &str, port: u16) -> io::Result<TcpStream> {
     let addresses = (query.as_str(), port)
         .to_socket_addrs()
         .map_err(|_| io::ErrorKind::HostUnreachable)?;
-    dial(
+    Ok(
         addresses.filter(|address| match address.ip().to_canonical() {
             IpAddr::V4(address) => {
                 !is_reserved(address)

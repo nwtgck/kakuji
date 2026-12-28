@@ -166,7 +166,7 @@ fn a_cancelled_dial_stays_charged_until_the_connector_finishes() -> io::Result<(
     drop(peer);
     let (local, _peer) = UnixStream::pair()?;
     let channel: Channel = std::fs::File::from(OwnedFd::from(local)).into();
-    relay.wait(&channel)?;
+    relay.wait(&channel, &mut [0; CAPACITY])?;
     assert_eq!(relay.capacity(), relay.stream_limit);
     assert!(relay.streams.is_empty() && relay.refused.is_empty());
     Ok(())

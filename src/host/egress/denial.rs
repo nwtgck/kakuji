@@ -30,6 +30,7 @@ impl Denials {
 pub(super) enum Denial<'a> {
     Dns { host: &'a str },
     Tcp { host: &'a str, port: u16 },
+    Udp { host: &'a str, port: u16 },
 }
 
 impl Denial<'_> {
@@ -46,7 +47,7 @@ struct Record<'a> {
     event: &'static str,
     reason: &'static str,
     elapsed_us: u128,
-    // A DNS packet or a TCP SYN cannot reliably identify a guest task.
+    // A network packet cannot reliably identify a guest task.
     pid: Option<u32>,
     tid: Option<u32>,
     #[serde(flatten)]

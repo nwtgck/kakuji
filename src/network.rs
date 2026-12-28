@@ -28,6 +28,8 @@ enum NameScope {
 pub(crate) struct NetworkRule {
     host: Host,
     port: Option<u16>,
+    // None grants every supported transport, including future additions.
+    pub(crate) transport: Option<Transport>,
 }
 
 impl FromStr for NetworkRule {
@@ -41,7 +43,7 @@ impl FromStr for NetworkRule {
                     port.parse()
                         .ok()
                         .filter(|&port| port != 0)
-                        .ok_or("Expected a TCP port from 1 to 65535")?,
+                        .ok_or("Expected a port from 1 to 65535")?,
                 ),
             ),
             None => (text, None),
@@ -75,7 +77,11 @@ impl FromStr for NetworkRule {
                 .ok_or("Expected a DNS name, wildcard subdomain, or IPv4 address")?;
             Host::Name { domain, scope }
         };
-        Ok(Self { host, port })
+        Ok(Self {
+            host,
+            port,
+            transport: None,
+        })
     }
 }
 
@@ -142,10 +148,12 @@ impl NetworkPolicy {
     }
 
     pub(crate) fn allows_lookup(&self, name: &str) -> bool {
+        // A lookup only supplies a guest-local alias. Check the actual
+        // transport, port and name together before contacting the host.
         self.rules.iter().any(|rule| rule.matches_name(name))
     }
 
-    pub(crate) fn allows(&self, destination: Destination<'_>) -> bool {
+    pub(crate) fn allows(&self, transport: Transport, destination: Destination<'_>) -> bool {
         let port = match destination {
             Destination::Ip(address)
                 if is_reserved(*address.ip())
@@ -166,7 +174,9 @@ impl NetworkPolicy {
         };
         port != 0
             && self.rules.iter().any(|rule| {
-                if rule.port.is_some_and(|allowed| allowed != port) {
+                if rule.transport.is_some_and(|allowed| allowed != transport)
+                    || rule.port.is_some_and(|allowed| allowed != port)
+                {
                     return false;
                 }
                 match (&rule.host, destination) {
@@ -186,7 +196,13 @@ impl NetworkRule {
     pub(crate) const ALL: Self = Self {
         host: Host::Any,
         port: None,
+        transport: None,
     };
+
+    pub(crate) fn for_transport(mut self, transport: Transport) -> Self {
+        self.transport = Some(transport);
+        self
+    }
 
     fn matches_name(&self, name: &str) -> bool {
         let (domain, scope) = match &self.host {
@@ -258,12 +274,14 @@ mod tests {
                 ("a.demo.test.other", false),
             ] {
                 assert_eq!(policy.allows_lookup(name), allowed, "{rule} for {name}");
-                assert_eq!(
-                    policy.allows(Destination::Name(name, 443)),
-                    allowed,
-                    "{rule} for {name}"
-                );
-                assert!(!policy.allows(Destination::Name(name, 80)));
+                for transport in [Transport::Tcp, Transport::Udp] {
+                    assert_eq!(
+                        policy.allows(transport, Destination::Name(name, 443)),
+                        allowed,
+                        "{rule} for {name}"
+                    );
+                    assert!(!policy.allows(transport, Destination::Name(name, 80)));
+                }
             }
         }
         Ok(())
@@ -279,8 +297,10 @@ mod tests {
         };
         for name in ["localhost", "example.com", "a.b.example.com"] {
             assert!(policy.allows_lookup(name));
-            assert!(policy.allows(Destination::Name(name, 443)));
-            assert!(!policy.allows(Destination::Name(name, 80)));
+            for transport in [Transport::Tcp, Transport::Udp] {
+                assert!(policy.allows(transport, Destination::Name(name, 443)));
+                assert!(!policy.allows(transport, Destination::Name(name, 80)));
+            }
         }
         for (peer, allowed) in [
             ("192.0.2.1:443", true),
@@ -288,10 +308,12 @@ mod tests {
             ("127.0.0.1:443", false),
             ("198.18.0.3:443", false),
         ] {
-            assert_eq!(
-                policy.allows(Destination::Ip(peer.parse().unwrap())),
-                allowed
-            );
+            for transport in [Transport::Tcp, Transport::Udp] {
+                assert_eq!(
+                    policy.allows(transport, Destination::Ip(peer.parse().unwrap())),
+                    allowed
+                );
+            }
         }
         Ok(())
     }

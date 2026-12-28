@@ -1,9 +1,10 @@
-//! Guest-local transparent TCP relay and DNS aliases. This configures Linux
+//! Guest-local transparent TCP/UDP relay and DNS aliases. This configures Linux
 //! for ordinary unmodified applications, not the host's security boundary.
 mod netlink;
 mod queue;
 mod redirect;
 mod routes;
+mod udp;
 
 use crate::relay::handshake::Redirect;
 use crate::relay::{Protocol, Relay};
@@ -12,6 +13,8 @@ use std::io::{self, Write};
 use std::net::{Ipv4Addr, TcpListener};
 
 const GATEWAY: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
+const TCP: u8 = 6;
+const UDP: u8 = 17;
 
 pub(super) fn configure(relay: &mut Relay) -> io::Result<()> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -19,6 +22,7 @@ pub(super) fn configure(relay: &mut Relay) -> io::Result<()> {
     routes::install()?;
     let port = listener.local_addr()?.port();
     let queue: Box<dyn Redirect> = Box::new(queue::Queue::new(listener)?);
+    relay.redirect_udp(Box::new(udp::Uplink::new()?));
     redirect::install(port)?;
     relay.listen(Protocol::Udp, 0, (GATEWAY, 53).into())?;
     relay.redirect = Some(queue.into());

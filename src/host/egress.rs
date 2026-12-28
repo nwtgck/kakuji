@@ -1,4 +1,4 @@
-//! Host side of explicit port mappings and opt-in outbound TCP.
+//! Host side of explicit port mappings and opt-in outbound TCP and UDP.
 use super::tcp;
 use crate::host::{HostError, HostResult};
 use crate::network::{Direction, NetworkPolicy, Transport};

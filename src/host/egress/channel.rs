@@ -1,4 +1,4 @@
-//! Fixed mappings carry only a port. Dynamic TCP requests use separate
+//! Fixed mappings carry only a port. Dynamic TCP and UDP requests use separate
 //! tags and must pass the launcher's policy before any network access.
 use crate::framed::FramedChannel;
 use std::io;
@@ -8,7 +8,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 pub(super) const MAX_PAYLOAD: usize = super::DATA_FRAME - HEADER - 2;
 pub(super) const MAX_DATAGRAM: usize = 65_507;
 const HEADER: usize = 5;
-pub(super) const CAPACITY: usize = HEADER + 2 + MAX_DATAGRAM;
+pub(super) const CAPACITY: usize = HEADER + 6 + MAX_DATAGRAM;
 pub(crate) type Channel = FramedChannel<CAPACITY>;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -21,12 +21,14 @@ pub(super) enum Packet<'a> {
     End,
     Close,
     Datagram(u16, &'a [u8]),
+    Udp(SocketAddrV4, &'a [u8]),
 }
 
 impl Packet<'_> {
     pub(super) fn send(&self, channel: &mut Channel, id: u32) -> io::Result<bool> {
         let port;
         let address;
+        let mut endpoint = [0; 6];
         let (tag, prefix, payload): (u8, &[u8], &[u8]) = match self {
             Self::Open(number) => {
                 port = number.to_be_bytes();
@@ -45,6 +47,11 @@ impl Packet<'_> {
             Self::Datagram(number, bytes) => {
                 port = number.to_be_bytes();
                 (b'U', &port, bytes)
+            }
+            Self::Udp(peer, bytes) => {
+                endpoint[..2].copy_from_slice(&peer.port().to_be_bytes());
+                endpoint[2..].copy_from_slice(&peer.ip().octets());
+                (b'V', &endpoint, bytes)
             }
         };
         let mut header = [tag; HEADER];
@@ -74,6 +81,10 @@ pub(super) fn decode(frame: &[u8]) -> io::Result<(u32, Packet<'_>)> {
         (b'U', &[p, q, ref bytes @ ..]) if bytes.len() <= MAX_DATAGRAM => {
             Packet::Datagram(u16::from_be_bytes([p, q]), bytes)
         }
+        (b'V', &[p, q, a, b, c, d, ref bytes @ ..]) if bytes.len() <= MAX_DATAGRAM => Packet::Udp(
+            SocketAddrV4::new(Ipv4Addr::new(a, b, c, d), u16::from_be_bytes([p, q])),
+            bytes,
+        ),
         _ => return Err(invalid()),
     };
     Ok((id, packet))
@@ -98,4 +109,25 @@ fn rejects_malformed_frames_and_distinguishes_empty_datagrams_from_eof() {
         (1, Packet::Datagram(53, &[]))
     );
     assert_eq!(decode(b"E\x01\0\0\0").unwrap(), (1, Packet::End));
+}
+
+#[test]
+fn dynamic_udp_preserves_the_destination_and_empty_or_maximum_payloads() -> io::Result<()> {
+    let peer = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 7), 443);
+    let mut frame = b"V\x01\0\0\0\x01\xbb\xc0\x00\x02\x07".to_vec();
+    for len in 0..frame.len() {
+        assert!(decode(&frame[..len]).is_err());
+    }
+    assert_eq!(decode(&frame)?, (1, Packet::Udp(peer, &[])));
+    frame.resize(CAPACITY, 42);
+    let (id, packet) = decode(&frame)?;
+    assert_eq!(id, 1);
+    assert_eq!(packet, Packet::Udp(peer, &vec![42; MAX_DATAGRAM]));
+    // The larger channel must not increase the old forwarding limit.
+    frame[0] = b'U';
+    assert!(decode(&frame).is_err());
+    frame[0] = b'V';
+    frame.push(42);
+    assert!(decode(&frame).is_err());
+    Ok(())
 }

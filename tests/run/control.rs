@@ -577,6 +577,8 @@ fn stdio_network_subscription_excludes_syscalls_and_stops_on_request() -> anyhow
 import ctypes, errno, socket, sys
 for port in sys.stdin:
     assert ctypes.CDLL(None).syscall(50122) == -1
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        udp.sendto(b'blocked', ('198.18.0.254', int(port)))
     with socket.socket() as conn:
         assert conn.connect_ex(('198.18.0.254', int(port))) == errno.ECONNREFUSED
     # A one-byte marker cannot be split across output frames.
@@ -598,9 +600,9 @@ for port in sys.stdin:
     assert_eq!(receive(&mut input)?["result"]["subscribed"], true);
     let request = |port| json!({"jsonrpc":"2.0","method":"data","params":{"stream":0,"fd":"stdin","data":format!("{port}\n")}});
     send(&mut client, request(8081))?;
-    let mut seen = false;
+    let mut expected = std::collections::BTreeSet::from(["tcp", "udp"]);
     let mut done = false;
-    while !(done && seen) {
+    while !done || !expected.is_empty() {
         let event = receive(&mut input)?;
         match event["method"].as_str() {
             Some("data") => {
@@ -613,8 +615,7 @@ for port in sys.stdin:
                 assert_eq!(r["host"], "198.18.0.254");
                 assert_eq!(r["port"], 8081);
                 assert_eq!(r["reason"], "policy");
-                assert!(!seen);
-                seen = true;
+                assert!(expected.remove(r["protocol"].as_str().unwrap()), "{r}");
             }
             _ => anyhow::bail!("Unexpected frame {event:?}"),
         }
