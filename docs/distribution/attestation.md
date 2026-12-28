@@ -98,9 +98,11 @@ inventory of Linux guest inputs before each platform build. The Linux
 smoke tests check the running guest's kernel release and configuration
 against the build outputs. After the tests
 and Windows smoke checks pass, it assembles the manifest and checksums from
-the verified uploads. Manual runs stop there.
+the verified uploads. Manual runs, pushes by Dependabot and pushes to
+`dependabot/*` branches stop there. Merging a dependency update into
+`develop` triggers a build that signs the merged result.
 
-On branch and `v*` tag pushes, an isolated job uses
+On other branch and `v*` tag pushes, an isolated job uses
 [actions/attest](https://github.com/actions/attest/tree/v4.2.2) to attest
 13 subjects together. These are the five ZIPs, five executable files, source
 archive, `SHA256SUMS` and manifest. Only this job has signing permissions.

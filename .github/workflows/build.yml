@@ -98,6 +98,14 @@ jobs:
           cargo fetch --locked --manifest-path tools/release-integrity/Cargo.toml
           cargo fetch --locked --manifest-path guest/init/Cargo.toml
           npm ci --prefix assets/gui --ignore-scripts --no-audit --no-fund --cache "$RUNNER_TEMP/kakuji/npm" --prefer-offline
+      - name: Check the embedded viewer notice
+        run: |
+          version=$(jq -er '.version' assets/gui/node_modules/wland/package.json)
+          notice=$(awk '/npm wland@/ { print $NF }' assets/gui/NOTICE)
+          if [[ "$notice" != "wland@$version." ]]; then
+            echo "::error file=assets/gui/NOTICE::Review the wland version, licenses and corresponding source URL."
+            exit 1
+          fi
       # Publish the matching sources and notices on every run, including
       # runs that only offer binaries as Actions artifacts.
       - name: '[OFFLINE] Fingerprint source, stage the source tree and package notices'
@@ -961,7 +969,11 @@ jobs:
   # artifact-ids input tells download-artifact to download everything.
   attest:
     name: Attest the distribution and installed executables
-    if: github.event_name == 'push'
+    # Test and assemble Dependabot updates, including maintainer edits to the
+    # same branch. Sign the merged result on the destination branch.
+    if: >-
+      github.event_name == 'push' && github.actor != 'dependabot[bot]' &&
+      !startsWith(github.ref, 'refs/heads/dependabot/')
     needs: integrity
     runs-on: ubuntu-24.04
     permissions:
