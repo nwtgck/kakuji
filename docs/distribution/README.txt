@@ -31,6 +31,15 @@ Installation
     Move kakuji or kakuji.exe to a directory on your PATH. On Linux and
     macOS, run chmod +x kakuji if extraction removed execute permission.
 
+Verify your download
+
+    Check the executable with GitHub CLI before running it. For example,
+
+    gh attestation verify ./kakuji --repo nwtgck/kakuji
+
+    On Windows, use .\kakuji.exe. To verify a specific release and commit,
+    see https://github.com/nwtgck/kakuji/blob/main/docs/distribution/attestation.md
+
 Licenses and source
 
     The kakuji executable includes a modified Linux kernel. You may copy,

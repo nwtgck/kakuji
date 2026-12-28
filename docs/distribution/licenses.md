@@ -25,6 +25,7 @@ git submodule update --init --depth 1 -- third-party/graviola third-party/crosvm
 cargo fetch --locked
 cargo fetch --locked --manifest-path guest/init/Cargo.toml
 cargo fetch --locked --manifest-path tools/kernel-build/Cargo.toml
+cargo fetch --locked --manifest-path tools/release-integrity/Cargo.toml
 ```
 
 Both checks run offline and print every pending review.
@@ -71,8 +72,8 @@ The [policy](../../tools/check-licenses/src/main.rs) matches complete expression
 
 ## Scope
 
-The tool runs `cargo tree --frozen` with the default release feature selection for each [build target](../../.github/workflows/build.yml). It checks the host program on Linux ARM64 and x86-64 with musl, macOS ARM64 and Windows x64 and ARM64 with LLVM-MinGW, the guest init on Linux ARM64 with musl, and the kernel build tool on Linux ARM64 with GNU libc. Update the selection in `inspect` when the release matrix or feature flags change.
+The tool runs `cargo tree --frozen` with the default release feature selection for each [build target](../../.github/workflows/build.yml). It checks the host program on Linux ARM64 and x86-64 with musl, macOS ARM64 and Windows x64 and ARM64 with LLVM-MinGW, the guest init on Linux ARM64 with musl, and the kernel build and release integrity tools on Linux ARM64 with GNU libc. Update the selection in `inspect` when the release matrix or feature flags change.
 
-`runtime` covers normal dependency paths. `build` covers build-only dependencies, procedural macros and the kernel build tool. Development dependencies are excluded. Identical findings across targets share a heading.
+`runtime` covers normal dependency paths. `build` covers build-only dependencies, procedural macros and both build tools. Development dependencies are excluded. Identical findings across targets share a heading.
 
 The graph describes potential inputs. Check the actual linked code, generated files, bundled data, third-party notices and corresponding source separately. A clean report alone cannot establish permission to distribute a binary.

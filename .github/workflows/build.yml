@@ -18,6 +18,8 @@ jobs:
     runs-on: ubuntu-24.04-arm
     outputs:
       toolchain: ${{ steps.tools.outputs.toolchain }}
+      inventory: ${{ steps.inventory.outputs.sha256 }}
+      metadata-id: ${{ steps.metadata.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -87,17 +89,18 @@ jobs:
           path: |
             ${{ runner.temp }}/kakuji/cargo/registry/cache
             ${{ runner.temp }}/kakuji/npm/_cacache
-          key: downloads-guest-v1-${{ hashFiles('Cargo.lock', 'guest/init/Cargo.lock', 'tools/kernel-build/Cargo.lock', 'assets/gui/package-lock.json') }}
+          key: downloads-guest-v1-${{ hashFiles('Cargo.lock', 'guest/init/Cargo.lock', 'tools/kernel-build/Cargo.lock', 'tools/release-integrity/Cargo.lock', 'assets/gui/package-lock.json') }}
       - name: Fetch dependencies for the guest and source package
         run: |
           export CARGO_HOME="$RUNNER_TEMP/kakuji/cargo"
           cargo fetch --locked
           cargo fetch --locked --manifest-path tools/kernel-build/Cargo.toml
+          cargo fetch --locked --manifest-path tools/release-integrity/Cargo.toml
           cargo fetch --locked --manifest-path guest/init/Cargo.toml
           npm ci --prefix assets/gui --ignore-scripts --no-audit --no-fund --cache "$RUNNER_TEMP/kakuji/npm" --prefer-offline
       # Publish the matching sources and notices on every run, including
       # runs that only offer binaries as Actions artifacts.
-      - name: '[OFFLINE] Package sources and notices'
+      - name: '[OFFLINE] Fingerprint source, stage the source tree and package notices'
         shell: bash
         run: |
           docker run --rm -i --pull=never --network none --read-only \
@@ -116,6 +119,13 @@ jobs:
               cargo test --manifest-path tools/check-licenses/Cargo.toml --frozen
               cargo run --manifest-path tools/check-licenses/Cargo.toml --frozen -- --strict
               test ! -s tools/check-licenses/pending.txt
+
+              mkdir /scratch/metadata
+              cargo test --frozen --manifest-path tools/release-integrity/Cargo.toml
+              cargo run --release --frozen --manifest-path tools/release-integrity/Cargo.toml -- tree \
+                > /scratch/metadata/tree.json
+              version=$(cargo pkgid --frozen)
+              echo "${version##*@}" > /scratch/metadata/version
 
               # GitHub's generated source archive omits submodules.
               dir=/scratch/source/kakuji
@@ -143,6 +153,7 @@ jobs:
               cd "$dir"
               cargo vendor --frozen --versioned-dirs --sync guest/init/Cargo.toml \
                 --sync tools/kernel-build/Cargo.toml --sync tools/check-licenses/Cargo.toml \
+                --sync tools/release-integrity/Cargo.toml \
                 vendor > vendor-config.toml
               cat vendor-config.toml >> .cargo/config.toml
               # The unmodified Graviola source includes an Apache-only x86-64 file.
@@ -152,7 +163,6 @@ jobs:
               cp "$rust_docs/COPYRIGHT-library.html" LICENSES/rust/
               cp third-party/mingw-w64/COPYING LICENSES/windows/MinGW-w64-COPYING
               cp third-party/mingw-w64/COPYING.MinGW-w64-runtime/COPYING.MinGW-w64-runtime.txt LICENSES/windows/
-              tar -C /scratch/source -cf - kakuji | gzip -1 > /scratch/kakuji-source-with-linux.tar.gz
 
               # Stage the same license tree for every host ZIP.
               notices=/scratch/notices
@@ -193,12 +203,6 @@ jobs:
           OFFLINE
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: ${{ runner.temp }}/kakuji/kakuji-source-with-linux.tar.gz
-          archive: false
-          if-no-files-found: error
-          retention-days: 7
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
           path: ${{ runner.temp }}/kakuji/licenses.tar.gz
           archive: false
           if-no-files-found: error
@@ -225,9 +229,21 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/kakuji/guest
-          key: guest-linux-arm64-v1-${{ steps.guest-inputs.outputs.digest }}
+          key: guest-linux-arm64-v2-${{ steps.guest-inputs.outputs.digest }}
+      - name: Check cached guest files before reuse
+        id: restored
+        if: steps.guest-cache.outputs.cache-hit == 'true'
+        run: |
+          dir="$RUNNER_TEMP/kakuji/guest"
+          if [[ -s "$dir/smoke.tar" && -s "$dir/exfat.ko" ]] &&
+             bash tools/release-integrity/guest.sh "$dir" > "$RUNNER_TEMP/restored.sha256" &&
+             cmp "$RUNNER_TEMP/restored.sha256" "$dir/guest.sha256"; then
+            echo 'verified=true' >> "$GITHUB_OUTPUT"
+          else
+            echo '::warning::Guest inventory mismatch. Building a fresh guest.'
+          fi
       - name: Set up ccache for guest rebuilds
-        if: github.event_name == 'push' && github.ref_type == 'branch' && steps.guest-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref_type == 'branch' && steps.restored.outputs.verified != 'true'
         id: ccache
         shell: bash
         run: |
@@ -247,8 +263,10 @@ jobs:
           restore-keys: ccache-v1-${{ steps.ccache.outputs.scope }}-
       # Keep the isolation boundary visible here. Run Kbuild, Cargo build
       # scripts and the translator in the container with networking off.
+      # The staged source and metadata are awaiting the final kernel config.
+      # Keep both read-only for the duration of this build.
       - name: '[OFFLINE] Build the guest kernel, init and smoke image'
-        if: steps.guest-cache.outputs.cache-hit != 'true'
+        if: steps.restored.outputs.verified != 'true'
         shell: bash
         env:
           USE_CCACHE: ${{ steps.ccache.outcome == 'success' }}
@@ -260,6 +278,8 @@ jobs:
             -v "$PWD:/work:ro" -w /work \
             -v "$PWD/target/guest-init:/work/target/guest-init" \
             -v "$RUNNER_TEMP/kakuji:/scratch" \
+            -v "$RUNNER_TEMP/kakuji/source:/scratch/source:ro" \
+            -v "$RUNNER_TEMP/kakuji/metadata:/scratch/metadata:ro" \
             -v "$(rustc --print sysroot):/rust:ro" \
             -v /usr:/usr:ro -v /etc/alternatives:/etc/alternatives:ro \
             -e PATH=/rust/bin:/usr/lib/llvm-18/bin:/usr/bin:/bin -e HOME=/tmp \
@@ -280,6 +300,9 @@ jobs:
                 /scratch/kernel-build /scratch/guest </dev/null
               # Test the module built alongside this kernel, including on guest cache hits.
               cp /scratch/kernel-build/out/fs/exfat/exfat.ko /scratch/guest/
+              cp /scratch/kernel-build/out/.config /scratch/guest/linux.config
+              cp /scratch/kernel-build/out/include/config/kernel.release /scratch/guest/
+              bash tools/release-integrity/guest.sh /scratch/guest > /scratch/guest/guest.sha256
               if [[ "$USE_CCACHE" == true ]]; then ccache --show-stats; fi
 
               # One static ARM64 program in a Docker save archive.
@@ -292,6 +315,12 @@ jobs:
                       assert_eq!(std::env::consts::ARCH, "aarch64");
                       match std::env::args().nth(1).as_deref() {
                           Some("tar") => println!("guest ready"),
+                          Some("config") => {
+                              let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
+                              assert_eq!(release.trim_end(), std::env::args().nth(2).unwrap());
+                              let mut config = std::fs::File::open("/proc/config.gz").unwrap();
+                              std::io::copy(&mut config, &mut std::io::stdout()).unwrap();
+                          }
                           Some("pipe") => {
                               assert_eq!(std::env::var("SMOKE").unwrap(), "windows");
                               std::fs::write("/probe", b"ok").unwrap();
@@ -313,6 +342,50 @@ jobs:
               tar -cf guest/smoke.tar manifest.json config.json layer.tar
 
           OFFLINE
+      - name: '[OFFLINE] Package matching source with the final kernel configuration'
+        id: inventory
+        shell: bash
+        run: |
+          docker run --rm -i --pull=never --network none --read-only \
+            --cap-drop=ALL --security-opt=no-new-privileges:true \
+            --user "$(id -u):$(id -g)" -v "$PWD:/work:ro" -w /work \
+            -v "$RUNNER_TEMP/kakuji:/scratch" \
+            ubuntu:24.04 bash -euo pipefail -s <<'OFFLINE'
+
+              dir=/scratch/source/kakuji
+              bash tools/release-integrity/guest.sh /scratch/guest > /scratch/metadata/guest.sha256
+              cmp /scratch/guest/guest.sha256 /scratch/metadata/guest.sha256
+              cp /scratch/guest/{format,kernel.release} "$dir/REVISIONS" /scratch/metadata/
+              test ! -e "$dir/kernel/.config"
+              cp /scratch/guest/linux.config "$dir/kernel/.config"
+              tar -C /scratch/source -cf - kakuji | gzip -1 > /scratch/kakuji-source-with-linux.tar.gz
+              tar -xOzf /scratch/kakuji-source-with-linux.tar.gz kakuji/kernel/.config | cmp - /scratch/guest/linux.config
+
+          OFFLINE
+          sha256sum "$RUNNER_TEMP/kakuji/metadata/guest.sha256" | awk '{print "sha256=" $1}' >> "$GITHUB_OUTPUT"
+      - id: source
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ runner.temp }}/kakuji/kakuji-source-with-linux.tar.gz
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
+      - name: Check the uploaded source digest and record the artifact ID
+        env:
+          UPLOAD_ID: ${{ steps.source.outputs.artifact-id }}
+          UPLOAD_DIGEST: ${{ steps.source.outputs.artifact-digest }}
+          GUEST_SHA256: ${{ steps.inventory.outputs.sha256 }}
+        run: |
+          dir="$RUNNER_TEMP/kakuji"
+          bash tools/release-integrity/report.sh "$dir/kakuji-source-with-linux.tar.gz" \
+            "$dir/metadata/REVISIONS" > "$dir/metadata/source.json"
+      - id: metadata
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-metadata
+          path: ${{ runner.temp }}/kakuji/metadata/
+          if-no-files-found: error
+          retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: guest
@@ -368,6 +441,14 @@ jobs:
           name: guest
           path: target/kakuji-artifacts
           digest-mismatch: error
+      - name: Verify the guest inputs before compiling
+        shell: bash
+        env:
+          GUEST_SHA256: ${{ needs.guest.outputs.inventory }}
+        run: |
+          bash tools/release-integrity/guest.sh target/kakuji-artifacts > guest.sha256
+          actual=$(shasum -a 256 guest.sha256 | cut -d' ' -f1)
+          test "$actual" = "$GUEST_SHA256"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: licenses.tar.gz
@@ -581,7 +662,8 @@ jobs:
 
           OFFLINE
       # Upload the actual ZIP before smoke tests, without a second archive.
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - id: zip
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: ${{ runner.temp }}/package/${{ matrix.asset }}.zip
           archive: false
@@ -622,11 +704,16 @@ jobs:
             --user "$(id -u):$(id -g)" --tmpfs /tmp:rw,nosuid,nodev \
             -v "$PWD/$BINARY:/kakuji:ro" \
             -v "$PWD/target/kakuji-artifacts/smoke.tar:/image.tar:ro" \
+            -v "$PWD/target/kakuji-artifacts/linux.config:/linux.config:ro" \
+            -v "$PWD/target/kakuji-artifacts/kernel.release:/kernel.release:ro" \
             -w /tmp -e HOME=/tmp ubuntu:24.04 bash -eu -s <<'OFFLINE'
 
               /kakuji --version
               /kakuji run /image.tar </dev/null >out
               test "$(cat out)" = 'guest ready'
+              /kakuji run /image.tar -- /smoke config "$(cat /kernel.release)" </dev/null > config.gz
+              gzip -dc config.gz > config
+              cmp config /linux.config
               /kakuji prepare < /image.tar > image.kakuji
               status=0
               /kakuji run image.kakuji -- /smoke prepared </dev/null >out 2>err || status=$?
@@ -681,6 +768,20 @@ jobs:
               fi
 
           OFFLINE
+      - name: Record the uploaded ZIP and the tested executable
+        env:
+          UPLOAD_ID: ${{ steps.zip.outputs.artifact-id }}
+          UPLOAD_DIGEST: ${{ steps.zip.outputs.artifact-digest }}
+          GUEST_SHA256: ${{ needs.guest.outputs.inventory }}
+        run: |
+          bash tools/release-integrity/report.sh "$RUNNER_TEMP/package/$ASSET.zip" \
+            "unpacked/$ASSET/REVISIONS" "$BINARY" > result.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: platform-${{ matrix.asset }}
+          path: result.json
+          if-no-files-found: error
+          retention-days: 7
 
   windows-smoke:
     name: Boot the guest on ${{ matrix.runner }}
@@ -767,34 +868,210 @@ jobs:
             Remove-NetFirewallRule -Name $rule.Name
           }
 
+  integrity:
+    name: Assemble the release manifest
+    needs: [guest, build, windows-smoke, tests]
+    runs-on: ubuntu-24.04-arm
+    outputs:
+      asset-ids: ${{ steps.collect.outputs.ids }},${{ steps.sums.outputs.artifact-id }},${{ steps.manifest.outputs.artifact-id }}
+      subjects-id: ${{ steps.subjects.outputs.artifact-id }}
+      subjects-sha256: ${{ steps.collect.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          # An empty filter would download every artifact. Require an ID.
+          artifact-ids: ${{ needs.guest.outputs.metadata-id || 'missing-id' }}
+          path: metadata
+          digest-mismatch: error
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: platform-*
+          path: platforms
+          digest-mismatch: error
+      - name: Fetch the locked dependencies for the release tool
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          CARGO_HOME="$RUNNER_TEMP/collector/cargo" cargo fetch --locked --manifest-path tools/release-integrity/Cargo.toml
+          docker pull ubuntu:24.04
+      - name: '[OFFLINE] Check the complete set of results and prepare the signing inputs'
+        id: collect
+        env:
+          GUEST_SHA256: ${{ needs.guest.outputs.inventory }}
+        run: |
+          out="$RUNNER_TEMP/collector/out"
+          mkdir "$out"
+          docker run --rm -i --pull=never --network none --read-only \
+            --cap-drop=ALL --security-opt=no-new-privileges:true \
+            --user "$(id -u):$(id -g)" --tmpfs /tmp:rw,nosuid,nodev \
+            -v "$PWD:/work:ro" -w /work -v "$RUNNER_TEMP/collector:/scratch" \
+            -v "$(rustc --print sysroot):/rust:ro" -v /usr:/usr:ro -v /etc/alternatives:/etc/alternatives:ro \
+            -e PATH=/rust/bin:/usr/bin:/bin -e HOME=/tmp -e RUST_VERSION="$RUSTUP_TOOLCHAIN" \
+            -e GITHUB_REPOSITORY -e GITHUB_REF -e GITHUB_SHA -e GITHUB_RUN_ID -e GITHUB_RUN_ATTEMPT -e GUEST_SHA256 \
+            -e CARGO_HOME=/scratch/cargo -e CARGO_NET_OFFLINE=true \
+            -e CARGO_TARGET_DIR=/scratch/target -e CARGO_BUILD_BUILD_DIR=/scratch/build \
+            ubuntu:24.04 cargo run --frozen --manifest-path tools/release-integrity/Cargo.toml -- \
+              collect metadata platforms /scratch/out
+          ids=$(cat "$out/artifact-ids")
+          [[ "$ids" =~ ^[1-9][0-9]*(,[1-9][0-9]*){5}$ ]]
+          echo "ids=$ids" >> "$GITHUB_OUTPUT"
+          sha256sum "$out/subjects.sha256" | awk '{print "sha256=" $1}' >> "$GITHUB_OUTPUT"
+      - id: sums
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ runner.temp }}/collector/out/SHA256SUMS
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
+      - id: manifest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ runner.temp }}/collector/out/kakuji-release-integrity.yaml
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
+      - id: subjects
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ runner.temp }}/collector/out/subjects.sha256
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
+      - name: Check the raw uploads before handing off to the signer
+        shell: bash
+        env:
+          SUMS: ${{ steps.sums.outputs.artifact-digest }}
+          MANIFEST: ${{ steps.manifest.outputs.artifact-digest }}
+          SUBJECTS: ${{ steps.subjects.outputs.artifact-digest }}
+        run: |
+          cd "$RUNNER_TEMP/collector/out"
+          {
+            printf '%s  SHA256SUMS\n' "${SUMS#sha256:}"
+            printf '%s  kakuji-release-integrity.yaml\n' "${MANIFEST#sha256:}"
+            printf '%s  subjects.sha256\n' "${SUBJECTS#sha256:}"
+          } | sha256sum --strict --check -
+
+  # Keep signing isolated. No checkout, build scripts or candidate executables.
+  # Require a nonempty ID even if a job output was suppressed. An empty
+  # artifact-ids input tells download-artifact to download everything.
+  attest:
+    name: Attest the distribution and installed executables
+    if: github.event_name == 'push'
+    needs: integrity
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      url: ${{ steps.sign.outputs.attestation-url }}
+      subjects-sha256: ${{ needs.integrity.outputs.subjects-sha256 }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.integrity.outputs.subjects-id || 'missing-id' }}
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Require exactly the expected subjects before signing
+        shell: bash
+        env:
+          EXPECTED: ${{ needs.integrity.outputs.subjects-sha256 }}
+        run: |
+          [[ "$EXPECTED" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  subjects.sha256\n' "$EXPECTED" | sha256sum --strict --check -
+          platforms=(kakuji-linux-arm64 kakuji-linux-x86_64 kakuji-macos-arm64
+                     kakuji-windows-x86_64 kakuji-windows-arm64)
+          {
+            printf '%s.zip\n' "${platforms[@]}"
+            printf '%s\n' kakuji-source-with-linux.tar.gz SHA256SUMS kakuji-release-integrity.yaml
+            for platform in "${platforms[@]}"; do
+              binary=kakuji
+              if [[ "$platform" == kakuji-windows-* ]]; then binary=kakuji.exe; fi
+              echo "$platform/$binary"
+            done
+          } > expected
+          LC_ALL=C awk 'length($1) == 64 && /^[0-9a-f]+  [a-zA-Z0-9_.\/-]+$/ {print $2; next} {exit 1}' subjects.sha256 | diff -u expected -
+      - id: sign
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: subjects.sha256
+          create-storage-record: false
+      - name: Check the returned bundle and summary URL
+        shell: bash
+        env:
+          BUNDLE: ${{ steps.sign.outputs.bundle-path }}
+          URL: ${{ steps.sign.outputs.attestation-url }}
+        run: |
+          [[ "$URL" =~ ^https://github\.com/"$GITHUB_REPOSITORY"/attestations/[1-9][0-9]*$ ]]
+          jq -er '.dsseEnvelope.payload | @base64d | fromjson | .subject[] | .digest.sha256 + "  " + .name' \
+            "$BUNDLE" | LC_ALL=C sort > signed
+          LC_ALL=C sort subjects.sha256 | diff -u signed -
+          cp "$BUNDLE" attestation.bundle.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: attestation-${{ github.run_attempt }}
+          path: attestation.bundle.json
+          if-no-files-found: error
+          retention-days: 7
+
   release:
     name: Create GitHub Release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [build, windows-smoke, tests]
+    needs: [integrity, attest]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: kakuji-*
+          artifact-ids: ${{ needs.integrity.outputs.asset-ids || 'missing-id' }}
           path: dist
           merge-multiple: true
           skip-decompress: true
           digest-mismatch: error
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.integrity.outputs.subjects-id || 'missing-id' }}
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Recheck all eight release assets against the signed list
+        shell: bash
+        env:
+          EXPECTED: ${{ needs.attest.outputs.subjects-sha256 }}
+        run: |
+          [[ "$EXPECTED" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  subjects.sha256\n' "$EXPECTED" | sha256sum --strict --check -
+          head -n 8 subjects.sha256 > assets.sha256
+          cut -c 67- assets.sha256 | LC_ALL=C sort > expected
+          find dist -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort | diff -u expected -
+          cd dist
+          sha256sum --strict --check ../assets.sha256
       - name: Publish exact version tags and keep suffixed tags as drafts
         working-directory: dist
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
+          ATTESTATION_URL: ${{ needs.attest.outputs.url }}
         run: |
-          assets=(kakuji-linux-arm64.zip kakuji-linux-x86_64.zip kakuji-macos-arm64.zip
-                  kakuji-windows-x86_64.zip kakuji-windows-arm64.zip kakuji-source-with-linux.tar.gz)
-          sha256sum "${assets[@]}" > SHA256SUMS
+          [[ "$ATTESTATION_URL" =~ ^https://github\.com/"$GITHUB_REPOSITORY"/attestations/[1-9][0-9]*$ ]]
+          mapfile -t assets < ../expected
+          test "${#assets[@]}" = 8
           options=(--draft)
           if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             options=()
           fi
+          # Never append to an existing release, even a draft left by a partial upload.
+          gh api --paginate 'repos/{owner}/{repo}/releases?per_page=100' --jq '.[].tag_name' > ../published
+          if grep -Fxq -- "$TAG" ../published; then
+            echo "Release $TAG already exists. Review run $GITHUB_RUN_ID before retrying." >&2
+            exit 1
+          fi
+          encoded=$(jq -rn --arg tag "$TAG" '$tag | @uri')
+          commit=$(gh api "repos/{owner}/{repo}/commits/tags%2F$encoded" --jq .sha)
+          test "$commit" = "$GITHUB_SHA"
           gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes \
-            "${options[@]}" "${assets[@]}" SHA256SUMS
+            --notes "[Build Attestation]($ATTESTATION_URL)" "${options[@]}" "${assets[@]}"

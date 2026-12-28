@@ -1,0 +1,122 @@
+# Example only. Placeholder IDs, byte counts and digests are not evidence.
+# Verify the real manifest with independently chosen expectations before use.
+schema_version: 1
+kind: kakuji_release_integrity
+version: "0.3.2-dev"
+release_tag: null
+source:
+  repository: "https://github.com/nwtgck/kakuji"
+  ref: "refs/heads/develop"
+  commit: "<commit>"
+  tree_fingerprint:
+    algorithm: sha256
+    scheme: kakuji-git-tree-sha256-v1
+    value: "<sha256>"
+    reproduce: |
+      # Run from a reviewed checkout of the expected commit with submodules.
+      cargo run --release --locked --manifest-path tools/release-integrity/Cargo.toml -- fingerprint
+  submodules:
+    - path: kernel/linux
+      commit: "<linux-commit>"
+      tree_sha256: "<sha256>"
+    - path: third-party/crosvm
+      commit: "<crosvm-commit>"
+      tree_sha256: "<sha256>"
+    - path: third-party/graviola
+      commit: "<graviola-commit>"
+      tree_sha256: "<sha256>"
+build:
+  workflow: .github/workflows/build.yml
+  run_id: "<run-id>"
+  attempt: 1
+  toolchain:
+    rust: "1.100.1"
+    mingw_w64_commit: "<mingw-w64-commit>"
+guest:
+  architecture: aarch64
+  format: "linux-aarch64-machine-v39"
+  linux:
+    release: "<kernel.release>"
+    source: kernel/linux
+    config_path: kakuji/kernel/.config
+    config_sha256: "<sha256>"
+  inputs_sha256:
+    board-el2.dtb: "<sha256>"
+    board-kvm-v2.dtb: "<sha256>"
+    board-kvm-v3.dtb: "<sha256>"
+    board.dtb: "<sha256>"
+    format: "<sha256>"
+    guest-init: "<sha256>"
+    kernel.rs: "<sha256>"
+    linux.bin: "<sha256>"
+    observation.rs: "<sha256>"
+    operands.bin: "<sha256>"
+    sites.bin: "<sha256>"
+artifacts:
+  - name: kakuji-linux-arm64.zip
+    target: aarch64-unknown-linux-musl
+    size: 0
+    sha256: "<sha256>"
+    corresponding_source: kakuji-source-with-linux.tar.gz
+    executable:
+      path: kakuji-linux-arm64/kakuji
+      size: 0
+      sha256: "<sha256>"
+  - name: kakuji-linux-x86_64.zip
+    target: x86_64-unknown-linux-musl
+    size: 0
+    sha256: "<sha256>"
+    corresponding_source: kakuji-source-with-linux.tar.gz
+    executable:
+      path: kakuji-linux-x86_64/kakuji
+      size: 0
+      sha256: "<sha256>"
+  - name: kakuji-macos-arm64.zip
+    target: aarch64-apple-darwin
+    size: 0
+    sha256: "<sha256>"
+    corresponding_source: kakuji-source-with-linux.tar.gz
+    executable:
+      path: kakuji-macos-arm64/kakuji
+      size: 0
+      sha256: "<sha256>"
+  - name: kakuji-windows-x86_64.zip
+    target: x86_64-pc-windows-gnullvm
+    size: 0
+    sha256: "<sha256>"
+    corresponding_source: kakuji-source-with-linux.tar.gz
+    executable:
+      path: kakuji-windows-x86_64/kakuji.exe
+      size: 0
+      sha256: "<sha256>"
+  - name: kakuji-windows-arm64.zip
+    target: aarch64-pc-windows-gnullvm
+    size: 0
+    sha256: "<sha256>"
+    corresponding_source: kakuji-source-with-linux.tar.gz
+    executable:
+      path: kakuji-windows-arm64/kakuji.exe
+      size: 0
+      sha256: "<sha256>"
+  - name: kakuji-source-with-linux.tar.gz
+    size: 0
+    sha256: "<sha256>"
+  - name: SHA256SUMS
+    size: 0
+    sha256: "<sha256>"
+verification:
+  attestation: |
+    gh attestation verify kakuji-release-integrity.yaml \
+      --repo nwtgck/kakuji \
+      --signer-workflow nwtgck/kakuji/.github/workflows/build.yml \
+      --source-ref "${EXPECTED_REF:?}" --source-digest "${EXPECTED_COMMIT:?}" \
+      --deny-self-hosted-runners
+  artifacts: |
+    # Only use the digest and commands from the authenticated manifest.
+    printf '%s  SHA256SUMS\n' '<sha256>' | sha256sum --strict --check - &&
+      sha256sum --strict --check SHA256SUMS
+  linux_config: |
+    # Require the exact config digest from the authenticated manifest.
+    set -o pipefail
+    tar -xOzf kakuji-source-with-linux.tar.gz kakuji/kernel/.config |
+      sha256sum | grep -Fx '<sha256>  -'
