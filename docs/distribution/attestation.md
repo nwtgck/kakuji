@@ -11,10 +11,13 @@ gh attestation verify ./kakuji --repo nwtgck/kakuji \
   --deny-self-hosted-runners
 ```
 
-Both branch and release builds can pass this check. To require a particular
-release, obtain the expected tag and full commit ID independently of the
-download. Set `EXPECTED_REF` to the full ref such as `refs/tags/vX.Y.Z` and
-`EXPECTED_COMMIT` to the commit ID. In Bash, run
+Both branch and release builds can pass this check. Builds started with
+**Run workflow** (`workflow_dispatch`) do not issue attestations. Identical
+files can still match an attestation from another run.
+
+To require a particular release, obtain the expected tag and full commit ID
+independently of the download. Set `EXPECTED_REF` to a full ref such as
+`refs/tags/vX.Y.Z` and `EXPECTED_COMMIT` to the commit ID. In Bash, run
 
 ```bash
 gh attestation verify ./kakuji --repo nwtgck/kakuji \
@@ -33,7 +36,8 @@ check makes no guarantee about software safety or reproducible builds.
 1. Download `kakuji-release-integrity.yaml` from the same release. Verify it
    with the command above, replacing `./kakuji` with the YAML file.
 2. Compare the SHA-256 of `SHA256SUMS` with its entry in the verified
-   [manifest](attestation-example.yaml). In a directory containing the five
+   `kakuji-release-integrity.yaml`. The [example manifest](attestation-example.yaml)
+   only illustrates the format. In a directory containing the five
    ZIPs and `kakuji-source-with-linux.tar.gz`, run
    `sha256sum --strict --check SHA256SUMS` on Linux or
    `shasum -a 256 -c SHA256SUMS` on macOS.

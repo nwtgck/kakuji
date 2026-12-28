@@ -101,7 +101,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn create() -> io::Result<Self> {
+    fn create(repo: &str) -> io::Result<Self> {
         let root = tempfile::tempdir()?;
         let dir = root.path();
         fs::create_dir(dir.join("platforms"))?;
@@ -139,7 +139,7 @@ impl Fixture {
         assert!(inventory.status.success());
         fs::write(dir.join("guest.sha256"), &inventory.stdout)?;
         let run = Run {
-            repo: "nwtgck/kakuji".into(),
+            repo: repo.into(),
             git_ref: "refs/heads/test\"branch".into(),
             commit: id,
             id: "42".into(),
@@ -180,7 +180,7 @@ impl Fixture {
 
 #[test]
 fn checksums_link_the_manifest_to_the_source_and_unpacked_executables() -> io::Result<()> {
-    let fixture = Fixture::create()?;
+    let fixture = Fixture::create("nwtgck/kakuji")?;
     fixture.assemble()?;
     let dir = fixture.root.path();
     let sums = fs::read_to_string(dir.join("SHA256SUMS"))?;
@@ -203,8 +203,24 @@ fn checksums_link_the_manifest_to_the_source_and_unpacked_executables() -> io::R
 }
 
 #[test]
+fn fork_manifest_keeps_the_official_verification_example() -> io::Result<()> {
+    fn attestation(yaml: &str) -> &str {
+        let (_, verification) = yaml.split_once("verification:\n").unwrap();
+        verification.split_once("  artifacts: |").unwrap().0
+    }
+
+    let fixture = Fixture::create("example-owner/kakuji")?;
+    fixture.assemble()?;
+    let yaml = fs::read_to_string(fixture.root.path().join(MANIFEST))?;
+    assert!(yaml.contains("repository: \"https://github.com/example-owner/kakuji\""));
+    let example = include_str!("../../../docs/distribution/attestation-example.yaml");
+    assert_eq!(attestation(&yaml), attestation(example));
+    Ok(())
+}
+
+#[test]
 fn reject_mixed_attempts_with_different_inputs_and_inconsistent_uploads() -> io::Result<()> {
-    let fixture = Fixture::create()?;
+    let fixture = Fixture::create("nwtgck/kakuji")?;
     let dir = fixture.root.path();
     let result = dir.join("platforms/platform-kakuji-linux-arm64/result.json");
     let good: Value = read_json(&result)?;
@@ -237,7 +253,7 @@ fn reject_mixed_attempts_with_different_inputs_and_inconsistent_uploads() -> io:
 
 #[test]
 fn reject_changed_guest_metadata() -> io::Result<()> {
-    let fixture = Fixture::create()?;
+    let fixture = Fixture::create("nwtgck/kakuji")?;
     for name in [
         "kernel.release",
         "format",

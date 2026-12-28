@@ -115,6 +115,7 @@ guest:
     sha256: "{checksum}"
 verification:
   attestation: |
+    # For signed builds from nwtgck/kakuji only. Manual runs do not sign artifacts.
     gh attestation verify kakuji-release-integrity.yaml \
       --repo nwtgck/kakuji \
       --signer-workflow nwtgck/kakuji/.github/workflows/build.yml \

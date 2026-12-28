@@ -430,6 +430,7 @@ jobs:
       TARGET: ${{ matrix.target }}
       ASSET: ${{ matrix.asset }}
       EXECUTABLE: ${{ matrix.windows && 'kakuji.exe' || 'kakuji' }}
+      GUIDE_URL: https://github.com/${{ github.repository }}/blob/${{ github.sha }}/docs/distribution/attestation.md
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -622,14 +623,15 @@ jobs:
             -v "$PWD/licenses.tar.gz:/input/licenses.tar.gz:ro" \
             -v "$RUNNER_TEMP/package:/output" -w /output \
             -e PATH=/usr/bin:/bin -e HOME=/tmp -e ASSET \
-            -e EXECUTABLE -e RELEASE=/release -e README=/input/README.txt -e NOTICES=/input/licenses.tar.gz \
+            -e EXECUTABLE -e RELEASE=/release -e GUIDE_URL -e README=/input/README.txt -e NOTICES=/input/licenses.tar.gz \
             ubuntu:24.04 bash -eu -s <<'OFFLINE'
 
               binary="$RELEASE/$EXECUTABLE"
               test -f "$binary" && test ! -L "$binary" || exit 1
               mkdir "$ASSET"
               install -m 0755 "$binary" "$ASSET/$EXECUTABLE"
-              cp "$README" "$ASSET/README.txt"
+              sed "s|docs/distribution/attestation\.md|$GUIDE_URL|" "$README" > "$ASSET/README.txt"
+              grep -Fq "$GUIDE_URL" "$ASSET/README.txt"
               tar -xzf "$NOTICES" -C "$ASSET"
               zip -qr "$ASSET.zip" "$ASSET"
 
@@ -643,7 +645,7 @@ jobs:
           scratch=$(pwd -P)
           env -i PATH=/usr/bin:/bin HOME="$scratch" TMPDIR="$scratch" ASSET="$ASSET" \
             RELEASE="$RUNNER_TEMP/kakuji/target/$TARGET/release" \
-            README="$GITHUB_WORKSPACE/docs/distribution/README.txt" NOTICES="$GITHUB_WORKSPACE/licenses.tar.gz" \
+            GUIDE_URL="$GUIDE_URL" README="$GITHUB_WORKSPACE/docs/distribution/README.txt" NOTICES="$GITHUB_WORKSPACE/licenses.tar.gz" \
             /usr/bin/sandbox-exec -D "SCRATCH=$scratch" -p '
               (version 1)
               (allow default)
@@ -656,7 +658,8 @@ jobs:
               test -f "$binary" && test ! -L "$binary" || exit 1
               mkdir "$ASSET"
               install -m 0755 "$binary" "$ASSET/kakuji"
-              cp "$README" "$ASSET/README.txt"
+              sed "s|docs/distribution/attestation\.md|$GUIDE_URL|" "$README" > "$ASSET/README.txt"
+              grep -Fq "$GUIDE_URL" "$ASSET/README.txt"
               tar -xzf "$NOTICES" -C "$ASSET"
               zip -qr "$ASSET.zip" "$ASSET"
 
@@ -1070,8 +1073,12 @@ jobs:
             echo "Release $TAG already exists. Review run $GITHUB_RUN_ID before retrying." >&2
             exit 1
           fi
-          encoded=$(jq -rn --arg tag "$TAG" '$tag | @uri')
-          commit=$(gh api "repos/{owner}/{repo}/commits/tags%2F$encoded" --jq .sha)
-          test "$commit" = "$GITHUB_SHA"
+          # The commits API accepts refs/tags/<name>, but can reject tags/<name> with 422.
+          encoded_ref=$(jq -rn --arg ref "$GITHUB_REF" '$ref | @uri')
+          commit=$(gh api "repos/{owner}/{repo}/commits/$encoded_ref" --jq .sha)
+          if [[ "$commit" != "$GITHUB_SHA" ]]; then
+            echo "The release tag no longer points to the signed commit." >&2
+            exit 1
+          fi
           gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes \
             --notes "[Build Attestation]($ATTESTATION_URL)" "${options[@]}" "${assets[@]}"
