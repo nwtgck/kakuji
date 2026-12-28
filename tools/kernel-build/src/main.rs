@@ -152,7 +152,7 @@ fn main() -> BuildResult<()> {
         fs::rename(scratch.path().join(name), artifacts.join(name))?;
     }
     command::compile_guest_init(&repo, &artifacts.join("guest-init"))?;
-    fs::write(artifacts.join("format"), "linux-aarch64-machine-v37\n")?;
+    fs::write(artifacts.join("format"), "linux-aarch64-machine-v39\n")?;
     fs::rename(&artifacts, &output)?;
     println!("{}", output.display());
     Ok(())

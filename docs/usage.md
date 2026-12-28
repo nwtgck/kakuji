@@ -76,7 +76,7 @@ Changes persist even when the command fails. Let the guest shut down cleanly. Fo
 
 `--in-place` requires a raw ext4 or Btrfs file, including with `--idle`. It cannot be combined with `--image`, `--disk`, `--disk-fs` or `--disk-file`. Kakuji never creates or resizes the source file.
 
-With outbound networking enabled, Kakuji temporarily mounts its DNS settings over the guest's `/etc/resolv.conf`. If that path is a symbolic link, its target must already exist as a regular file. Repair a broken link before using `--in-place` or `--disk-file` with `--allow-net` or `--allow-net-all`.
+With outbound networking enabled, Kakuji temporarily mounts its DNS settings over the guest's `/etc/resolv.conf`. If that path is a symbolic link, its target must already exist as a regular file. Repair a broken link before using `--in-place` or `--disk-file` with any outbound permission.
 
 ## Prepared images
 
@@ -360,16 +360,34 @@ Existing host files appear to belong to root in the guest. On Linux hosts with e
 
 ## Outbound network access
 
-Outbound connections are denied by default. Guest loopback at `127.0.0.1` stays inside the guest unless a port is explicitly forwarded to the host. Use `--allow-net` to permit outbound TCP by IPv4 address, IPv4 CIDR, hostname, or hostname wildcard. Each rule can end with a destination port. Multiple rules are combined, and `--allow-net-all` allows all supported outbound TCP destinations.
+Outbound traffic is denied by default. Guest loopback at `127.0.0.1` stays inside the guest unless a port is explicitly forwarded to the host.
+
+Use `--allow-tcp` or `--allow-udp` to permit just one protocol. Use `--allow-net` for all supported protocols and `--allow-net-all` for all protocols and destinations. Both currently allow TCP and UDP. **Even a patch release may add protocols to these two options.**
+
+Each destination can be a hostname, hostname wildcard, IPv4 address or IPv4 CIDR, optionally followed by `:PORT`. Repeat or combine rules to grant additional access. A narrower rule never revokes an earlier grant.
 
 ```bash
-kakuji run --allow-net example.com:443 --allow-net '*.example.org:443' ./app.tar
-kakuji run --allow-net 192.168.1.10 --allow-net 192.168.2.0/24:8080 ./app.tar
+kakuji run --allow-net example.com:443 --allow-net '**.example.com:443' ./app.tar
+kakuji run --allow-tcp 192.168.1.10 --allow-udp 192.168.2.0/24:123 ./app.tar
 ```
 
-A wildcard matches subdomains at any depth and excludes the domain itself. Kakuji resolves permitted names on the host when connecting. Allowing a name such as `localhost` can give the guest access to host services. Rules apply to the TCP destination and port. Use an explicit port forward to reach a host UDP endpoint.
+Quote wildcards so the shell passes them to Kakuji. The patterns follow the convention used by [Docker Sandboxes](https://docs.docker.com/reference/cli/sbx/policy/allow/network/).
+
+| Pattern | `example.com` | `api.example.com` | `v2.api.example.com` |
+| --- | --- | --- | --- |
+| `example.com` | Yes | No | No |
+| `*.example.com` | No | Yes | No |
+| `**.example.com` | No | Yes | Yes |
+
+Use `*.` for exactly one level and `**.` for one or more levels. To include the domain itself, add it separately as in the first example.
+
+`--allow-net '**'` is equivalent to `--allow-net-all`. Both allow hostnames and IPv4 addresses. Use `--allow-tcp '**'` for TCP to all destinations or `--allow-udp '**:443'` for UDP to port 443 across all destinations. A bare `*` is an error.
+
+Kakuji gives the guest a local IPv4 alias for each permitted name. It checks the name, protocol and port together before resolving the name on the host. Allowing a name such as `localhost` can give the guest access to host services.
 
 Port forwarding and outbound TCP share up to 256 simultaneous TCP connections per guest. Low file descriptor limits can reduce this number. Connections between programs inside the guest do not use the relay.
+
+Outbound UDP tracks up to 64 guest socket and destination pairs per guest. Reply routes expire after 60 seconds of inactivity. Only the selected peer can send replies. With standard IPv4 headers the relay accepts payloads up to 65,503 bytes from the guest and 65,507 bytes in reply. Larger datagrams are dropped. The network or host OS may impose smaller limits.
 
 ## Port forwarding
 
@@ -644,7 +662,7 @@ Each record includes the elapsed time in microseconds (`elapsed_us`) and one of 
 - `socket.unsupported_family` records the requested address family, socket type and protocol when `socket` returns `EAFNOSUPPORT`.
 - `socket.unsupported_option` records the operation, level and option number when `getsockopt` or `setsockopt` returns `ENOPROTOOPT`. The option value stays private.
 - `cpu.exception` records an undefined instruction, breakpoint or alignment fault. Linux decides how to handle the exception. The program may continue running.
-- `network.denied` records a DNS lookup or TCP connection rejected by an outbound permission rule. With outbound access disabled, requests stay inside the guest and produce no such event. A connection that fails after authorization also produces no such event.
+- `network.denied` records a DNS lookup, TCP connection or UDP datagram rejected by an outbound permission rule. With outbound access disabled, requests stay inside the guest and produce no such event. Failures after authorization also produce no such event.
 
 The guest process and thread IDs (`pid` and `tid`) are available for syscall, socket and CPU events. Both are `null` for network denials and the host sandbox record.
 

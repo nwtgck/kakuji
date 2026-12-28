@@ -59,7 +59,7 @@ impl Message {
         });
     }
 
-    fn rule(&mut self, chain: &[u8], action: impl FnOnce(&mut Self)) {
+    fn rule(&mut self, chain: &[u8], protocol: u8, action: impl FnOnce(&mut Self)) {
         const APPEND: u16 = 0x800;
         self.push(NEW_RULE, CREATE | APPEND, false, IPV4, |rule| {
             rule.attr(1, TABLE);
@@ -67,7 +67,7 @@ impl Message {
             rule.nested(4, |expressions| {
                 // Only the synthetic uplink uses this source. Local traffic,
                 // including all of 127/8 and explicit --port mappings, stays local.
-                expressions.compare(9, &[6], false);
+                expressions.compare(9, &[protocol], false);
                 expressions.compare(12, &super::GATEWAY.octets(), false);
                 expressions.compare(16, &[127], true);
                 expressions.compare(16, &super::GATEWAY.octets(), true);
@@ -84,7 +84,12 @@ pub(super) fn install(port: u16) -> io::Result<()> {
     // Hold the initial SYN after connection tracking but before redirection.
     request.chain(DIAL, b"filter\0", -110);
     request.chain(CHAIN, b"nat\0", -100);
-    request.rule(DIAL, |expressions| {
+    request.rule(DIAL, super::UDP, |expressions| {
+        expressions.expression(b"queue\0", |data| {
+            data.attr(1, &super::queue::DATAGRAMS.to_be_bytes())
+        });
+    });
+    request.rule(DIAL, super::TCP, |expressions| {
         expressions.expression(b"meta\0", |data| {
             data.number(1, REGISTER);
             data.number(2, 3); // NFT_META_MARK
@@ -92,7 +97,7 @@ pub(super) fn install(port: u16) -> io::Result<()> {
         expressions.cmp(&super::queue::DENIED.to_ne_bytes(), false);
         expressions.expression(b"reject\0", |data| data.number(1, 1)); // NFT_REJECT_TCP_RST
     });
-    request.rule(DIAL, |expressions| {
+    request.rule(DIAL, super::TCP, |expressions| {
         expressions.expression(b"payload\0", |data| {
             data.number(1, REGISTER);
             data.number(2, 2); // NFT_PAYLOAD_TRANSPORT_HEADER
@@ -107,9 +112,11 @@ pub(super) fn install(port: u16) -> io::Result<()> {
             data.nested(5, |v| v.attr(1, &[0]));
         });
         expressions.cmp(&[2], false);
-        expressions.expression(b"queue\0", |data| data.attr(1, &0u16.to_be_bytes()));
+        expressions.expression(b"queue\0", |data| {
+            data.attr(1, &super::queue::SYN.to_be_bytes())
+        });
     });
-    request.rule(CHAIN, |expressions| {
+    request.rule(CHAIN, super::TCP, |expressions| {
         expressions.expression(b"immediate\0", |data| {
             data.number(1, REGISTER);
             data.nested(2, |value| value.attr(1, &port.to_be_bytes()));

@@ -1,4 +1,4 @@
-//! Host side of explicit port mappings and opt-in outbound TCP.
+//! Host side of explicit port mappings and opt-in outbound TCP and UDP.
 use super::tcp;
 use crate::host::{HostError, HostResult};
 use crate::network::{Direction, NetworkPolicy, Transport};
@@ -30,6 +30,18 @@ pub(super) fn open(
             .max(1);
     }
     let (launcher, worker) = Channel::pair()?;
+    for endpoint in [&launcher, &worker] {
+        // A smaller Unix socket buffer can split one frame across several
+        // guest polls. Keep larger defaults and tolerate OS-specific caps.
+        use rustix::net::sockopt;
+        let window = usize::from(relay::WINDOW) * relay::DATA_FRAME;
+        if sockopt::socket_send_buffer_size(endpoint).is_ok_and(|size| size < window) {
+            let _ = sockopt::set_socket_send_buffer_size(endpoint, window);
+        }
+        if sockopt::socket_recv_buffer_size(endpoint).is_ok_and(|size| size < window) {
+            let _ = sockopt::set_socket_recv_buffer_size(endpoint, window);
+        }
+    }
     std::thread::Builder::new()
         .name("kakuji-ports".into())
         .spawn(move || {

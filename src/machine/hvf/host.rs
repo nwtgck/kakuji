@@ -1,5 +1,6 @@
 //! Exactly one thread owns the vCPU. It also performs all device DMA, only
 //! between calls to run(). The helper thread can only interrupt the vCPU.
+use super::wake::{IO_INTERVAL, Wake};
 use super::{Psci, Transfer, Trap, debug_lock_resume_pc, idle_wait, psci, trap};
 use crate::machine::aarch64::{Diagnostics, ENTRY, Interpreter, RAM};
 use crate::machine::console::Console;
@@ -9,14 +10,9 @@ use applevisor::gic::{GicConfig, GicIntId, GicRedistributorReg};
 use applevisor::vcpu::{ExitReason, Reg, SysReg, Vcpu, VcpuExitException};
 use applevisor::vm::{GicEnabled, VirtualMachine, VirtualMachineConfig, VirtualMachineInstance};
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
-// A CPU-bound guest can spend an unbounded time in hv_vcpu_run without
-// touching any virtual device. Check input, control and host notifications
-// on this cadence even then. VM exits can be much more frequent during I/O.
-const IO_INTERVAL: Duration = Duration::from_millis(4);
 const VIRTUAL_TIMER: u32 = 27;
 
 pub(in crate::machine) struct Cpu {
@@ -149,6 +145,37 @@ enum Next {
 }
 
 impl Cpu {
+    fn run(&mut self, machine: &mut Interpreter, wake: &Wake) -> Result<Next, Stop> {
+        if !wake.begin_run(|| {
+            machine
+                .console
+                .as_ref()
+                .expect("attached at boot")
+                .network_can_receive(RAM, &mut machine.bytes)
+        })? {
+            return Ok(Next::Poll(Duration::ZERO));
+        }
+        let result = self.vcpu.run();
+        wake.end_run();
+        result.map_err(runtime("Running the vCPU"))?;
+        let exit = self.vcpu.get_exit_info();
+        if self.timer_masked && self.timer_control()? & 7 != 5 {
+            self.vcpu
+                .set_vtimer_mask(false)
+                .map_err(runtime("Rearming the virtual timer"))?;
+            self.timer_masked = false;
+        }
+        match exit.reason {
+            ExitReason::CANCELED => Ok(Next::Poll(Duration::ZERO)),
+            ExitReason::EXCEPTION => self.exception(machine, exit.exception),
+            ExitReason::VTIMER_ACTIVATED => {
+                self.timer_exit()?;
+                Ok(Next::Run)
+            }
+            ExitReason::UNKNOWN => Err(Stop::Hvf(io::Error::other("Unknown vCPU exit"))),
+        }
+    }
+
     fn advance(&self) -> Result<(), Stop> {
         let pc = self.vcpu.get_reg(Reg::PC).map_err(runtime("Reading PC"))?;
         self.vcpu
@@ -316,28 +343,28 @@ impl Interpreter {
         mut cpu: Cpu,
     ) -> Result<u8, Stop> {
         self.clock = Some(Instant::now());
+        let input = console
+            .network_input()
+            .map(|stream| move || stream.wait(IO_INTERVAL));
         self.console = Some(console);
         diagnostics.ready();
-        let running = AtomicBool::new(false);
+        let wake = Wake::default();
         let vm = cpu.vm.clone();
         let handles = [cpu.vcpu.get_handle()];
-        let active = &running;
+        let active = &wake;
         std::thread::scope(|scope| {
-            let (stop, shutdown) = channel::<()>();
-            let wake = std::thread::Builder::new()
+            let (resume, waiting) = sync_channel(1);
+            let helper = std::thread::Builder::new()
                 .spawn_scoped(scope, move || {
-                    while let Err(RecvTimeoutError::Timeout) = shutdown.recv_timeout(IO_INTERVAL) {
-                        if active.load(Ordering::Acquire) {
-                            vm.vcpus_exit(&handles)
-                                .map_err(runtime("Interrupting the running vCPU"))?;
-                        }
-                    }
-                    Ok::<_, Stop>(())
+                    active.watch(input, waiting, || {
+                        vm.vcpus_exit(&handles)
+                            .map_err(runtime("Interrupting the running vCPU"))
+                    })
                 })
                 .map_err(Stop::Hvf)?;
-            let result = self.run_hvf(&mut cpu, diagnostics, &running, &wake);
-            drop(stop);
-            match wake.join() {
+            let result = self.run_hvf(&mut cpu, diagnostics, &wake, &resume, &helper);
+            drop(resume);
+            match helper.join() {
                 Ok(Ok(())) => result,
                 Ok(Err(error)) => Err(error),
                 Err(_) => Err(Stop::Hvf(io::Error::other("vCPU wake thread failed"))),
@@ -349,36 +376,16 @@ impl Interpreter {
         &mut self,
         cpu: &mut Cpu,
         diagnostics: &mut Diagnostics,
-        running: &AtomicBool,
-        wake: &std::thread::ScopedJoinHandle<'_, Result<(), Stop>>,
+        wake: &Wake,
+        resume: &SyncSender<()>,
+        helper: &std::thread::ScopedJoinHandle<'_, Result<(), Stop>>,
     ) -> Result<u8, Stop> {
         let mut serviced = Instant::now();
         loop {
-            if wake.is_finished() {
+            if helper.is_finished() {
                 return Err(Stop::Hvf(io::Error::other("vCPU wake thread stopped")));
             }
-            running.store(true, Ordering::Release);
-            let result = cpu.vcpu.run();
-            running.store(false, Ordering::Release);
-            result.map_err(runtime("Running the vCPU"))?;
-            let exit = cpu.vcpu.get_exit_info();
-            if cpu.timer_masked && cpu.timer_control()? & 7 != 5 {
-                cpu.vcpu
-                    .set_vtimer_mask(false)
-                    .map_err(runtime("Rearming the virtual timer"))?;
-                cpu.timer_masked = false;
-            }
-            let next = match exit.reason {
-                ExitReason::CANCELED => Next::Poll(Duration::ZERO),
-                ExitReason::EXCEPTION => cpu.exception(self, exit.exception)?,
-                ExitReason::VTIMER_ACTIVATED => {
-                    cpu.timer_exit()?;
-                    Next::Run
-                }
-                ExitReason::UNKNOWN => {
-                    return Err(Stop::Hvf(io::Error::other("Unknown vCPU exit")));
-                }
-            };
+            let next = cpu.run(self, wake)?;
             let timeout = match next {
                 Next::Run if serviced.elapsed() < IO_INTERVAL => None,
                 Next::Run => Some(Duration::ZERO),
@@ -410,6 +417,7 @@ impl Interpreter {
                     self.gic.set_line(shares::IRQ, true);
                 }
                 console.poll(RAM, &mut self.bytes)?;
+                wake.rearm(resume, || console.network_can_receive(RAM, &mut self.bytes))?;
                 diagnostics.after_poll(console, !timeout.is_zero());
                 self.gic.set_line(console::IRQ, console.irq());
                 diagnostics.service_control();

@@ -31,6 +31,8 @@ const PORT_OPEN: u16 = 6;
 const RESIZE: u16 = 5;
 const FIRST_CHANNEL: u32 = 4;
 const CHANNELS: usize = 3;
+#[cfg(any(host_hvf, all(test, unix)))]
+const NETWORK: usize = 2;
 // Queues 2 and 3 are reserved for control, ahead of ports 1 and up.
 const FIRST_RX: usize = 2 * (FIRST_CHANNEL as usize + 1);
 const QUEUES: usize = FIRST_RX + 2 * CHANNELS;
@@ -47,6 +49,28 @@ struct Channel {
     // Keep ownership of the guest descriptor until all bytes have been
     // accepted. A slow client must never block the guest CPU.
     pending: Option<usize>,
+}
+
+// A readiness probe for the HVF wake thread. Only the vCPU thread may
+// consume bytes, inspect descriptors or write guest RAM.
+#[cfg(any(host_hvf, all(test, unix)))]
+pub(super) struct NetworkInput(File);
+
+#[cfg(any(host_hvf, all(test, unix)))]
+impl NetworkInput {
+    pub(super) fn wait(&self, timeout: std::time::Duration) -> io::Result<bool> {
+        let mut fds = [PollFd::new(&self.0, PollFlags::IN)];
+        let timeout = Timespec {
+            tv_sec: 0,
+            tv_nsec: timeout.subsec_nanos().into(),
+        };
+        // Report hangup and errors to the normal channel handler, too.
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(0) | Err(Errno::INTR) => Ok(false),
+            Ok(_) => Ok(true),
+            Err(error) => Err(error.into()),
+        }
+    }
 }
 
 impl Channel {
@@ -220,6 +244,30 @@ impl Console {
 
     pub fn irq(&self) -> bool {
         self.bus.irq
+    }
+
+    #[cfg(any(host_hvf, all(test, unix)))]
+    pub(super) fn network_input(&self) -> Option<NetworkInput> {
+        // If the host cannot spare a descriptor the periodic check still
+        // services every device.
+        self.channels[NETWORK]
+            .as_ref()?
+            .stream
+            .try_clone()
+            .ok()
+            .map(NetworkInput)
+    }
+
+    #[cfg(any(host_hvf, all(test, unix)))]
+    pub(super) fn network_can_receive(&self, base: u64, data: &mut Ram) -> Result<bool, Stop> {
+        if !self.channels[NETWORK]
+            .as_ref()
+            .is_some_and(|ch| ch.opened && !ch.disconnected)
+        {
+            return Ok(false);
+        }
+        let queue = FIRST_RX + 2 * NETWORK;
+        Ok(self.bus.pending(&Memory { base, data }, queue)?.is_some())
     }
 
     fn port_count(&self) -> u32 {

@@ -4,7 +4,7 @@
 #[path = "channel.rs"]
 mod channel;
 #[path = "datagram.rs"]
-mod datagram;
+pub(crate) mod datagram;
 #[path = "handshake.rs"]
 pub(crate) mod handshake;
 use handshake::Handshake;
@@ -14,6 +14,7 @@ mod stream;
 pub(crate) use channel::Channel;
 use channel::{CAPACITY, Packet};
 use datagram::Datagrams;
+pub(crate) use datagram::{RedirectUdp, UdpQueue};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 use std::collections::{BTreeMap, VecDeque};
@@ -24,9 +25,14 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 use stream::Stream;
 
-// Idle streams keep a socket, but no payload buffers. With 256 busy
-// streams the two outstanding frames per stream cost at most 8 MiB on
-// each side. Leave room for shares and other services on low-fd hosts.
+// Fit a whole window, including the framing, into the 16 receive pages
+// Linux can post to the virtual port between guest polls.
+pub(super) const WINDOW: u8 = 4;
+pub(super) const DATA_FRAME: usize = 16 * 1024;
+
+// Idle streams hold no payloads. Each side can queue at most WINDOW
+// received frames and one unsent frame per stream (under 20 MiB total
+// at 256 busy streams). Leave room for shares and other services.
 const MAX_STREAMS: usize = 256;
 const MAX_DIALS: usize = 16;
 const BATCH: usize = 64;
@@ -65,11 +71,15 @@ pub(crate) enum Protocol {
 pub(crate) trait Gateway: Send {
     fn resolve(&mut self, query: &[u8]) -> Option<Vec<u8>>;
     fn start(&self, target: SocketAddrV4) -> io::Result<Pending>;
+    fn send_udp(&mut self, id: u32, target: SocketAddrV4, data: &[u8]);
+    fn collect_udp(&mut self, buffer: &mut [u8], packets: &mut UdpQueue);
+    fn poll_udp<'a>(&'a self, fds: &mut Vec<PollFd<'a>>, receive: bool);
+    fn udp_deadline(&self) -> Option<Instant>;
 }
 
-pub(crate) struct Pending {
+pub(crate) struct Pending<T = TcpStream> {
     pub(crate) ready: UnixStream,
-    pub(crate) result: Receiver<io::Result<TcpStream>>,
+    pub(crate) result: Receiver<io::Result<T>>,
 }
 
 // A queued connection keeps a listener readable when accept runs out of
@@ -107,6 +117,8 @@ pub(crate) struct Relay {
     listeners: Vec<(TcpListener, u16)>,
     targets: BTreeMap<u16, SocketAddr>,
     streams: BTreeMap<u32, Stream>,
+    resume: Option<u32>,
+    datagram_turn: bool,
     refused: VecDeque<u32>,
     datagrams: Datagrams,
 }
@@ -130,6 +142,8 @@ impl Relay {
             listeners: Vec::new(),
             targets: BTreeMap::new(),
             streams: BTreeMap::new(),
+            resume: None,
+            datagram_turn: false,
             refused: VecDeque::new(),
             datagrams: Datagrams::new(side),
         }
@@ -166,6 +180,11 @@ impl Relay {
             }
             Protocol::Udp => self.datagrams.target(port, addr),
         }
+    }
+
+    #[allow(dead_code)] // Only guest init registers a transparent receiver.
+    pub(crate) fn redirect_udp(&mut self, redirect: Box<dyn RedirectUdp>) {
+        self.datagrams.redirect = Some(redirect);
     }
 
     fn accept(&mut self, index: usize) -> io::Result<()> {
@@ -213,6 +232,20 @@ impl Relay {
                 }
             }
             Packet::Datagram(port, bytes) => self.datagrams.receive(id, port, bytes),
+            Packet::Udp(target, bytes) => {
+                // Dynamic UDP IDs belong to the guest. They never select a
+                // fixed port mapping, DNS transaction or TCP connection.
+                if Side::Guest.owns(id) {
+                    match self.side {
+                        Side::Host => {
+                            if let Some(gateway) = &mut self.gateway {
+                                gateway.send_udp(id, target, bytes);
+                            }
+                        }
+                        Side::Guest => self.datagrams.deliver(id, target, bytes),
+                    }
+                }
+            }
             Packet::Connect(target) => {
                 if self.side.owns(id)
                     || self.streams.contains_key(&id)
@@ -299,21 +332,41 @@ impl Relay {
                 }
                 self.refused.pop_front();
             }
-            let mut finished = Vec::new();
-            for (&id, stream) in &mut self.streams {
-                if stream.flush(&mut channel, id)? {
-                    finished.push(id);
-                }
-            }
-            for id in finished {
-                self.streams.remove(&id);
-            }
-            self.datagrams.pump(&mut channel, &mut buffer[..])?;
-            self.wait(&channel)?;
+            self.flush_output(&mut channel, &mut buffer[..])?;
+            self.wait(&channel, &mut buffer[..])?;
         }
     }
 
-    fn wait(&mut self, channel: &Channel) -> io::Result<()> {
+    fn flush_output(&mut self, channel: &mut Channel, buffer: &mut [u8]) -> io::Result<()> {
+        // Busy TCP streams can fill every write opportunity. After TCP makes
+        // progress give one queued datagram (including DNS) the next slot.
+        // A partial frame may take several polls, so only yield on success.
+        if self.datagram_turn && self.datagrams.flush_one(channel)? {
+            self.datagram_turn = false;
+        }
+        // Give the first blocked stream priority next time space opens up.
+        // Still visit all streams so connect deadlines continue to expire.
+        let start = self.resume.take().unwrap_or(1);
+        let mut finished = Vec::new();
+        for range in [start..=u32::MAX, 0..=start - 1] {
+            for (&id, stream) in self.streams.range_mut(range) {
+                let queued = !self.datagram_turn && stream.has_output();
+                if stream.flush(channel, id)? {
+                    finished.push(id);
+                } else if stream.has_output() {
+                    self.resume.get_or_insert(id);
+                    continue;
+                }
+                self.datagram_turn |= queued;
+            }
+        }
+        for id in finished {
+            self.streams.remove(&id);
+        }
+        self.datagrams.pump(channel, buffer)
+    }
+
+    fn wait(&mut self, channel: &Channel, buffer: &mut [u8]) -> io::Result<()> {
         let mut interest = PollFlags::empty();
         if self.refused.len() < BATCH {
             interest |= PollFlags::IN;
@@ -347,6 +400,17 @@ impl Relay {
             }
         }
         self.datagrams.poll_fds(&mut fds);
+        // A TCP wakeup must not cause a receive syscall on every idle UDP
+        // socket or the guest's packet queue.
+        let udp_start = fds.len();
+        let udp_deadline = if let Some(gateway) = &self.gateway {
+            gateway.poll_udp(&mut fds, !self.datagrams.udp.full());
+            gateway.udp_deadline()
+        } else {
+            self.datagrams.poll_udp(&mut fds);
+            self.datagrams.udp_deadline()
+        };
+        let udp_fds = udp_start..fds.len();
         if let Some(handshake) = &self.redirect
             && self.acceptor.retry.is_none()
         {
@@ -363,6 +427,7 @@ impl Relay {
             .values()
             .filter_map(Stream::deadline)
             .chain(self.datagrams.deadline())
+            .chain(udp_deadline)
             .chain(self.redirect.as_ref().and_then(Handshake::deadline))
             .chain(self.acceptor.retry)
             .min()
@@ -394,6 +459,15 @@ impl Relay {
             .zip(fds[start..].iter().map(PollFd::revents))
             .filter(|(_, flags)| !flags.is_empty())
             .collect();
+        if fds[udp_fds].iter().any(|fd| !fd.revents().is_empty())
+            || udp_deadline.is_some_and(|deadline| deadline <= Instant::now())
+        {
+            if let Some(gateway) = &mut self.gateway {
+                gateway.collect_udp(buffer, &mut self.datagrams.udp);
+            } else {
+                self.datagrams.collect_udp();
+            }
+        }
         for id in completed {
             let Some((job, false)) = self.dialing.remove(&id) else {
                 continue;

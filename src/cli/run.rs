@@ -12,7 +12,7 @@ use crate::host::gui::GuiAddress;
 use crate::host::process;
 use crate::host::volume::UpperFs;
 use crate::machine::run_image;
-use crate::network::{Forward, NetworkPolicy, NetworkRule};
+use crate::network::{Forward, NetworkPolicy, NetworkRule, Transport};
 
 use super::resources::{CpuArgs, parse_disk};
 
@@ -33,10 +33,16 @@ impl CpuArgs {
 
 #[derive(Args)]
 struct NetworkArgs {
-    /// Allow outbound TCP to a name, IPv4 address, or CIDR, optionally with a port.
+    /// Allow outbound TCP and UDP to a hostname, IPv4 address, CIDR, or ** for all destinations. Append :PORT to restrict the port. Use *.example.com for one level and **.example.com for any depth. Patch releases may add more protocols.
     #[arg(long, value_name = "DESTINATION")]
     allow_net: Vec<NetworkRule>,
-    /// Allow outbound TCP to any destination supported by the guest network.
+    /// Allow only TCP for this rule. Same destinations as --allow-net.
+    #[arg(long, value_name = "DESTINATION")]
+    allow_tcp: Vec<NetworkRule>,
+    /// Allow only UDP for this rule. Same destinations as --allow-net.
+    #[arg(long, value_name = "DESTINATION")]
+    allow_udp: Vec<NetworkRule>,
+    /// Allow outbound TCP and UDP to all destinations. Equivalent to --allow-net '**'. Patch releases may add more protocols.
     #[arg(long)]
     allow_net_all: bool,
     /// Forward a TCP or UDP port between host and guest.
@@ -46,9 +52,22 @@ struct NetworkArgs {
 
 impl From<NetworkArgs> for NetworkPolicy {
     fn from(args: NetworkArgs) -> Self {
+        let mut rules = args.allow_net;
+        for (transport, destinations) in [
+            (Transport::Tcp, args.allow_tcp),
+            (Transport::Udp, args.allow_udp),
+        ] {
+            rules.extend(
+                destinations
+                    .into_iter()
+                    .map(|rule| rule.for_transport(transport)),
+            );
+        }
+        if args.allow_net_all {
+            rules.push(NetworkRule::ALL);
+        }
         Self {
-            all: args.allow_net_all,
-            rules: args.allow_net,
+            rules,
             forwards: args.port,
         }
     }
@@ -246,6 +265,96 @@ mod tests {
             panic!("Expected run");
         };
         Ok(args)
+    }
+
+    #[test]
+    fn all_destinations_has_two_equivalent_spellings() -> anyhow::Result<()> {
+        for args in [
+            &["--allow-net-all", "app.tar"][..],
+            &["--allow-net", "**", "app.tar"],
+        ] {
+            let policy = NetworkPolicy::from(parse(args)?.network);
+            assert_eq!(policy.rules.len(), 1);
+            assert_eq!(policy.rules[0].to_string(), "**");
+        }
+        let Err(error) = parse(&["--allow-net", "*", "app.tar"]) else {
+            panic!("A bare * is not a valid destination");
+        };
+        assert_eq!(error.kind(), ErrorKind::ValueValidation);
+        Ok(())
+    }
+
+    #[test]
+    fn grants_match_the_protocol_and_destination_in_the_same_rule() -> anyhow::Result<()> {
+        use crate::network::Destination;
+        use Transport::{Tcp, Udp};
+
+        let policy = NetworkPolicy::from(
+            parse(&[
+                "--allow-tcp",
+                "**.example.test:443",
+                "--allow-udp",
+                "*.example.test:53",
+                "--allow-udp",
+                "192.0.2.0/24:443",
+                "--allow-tcp",
+                "198.51.100.7",
+                "--allow-net",
+                "example.test:80",
+                "app.tar",
+            ])?
+            .network,
+        );
+        for (name, port, tcp, udp) in [
+            ("example.test", 80, true, true),
+            ("api.example.test", 443, true, false),
+            ("api.example.test", 53, false, true),
+            ("v2.api.example.test", 443, true, false),
+            ("v2.api.example.test", 53, false, false),
+        ] {
+            let peer = Destination::Name(name, port);
+            assert!(policy.allows_lookup(name));
+            assert_eq!(policy.allows(Tcp, peer), tcp, "{peer:?}");
+            assert_eq!(policy.allows(Udp, peer), udp, "{peer:?}");
+        }
+        for (address, tcp, udp) in [
+            ("192.0.2.10:443", false, true),
+            ("192.0.2.10:53", false, false),
+            ("192.0.3.10:443", false, false),
+            ("198.51.100.7:53", true, false),
+        ] {
+            let peer = Destination::Ip(address.parse()?);
+            assert_eq!(policy.allows(Tcp, peer), tcp, "{peer:?}");
+            assert_eq!(policy.allows(Udp, peer), udp, "{peer:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn protocol_specific_wildcards_grant_only_one_transport() -> anyhow::Result<()> {
+        use crate::network::Destination;
+        for (option, grant, reject) in [
+            ("--allow-tcp", Transport::Tcp, Transport::Udp),
+            ("--allow-udp", Transport::Udp, Transport::Tcp),
+        ] {
+            let policy = NetworkPolicy::from(parse(&[option, "**", "app.tar"])?.network);
+            for peer in [
+                Destination::Name("example.test", 443),
+                Destination::Ip("192.0.2.10:53".parse()?),
+            ] {
+                assert!(policy.allows(grant, peer));
+                assert!(!policy.allows(reject, peer));
+            }
+            assert!(parse(&[option, "*", "app.tar"]).is_err());
+            assert!(parse(&[option, "example.com:443/udp", "app.tar"]).is_err());
+            assert!(
+                Cli::try_parse_from(["kakuji", "cont", "run", option, "**", "ubuntu"]).is_err()
+            );
+        }
+        for unknown in ["--allow-tcp-all", "--allow-udp-all"] {
+            assert!(parse(&[unknown, "app.tar"]).is_err());
+        }
+        Ok(())
     }
 
     #[test]

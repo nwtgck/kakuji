@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::os::fd::BorrowedFd;
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags};
@@ -8,15 +9,59 @@ use rustix::event::{PollFd, PollFlags};
 use super::Side;
 use super::channel::{Channel, MAX_DATAGRAM, Packet};
 
-const MAX_ASSOCIATIONS: usize = 64;
+pub(crate) const MAX_ASSOCIATIONS: usize = 64;
 const MAX_PENDING: usize = 16;
-const IDLE: Duration = Duration::from_secs(60);
+pub(crate) const IDLE: Duration = Duration::from_secs(60);
+
+pub(crate) trait RedirectUdp: Send {
+    fn socket(&self) -> BorrowedFd<'_>;
+    // Both methods use the application's original (source, destination).
+    fn receive(&mut self) -> io::Result<Option<(SocketAddrV4, SocketAddrV4, &[u8])>>;
+    fn reply(
+        &mut self,
+        source: SocketAddrV4,
+        destination: SocketAddrV4,
+        data: &[u8],
+    ) -> io::Result<usize>;
+}
+
+struct Flow {
+    source: SocketAddrV4,
+    target: SocketAddrV4,
+    last_seen: Instant,
+}
+
+// Keep busy outbound flows out of the fixed port and DNS queues. Even
+// maximum-sized datagrams cost less than 1 MiB per end.
+#[derive(Default)]
+pub(crate) struct UdpQueue(VecDeque<(u32, SocketAddrV4, Vec<u8>)>);
+
+impl UdpQueue {
+    pub(crate) fn full(&self) -> bool {
+        self.0.len() >= MAX_PENDING
+    }
+
+    pub(crate) fn push(&mut self, id: u32, peer: SocketAddrV4, data: &[u8]) -> bool {
+        if !self.full() && data.len() <= MAX_DATAGRAM {
+            self.0.push_back((id, peer, data.to_vec()));
+            return true;
+        }
+        false
+    }
+}
 
 pub(super) struct Datagrams {
     listeners: Vec<(UdpSocket, u16)>,
     incoming: BTreeMap<u32, Incoming>,
+    // A forwarded UDP peer can stay active indefinitely. Keep the one-shot
+    // DNS requests in their own bounded pool, sharing only the ID sequence.
+    questions: BTreeMap<u32, Incoming>,
     outgoing: BTreeMap<(u32, u16), Outgoing>,
     pending: VecDeque<(u32, u16, Vec<u8>)>,
+    pub(super) redirect: Option<Box<dyn RedirectUdp>>,
+    pub(super) udp: UdpQueue,
+    udp_turn: bool,
+    flows: BTreeMap<u32, Flow>,
     side: Side,
     next: u32,
     targets: BTreeMap<u16, SocketAddr>,
@@ -35,7 +80,7 @@ struct Outgoing {
 
 // UDP forwarding is best-effort. A dropped datagram must not reserve a
 // socket or extend an idle route. Retry only interruptions before delivery.
-fn sent(size: usize, mut send: impl FnMut() -> io::Result<usize>) -> bool {
+pub(crate) fn sent(size: usize, mut send: impl FnMut() -> io::Result<usize>) -> bool {
     loop {
         match send() {
             Ok(count) => return count == size,
@@ -45,14 +90,32 @@ fn sent(size: usize, mut send: impl FnMut() -> io::Result<usize>) -> bool {
     }
 }
 
+// A connected UDP socket accepts only replies from the selected peer.
+pub(crate) fn connect(target: SocketAddr) -> io::Result<UdpSocket> {
+    let bind = if target.is_ipv4() {
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+    } else {
+        SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+    };
+    let socket = UdpSocket::bind(bind)?;
+    socket.set_nonblocking(true)?;
+    socket.connect(target)?;
+    Ok(socket)
+}
+
 impl Datagrams {
     pub(super) fn new(side: Side) -> Self {
         Self {
             listeners: Vec::new(),
             targets: BTreeMap::new(),
             incoming: BTreeMap::new(),
+            questions: BTreeMap::new(),
             outgoing: BTreeMap::new(),
             pending: VecDeque::new(),
+            redirect: None,
+            udp: UdpQueue::default(),
+            udp_turn: false,
+            flows: BTreeMap::new(),
             side,
             next: side.first_id(),
         }
@@ -67,16 +130,30 @@ impl Datagrams {
     }
 
     pub(super) fn reply(&mut self, id: u32, answer: Vec<u8>) {
-        if self.pending.len() < MAX_PENDING {
+        // A single host read batch can contain every outstanding question.
+        // Reserve room for their small answers even with a full UDP queue.
+        // An empty answer also releases the guest's slot.
+        if self.pending.len() < MAX_PENDING + MAX_ASSOCIATIONS {
             self.pending.push_back((id, 0, answer));
         }
+    }
+
+    fn can_receive(&self, port: u16) -> bool {
+        // Leave excess questions queued in Linux. Don't poll a readable
+        // socket again until a reply or expiration frees a slot.
+        port != 0 || self.questions.len() < MAX_ASSOCIATIONS
     }
 
     pub(super) fn receive(&mut self, id: u32, port: u16, data: &[u8]) {
         let now = Instant::now();
         if self.side.owns(id) {
             // A reply can only use the publication that received the datagram.
-            if let Some(client) = self.incoming.get_mut(&id) {
+            let routes = if port == 0 {
+                &mut self.questions
+            } else {
+                &mut self.incoming
+            };
+            if let Some(client) = routes.get_mut(&id) {
                 let (socket, guest_port) = &self.listeners[client.listener];
                 if *guest_port != port || now.duration_since(client.last_seen) >= IDLE {
                     return;
@@ -87,7 +164,7 @@ impl Datagrams {
                     if !data.is_empty() {
                         let _ = socket.send_to(data, client.peer);
                     }
-                    self.incoming.remove(&id);
+                    routes.remove(&id);
                 } else if sent(data.len(), || socket.send_to(data, client.peer)) {
                     client.last_seen = now;
                 }
@@ -112,18 +189,10 @@ impl Datagrams {
         if self.outgoing.len() >= MAX_ASSOCIATIONS {
             return;
         }
-        let bind = if target.is_ipv4() {
-            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
-        } else {
-            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
-        };
-        let Ok(socket) = UdpSocket::bind(bind) else {
+        let Ok(socket) = connect(target) else {
             return;
         };
-        if socket.set_nonblocking(true).is_err()
-            || socket.connect(target).is_err()
-            || !sent(data.len(), || socket.send(data))
-        {
+        if !sent(data.len(), || socket.send(data)) {
             return;
         }
         self.outgoing.insert(
@@ -135,22 +204,104 @@ impl Datagrams {
         );
     }
 
+    pub(super) fn flush_one(&mut self, channel: &mut Channel) -> io::Result<bool> {
+        if (self.pending.is_empty() || self.udp_turn)
+            && let Some((id, target, data)) = self.udp.0.front()
+        {
+            if !Packet::Udp(*target, data).send(channel, *id)? {
+                return Ok(false);
+            }
+            self.udp.0.pop_front();
+            self.udp_turn = false;
+            return Ok(true);
+        }
+        let Some((id, port, data)) = self.pending.front() else {
+            return Ok(false);
+        };
+        if !Packet::Datagram(*port, data).send(channel, *id)? {
+            return Ok(false);
+        }
+        self.pending.pop_front();
+        self.udp_turn = true;
+        Ok(true)
+    }
+
     pub(super) fn pump(&mut self, channel: &mut Channel, buffer: &mut [u8]) -> io::Result<()> {
         if !self.listeners.is_empty() || !self.outgoing.is_empty() {
             self.collect(buffer);
         }
-        while let Some((id, port, data)) = self.pending.front() {
-            if !Packet::Datagram(*port, data).send(channel, *id)? {
+        while self.flush_one(channel)? {}
+        Ok(())
+    }
+
+    pub(super) fn collect_udp(&mut self) {
+        let Some(redirect) = &mut self.redirect else {
+            return;
+        };
+        let now = Instant::now();
+        self.flows
+            .retain(|_, flow| now.duration_since(flow.last_seen) < IDLE);
+        for _ in 0..MAX_PENDING {
+            if self.udp.full() {
                 break;
             }
-            self.pending.pop_front();
+            let Ok(Some((source, target, data))) = redirect.receive() else {
+                break;
+            };
+            if data.len() > MAX_DATAGRAM {
+                continue;
+            }
+            let id = if let Some((&id, flow)) = self
+                .flows
+                .iter_mut()
+                .find(|(_, flow)| flow.source == source && flow.target == target)
+            {
+                flow.last_seen = now;
+                id
+            } else {
+                let id = self.next;
+                if !self.side.owns(id) || id == 0 {
+                    continue;
+                }
+                self.next = id.wrapping_add(1);
+                // A denied or unanswered destination must not prevent the
+                // next request. IDs are never reused, even after eviction.
+                if self.flows.len() >= MAX_ASSOCIATIONS
+                    && let Some((&oldest, _)) = self.flows.iter().min_by_key(|(_, f)| f.last_seen)
+                {
+                    self.flows.remove(&oldest);
+                }
+                self.flows.insert(
+                    id,
+                    Flow {
+                        source,
+                        target,
+                        last_seen: now,
+                    },
+                );
+                id
+            };
+            self.udp.push(id, target, data);
         }
-        Ok(())
+    }
+
+    pub(super) fn deliver(&mut self, id: u32, target: SocketAddrV4, data: &[u8]) {
+        let now = Instant::now();
+        if let Some(flow) = self.flows.get_mut(&id)
+            && flow.target == target
+            && now.duration_since(flow.last_seen) < IDLE
+            && let Some(redirect) = &mut self.redirect
+            && sent(data.len(), || redirect.reply(flow.source, target, data))
+        {
+            flow.last_seen = now;
+        }
     }
 
     fn collect(&mut self, buffer: &mut [u8]) {
         let now = Instant::now();
         self.incoming
+            .retain(|_, client| now.duration_since(client.last_seen) < IDLE);
+        self.questions
             .retain(|_, client| now.duration_since(client.last_seen) < IDLE);
         self.outgoing
             .retain(|_, association| now.duration_since(association.last_seen) < IDLE);
@@ -158,8 +309,11 @@ impl Datagrams {
         debug_assert!(buffer.len() > MAX_DATAGRAM);
         for listener in 0..self.listeners.len() {
             let (socket, port) = &self.listeners[listener];
-            if self.pending.len() == MAX_PENDING {
+            if self.pending.len() >= MAX_PENDING {
                 break;
+            }
+            if !self.can_receive(*port) {
+                continue;
             }
             let Ok((len, peer)) = socket.recv_from(buffer) else {
                 continue;
@@ -167,9 +321,13 @@ impl Datagrams {
             if len > MAX_DATAGRAM {
                 continue;
             }
-            let room = self.incoming.len() < MAX_ASSOCIATIONS;
-            let id = match self
-                .incoming
+            let routes = if *port == 0 {
+                &mut self.questions
+            } else {
+                &mut self.incoming
+            };
+            let room = routes.len() < MAX_ASSOCIATIONS;
+            let id = match routes
                 .iter_mut()
                 .find(|(_, flow)| *port != 0 && flow.listener == listener && flow.peer == peer)
             {
@@ -183,7 +341,7 @@ impl Datagrams {
                         continue;
                     }
                     self.next = id.wrapping_add(1);
-                    self.incoming.insert(
+                    routes.insert(
                         id,
                         Incoming {
                             listener,
@@ -198,7 +356,7 @@ impl Datagrams {
             self.pending.push_back((id, *port, buffer[..len].to_vec()));
         }
         for (&(source, port), association) in &mut self.outgoing {
-            if self.pending.len() == MAX_PENDING {
+            if self.pending.len() >= MAX_PENDING {
                 break;
             }
             if let Ok(len) = association.socket.recv(buffer)
@@ -214,6 +372,7 @@ impl Datagrams {
     pub(super) fn deadline(&self) -> Option<Instant> {
         self.incoming
             .values()
+            .chain(self.questions.values())
             .map(|c| c.last_seen)
             .chain(self.outgoing.values().map(|c| c.last_seen))
             .min()
@@ -221,7 +380,19 @@ impl Datagrams {
     }
 
     pub(super) fn has_pending(&self) -> bool {
-        !self.pending.is_empty()
+        !self.pending.is_empty() || !self.udp.0.is_empty()
+    }
+
+    pub(super) fn udp_deadline(&self) -> Option<Instant> {
+        self.flows.values().map(|flow| flow.last_seen + IDLE).min()
+    }
+
+    pub(super) fn poll_udp<'a>(&'a self, fds: &mut Vec<PollFd<'a>>) {
+        if let Some(redirect) = &self.redirect
+            && !self.udp.full()
+        {
+            fds.push(PollFd::from_borrowed_fd(redirect.socket(), PollFlags::IN));
+        }
     }
 
     pub(super) fn poll_fds<'a>(&'a self, fds: &mut Vec<PollFd<'a>>) {
@@ -229,6 +400,7 @@ impl Datagrams {
             fds.extend(
                 self.listeners
                     .iter()
+                    .filter(|(_, port)| self.can_receive(*port))
                     .map(|(socket, _)| PollFd::new(socket, PollFlags::IN)),
             );
             fds.extend(
@@ -238,6 +410,56 @@ impl Datagrams {
             );
         }
     }
+}
+
+#[test]
+fn dns_replies_fit_even_with_a_full_udp_queue() {
+    let mut host = Datagrams::new(Side::Host);
+    host.pending.resize(MAX_PENDING, (1, 5353, vec![1]));
+    for id in 1..=MAX_ASSOCIATIONS as u32 {
+        host.reply(id, vec![2]);
+    }
+    host.reply(u32::MAX, vec![3]);
+    assert_eq!(host.pending.len(), MAX_PENDING + MAX_ASSOCIATIONS);
+    assert_eq!(
+        host.pending.pop_back(),
+        Some((MAX_ASSOCIATIONS as u32, 0, vec![2]))
+    );
+}
+
+#[test]
+fn full_dns_pool_waits_in_linux_and_leaves_udp_forwarding_available() -> io::Result<()> {
+    let mut guest = Datagrams::new(Side::Guest);
+    let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let addr = dns.local_addr()?;
+    dns.set_read_timeout(Some(Duration::from_secs(2)))?;
+    guest.publish(0, dns);
+    let mut buffer = vec![0; MAX_DATAGRAM + 1];
+    let first = guest.next;
+    for _ in 0..MAX_ASSOCIATIONS {
+        peer.send_to(b"query", addr)?;
+        guest.collect(&mut buffer);
+        guest.pending.pop_front().expect("submitted query");
+    }
+    peer.send_to(b"next", addr)?;
+    let mut watched = Vec::new();
+    guest.poll_fds(&mut watched);
+    assert!(watched.is_empty());
+    assert!(guest.deadline().is_some());
+
+    let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+    udp.set_nonblocking(true)?;
+    peer.send_to(b"forward", udp.local_addr()?)?;
+    guest.publish(5353, udp);
+    guest.collect(&mut buffer);
+    assert_eq!(guest.pending.pop_front().unwrap().1, 5353);
+
+    // Even an empty DNS response retires its ID and frees a query slot.
+    guest.receive(first, 0, &[]);
+    guest.collect(&mut buffer);
+    assert_eq!(guest.pending.pop_front().unwrap().2, b"next");
+    Ok(())
 }
 
 #[test]
@@ -299,3 +521,7 @@ fn failed_udp_writes_do_not_create_or_refresh_a_route() -> io::Result<()> {
     assert!(relay.outgoing.is_empty());
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "datagram/test.rs"]
+mod test;

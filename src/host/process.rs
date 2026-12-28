@@ -32,7 +32,7 @@ pub(crate) struct StreamModes {
     pub(crate) readable_input: bool,
     pub(crate) output: [OutputMode; 2],
 }
-use crate::network::NetworkPolicy;
+use crate::network::{NetworkPolicy, Transport};
 
 use super::disk::DiskFs;
 use super::egress;
@@ -488,11 +488,13 @@ fn launch_worker(
     if profile.is_some() {
         worker.arg("--profile");
     }
-    if network.all {
-        worker.arg("--allow-net-all");
-    }
     for rule in &network.rules {
-        worker.arg("--allow-net").arg(rule.to_string());
+        let option = match rule.transport {
+            Some(Transport::Tcp) => "--allow-tcp",
+            Some(Transport::Udp) => "--allow-udp",
+            None => "--allow-net",
+        };
+        worker.arg(option).arg(rule.to_string());
     }
     for rule in &network.forwards {
         worker.arg("--port").arg(rule.to_string());

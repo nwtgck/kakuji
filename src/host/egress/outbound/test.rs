@@ -32,7 +32,7 @@ fn aliases_never_authorize_direct_ip_or_other_ports() -> Result<(), &'static str
     let mut gw = gateway(&["*.example.test:443", "198.18.0.0/15"])?;
     let alias = Ipv4Addr::new(198, 18, 0, 3);
     let peer = SocketAddrV4::new(alias, 443);
-    assert!(gw.authorize(peer).is_none());
+    assert!(gw.authorize(Transport::Tcp, peer).is_none());
     for name in ["example.test", "notexample.test", "a.example.test.invalid"] {
         let denied = gw.resolve(&query(name, 1)).ok_or("DNS response")?;
         assert_eq!(denied[3] & 15, 5);
@@ -46,16 +46,42 @@ fn aliases_never_authorize_direct_ip_or_other_ports() -> Result<(), &'static str
     assert_eq!(response[7], 1);
     assert!(response.ends_with(&alias.octets()));
     assert_eq!(
-        gw.authorize(peer),
+        gw.authorize(Transport::Tcp, peer),
         Some(Destination::Name("one.example.test", 443))
     );
-    assert!(gw.authorize(SocketAddrV4::new(alias, 80)).is_none());
     assert!(
-        gw.authorize(SocketAddrV4::new(Ipv4Addr::new(198, 18, 0, 4), 443))
+        gw.authorize(Transport::Tcp, SocketAddrV4::new(alias, 80))
             .is_none()
     );
     assert!(
-        gw.authorize(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 33), 443))
+        gw.authorize(
+            Transport::Tcp,
+            SocketAddrV4::new(Ipv4Addr::new(198, 18, 0, 4), 443)
+        )
+        .is_none()
+    );
+    assert!(
+        gw.authorize(
+            Transport::Tcp,
+            SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 33), 443)
+        )
+        .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn wildcard_depth_is_rechecked_for_each_port() -> Result<(), &'static str> {
+    let mut gw = gateway(&["*.example.test:443", "**.Example.Test.:80"])?;
+    let alias = Ipv4Addr::new(198, 18, 0, 3);
+    let response = gw.resolve(&query("V2.Api.Example.Test", 1)).ok_or("A")?;
+    assert!(response.ends_with(&alias.octets()));
+    assert_eq!(
+        gw.authorize(Transport::Tcp, SocketAddrV4::new(alias, 80)),
+        Some(Destination::Name("v2.api.example.test", 80))
+    );
+    assert!(
+        gw.authorize(Transport::Tcp, SocketAddrV4::new(alias, 443))
             .is_none()
     );
     Ok(())
@@ -76,7 +102,7 @@ fn host_checks_the_entire_address_and_port_for_each_request() -> Result<(), &'st
     ] {
         let peer = SocketAddrV4::new(ip.parse().expect("test IP"), port);
         assert_eq!(
-            gw.authorize(peer),
+            gw.authorize(Transport::Tcp, peer),
             expected.then_some(Destination::Ip(peer))
         );
     }
@@ -86,7 +112,7 @@ fn host_checks_the_entire_address_and_port_for_each_request() -> Result<(), &'st
 #[test]
 fn even_allow_all_rejects_unknown_aliases_and_local_literal_addresses() {
     let mut gw = Gateway::new(NetworkPolicy {
-        all: true,
+        rules: vec![crate::network::NetworkRule::ALL],
         ..NetworkPolicy::default()
     });
     for ip in [
@@ -100,7 +126,8 @@ fn even_allow_all_rejects_unknown_aliases_and_local_literal_addresses() {
         "224.0.0.1",
     ] {
         let peer = SocketAddrV4::new(ip.parse().expect("test IP"), 80);
-        assert!(gw.authorize(peer).is_none());
+        assert!(gw.authorize(Transport::Tcp, peer).is_none());
+        assert!(gw.authorize(Transport::Udp, peer).is_none());
     }
     assert!(gw.resolve(&query("0x7f.0.0.1", 1)).is_none());
     assert!(gw.resolve(&query("127.0.0.1", 1)).is_none());
@@ -110,4 +137,61 @@ fn even_allow_all_rejects_unknown_aliases_and_local_literal_addresses() {
         assert!(gw.resolve(&valid[..end]).is_none());
     }
     assert!(gw.aliases.is_empty());
+}
+
+#[test]
+fn udp_checks_name_port_and_protocol_before_opening_a_socket() -> io::Result<()> {
+    use crate::host::egress::Denials;
+    use crate::network::NetworkRule;
+    use std::os::unix::net::UnixDatagram;
+
+    let (send, recv) = UnixDatagram::pair()?;
+    recv.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let mut gw = Gateway::new(NetworkPolicy {
+        rules: vec![
+            "one.example.test:443"
+                .parse::<NetworkRule>()
+                .unwrap()
+                .for_transport(Transport::Tcp),
+            "*.example.test:123"
+                .parse::<NetworkRule>()
+                .unwrap()
+                .for_transport(Transport::Udp),
+        ],
+        ..NetworkPolicy::default()
+    });
+    gw.denials = Some(Denials {
+        send,
+        log: true,
+        subscription: None,
+    });
+    let alias = gw.name_address("one.example.test".into()).unwrap();
+    let allowed = SocketAddrV4::new(alias, 123);
+    assert_eq!(
+        gw.authorize(Transport::Udp, allowed),
+        Some(Destination::Name("one.example.test", 123))
+    );
+    let tcp = SocketAddrV4::new(alias, 443);
+    assert!(gw.authorize(Transport::Tcp, tcp).is_some());
+    for (peer, host) in [
+        (tcp, "one.example.test"),
+        (SocketAddrV4::new(alias, 124), "one.example.test"),
+        (
+            SocketAddrV4::new(Ipv4Addr::new(198, 18, 0, 4), 123),
+            "198.18.0.4",
+        ),
+        (SocketAddrV4::new(Ipv4Addr::LOCALHOST, 123), "127.0.0.1"),
+    ] {
+        gw.send_udp(1, peer, b"denied");
+        let mut buf = [0; 512];
+        let n = recv.recv(&mut buf)?;
+        let record: serde_json::Value = serde_json::from_slice(&buf[..n])?;
+        assert_eq!(
+            record,
+            serde_json::json!([0, {"protocol":"udp","host":host,"port":peer.port()}])
+        );
+        assert!(gw.udp_deadline().is_none());
+    }
+    assert!(gw.authorize(Transport::Tcp, allowed).is_none());
+    Ok(())
 }
