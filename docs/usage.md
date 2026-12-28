@@ -363,11 +363,21 @@ Existing host files appear to belong to root in the guest. On Linux hosts with e
 Outbound connections are denied by default. Guest loopback at `127.0.0.1` stays inside the guest unless a port is explicitly forwarded to the host. Use `--allow-net` to permit outbound TCP by IPv4 address, IPv4 CIDR, hostname, or hostname wildcard. Each rule can end with a destination port. Multiple rules are combined, and `--allow-net-all` allows all supported outbound TCP destinations.
 
 ```bash
-kakuji run --allow-net example.com:443 --allow-net '*.example.org:443' ./app.tar
+kakuji run --allow-net example.com:443 --allow-net '**.example.com:443' ./app.tar
 kakuji run --allow-net 192.168.1.10 --allow-net 192.168.2.0/24:8080 ./app.tar
 ```
 
-A wildcard matches subdomains at any depth and excludes the domain itself. Kakuji resolves permitted names on the host when connecting. Allowing a name such as `localhost` can give the guest access to host services. Rules apply to the TCP destination and port. Use an explicit port forward to reach a host UDP endpoint.
+Quote wildcards so the shell passes them to Kakuji. The hostname patterns follow the convention used by [Docker Sandboxes](https://docs.docker.com/sandboxes-web/policies/).
+
+| Pattern | `example.com` | `api.example.com` | `v2.api.example.com` |
+| --- | --- | --- | --- |
+| `example.com` | Yes | No | No |
+| `*.example.com` | No | Yes | No |
+| `**.example.com` | No | Yes | Yes |
+
+Use `*.` for exactly one level and `**.` for one or more levels. To include the domain itself, add it separately as in the first example.
+
+Kakuji resolves permitted names on the host when connecting. Allowing a name such as `localhost` can give the guest access to host services. Rules apply to the TCP destination and port. Use an explicit port forward to reach a host UDP endpoint.
 
 Port forwarding and outbound TCP share up to 256 simultaneous TCP connections per guest. Low file descriptor limits can reduce this number. Connections between programs inside the guest do not use the relay.
 

@@ -13,7 +13,14 @@ pub(crate) fn is_reserved(address: Ipv4Addr) -> bool {
 #[derive(Clone)]
 enum Host {
     Ip { address: Ipv4Addr, prefix: u8 },
-    Name { domain: String, subdomains: bool },
+    Name { domain: String, scope: NameScope },
+}
+
+#[derive(Clone, Copy)]
+enum NameScope {
+    Exact,
+    Child,
+    Descendant,
 }
 
 #[derive(Clone)]
@@ -52,12 +59,16 @@ impl FromStr for NetworkRule {
                 prefix: 32,
             }
         } else {
-            let (name, subdomains) = host
-                .strip_prefix("*.")
-                .map_or((host, false), |name| (name, true));
+            let (name, scope) = if let Some(name) = host.strip_prefix("*.") {
+                (name, NameScope::Child)
+            } else if let Some(name) = host.strip_prefix("**.") {
+                (name, NameScope::Descendant)
+            } else {
+                (host, NameScope::Exact)
+            };
             let domain = normalize_name(name)
                 .ok_or("Expected a DNS name, wildcard subdomain, or IPv4 address")?;
-            Host::Name { domain, subdomains }
+            Host::Name { domain, scope }
         };
         Ok(Self { host, port })
     }
@@ -71,10 +82,12 @@ impl fmt::Display for NetworkRule {
                 prefix: 32,
             } => write!(f, "{address}")?,
             Host::Ip { address, prefix } => write!(f, "{address}/{prefix}")?,
-            Host::Name { domain, subdomains } => {
-                if *subdomains {
-                    f.write_str("*.")?;
-                }
+            Host::Name { domain, scope } => {
+                f.write_str(match scope {
+                    NameScope::Exact => "",
+                    NameScope::Child => "*.",
+                    NameScope::Descendant => "**.",
+                })?;
                 f.write_str(domain)?;
             }
         }
@@ -166,18 +179,17 @@ impl NetworkPolicy {
 
 impl NetworkRule {
     fn matches_name(&self, name: &str) -> bool {
-        match &self.host {
-            Host::Name {
-                domain,
-                subdomains: false,
-            } => name == domain,
-            Host::Name {
-                domain,
-                subdomains: true,
-            } => name
+        let Host::Name { domain, scope } = &self.host else {
+            return false;
+        };
+        match scope {
+            NameScope::Exact => name == domain,
+            NameScope::Child => name
+                .split_once('.')
+                .is_some_and(|(label, parent)| !label.is_empty() && parent == domain),
+            NameScope::Descendant => name
                 .strip_suffix(domain.as_str())
-                .is_some_and(|prefix| prefix.ends_with('.')),
-            Host::Ip { .. } => false,
+                .is_some_and(|prefix| prefix.len() > 1 && prefix.ends_with('.')),
         }
     }
 }
@@ -213,20 +225,58 @@ mod tests {
     use super::*;
 
     #[test]
-    fn subdomain_rules_apply_to_the_name_and_port() -> Result<(), &'static str> {
-        let policy = NetworkPolicy {
-            rules: vec!["*.Demo.Test.:443".parse()?, "local.test:80".parse()?],
-            all: false,
-            forwards: Vec::new(),
-        };
-        assert!(policy.allows(Destination::Name("a.demo.test", 443)));
-        assert!(policy.allows(Destination::Name("b.a.demo.test", 443)));
-        assert!(policy.allows(Destination::Name("local.test", 80)));
-        assert!(!policy.allows(Destination::Name("a.demo.test", 80)));
-        assert!(!policy.allows(Destination::Name("demo.test", 443)));
-        assert!(!policy.allows(Destination::Name("otherdemo.test", 443)));
-        assert!(!policy.allows(Destination::Name("a.demo.test.other", 443)));
-        assert!("0x7f.0.0.1".parse::<NetworkRule>().is_err());
+    fn name_rules_preserve_depth_and_port_when_reparsed() -> Result<(), &'static str> {
+        for (prefix, [parent, child, deeper]) in [
+            ("", [true, false, false]),
+            ("*.", [false, true, false]),
+            ("**.", [false, true, true]),
+        ] {
+            let rule: NetworkRule = format!("{prefix}Demo.Test.:443").parse()?;
+            assert_eq!(rule.to_string(), format!("{prefix}demo.test:443"));
+            let policy = NetworkPolicy {
+                rules: vec![rule.to_string().parse()?],
+                ..NetworkPolicy::default()
+            };
+            for (name, allowed) in [
+                ("demo.test", parent),
+                ("a.demo.test", child),
+                ("b.a.demo.test", deeper),
+                ("c.b.a.demo.test", deeper),
+                ("otherdemo.test", false),
+                ("a.demo.test.other", false),
+            ] {
+                assert_eq!(policy.allows_lookup(name), allowed, "{rule} for {name}");
+                assert_eq!(
+                    policy.allows(Destination::Name(name, 443)),
+                    allowed,
+                    "{rule} for {name}"
+                );
+                assert!(!policy.allows(Destination::Name(name, 80)));
+            }
+        }
         Ok(())
+    }
+
+    #[test]
+    fn wildcards_require_a_single_leading_label_and_a_dns_suffix() {
+        for invalid in [
+            "*",
+            "**",
+            "*.",
+            "**.",
+            "***.test",
+            "*demo.test",
+            "**demo.test",
+            "a.*.test",
+            "a.**.test",
+            "*.*.test",
+            "**.*.test",
+            "**..test",
+            "*.127.0.0.1",
+            "**.0x7f.0.0.1",
+            "0x7f.0.0.1",
+        ] {
+            assert!(invalid.parse::<NetworkRule>().is_err(), "{invalid}");
+        }
     }
 }

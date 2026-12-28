@@ -33,7 +33,7 @@ impl CpuArgs {
 
 #[derive(Args)]
 struct NetworkArgs {
-    /// Allow outbound TCP to a name, IPv4 address, or CIDR, optionally with a port.
+    /// Allow outbound TCP to a hostname, IPv4 address, or CIDR, optionally with a port. Use *.example.com for one subdomain level and **.example.com for any depth.
     #[arg(long, value_name = "DESTINATION")]
     allow_net: Vec<NetworkRule>,
     /// Allow outbound TCP to any destination supported by the guest network.
