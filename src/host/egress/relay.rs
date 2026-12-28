@@ -24,9 +24,14 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 use stream::Stream;
 
-// Idle streams keep a socket, but no payload buffers. With 256 busy
-// streams the two outstanding frames per stream cost at most 8 MiB on
-// each side. Leave room for shares and other services on low-fd hosts.
+// Fit a whole window, including the framing, into the 16 receive pages
+// Linux can post to the virtual port between guest polls.
+pub(super) const WINDOW: u8 = 4;
+pub(super) const DATA_FRAME: usize = 16 * 1024;
+
+// Idle streams hold no payloads. Each side can queue at most WINDOW
+// received frames and one unsent frame per stream (under 20 MiB total
+// at 256 busy streams). Leave room for shares and other services.
 const MAX_STREAMS: usize = 256;
 const MAX_DIALS: usize = 16;
 const BATCH: usize = 64;
@@ -107,6 +112,8 @@ pub(crate) struct Relay {
     listeners: Vec<(TcpListener, u16)>,
     targets: BTreeMap<u16, SocketAddr>,
     streams: BTreeMap<u32, Stream>,
+    resume: Option<u32>,
+    datagram_turn: bool,
     refused: VecDeque<u32>,
     datagrams: Datagrams,
 }
@@ -130,6 +137,8 @@ impl Relay {
             listeners: Vec::new(),
             targets: BTreeMap::new(),
             streams: BTreeMap::new(),
+            resume: None,
+            datagram_turn: false,
             refused: VecDeque::new(),
             datagrams: Datagrams::new(side),
         }
@@ -299,18 +308,38 @@ impl Relay {
                 }
                 self.refused.pop_front();
             }
-            let mut finished = Vec::new();
-            for (&id, stream) in &mut self.streams {
-                if stream.flush(&mut channel, id)? {
-                    finished.push(id);
-                }
-            }
-            for id in finished {
-                self.streams.remove(&id);
-            }
-            self.datagrams.pump(&mut channel, &mut buffer[..])?;
+            self.flush_output(&mut channel, &mut buffer[..])?;
             self.wait(&channel)?;
         }
+    }
+
+    fn flush_output(&mut self, channel: &mut Channel, buffer: &mut [u8]) -> io::Result<()> {
+        // Busy TCP streams can fill every write opportunity. After TCP makes
+        // progress give one queued datagram (including DNS) the next slot.
+        // A partial frame may take several polls, so only yield on success.
+        if self.datagram_turn && self.datagrams.flush_one(channel)? {
+            self.datagram_turn = false;
+        }
+        // Give the first blocked stream priority next time space opens up.
+        // Still visit all streams so connect deadlines continue to expire.
+        let start = self.resume.take().unwrap_or(1);
+        let mut finished = Vec::new();
+        for range in [start..=u32::MAX, 0..=start - 1] {
+            for (&id, stream) in self.streams.range_mut(range) {
+                let queued = !self.datagram_turn && stream.has_output();
+                if stream.flush(channel, id)? {
+                    finished.push(id);
+                } else if stream.has_output() {
+                    self.resume.get_or_insert(id);
+                    continue;
+                }
+                self.datagram_turn |= queued;
+            }
+        }
+        for id in finished {
+            self.streams.remove(&id);
+        }
+        self.datagrams.pump(channel, buffer)
     }
 
     fn wait(&mut self, channel: &Channel) -> io::Result<()> {

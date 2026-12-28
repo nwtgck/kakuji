@@ -9,6 +9,10 @@ pub(in crate::machine) use host::{Cpu, create};
 #[path = "hvf/test.rs"]
 mod test;
 
+#[cfg(unix)]
+#[path = "hvf/wake.rs"]
+mod wake;
+
 use std::time::Duration;
 
 fn signing_hint(executable: Option<&std::path::Path>) -> String {

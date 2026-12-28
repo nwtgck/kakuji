@@ -4,7 +4,8 @@ use crate::framed::FramedChannel;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
 
-pub(super) const MAX_PAYLOAD: usize = 16 * 1024;
+// The outer FramedChannel prefixes every packet with a two-byte length.
+pub(super) const MAX_PAYLOAD: usize = super::DATA_FRAME - HEADER - 2;
 pub(super) const MAX_DATAGRAM: usize = 65_507;
 const HEADER: usize = 5;
 pub(super) const CAPACITY: usize = HEADER + 2 + MAX_DATAGRAM;
@@ -16,7 +17,7 @@ pub(super) enum Packet<'a> {
     Connect(SocketAddrV4),
     Connected,
     Data(&'a [u8]),
-    Credit,
+    Credit(u8),
     End,
     Close,
     Datagram(u16, &'a [u8]),
@@ -38,7 +39,7 @@ impl Packet<'_> {
             }
             Self::Connected => (b'R', &[], &[]),
             Self::Data(bytes) => (b'D', &[], bytes),
-            Self::Credit => (b'A', &[], &[]),
+            Self::Credit(count) => (b'A', std::slice::from_ref(count), &[]),
             Self::End => (b'E', &[], &[]),
             Self::Close => (b'C', &[], &[]),
             Self::Datagram(number, bytes) => {
@@ -67,7 +68,7 @@ pub(super) fn decode(frame: &[u8]) -> io::Result<(u32, Packet<'_>)> {
         )),
         (b'R', []) => Packet::Connected,
         (b'D', bytes) if !bytes.is_empty() && bytes.len() <= MAX_PAYLOAD => Packet::Data(bytes),
-        (b'A', []) => Packet::Credit,
+        (b'A', [count]) => Packet::Credit(*count),
         (b'E', []) => Packet::End,
         (b'C', []) => Packet::Close,
         (b'U', &[p, q, ref bytes @ ..]) if bytes.len() <= MAX_DATAGRAM => {

@@ -1,12 +1,18 @@
-//! One outstanding data frame per direction. Credit is returned only after
+//! Use a bounded window in each direction. Credit is returned only after
 //! the receiving TCP socket has accepted every byte, including short writes.
+use super::WINDOW;
 use super::channel::{Channel, MAX_PAYLOAD, Packet};
 use rustix::event::PollFlags;
 use rustix::io::Errno;
 use rustix::net::{AddressFamily, SocketType, connect};
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
+
+#[cfg(test)]
+#[path = "stream/test.rs"]
+mod test;
 
 enum Phase {
     Open(u16),
@@ -21,22 +27,67 @@ enum Phase {
 enum Input {
     Readable,
     Data(Vec<u8>),
-    AwaitingCredit,
     Eof,
     Ended,
 }
 
-enum Output {
-    Idle,
-    Writing(Vec<u8>, usize),
-    Credit,
-    Ended,
+#[derive(Default)]
+struct Output {
+    queue: VecDeque<Vec<u8>>,
+    offset: usize,
+    credits: u8,
+    ended: bool,
+}
+
+impl Output {
+    fn pending(&self) -> usize {
+        // A credit queued on our side has not freed a slot on the peer.
+        self.queue.len() + usize::from(self.credits)
+    }
+
+    fn receive(&mut self, socket: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+        // Most writes complete directly from the received frame. A short
+        // write preserves ordering by queuing the tail before any later frames.
+        let n = if self.queue.is_empty() {
+            write_some(socket, bytes)?
+        } else {
+            0
+        };
+        if n == bytes.len() {
+            self.credits += 1;
+        } else {
+            self.queue.push_back(bytes[n..].to_vec());
+        }
+        Ok(())
+    }
+
+    fn service(&mut self, socket: &mut impl Write) -> io::Result<()> {
+        while let Some(bytes) = self.queue.front() {
+            self.offset += write_some(socket, &bytes[self.offset..])?;
+            if self.offset < bytes.len() {
+                break;
+            }
+            self.queue.pop_front();
+            self.offset = 0;
+            self.credits += 1;
+        }
+        Ok(())
+    }
+}
+
+fn write_some(socket: &mut impl Write, bytes: &[u8]) -> io::Result<usize> {
+    match socket.write(bytes) {
+        Ok(0) => Err(io::ErrorKind::WriteZero.into()),
+        Err(e) if retry(&e) => Ok(0),
+        other => other,
+    }
 }
 
 pub(super) struct Stream {
     socket: TcpStream,
     phase: Phase,
     input: Input,
+    in_flight: u8,
     output: Output,
 }
 
@@ -53,7 +104,8 @@ impl Stream {
             socket,
             phase,
             input: Input::Readable,
-            output: Output::Idle,
+            in_flight: 0,
+            output: Output::default(),
         }
     }
 
@@ -113,15 +165,19 @@ impl Stream {
             return;
         }
         match packet {
-            Packet::Data(bytes) if matches!(self.output, Output::Idle) => {
-                self.output = Output::Writing(bytes.to_vec(), 0);
+            Packet::Data(bytes)
+                if !self.output.ended && self.output.pending() < usize::from(WINDOW) =>
+            {
+                if self.output.receive(&mut self.socket, bytes).is_err() {
+                    self.phase = Phase::Aborting;
+                }
             }
-            Packet::Credit if matches!(self.input, Input::AwaitingCredit) => {
-                self.input = Input::Readable;
+            Packet::Credit(count) if count > 0 && count <= self.in_flight => {
+                self.in_flight -= count;
             }
-            Packet::End if matches!(self.output, Output::Idle) => {
+            Packet::End if !self.output.ended && self.output.pending() == 0 => {
                 let _ = self.socket.shutdown(Shutdown::Write);
-                self.output = Output::Ended;
+                self.output.ended = true;
             }
             // Any other transition is local to this stream.
             _ => self.phase = Phase::Aborting,
@@ -136,15 +192,19 @@ impl Stream {
         }
     }
 
+    fn can_read(&self) -> bool {
+        self.in_flight < WINDOW && matches!(self.input, Input::Readable)
+    }
+
     pub(super) fn interest(&self) -> Option<(&TcpStream, PollFlags)> {
         let mut flags = PollFlags::empty();
         match self.phase {
             Phase::Connecting(_) => flags = PollFlags::OUT,
             Phase::Active => {
-                if matches!(self.input, Input::Readable) {
+                if self.can_read() {
                     flags |= PollFlags::IN;
                 }
-                if matches!(self.output, Output::Writing(..)) {
+                if !self.output.queue.is_empty() {
                     flags |= PollFlags::OUT;
                 }
             }
@@ -167,21 +227,12 @@ impl Stream {
         }
         let closed = PollFlags::ERR | PollFlags::HUP;
         if flags.intersects(PollFlags::OUT | closed)
-            && let Output::Writing(data, offset) = &mut self.output
+            && self.output.service(&mut self.socket).is_err()
         {
-            match self.socket.write(&data[*offset..]) {
-                Ok(0) => self.phase = Phase::Aborting,
-                Ok(n) => {
-                    *offset += n;
-                    if *offset == data.len() {
-                        self.output = Output::Credit;
-                    }
-                }
-                Err(e) if retry(&e) => {}
-                Err(_) => self.phase = Phase::Aborting,
-            }
+            self.phase = Phase::Aborting;
+            return;
         }
-        if flags.intersects(PollFlags::IN | closed) && matches!(self.input, Input::Readable) {
+        if flags.intersects(PollFlags::IN | closed) && self.can_read() {
             let mut buffer = [0; MAX_PAYLOAD];
             match self.socket.read(&mut buffer) {
                 Ok(0) => self.input = Input::Eof,
@@ -196,8 +247,9 @@ impl Stream {
         matches!(
             self.phase,
             Phase::Open(_) | Phase::Grant | Phase::Confirm | Phase::Aborting
-        ) || matches!(self.output, Output::Credit)
-            || matches!(self.input, Input::Data(_) | Input::Eof)
+        ) || self.output.credits > 0
+            || matches!(self.input, Input::Data(_))
+            || (matches!(self.input, Input::Eof) && self.in_flight == 0)
     }
 
     // A transport failure ends the relay. A socket failure only closes this stream.
@@ -228,19 +280,24 @@ impl Stream {
             }
             Phase::Aborting => return Packet::Close.send(channel, id),
             Phase::Active => {
-                if matches!(self.output, Output::Credit) && Packet::Credit.send(channel, id)? {
-                    self.output = Output::Idle;
+                if self.output.credits > 0 {
+                    if !Packet::Credit(self.output.credits).send(channel, id)? {
+                        return Ok(false);
+                    }
+                    self.output.credits = 0;
                 }
                 match &self.input {
                     Input::Data(data) if Packet::Data(data).send(channel, id)? => {
-                        self.input = Input::AwaitingCredit;
+                        self.in_flight += 1;
+                        self.input = Input::Readable;
                     }
-                    Input::Eof if Packet::End.send(channel, id)? => self.input = Input::Ended,
+                    // End can cross a half-close, never an unacknowledged data frame.
+                    Input::Eof if self.in_flight == 0 && Packet::End.send(channel, id)? => {
+                        self.input = Input::Ended
+                    }
                     _ => {}
                 }
-                return Ok(
-                    matches!(self.input, Input::Ended) && matches!(self.output, Output::Ended)
-                );
+                return Ok(matches!(self.input, Input::Ended) && self.output.ended);
             }
         }
         Ok(false)

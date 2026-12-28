@@ -209,3 +209,44 @@ fn only_the_initial_regular_input_accepts_a_position_on_exit() -> io::Result<()>
     assert_eq!(shared.stream_position()?, 1);
     Ok(())
 }
+
+#[test]
+fn hvf_network_probe_leaves_data_for_the_owner_and_respects_rx_backpressure() -> io::Result<()> {
+    use std::time::Duration;
+    let (mut console, mut relay) = console()?;
+    assert!(console.network_input().is_none());
+    console.channels[NETWORK] = console.channels[0].take();
+    let probe = console.network_input().unwrap();
+    console.bus.status = 4;
+    let rx = FIRST_RX + 2 * NETWORK;
+    let q = &mut console.bus.queues[rx];
+    q.ready = true;
+    q.size = 1;
+    q.desc = 0;
+    q.avail = 16;
+    q.used = 32;
+    let mut ram = Ram::new(64);
+    ram.write(0, &[48]).unwrap();
+    ram.write(8, &[3]).unwrap();
+    ram.write(12, &[2]).unwrap();
+    ram.write(18, &[1]).unwrap();
+    assert!(!probe.wait(Duration::ZERO)?);
+    relay.write_all(b"abcdef")?;
+    assert!(probe.wait(Duration::ZERO)?);
+    assert!(!console.network_can_receive(0, &mut ram).unwrap());
+    console.message(&[6, 0, 0, 0, 6, 0, 1, 0]).unwrap();
+    assert!(console.network_can_receive(0, &mut ram).unwrap());
+    console.poll(0, &mut ram).unwrap();
+    assert_eq!(ram.read(48..51).as_ref(), b"abc");
+    assert!(probe.wait(Duration::ZERO)?);
+    assert!(!console.network_can_receive(0, &mut ram).unwrap());
+    ram.write(18, &[2]).unwrap();
+    assert!(console.network_can_receive(0, &mut ram).unwrap());
+    console.poll(0, &mut ram).unwrap();
+    assert_eq!(ram.read(48..51).as_ref(), b"def");
+    assert!(!probe.wait(Duration::ZERO)?);
+    drop(relay);
+    assert!(probe.wait(Duration::ZERO)?);
+    assert!(!console.network_can_receive(0, &mut ram).unwrap());
+    Ok(())
+}

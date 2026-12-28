@@ -141,3 +141,42 @@ fn idle_wait_respects_interrupts_and_timer_masking() {
     assert!(idle_wait(1, 0) < idle_wait(0, 0));
     assert_eq!(idle_wait(7, 0), idle_wait(0, 0));
 }
+
+#[cfg(unix)]
+#[test]
+fn relay_wakes_running_cpu_and_preserves_input_during_mmio_until_linux_posts_buffers() {
+    use std::sync::mpsc::{TryRecvError, sync_channel};
+    for running in [false, true] {
+        let wake = wake::Wake::default();
+        if running {
+            assert!(wake.begin_run(|| unreachable!()).unwrap());
+        }
+        // Stop the helper after exactly one readable event. This exercises
+        // both sides of the handoff without relying on timing.
+        let (stop, waiting) = sync_channel(1);
+        let mut stop = Some(stop);
+        let input = move || {
+            drop(stop.take().unwrap());
+            Ok(true)
+        };
+        let mut interrupts = 0;
+        wake.watch(Some(input), waiting, || {
+            interrupts += 1;
+            Ok(())
+        })
+        .unwrap();
+        wake.end_run();
+        assert_eq!(interrupts, u32::from(running));
+
+        let (resume, waiting) = sync_channel(1);
+        wake.rearm(&resume, || Ok(false)).unwrap();
+        assert_eq!(waiting.try_recv(), Err(TryRecvError::Empty));
+        assert!(wake.begin_run(|| Ok(false)).unwrap());
+        wake.end_run();
+        assert!(!wake.begin_run(|| Ok(true)).unwrap());
+        wake.rearm(&resume, || Ok(true)).unwrap();
+        assert_eq!(waiting.try_recv(), Ok(()));
+        assert!(wake.begin_run(|| unreachable!()).unwrap());
+        wake.end_run();
+    }
+}
