@@ -1,4 +1,6 @@
-import { createWland, createWsLink } from "./client.mjs";
+import {
+  createWland, createWsLink, EDGE_BOTTOM, EDGE_LEFT, EDGE_RIGHT, EDGE_TOP,
+} from "./client.mjs";
 import { displayUrl, soundButton } from "./audio.mjs";
 
 const desktop = document.getElementById("desktop");
@@ -10,7 +12,103 @@ const soundAvailable = soundButton(
 );
 
 let viewer;
+let resize;
 let connected = false;
+
+// An intermediate size can cost a full guest repaint. Follow the pointer
+// locally, asking the app to reflow only on a pause or release.
+function beginResize({ type, conn, surface, edges }, press) {
+  if (type !== "resize" || !viewer) return false;
+  if (resize?.hold.active) return true;
+  resize?.clear();
+
+  const { engine, input, view } = viewer;
+  const win = view.window(conn, surface);
+  if (!win || win.fullscreen || win.maximized) return false;
+  const el = win.element;
+  const x = el.offsetLeft, y = el.offsetTop, w = el.offsetWidth, h = el.offsetHeight;
+  const horizontal = edges & EDGE_LEFT ? "w" : edges & EDGE_RIGHT ? "e" : "";
+  const vertical = edges & EDGE_TOP ? "n" : edges & EDGE_BOTTOM ? "s" : "";
+  const frame = document.createElement("div");
+  frame.className = "resize-preview";
+  let width = w, height = h, sentWidth = w, sentHeight = h;
+  let timer, token, serial;
+
+  function send() {
+    if (width === sentWidth && height === sentHeight) return;
+    sentWidth = width;
+    sentHeight = height;
+    if (horizontal === "w") el.style.left = frame.style.left;
+    if (vertical === "n") el.style.top = frame.style.top;
+    serial = undefined;
+    token = engine.requestResize(conn, surface, width, height);
+  }
+
+  function move(event) {
+    if (event.pointerId !== press.pointerId) return;
+    const dx = Math.round(event.clientX - press.clientX);
+    const dy = Math.round(event.clientY - press.clientY);
+    if (horizontal) {
+      const requested = w + (horizontal === "w" ? -dx : dx);
+      width = Math.min(win.maxW || Infinity, Math.max(80, win.minW, requested));
+    }
+    if (vertical) {
+      const requested = h + (vertical === "n" ? -dy : dy);
+      height = Math.min(win.maxH || Infinity, Math.max(60, win.minH, requested));
+    }
+    frame.style.left = `${horizontal === "w" ? x + w - width : x}px`;
+    frame.style.top = `${vertical === "n" ? Math.max(0, y + h - height) : y}px`;
+    frame.style.width = `${width}px`;
+    frame.style.height = `${height}px`;
+    if (!frame.isConnected) desktop.append(frame);
+    clearTimeout(timer);
+    timer = setTimeout(send, 150);
+  }
+
+  function clear() {
+    clearTimeout(timer);
+    frame.remove();
+    resize = null;
+  }
+
+  function observe(event) {
+    const ours = event.conn === conn && event.surface === surface;
+    const modeChanged = ours &&
+      (event.type === "maximize" || event.type === "fullscreen" || event.type === "minimize");
+    if (event.type === "close" || !el.isConnected || modeChanged) {
+      if (hold.active) hold.end();
+      else clear();
+      return;
+    }
+    if (!ours || !token) return;
+    if (event.type === "configure" && event.cause === token) serial = event.serial;
+    // Match the wrapping 32-bit serial. Apps may skip earlier configures
+    // or round the requested size, so comparing dimensions is insufficient.
+    if (event.type === "acked" && serial !== undefined && ((event.serial - serial) | 0) >= 0) {
+      token = undefined;
+      if (!hold.active) clear();
+    }
+  }
+
+  const hold = input.grab(press.pointerId, {
+    onEnd(reason, event) {
+      document.removeEventListener("pointermove", move, true);
+      document.body.style.cursor = "";
+      if (reason === "release") move(event);
+      clearTimeout(timer);
+      if (reason !== "end") send();
+      // Keep the outline until the app answers, even on a slow link.
+      if (token && reason !== "end") timer = setTimeout(clear, 2000);
+      else clear();
+    },
+  });
+  if (!hold.active) return true;
+  resize = { hold, clear, observe };
+  view.raise(conn, surface);
+  document.body.style.cursor = `${vertical}${horizontal}-resize`;
+  document.addEventListener("pointermove", move, true);
+  return true;
+}
 
 function setStatus(state, message) {
   status.dataset.state = state;
@@ -44,9 +142,11 @@ reconnect.addEventListener("click", () => location.reload());
 try {
   viewer = await createWland({
     container: desktop,
+    interactive: beginResize,
     link: createWsLink(displayUrl),
     onWindowsChange: renderWindows,
     onEvent(event) {
+      resize?.observe(event);
       if (event.type === "open") {
         connected = true;
         soundAvailable(true);

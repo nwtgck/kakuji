@@ -67,3 +67,12 @@ button:enabled:hover, button.focused { background: #364351; }
   min-height: 0;
   overflow: hidden;
 }
+
+.resize-preview {
+  position: absolute;
+  pointer-events: none;
+  z-index: 2147483646;
+  border: 2px solid #63adfa;
+  box-shadow: 0 0 0 1px #152839, inset 0 0 0 1px #152839;
+  background: #63adfa10;
+}
