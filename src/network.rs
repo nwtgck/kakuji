@@ -12,6 +12,7 @@ pub(crate) fn is_reserved(address: Ipv4Addr) -> bool {
 
 #[derive(Clone)]
 enum Host {
+    Any,
     Ip { address: Ipv4Addr, prefix: u8 },
     Name { domain: String, scope: NameScope },
 }
@@ -45,7 +46,11 @@ impl FromStr for NetworkRule {
             ),
             None => (text, None),
         };
-        let host = if let Some((address, prefix)) = host.split_once('/') {
+        let host = if host == "**" {
+            Host::Any
+        } else if host == "*" {
+            return Err("Use ** for all destinations or *.example.com for one subdomain level");
+        } else if let Some((address, prefix)) = host.split_once('/') {
             let address = address.parse().map_err(|_| "Expected an IPv4 network")?;
             let prefix = prefix
                 .parse()
@@ -77,6 +82,7 @@ impl FromStr for NetworkRule {
 impl fmt::Display for NetworkRule {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.host {
+            Host::Any => f.write_str("**")?,
             Host::Ip {
                 address,
                 prefix: 32,
@@ -100,7 +106,6 @@ impl fmt::Display for NetworkRule {
 
 #[derive(Clone, Default)]
 pub(crate) struct NetworkPolicy {
-    pub(crate) all: bool,
     pub(crate) rules: Vec<NetworkRule>,
     pub(crate) forwards: Vec<Forward>,
 }
@@ -117,7 +122,7 @@ impl NetworkPolicy {
     }
 
     pub(crate) fn egress_enabled(&self) -> bool {
-        self.all || !self.rules.is_empty()
+        !self.rules.is_empty()
     }
 
     pub(crate) fn validate_forwards(&self) -> HostResult<()> {
@@ -137,7 +142,7 @@ impl NetworkPolicy {
     }
 
     pub(crate) fn allows_lookup(&self, name: &str) -> bool {
-        self.all || self.rules.iter().any(|rule| rule.matches_name(name))
+        self.rules.iter().any(|rule| rule.matches_name(name))
     }
 
     pub(crate) fn allows(&self, destination: Destination<'_>) -> bool {
@@ -160,27 +165,34 @@ impl NetworkPolicy {
             }
         };
         port != 0
-            && (self.all
-                || self.rules.iter().any(|rule| {
-                    if rule.port.is_some_and(|allowed| allowed != port) {
-                        return false;
+            && self.rules.iter().any(|rule| {
+                if rule.port.is_some_and(|allowed| allowed != port) {
+                    return false;
+                }
+                match (&rule.host, destination) {
+                    (_, Destination::Name(name, _)) => rule.matches_name(name),
+                    (Host::Any, Destination::Ip(_)) => true,
+                    (Host::Ip { address, prefix }, Destination::Ip(peer)) => {
+                        let compare = u32::from(*address) ^ u32::from(*peer.ip());
+                        compare.leading_zeros() >= u32::from(*prefix)
                     }
-                    match (&rule.host, destination) {
-                        (_, Destination::Name(name, _)) => rule.matches_name(name),
-                        (Host::Ip { address, prefix }, Destination::Ip(peer)) => {
-                            let compare = u32::from(*address) ^ u32::from(*peer.ip());
-                            compare.leading_zeros() >= u32::from(*prefix)
-                        }
-                        _ => false,
-                    }
-                }))
+                    (Host::Name { .. }, Destination::Ip(_)) => false,
+                }
+            })
     }
 }
 
 impl NetworkRule {
+    pub(crate) const ALL: Self = Self {
+        host: Host::Any,
+        port: None,
+    };
+
     fn matches_name(&self, name: &str) -> bool {
-        let Host::Name { domain, scope } = &self.host else {
-            return false;
+        let (domain, scope) = match &self.host {
+            Host::Any => return true,
+            Host::Ip { .. } => return false,
+            Host::Name { domain, scope } => (domain, scope),
         };
         match scope {
             NameScope::Exact => name == domain,
@@ -258,10 +270,41 @@ mod tests {
     }
 
     #[test]
-    fn wildcards_require_a_single_leading_label_and_a_dns_suffix() {
+    fn all_destinations_can_be_restricted_to_one_port() -> Result<(), &'static str> {
+        let rule: NetworkRule = "**:443".parse()?;
+        assert_eq!(rule.to_string(), "**:443");
+        let policy = NetworkPolicy {
+            rules: vec![rule],
+            ..NetworkPolicy::default()
+        };
+        for name in ["localhost", "example.com", "a.b.example.com"] {
+            assert!(policy.allows_lookup(name));
+            assert!(policy.allows(Destination::Name(name, 443)));
+            assert!(!policy.allows(Destination::Name(name, 80)));
+        }
+        for (peer, allowed) in [
+            ("192.0.2.1:443", true),
+            ("192.0.2.1:80", false),
+            ("127.0.0.1:443", false),
+            ("198.18.0.3:443", false),
+        ] {
+            assert_eq!(
+                policy.allows(Destination::Ip(peer.parse().unwrap())),
+                allowed
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_wildcards_are_rejected() {
         for invalid in [
             "*",
-            "**",
+            "*:443",
+            "**:0",
+            "**:65536",
+            "**:",
+            "***",
             "*.",
             "**.",
             "***.test",

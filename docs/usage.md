@@ -367,7 +367,7 @@ kakuji run --allow-net example.com:443 --allow-net '**.example.com:443' ./app.ta
 kakuji run --allow-net 192.168.1.10 --allow-net 192.168.2.0/24:8080 ./app.tar
 ```
 
-Quote wildcards so the shell passes them to Kakuji. The hostname patterns follow the convention used by [Docker Sandboxes](https://docs.docker.com/sandboxes-web/policies/).
+Quote wildcards so the shell passes them to Kakuji. The patterns follow the convention used by [Docker Sandboxes](https://docs.docker.com/reference/cli/sbx/policy/allow/network/).
 
 | Pattern | `example.com` | `api.example.com` | `v2.api.example.com` |
 | --- | --- | --- | --- |
@@ -376,6 +376,8 @@ Quote wildcards so the shell passes them to Kakuji. The hostname patterns follow
 | `**.example.com` | No | Yes | Yes |
 
 Use `*.` for exactly one level and `**.` for one or more levels. To include the domain itself, add it separately as in the first example.
+
+`--allow-net '**'` is equivalent to `--allow-net-all`. Both allow hostnames and IPv4 addresses. Use `--allow-net '**:443'` to limit access to port 443 across all destinations. A bare `*` is an error.
 
 Kakuji resolves permitted names on the host when connecting. Allowing a name such as `localhost` can give the guest access to host services. Rules apply to the TCP destination and port. Use an explicit port forward to reach a host UDP endpoint.
 

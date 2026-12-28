@@ -48,9 +48,9 @@ Options:
       --profile <PATH>
           Write guest timing and syscall statistics to a new JSON Lines file
       --allow-net <DESTINATION>
-          Allow outbound TCP to a hostname, IPv4 address, or CIDR, optionally with a port. Use *.example.com for one subdomain level and **.example.com for any depth
+          Allow outbound TCP to a hostname, IPv4 address, CIDR, or ** for all destinations. Append :PORT to restrict the port. Use *.example.com for one subdomain level and **.example.com for any depth
       --allow-net-all
-          Allow outbound TCP to any destination supported by the guest network
+          Allow outbound TCP to all destinations. Equivalent to --allow-net '**'
       --port <SOURCE=DESTINATION[/PROTOCOL]>
           Forward a TCP or UDP port between host and guest
       --mount <SOURCE=DESTINATION>

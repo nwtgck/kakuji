@@ -416,7 +416,7 @@ fn guest_tcp_uses_only_allowed_destinations() -> anyhow::Result<()> {
             Ok(())
         })
     };
-    let named = server(host_name, 3);
+    let named = server(host_name, 4);
     let common = r#"
 import errno, socket, sys
 
@@ -511,6 +511,15 @@ echo('127.0.0.1', 22134)
         denied.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
+    run(
+        &["--allow-net", &format!("**:{port}")],
+        &format!(
+            r#"
+rejected('localhost', {denied_port}, errno.ECONNREFUSED)
+echo('localhost', {port})
+"#
+        ),
+    )?;
     run(
         &["--allow-net-all"],
         &format!(

@@ -100,7 +100,7 @@ fn host_checks_the_entire_address_and_port_for_each_request() -> Result<(), &'st
 #[test]
 fn even_allow_all_rejects_unknown_aliases_and_local_literal_addresses() {
     let mut gw = Gateway::new(NetworkPolicy {
-        all: true,
+        rules: vec![crate::network::NetworkRule::ALL],
         ..NetworkPolicy::default()
     });
     for ip in [
