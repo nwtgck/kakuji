@@ -416,7 +416,7 @@ fn guest_tcp_uses_only_allowed_destinations() -> anyhow::Result<()> {
             Ok(())
         })
     };
-    let named = server(host_name, 3);
+    let named = server(host_name, 4);
     let common = r#"
 import errno, socket, sys
 
@@ -476,6 +476,8 @@ def echo(address, port):
             "198.18.0.0/15",
             "--allow-net",
             &format!("*.demo.test:{port}"),
+            "--allow-net",
+            &format!("**.nested.test:{port}"),
             "--port",
             &format!("guest:22134=host:{port}"),
         ],
@@ -486,11 +488,12 @@ def resolve(name):
 
 assert resolve('localhost') == resolve('LOCALHOST.') == '198.18.0.3'
 assert resolve('foo.demo.test') == '198.18.0.4'
-assert resolve('deep.foo.demo.test') == '198.18.0.5'
+assert resolve('foo.nested.test') == '198.18.0.5'
+assert resolve('deep.foo.nested.test') == '198.18.0.6'
 # Repeated lookups must not use up all forwarding slots.
 for _ in range(80):
     assert resolve('foo.demo.test') == '198.18.0.4'
-for name in ('demo.test', 'onedemo.test', 'demo.test.invalid'):
+for name in ('demo.test', 'deep.foo.demo.test', 'nested.test', 'onedemo.test', 'demo.test.invalid'):
     try:
         resolve(name)
     except socket.gaierror:
@@ -508,6 +511,15 @@ echo('127.0.0.1', 22134)
         denied.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
+    run(
+        &["--allow-net", &format!("**:{port}")],
+        &format!(
+            r#"
+rejected('localhost', {denied_port}, errno.ECONNREFUSED)
+echo('localhost', {port})
+"#
+        ),
+    )?;
     run(
         &["--allow-net-all"],
         &format!(

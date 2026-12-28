@@ -488,9 +488,6 @@ fn launch_worker(
     if profile.is_some() {
         worker.arg("--profile");
     }
-    if network.all {
-        worker.arg("--allow-net-all");
-    }
     for rule in &network.rules {
         worker.arg("--allow-net").arg(rule.to_string());
     }

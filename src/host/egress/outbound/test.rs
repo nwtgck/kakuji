@@ -62,6 +62,20 @@ fn aliases_never_authorize_direct_ip_or_other_ports() -> Result<(), &'static str
 }
 
 #[test]
+fn wildcard_depth_is_rechecked_for_each_port() -> Result<(), &'static str> {
+    let mut gw = gateway(&["*.example.test:443", "**.Example.Test.:80"])?;
+    let alias = Ipv4Addr::new(198, 18, 0, 3);
+    let response = gw.resolve(&query("V2.Api.Example.Test", 1)).ok_or("A")?;
+    assert!(response.ends_with(&alias.octets()));
+    assert_eq!(
+        gw.authorize(SocketAddrV4::new(alias, 80)),
+        Some(Destination::Name("v2.api.example.test", 80))
+    );
+    assert!(gw.authorize(SocketAddrV4::new(alias, 443)).is_none());
+    Ok(())
+}
+
+#[test]
 fn host_checks_the_entire_address_and_port_for_each_request() -> Result<(), &'static str> {
     let gw = gateway(&["192.0.2.5:80", "203.0.113.4/30:8080"])?;
     for (ip, port, expected) in [
@@ -86,7 +100,7 @@ fn host_checks_the_entire_address_and_port_for_each_request() -> Result<(), &'st
 #[test]
 fn even_allow_all_rejects_unknown_aliases_and_local_literal_addresses() {
     let mut gw = Gateway::new(NetworkPolicy {
-        all: true,
+        rules: vec![crate::network::NetworkRule::ALL],
         ..NetworkPolicy::default()
     });
     for ip in [

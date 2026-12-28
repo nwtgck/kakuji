@@ -33,10 +33,10 @@ impl CpuArgs {
 
 #[derive(Args)]
 struct NetworkArgs {
-    /// Allow outbound TCP to a name, IPv4 address, or CIDR, optionally with a port.
+    /// Allow outbound TCP to a hostname, IPv4 address, CIDR, or ** for all destinations. Append :PORT to restrict the port. Use *.example.com for one subdomain level and **.example.com for any depth.
     #[arg(long, value_name = "DESTINATION")]
     allow_net: Vec<NetworkRule>,
-    /// Allow outbound TCP to any destination supported by the guest network.
+    /// Allow outbound TCP to all destinations. Equivalent to --allow-net '**'.
     #[arg(long)]
     allow_net_all: bool,
     /// Forward a TCP or UDP port between host and guest.
@@ -46,9 +46,12 @@ struct NetworkArgs {
 
 impl From<NetworkArgs> for NetworkPolicy {
     fn from(args: NetworkArgs) -> Self {
+        let mut rules = args.allow_net;
+        if args.allow_net_all {
+            rules.push(NetworkRule::ALL);
+        }
         Self {
-            all: args.allow_net_all,
-            rules: args.allow_net,
+            rules,
             forwards: args.port,
         }
     }
@@ -246,6 +249,23 @@ mod tests {
             panic!("Expected run");
         };
         Ok(args)
+    }
+
+    #[test]
+    fn all_destinations_has_two_equivalent_spellings() -> anyhow::Result<()> {
+        for args in [
+            &["--allow-net-all", "app.tar"][..],
+            &["--allow-net", "**", "app.tar"],
+        ] {
+            let policy = NetworkPolicy::from(parse(args)?.network);
+            assert_eq!(policy.rules.len(), 1);
+            assert_eq!(policy.rules[0].to_string(), "**");
+        }
+        let Err(error) = parse(&["--allow-net", "*", "app.tar"]) else {
+            panic!("A bare * is not a valid destination");
+        };
+        assert_eq!(error.kind(), ErrorKind::ValueValidation);
+        Ok(())
     }
 
     #[test]
