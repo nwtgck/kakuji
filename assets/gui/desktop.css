@@ -45,7 +45,13 @@ button {
   font: inherit;
 }
 
-button:hover, button.focused { background: #364351; }
+button:enabled:hover, button.focused { background: #364351; }
+
+#sound svg { display: block; width: 1.2rem; height: 1.2rem; }
+#sound:disabled { opacity: 0.5; }
+#sound[aria-pressed="true"] .muted,
+#sound[aria-pressed="false"] .playing { display: none; }
+#sound-status { color: #ebc187; font-size: 0.85rem; }
 
 #status {
   flex: none;

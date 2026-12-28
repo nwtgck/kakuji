@@ -200,6 +200,7 @@ pub(crate) struct WorkerFiles {
     pub(crate) guest_kvm: bool,
     pub(crate) minimal_devices: bool,
     pub(crate) gui: Option<File>,
+    pub(crate) playback: Option<File>,
     pub(crate) event_log: Option<(File, WorkerReady)>,
     pub(crate) network_events: Option<File>,
     pub(crate) profile: Option<File>,
@@ -644,8 +645,13 @@ fn launch_worker(
         send_files(&control, b'S', &[file.as_fd()])?;
     }
     let _gui_server = if let Some((listener, launcher, guest)) = gui {
-        send_files(&control, b'G', &[guest.as_fd()])?;
-        Some(listener.serve(launcher)?)
+        // Lossy audio must never block the worker or compete with the
+        // reliable display and input channel for buffer space.
+        let (playback, audio) = UnixDatagram::pair()?;
+        playback.set_nonblocking(true)?;
+        audio.set_nonblocking(true)?;
+        send_files(&control, b'G', &[guest.as_fd(), playback.as_fd()])?;
+        Some(listener.serve(launcher, audio)?)
     } else {
         None
     };
@@ -1346,6 +1352,16 @@ pub(crate) fn receive_worker_files(
     } else {
         None
     };
+    let network_events = receive_optional(network_events, b'D', FileType::Socket)?;
+    let profile = receive_optional(profile, b'S', FileType::RegularFile)?;
+    let (gui, playback) = if gui {
+        let [display, playback] = receive_files(b'G')?;
+        check_kind(&display, FileType::Socket)?;
+        check_kind(&playback, FileType::Socket)?;
+        (Some(display), Some(playback))
+    } else {
+        (None, None)
+    };
     Ok(WorkerFiles {
         stream_modes: StreamModes {
             readable_input: readable != 0,
@@ -1370,9 +1386,10 @@ pub(crate) fn receive_worker_files(
         guest_kvm: cpu == CpuMode::GuestKvm,
         minimal_devices,
         event_log,
-        network_events: receive_optional(network_events, b'D', FileType::Socket)?,
-        profile: receive_optional(profile, b'S', FileType::RegularFile)?,
-        gui: receive_optional(gui, b'G', FileType::Socket)?,
+        network_events,
+        profile,
+        gui,
+        playback,
         ports: receive_ports(ports)?,
         mounts: if mounts {
             super::mount::receive()?

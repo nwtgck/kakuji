@@ -60,9 +60,12 @@ fn output(kind: u8) -> io::Result<Stdio> {
     }
 }
 
-pub(super) fn launch(input: Option<&File>) -> io::Result<Child> {
+pub(super) fn launch(input: Option<&File>, gui: bool) -> io::Result<Child> {
     let mut launch = Command::new("/init");
     launch.arg("launch").env_clear();
+    if gui {
+        launch.arg("display");
+    }
     let mut streams = [0; 3];
     File::open("/launch")?.read_exact(&mut streams)?;
     if streams != mode::TTY {
@@ -82,8 +85,8 @@ pub(super) fn launch(input: Option<&File>) -> io::Result<Child> {
     launch.spawn()
 }
 
-// PID 1 directly starts only the launcher. It must also wait for orphaned
-// descendants, but only the launcher's status determines the guest result.
+// PID 1 reaps the launcher, any display process and orphaned descendants.
+// Only the launcher's status determines the guest result.
 // Control commands have their own parent and waiter in the launcher.
 fn reap_until_exit(launcher: Pid) -> io::Result<ExitStatus> {
     loop {

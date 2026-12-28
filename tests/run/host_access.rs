@@ -594,6 +594,8 @@ fn gui_and_unix_control_show_the_actual_host_endpoints() -> anyhow::Result<()> {
     assert_eq!(gui["transport"], "tcp");
     assert_eq!(gui["bind"], "127.0.0.1:0");
     assert_eq!(gui["clipboard"]["text"], "bidirectional");
+    assert_eq!(gui["audio"]["direction"], "guest_to_viewer");
+    assert_eq!(gui["audio"]["when"], "viewer_requests_playback");
     let control = &entries(&report, "control.listen").next().unwrap()["target"];
     assert_eq!(control["mode"], "0600");
     assert_eq!(control["remove_on_close"], true);

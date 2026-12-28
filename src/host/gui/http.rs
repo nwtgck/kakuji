@@ -1,11 +1,31 @@
 use std::io::{self, IoSlice, Write as _};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use sha1::{Digest as _, Sha1};
+
 pub(super) const MAX_HEADER: usize = super::bridge::MAX_PAYLOAD;
 
 pub(super) enum Route {
     Reply(Response),
-    Upgrade(Vec<u8>),
+    Upgrade(WebSocketRoute, Vec<u8>),
+}
+
+// Generated once per page. This associates an optional audio connection
+// with the active viewer. It is not client authentication.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct ViewerTag([u8; 32]);
+
+impl ViewerTag {
+    fn parse(query: &str) -> Option<Self> {
+        let tag: [u8; 32] = query.strip_prefix("viewer=")?.as_bytes().try_into().ok()?;
+        tag.iter().all(u8::is_ascii_hexdigit).then_some(Self(tag))
+    }
+}
+
+pub(super) enum WebSocketRoute {
+    Display(Option<ViewerTag>),
+    Audio(ViewerTag),
 }
 
 pub(super) struct Response {
@@ -65,6 +85,16 @@ impl Response {
             "503 Service Unavailable",
             "text/plain; charset=utf-8",
             b"The guest display server is starting.\n",
+            false,
+            None,
+        )
+    }
+
+    pub(super) fn inactive_viewer() -> Self {
+        Self::new(
+            "409 Conflict",
+            "text/plain; charset=utf-8",
+            b"The associated viewer is not active.\n",
             false,
             None,
         )
@@ -171,7 +201,16 @@ fn parse(bytes: &[u8], address: SocketAddr) -> Option<Route> {
     if !allow_host(host, address) {
         return None;
     }
-    if path == "/ws" {
+    let (path, query) = path
+        .split_once('?')
+        .map_or((path, None), |(p, q)| (p, Some(q)));
+    if matches!(path, "/ws" | "/audio") {
+        let target = match (path, query) {
+            ("/ws", None) => WebSocketRoute::Display(None),
+            ("/ws", Some(q)) => WebSocketRoute::Display(Some(ViewerTag::parse(q)?)),
+            ("/audio", Some(q)) => WebSocketRoute::Audio(ViewerTag::parse(q)?),
+            _ => return None,
+        };
         let origin = origin?;
         let authority = origin
             .strip_prefix("http://")
@@ -184,16 +223,23 @@ fn parse(bytes: &[u8], address: SocketAddr) -> Option<Route> {
             || !connection?
                 .split(',')
                 .any(|item| item.trim().eq_ignore_ascii_case("upgrade"))
-            || !valid_websocket_key(key)
+            || key.len() != 24
+            || STANDARD.decode_slice(key, &mut [0; 16]) != Ok(16)
         {
             return None;
         }
-        // Rebuild the upgrade using only the validated headers. The wland
-        // relay handles WebSocket framing and its own stream protocol.
+        // RFC 6455 uses SHA-1 over the encoded key and a fixed GUID for
+        // this handshake only. No HTTP headers cross the guest boundary.
+        let accept = Sha1::new()
+            .chain_update(key)
+            .chain_update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+            .finalize();
         return Some(Route::Upgrade(
+            target,
             format!(
-                "GET /ws HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\nConnection: Upgrade\r\n\
-             Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n"
+                "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\
+                 Upgrade: websocket\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                STANDARD.encode(accept)
             )
             .into_bytes(),
         ));
@@ -201,7 +247,6 @@ fn parse(bytes: &[u8], address: SocketAddr) -> Option<Route> {
     if method != "GET" && method != "HEAD" {
         return None;
     }
-    let path = path.split_once('?').map_or(path, |(name, _)| name);
     let (status, mime, body) = match asset(path) {
         Some((mime, body)) => ("200 OK", mime, body),
         None => (
@@ -247,15 +292,6 @@ fn allow_host(host: &str, address: SocketAddr) -> bool {
         .is_ok_and(|(ip, port)| ip.is_loopback() && port == address.port())
 }
 
-fn valid_websocket_key(key: &str) -> bool {
-    key.strip_suffix("==").is_some_and(|digits| {
-        digits.len() == 22
-            && digits
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'))
-    })
-}
-
 // The server and its embedded UI ship together. This interface may change
 // incompatibly between Kakuji versions. The wland assets match the guest relay.
 fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
@@ -281,6 +317,10 @@ fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/desktop.mjs" => (
             SCRIPT,
             include_bytes!("../../../assets/gui/desktop.mjs").as_slice(),
+        ),
+        "/audio.mjs" => (
+            SCRIPT,
+            include_bytes!("../../../assets/gui/audio.mjs").as_slice(),
         ),
         "/client.mjs" => (SCRIPT, wland!("client.mjs")),
         "/clipboard.mjs" => (SCRIPT, wland!("clipboard.mjs")),

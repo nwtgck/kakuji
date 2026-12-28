@@ -1,9 +1,11 @@
-wland browser assets
+wland browser viewer and Wayland relay
 Copyright (c) 2026 Pooya Parsa <pooya@pi0.io>
 
-Kakuji embeds the JavaScript and WebAssembly from npm wland@0.1.0-261124-100fbf2.
-The JavaScript is under the MIT License. The wland.wasm binary is under the
+Kakuji for Linux and macOS embeds the JavaScript, wland.wasm and the Linux
+ARM64 wlandr executable from npm wland@0.1.0-261124-100fbf2.
+The JavaScript uses the MIT License. Both wland.wasm and wlandr use the
 Mozilla Public License, version 2.0. The package LICENSE contains both texts.
 
-Corresponding source:
+The matching kakuji-source-with-linux.tar.gz includes the corresponding
+source under third-party/wland/. It is also available at
 https://github.com/pithings/wland/tree/100fbf298049ca24a1acb9b50d66ca0cda153851

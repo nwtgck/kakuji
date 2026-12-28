@@ -1,9 +1,13 @@
-import { createWland } from "./client.mjs";
+import { createWland, createWsLink } from "./client.mjs";
+import { displayUrl, soundButton } from "./audio.mjs";
 
 const desktop = document.getElementById("desktop");
 const windows = document.getElementById("windows");
 const status = document.getElementById("status");
 const reconnect = document.getElementById("reconnect");
+const soundAvailable = soundButton(
+  document.getElementById("sound"), document.getElementById("sound-status"),
+);
 
 let viewer;
 let connected = false;
@@ -40,14 +44,16 @@ reconnect.addEventListener("click", () => location.reload());
 try {
   viewer = await createWland({
     container: desktop,
-    reconnect: false,
+    link: createWsLink(displayUrl),
     onWindowsChange: renderWindows,
     onEvent(event) {
       if (event.type === "open") {
         connected = true;
+        soundAvailable(true);
         reconnect.hidden = true;
         setStatus("open", "Connected");
       } else if (event.type === "close") {
+        soundAvailable(false);
         if (connected || event.takenOver) {
           setStatus("closed", event.takenOver ? "Open in another tab" : "Disconnected");
           reconnect.hidden = false;
@@ -62,6 +68,7 @@ try {
   });
   renderWindows();
 } catch (error) {
+  soundAvailable(false);
   setStatus("closed", "Viewer could not start");
   reconnect.hidden = false;
   console.error(error);

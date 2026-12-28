@@ -26,6 +26,7 @@ httparse = "1"
 portable-pty = "0.9.0"
 rustix = { version = "1", features = ["event", "fs", "net", "process", "stdio", "termios"] }
 rustls-graviola = { version = "=0.4.6", path = "third-party/rustls-graviola" }
+sha1 = "0.10.6"
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 
 [target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]

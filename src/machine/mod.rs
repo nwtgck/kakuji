@@ -4,6 +4,8 @@ mod boot;
 mod console;
 #[cfg(unix)]
 mod shares;
+#[cfg(unix)]
+mod sound;
 
 use crate::host::memory::GUEST_MEMORY_RANGE;
 #[cfg(unix)]
@@ -201,9 +203,27 @@ fn launch_image(
         };
         (console, streams, services, input)
     };
-    let launch = crate::guest::launch(argv, env, working_dir, user, files.env, streams);
+    let launch = crate::guest::launch(
+        argv,
+        env,
+        working_dir,
+        user,
+        files.env,
+        streams,
+        services.gui,
+    );
+    #[cfg(unix)]
+    let playback = files.playback.is_some();
+    #[cfg(windows)]
+    let playback = false;
     let initrd = boot::initramfs(&launch, &files.disks, services)?;
-    let build = |kind| boot::board(kind, memory, initrd.len(), files.minimal_devices);
+    let build = |kind| {
+        let mut board = boot::board(kind, memory, initrd.len(), files.minimal_devices)?;
+        if playback {
+            boot::enable_playback(&mut board)?;
+        }
+        Ok::<_, MachineError>(board)
+    };
     let direct = || {
         let board = build(if files.guest_kvm {
             boot::Board::El2
@@ -253,6 +273,10 @@ fn launch_image(
         }
         #[cfg(unix)]
         BootDisk::Pending(stream) => machine.pending = Some((stream, files.validation)),
+    }
+    #[cfg(unix)]
+    if let Some(output) = files.playback {
+        machine.sound = Some(Box::new(sound::Playback::new(output)));
     }
     #[cfg(unix)]
     if !files.mounts.is_empty() || input.is_some() {

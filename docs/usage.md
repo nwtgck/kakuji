@@ -641,13 +641,23 @@ You can also [browse the protocol by topic](../src/cli/test/resources/spec/) or 
 
 ## Browser GUI
 
-Export the wland desktop image and open the URL printed by Kakuji.
+On Linux and macOS, `--gui` provides a Wayland display and a virtual sound card. Use a standard `linux/arm64` image with the app installed. The image does not need a desktop environment or `wlandr`. X11-only apps are unsupported.
+
+For example, start Firefox from a Debian image with `firefox-esr` installed. Open the printed URL in your host browser.
 
 ```bash
-docker pull --platform linux/arm64 ghcr.io/pithings/wland:0.1.0-261124-100fbf2
-docker save --platform linux/arm64 -o wland.tar ghcr.io/pithings/wland:0.1.0-261124-100fbf2
-kakuji run --gui 8080 ./wland.tar -- l3afpad
+kakuji run --gui 8080 ./firefox.tar -- firefox-esr
 ```
+
+`--gui` does not grant [outbound network access](#outbound-network-access). To visit a specific site, allow its HTTPS endpoint. Use `--gui 0` to let the host pick a free port.
+
+```bash
+kakuji run --gui 0 --allow-net example.com:443 ./firefox.tar -- firefox-esr https://example.com
+```
+
+- **Reconnect.** Closing the viewer tab leaves the app running. Open the URL again or click **Reconnect** after a disconnect. Opening the viewer in another tab transfers control to that tab.
+- **Sound.** Click the speaker icon (**Enable sound**) to hear guest audio. Click it again (**Mute sound**) to mute it. Sound starts muted on each connection.
+- **Text input.** You can use your host's input method (IME) in supported apps. The guest needs fonts for the characters you type, such as `fonts-noto-cjk` on Debian for Japanese.
 
 A bare port binds to `127.0.0.1`. An explicit address such as
 `--gui 0.0.0.0:8080` or `--gui '[::1]:8080'` selects a host interface.
@@ -655,6 +665,8 @@ Anyone who can reach the HTTP listener can view and control the guest.
 Kakuji serves the embedded viewer over plain HTTP without authentication. The [asset notice](../assets/gui/NOTICE) identifies the embedded npm package, its licenses and the corresponding sources.
 
 The viewer supports copying and pasting plain text between the browser and the guest. Copying in the guest can replace the browser's clipboard. On browsers that enforce the `clipboard-read` permissions policy, focusing the viewer alone does not share your clipboard with the guest.
+
+For a wland image that serves its own viewer on port 8080, run `kakuji run --port 59080=8080 ./wland.tar -- l3afpad` and open `http://127.0.0.1:59080/`.
 
 ## Guest event log
 

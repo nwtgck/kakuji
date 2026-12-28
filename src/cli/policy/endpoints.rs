@@ -160,13 +160,14 @@ impl<W: Write> HostPolicyReport<W> {
                 json!({
                     "bind":bind, "auto_port":bind.port()==0, "transport":"tcp",
                     "protocols":["http","websocket"],
+                    "audio":{"direction":"guest_to_viewer", "when":"viewer_requests_playback"},
                     "clipboard":{"text":"bidirectional", "when":"browser_and_guest_support"},
                 }),
                 "--gui",
                 "run",
             ),
             format_args!(
-                "Serve the GUI on {bind}/tcp{automatic} over HTTP and WebSocket. Clients can view and control the guest. The browser and guest can exchange clipboard text when both support it."
+                "Serve the GUI on {bind}/tcp{automatic} over HTTP and WebSocket. Clients can view and control the guest and opt in to hearing its audio. The browser and guest can exchange clipboard text when both support it."
             ),
         )
     }

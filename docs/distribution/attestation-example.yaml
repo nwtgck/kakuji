@@ -8,6 +8,7 @@ source:
   repository: "https://github.com/nwtgck/kakuji"
   ref: "refs/heads/develop"
   commit: "<commit>"
+  wland_commit: "<wland-commit>"
   tree_fingerprint:
     algorithm: sha256
     scheme: kakuji-git-tree-sha256-v1
@@ -34,7 +35,7 @@ build:
     mingw_w64_commit: "<mingw-w64-commit>"
 guest:
   architecture: aarch64
-  format: "linux-aarch64-machine-v39"
+  format: "linux-aarch64-machine-v41"
   linux:
     release: "<kernel.release>"
     source: kernel/linux
@@ -52,6 +53,7 @@ guest:
     observation.rs: "<sha256>"
     operands.bin: "<sha256>"
     sites.bin: "<sha256>"
+    wlandr: "<sha256>"
 artifacts:
   - name: kakuji-linux-arm64.zip
     target: aarch64-unknown-linux-musl

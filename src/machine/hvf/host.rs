@@ -83,7 +83,7 @@ pub(in crate::machine) fn create(
         redistributor_size: redistributors as u64,
     })?;
 
-    // The timer PPIs and the five virtio SPIs must agree with board.dtsi.
+    // The timer PPIs and the six virtio SPIs must agree with board.dtsi.
     let (base, count) =
         GicConfig::get_spi_interrupt_range().map_err(setup("Reading the GIC SPI range"))?;
     let virtual_timer = GicConfig::get_intid(GicIntId::EL1_VIRTUAL_TIMER)
@@ -93,7 +93,7 @@ pub(in crate::machine) fn create(
     if virtual_timer != VIRTUAL_TIMER
         || physical_timer != 30
         || base > 48
-        || base.saturating_add(count) <= 52
+        || base.saturating_add(count) <= 53
     {
         return Err(MachineError::Hvf(
             "Incompatible GIC interrupt numbers".into(),
@@ -399,6 +399,7 @@ impl Interpreter {
                 }
             };
             if let Some(timeout) = timeout {
+                let timeout = self.playback_timeout(timeout);
                 let console = self.console.as_mut().expect("attached at boot");
                 diagnostics.before_poll(console);
                 if !timeout.is_zero() {
@@ -420,6 +421,7 @@ impl Interpreter {
                 wake.rearm(resume, || console.network_can_receive(RAM, &mut self.bytes))?;
                 diagnostics.after_poll(console, !timeout.is_zero());
                 self.gic.set_line(console::IRQ, console.irq());
+                self.poll_playback()?;
                 diagnostics.service_control();
                 serviced = Instant::now();
             }

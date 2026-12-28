@@ -4,7 +4,7 @@ use std::env;
 use std::io;
 use std::path::PathBuf;
 
-const ARTIFACT_FORMAT: &str = "linux-aarch64-machine-v39";
+const ARTIFACT_FORMAT: &str = "linux-aarch64-machine-v41";
 const ARTIFACTS_DIR_ENV: &str = "KAKUJI_ARTIFACTS_DIR";
 
 fn main() -> io::Result<()> {
@@ -109,6 +109,9 @@ fn main() -> io::Result<()> {
         "guest-init",
     ] {
         require_artifact(&artifact_dir, file)?;
+    }
+    if target_os != "windows" {
+        require_artifact(&artifact_dir, "wlandr")?;
     }
     Ok(())
 }

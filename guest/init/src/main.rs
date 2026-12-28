@@ -21,6 +21,8 @@ mod control;
 mod decode;
 mod disks;
 mod display;
+#[path = "../../../src/guest/display.rs"]
+mod display_env;
 #[path = "../../../src/framed.rs"]
 mod framed;
 mod layer;
@@ -85,14 +87,8 @@ fn run_guest(
     build: bool,
     ports: Option<(relay::Relay, File)>,
 ) -> io::Result<u8> {
-    let display = if std::path::Path::new("/gui").try_exists()? {
-        let stream = device("/dev/vport0p4", true, true)?;
-        rustix::fs::fcntl_setfl(&stream, rustix::fs::OFlags::NONBLOCK)?;
-        Some(stream)
-    } else {
-        None
-    };
-    let app = streams::launch(input)?;
+    let display = display::prepare()?;
+    let app = streams::launch(input, display.is_some())?;
     if let Some((relay, stream)) = ports {
         std::thread::Builder::new()
             .name("ports".into())
@@ -102,12 +98,13 @@ fn run_guest(
                 }
             })?;
     }
-    if let Some(stream) = display {
+    if let Some(display) = display {
         // Only PID 1 owns the serial endpoint. It disappears at poweroff.
+        let launcher = rustix::process::Pid::from_child(&app);
         std::thread::Builder::new()
             .name("display".into())
             .spawn(move || {
-                if let Err(error) = display::serve(stream.into()) {
+                if let Err(error) = display.serve(launcher) {
                     eprintln!("kakuji: Guest display disconnected: {error}");
                 }
             })?;
@@ -198,7 +195,7 @@ fn enter_root() -> io::Result<()> {
     Ok(())
 }
 
-fn launch() -> io::Result<u8> {
+fn launch(gui: bool) -> io::Result<u8> {
     let data = fs::read("/launch")?;
     let mut fields = data.split(|b| *b == 0);
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Invalid launch configuration");
@@ -264,6 +261,9 @@ fn launch() -> io::Result<u8> {
     shares::install(&shares)?;
     let home = account.apply()?;
     std::env::set_current_dir(OsStr::from_bytes(dir))?;
+    if gui {
+        display::wait_ready()?;
+    }
     // An idle supervisor only needs the environment template. It never
     // spawns a main command or opens a terminal on its behalf.
     let mut command = match argv.split_first() {
@@ -338,7 +338,8 @@ fn main() -> ExitCode {
         if action.as_deref() != Some(OsStr::new("launch")) {
             return ExitCode::from(125);
         }
-        return match launch() {
+        let gui = argv.next().as_deref() == Some(OsStr::new("display"));
+        return match launch(gui) {
             Ok(code) => ExitCode::from(code),
             Err(e) => {
                 eprintln!("kakuji: Could not launch guest: {e}");
