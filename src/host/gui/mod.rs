@@ -7,9 +7,9 @@ mod password_file;
 mod rfb;
 mod scene;
 mod session;
+mod viewer_call;
 mod vnc;
 mod websocket;
-mod wland;
 
 use std::io::{self, Read as _, Write as _};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
@@ -265,7 +265,7 @@ impl Server {
                 Ok(HttpStep::Upgrade(WebSocketRoute::Display(tag), response)) => {
                     let client = self.pending.remove(index);
                     if let Some(viewer) = &mut self.viewer {
-                        // wland treats 4000 as takeover. Don't wait for a slow
+                        // Code 4000 signals takeover. Don't wait for a slow
                         // old tab before letting a new viewer take its place.
                         viewer.close(4000);
                         let _ = viewer.flush_client();
@@ -355,8 +355,8 @@ impl Server {
                         viewer.close(error.close_code());
                     }
                     // Keep the upgrade pending until the first record starts.
-                    // A relay that never becomes ready gets an HTTP 503, so
-                    // the viewer can retry without claiming it was connected.
+                    // Return HTTP 503 until the display server is ready so the viewer
+                    // can retry without claiming it was connected.
                     viewer.responded |= viewer.to_browser.len() > before;
                     if viewer.flush_client().is_err() {
                         self.remove_viewer();
@@ -665,11 +665,18 @@ mod tests {
             Ok(stream)
         };
         let mut http = connect()?;
-        write!(http, "GET /wland.wasm HTTP/1.1\r\nHost: {address}\r\n\r\n")?;
+        write!(http, "GET /desktop.mjs HTTP/1.1\r\nHost: {address}\r\n\r\n")?;
         let mut reply = Vec::new();
         http.read_to_end(&mut reply)?;
-        assert!(reply.starts_with(b"HTTP/1.1 200 OK\r\nContent-Type: application/wasm\r\n"));
-        assert_eq!(&reply[header_end(&reply).unwrap()..][..4], b"\0asm");
+        assert!(
+            reply.starts_with(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/javascript; charset=utf-8\r\n"
+            )
+        );
+        assert_eq!(
+            &reply[header_end(&reply).unwrap()..],
+            include_bytes!("../../../assets/gui/desktop.mjs")
+        );
 
         let mut page = connect()?;
         write!(page, "HEAD / HTTP/1.1\r\nHost: {address}\r\n\r\n")?;

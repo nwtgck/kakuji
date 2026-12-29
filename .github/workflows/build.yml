@@ -80,20 +80,18 @@ jobs:
         id: tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bc binutils bison build-essential clang-18 flex libelf-dev libssl-dev m4 nodejs
+          sudo apt-get install -y --no-install-recommends bc binutils bison build-essential clang-18 flex libelf-dev libssl-dev m4
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-unknown-linux-musl --no-self-update
           echo "toolchain=$RUSTUP_TOOLCHAIN" >> "$GITHUB_OUTPUT"
           docker pull ubuntu:24.04
       # Keep tags and manual runs independent of caches from earlier builds.
-      # Always let Cargo and npm populate a fresh source tree from the lockfiles.
+      # Always let Cargo populate a fresh source tree from the lockfiles.
       - name: Cache dependency downloads
         if: github.event_name == 'push' && github.ref_type == 'branch'
         uses: actions/cache@v6.1.0
         with:
-          path: |
-            ${{ runner.temp }}/kakuji/cargo/registry/cache
-            ${{ runner.temp }}/kakuji/npm/_cacache
-          key: downloads-guest-v1-${{ hashFiles('Cargo.lock', 'guest/display/Cargo.lock', 'guest/init/Cargo.lock', 'tools/kernel-build/Cargo.lock', 'tools/release-integrity/Cargo.lock', 'assets/gui/package-lock.json') }}
+          path: ${{ runner.temp }}/kakuji/cargo/registry/cache
+          key: downloads-guest-v1-${{ hashFiles('Cargo.lock', 'guest/display/Cargo.lock', 'guest/init/Cargo.lock', 'tools/kernel-build/Cargo.lock', 'tools/release-integrity/Cargo.lock') }}
       - name: Fetch dependencies for the guest and source package
         run: |
           export CARGO_HOME="$RUNNER_TEMP/kakuji/cargo"
@@ -102,27 +100,6 @@ jobs:
           cargo fetch --locked --manifest-path tools/release-integrity/Cargo.toml
           cargo fetch --locked --manifest-path guest/display/Cargo.toml
           cargo fetch --locked --manifest-path guest/init/Cargo.toml
-          npm ci --prefix assets/gui --ignore-scripts --no-audit --no-fund --cache "$RUNNER_TEMP/kakuji/npm" --prefer-offline
-      - name: Check the embedded viewer notice
-        id: wland
-        shell: bash
-        run: |
-          version=$(jq -er '.version' assets/gui/node_modules/wland/package.json)
-          revision=$(sed -n 's|^https://github\.com/pithings/wland/tree/||p' assets/gui/NOTICE)
-          if ! [[ "$revision" =~ ^[0-9a-f]{40}$ && "$version" == *-"${revision:0:7}" ]] ||
-             ! grep -Fq "npm wland@$version." assets/gui/NOTICE; then
-            echo "::error file=assets/gui/NOTICE::Review the wland version, licenses and corresponding source URL."
-            exit 1
-          fi
-          echo "revision=$revision" >> "$GITHUB_OUTPUT"
-      # The npm package contains wland.wasm but omits its Zig sources.
-      - name: Fetch the sources for wland.wasm
-        uses: actions/checkout@v7.0.1
-        with:
-          repository: pithings/wland
-          ref: ${{ steps.wland.outputs.revision }}
-          path: wland
-          persist-credentials: false
       # Publish the matching sources and notices on every run, including
       # runs that only offer binaries as Actions artifacts.
       - name: '[OFFLINE] Fingerprint source, stage the source tree and package notices'
@@ -175,21 +152,8 @@ jobs:
                 tar -xf - -C "$dir/third-party/graviola"
               mingw=$(git -C mingw-w64 rev-parse HEAD)
               git -C mingw-w64 archive --prefix=third-party/mingw-w64/ "$mingw" | tar -xf - -C "$dir"
-              wland=$(git -C wland rev-parse HEAD)
-              grep -Fxq "https://github.com/pithings/wland/tree/$wland" assets/gui/NOTICE
-              git -C wland archive --prefix=third-party/wland/ "$wland" | tar -xf - -C "$dir"
-              cmp assets/gui/node_modules/wland/LICENSE "$dir/third-party/wland/LICENSE"
-              cmp assets/gui/node_modules/wland/dist/wland.wasm "$dir/third-party/wland/lib/wland.wasm"
-              test -s "$dir/third-party/wland/build.zig"
-              test -s "$dir/third-party/wland/core/src/wasm.zig"
-              printf 'Kakuji %s\nLinux %s\nGraviola %s\ncrosvm %s\nMinGW-w64 %s\nwland %s\n' \
-                "$GITHUB_SHA" "$linux" "$graviola" "$crosvm" "$mingw" "$wland" > "$dir/REVISIONS"
-              # Keep the locked viewer intact without shipping the unused Linux relays.
-              tar -C assets/gui --exclude='node_modules/wland/dist/wlandr-linux-*.br' -cf - node_modules/wland \
-                | tar -xf - -C "$dir/assets/gui/"
-              for asset in assets/gui/node_modules/wland/dist/{*.mjs,wland.wasm}; do
-                cmp "$asset" "$dir/$asset"
-              done
+              printf 'Kakuji %s\nLinux %s\nGraviola %s\ncrosvm %s\nMinGW-w64 %s\n' \
+                "$GITHUB_SHA" "$linux" "$graviola" "$crosvm" "$mingw" > "$dir/REVISIONS"
               cd "$dir"
               cargo vendor --frozen --versioned-dirs \
                 --sync guest/display/Cargo.toml --sync guest/init/Cargo.toml \
@@ -209,9 +173,8 @@ jobs:
               notices=/scratch/notices
               mkdir "$notices"
               cp -R LICENSE LICENSES REVISIONS "$notices/"
-              mkdir "$notices/LICENSES/linux" "$notices/LICENSES/wland"
+              mkdir "$notices/LICENSES/linux"
               cp -R kernel/linux/COPYING kernel/linux/LICENSES "$notices/LICENSES/linux/"
-              cp assets/gui/NOTICE assets/gui/node_modules/wland/LICENSE "$notices/LICENSES/wland/"
               find vendor -type f \( -iname 'LICENSE*' -o -iname 'COPYING*' -o -iname 'NOTICE*' \
                 -o -iname 'COPYRIGHT*' -o -name Cargo.toml \) -exec cp --parents -t "$notices" {} +
               # The Graviola crates put their license choices in their READMEs.
@@ -251,7 +214,7 @@ jobs:
                 third-party/crosvm/LICENSE third-party/crosvm/common/data_model/LICENSE \
                 windows/LLVM.txt windows/MinGW-w64-COPYING windows/COPYING.MinGW-w64-runtime.txt \
                 linux/LICENSES/preferred/GPL-2.0 linux/LICENSES/exceptions/Linux-syscall-note \
-                wland/NOTICE wland/LICENSE wayland-protocols.txt; do
+                wayland-protocols.txt; do
                 test -s "$notices/LICENSES/$file"
               done
               tar -C "$notices" -czf /scratch/licenses.tar.gz LICENSE LICENSES REVISIONS
@@ -527,18 +490,13 @@ jobs:
         if: github.event_name == 'push' && github.ref_type == 'branch'
         uses: actions/cache@v6.1.0
         with:
-          path: |
-            ${{ runner.temp }}/kakuji/cargo/registry/cache
-            ${{ runner.temp }}/kakuji/npm/_cacache
-          key: downloads-${{ matrix.target }}-v1-${{ hashFiles('Cargo.lock', 'assets/gui/package-lock.json') }}
+          path: ${{ runner.temp }}/kakuji/cargo/registry/cache
+          key: downloads-${{ matrix.target }}-v1-${{ hashFiles('Cargo.lock') }}
       - name: Install build dependencies
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET" --no-self-update
           # Cargo also resolves host dependencies during the frozen cross-build.
           CARGO_HOME="$RUNNER_TEMP/kakuji/cargo" cargo fetch --locked --target "$TARGET" --target host-tuple
-      - name: Fetch the browser GUI
-        if: ${{ !matrix.windows }}
-        run: npm ci --prefix assets/gui --ignore-scripts --no-audit --no-fund --cache "$RUNNER_TEMP/kakuji/npm" --prefer-offline
       - name: Set up Linux build containers
         if: runner.os == 'Linux'
         run: |

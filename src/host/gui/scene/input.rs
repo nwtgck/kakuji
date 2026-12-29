@@ -1,7 +1,7 @@
 //! Keyboard focus belongs to a top-level. Pointer focus can target an
 //! individual child and remains captured during a button drag.
 use super::{DisplayMode, Id, Layer, Role, Scene};
-use crate::host::gui::wland::{Call, call};
+use crate::host::gui::viewer_call::{Call, call};
 
 #[derive(Default)]
 pub(super) struct Seat {

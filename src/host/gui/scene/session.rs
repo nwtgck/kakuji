@@ -1,7 +1,7 @@
-//! Wland session records with copied buffers can batch unrelated
+//! STREAM session records with copied buffers can batch unrelated
 //! events, placement updates and RGBA damage for multiple surface IDs.
 //! <https://github.com/pithings/wland/blob/100fbf298049ca24a1acb9b50d66ca0cda153851/protocol/STREAM.md#L1064-L1261>
-use crate::host::gui::wland::{Call, call};
+use crate::host::gui::viewer_call::{Call, call};
 use std::io;
 
 use super::{

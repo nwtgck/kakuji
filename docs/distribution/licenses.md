@@ -2,13 +2,13 @@
 
 Kakuji's original code uses the [MIT License](../../LICENSE). The [Linux kernel](https://docs.kernel.org/process/license-rules.html), [kernel overlay](../../kernel/overlay/) and [patches](../../kernel/patches/) are covered by GPLv2. The executable includes this kernel and is distributed as a whole under the [GNU GPL version 2 only](https://opensource.org/license/gpl-2-0) (`GPL-2.0-only`), without warranty.
 
-Each ZIP includes the full terms in `LICENSES/linux/LICENSES/preferred/GPL-2.0`. Third-party components retain their own licenses, including [musl](../../LICENSES/musl-COPYRIGHT) and [wland](../../assets/gui/NOTICE). See the [ZIP instructions](README.txt) for notices and corresponding source.
+Each ZIP includes the full terms in `LICENSES/linux/LICENSES/preferred/GPL-2.0`. Third-party components such as [musl](../../LICENSES/musl-COPYRIGHT) retain their own licenses. See the [ZIP instructions](README.txt) for notices and corresponding source.
 
 ## Guest display and browser viewer
 
 The Linux and macOS builds embed Kakuji's [guest Wayland server](../../guest/display/) and its [US keyboard layout](../../guest/display/us.xkb), both under MIT. The server uses the Rust implementation of the Wayland backend. Its protocol descriptors are generated from `wayland-client`'s `wayland.xml` and the `wayland-protocols` XML files. The source archive includes the XML in `vendor/`. The ZIPs include the crates' licenses in `LICENSES/crates/` and the XML copyright and permission notices, labelled by source path, in `LICENSES/wayland-protocols.txt`.
 
-The browser viewer uses wland's JavaScript under MIT and `wland.wasm` under MPL-2.0. The source archive includes the viewer in `assets/gui/node_modules` and the matching upstream sources in `third-party/wland`. Packaging omits the npm package's unused `wlandr` executables and verifies the viewer files byte for byte. The ZIPs include the package license and [source notice](../../assets/gui/NOTICE) in `LICENSES/wland/`. When updating the [locked package](../../assets/gui/package-lock.json), review its license and pin the matching source revision in the notice. The [distribution workflow](../../.github/workflows/build.yml) checks the version and fetches that revision.
+The [browser viewer](../../assets/gui/) is part of Kakuji's MIT-licensed source. The executable embeds the HTML, CSS and JavaScript directly. The viewer serves the same [license](../../LICENSE) at `/licenses`.
 
 The WebSocket opening handshake uses RustCrypto's `sha1` under its MIT option.
 

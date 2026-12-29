@@ -110,7 +110,6 @@ impl Fixture {
         let crosvm = "b".repeat(40);
         let graviola = "c".repeat(40);
         let mingw = "e".repeat(40);
-        let wland = wland_commit()?;
         let modules: Vec<_> = [
             ("kernel/linux", &linux),
             ("third-party/crosvm", &crosvm),
@@ -124,7 +123,7 @@ impl Fixture {
             json!({"commit":id,"sha256":digest(b"tree"),"submodules":modules}).to_string(),
         )?;
         let revisions = format!(
-            "Kakuji {id}\nLinux {linux}\nGraviola {graviola}\ncrosvm {crosvm}\nMinGW-w64 {mingw}\nwland {wland}\n"
+            "Kakuji {id}\nLinux {linux}\nGraviola {graviola}\ncrosvm {crosvm}\nMinGW-w64 {mingw}\n"
         );
         fs::write(dir.join("REVISIONS"), &revisions)?;
         fs::write(dir.join("version"), "0.3.2-dev\n")?;
@@ -208,7 +207,6 @@ fn checksums_link_the_manifest_to_the_source_and_unpacked_executables() -> io::R
     assert!(yaml.contains("release_tag: null\n"));
     assert!(yaml.contains("ref: \"refs/heads/test\\\"branch\""));
     assert!(yaml.contains(&format!("config_sha256: \"{}\"", digest("linux.config"))));
-    assert!(yaml.contains(&format!("wland_commit: \"{}\"", wland_commit()?)));
     assert!(yaml.contains(&format!("mingw_w64_commit: \"{}\"", "e".repeat(40))));
     assert!(yaml.contains(&format!(
         "    kakuji-display: \"{}\"",
@@ -288,12 +286,11 @@ fn reject_changed_guest_metadata() -> io::Result<()> {
 }
 
 #[test]
-fn revisions_require_each_source_in_order_and_the_noticed_wland_commit() -> io::Result<()> {
+fn revisions_require_exactly_the_sources_in_order() -> io::Result<()> {
     let fixture = Fixture::create("nwtgck/kakuji")?;
     let dir = fixture.root.path();
     let path = dir.join("REVISIONS");
     let original = fs::read_to_string(&path)?;
-    let viewer = format!("wland {}\n", wland_commit()?);
     for line in original.lines() {
         let (label, _) = line.split_once(' ').unwrap();
         // MinGW has no gitlink. Its ID must be lowercase hexadecimal.
@@ -301,12 +298,12 @@ fn revisions_require_each_source_in_order_and_the_noticed_wland_commit() -> io::
         fs::write(&path, original.replace(line, &format!("{label} {wrong}")))?;
         assert!(Guest::load(dir, &fixture.run).is_err(), "{label}");
     }
-    let prefix = original.strip_suffix(&viewer).unwrap();
-    let (before_mingw, mingw) = prefix.split_once("MinGW-w64 ").unwrap();
+    let (prefix, mingw) = original.split_once("MinGW-w64 ").unwrap();
     for bad in [
         prefix.to_owned(),
-        format!("{original}{viewer}"),
-        format!("{before_mingw}{viewer}MinGW-w64 {mingw}"),
+        format!("{original}extra {mingw}"),
+        format!("{original}MinGW-w64 {mingw}"),
+        format!("MinGW-w64 {mingw}{prefix}"),
         original.trim_end().to_owned(),
     ] {
         fs::write(&path, &bad)?;

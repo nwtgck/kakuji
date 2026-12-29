@@ -1,8 +1,8 @@
 //! Per-link input state, discarded when the viewer goes away. Only outbound
-//! wland calls pass here, never pixels or audio.
+//! viewer calls pass here, never pixels or audio.
 
 use super::MAX_PAYLOAD;
-use crate::host::gui::wland::{CALL, Call, call};
+use crate::host::gui::viewer_call::{CALL, Call, call};
 
 const INPUT_BYTES: usize = 7 + 4 * 4;
 const MAX_HELD: usize = 64;

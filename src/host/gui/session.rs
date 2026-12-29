@@ -177,7 +177,7 @@ mod tests {
     use super::{Closing, DisplayEvent, DisplaySession, Instant};
     use crate::framed::FramedChannel;
     use crate::host::gui::bridge::{GuiChannel, MAX_PAYLOAD, PACKET_CAPACITY, Packet};
-    use crate::host::gui::wland::{Call, call};
+    use crate::host::gui::viewer_call::{Call, call};
 
     #[test]
     fn release_only_accepted_input_before_takeover_or_close() -> anyhow::Result<()> {

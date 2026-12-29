@@ -1,4 +1,4 @@
-//! wland calls sent over the guest display link by any kind of viewer.
+//! Encode STREAM calls using the operations shared with the guest display server.
 
 #[path = "../../guest/display_call.rs"]
 mod display_call;

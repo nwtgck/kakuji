@@ -1,7 +1,7 @@
 use std::io;
 
 use super::{Area, DisplayMode, Id, MAX_WINDOWS, Rect, Role, Scene, Surface, invalid};
-use crate::host::gui::wland::{Call, call};
+use crate::host::gui::viewer_call::{Call, call};
 
 impl Area {
     pub(super) fn union(self, other: Self) -> Self {

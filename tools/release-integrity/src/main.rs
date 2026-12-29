@@ -125,25 +125,12 @@ impl Upload {
 struct Guest {
     tree: tree::SourceTree,
     mingw: String,
-    wland: &'static str,
     version: String,
     release: String,
     format: String,
     inputs: BTreeMap<String, String>,
     config: String,
     revisions: String,
-}
-
-// wland is a separate checkout, so the source tree has no gitlink for it.
-// The build verifies this notice against the checkout and the npm package.
-fn wland_commit() -> io::Result<&'static str> {
-    let mut commits = include_str!("../../../assets/gui/NOTICE")
-        .lines()
-        .filter_map(|line| line.strip_prefix("https://github.com/pithings/wland/tree/"));
-    match (commits.next(), commits.next()) {
-        (Some(id), None) if hex(id, 40) => Ok(id),
-        _ => Err(invalid("Expected one wland commit in assets/gui/NOTICE")),
-    }
 }
 
 fn line(dir: &Path, name: &str) -> io::Result<String> {
@@ -184,11 +171,10 @@ impl Guest {
             expected.push_str(&format!("{label} {}\n", module.commit));
         }
         let revisions = fs::read_to_string(dir.join("REVISIONS"))?;
-        let wland = wland_commit()?;
         let mingw = revisions
             .strip_prefix(&expected)
             .and_then(|s| s.strip_prefix("MinGW-w64 "))
-            .and_then(|s| s.strip_suffix(&format!("\nwland {wland}\n")))
+            .and_then(|s| s.strip_suffix('\n'))
             .filter(|id| hex(id, 40))
             .ok_or_else(|| invalid("Mismatched REVISIONS"))?
             .to_owned();
@@ -234,7 +220,6 @@ impl Guest {
         Ok(Self {
             tree,
             mingw,
-            wland,
             version: line(dir, "version")?,
             release: line(dir, "kernel.release")?,
             format: line(dir, "format")?,

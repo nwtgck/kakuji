@@ -1,8 +1,8 @@
-//! Translate one wland stream record to one binary WebSocket message.
-//! The relay and the viewer own the record contents. Neither gets to
+//! Translate one display record to one binary WebSocket message.
+//! The guest and the viewer own the record contents. Neither gets to
 //! supply the other transport's framing or control messages.
 
-// Match wland's link-stream.mjs. The record length excludes its LE prefix.
+// The record length excludes its little-endian prefix.
 const MAX_RECORD: usize = 256 * 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -183,7 +183,7 @@ pub(super) enum ClientAction {
 impl ClientDecoder {
     // Called with at most one packet of input and drained output queues.
     // A complete binary frame can stream straight through. Only fragmented
-    // messages need reassembly: the relay needs the total length up front.
+    // messages need reassembly because the guest needs the length up front.
     pub(super) fn decode(
         &mut self,
         bytes: &mut [u8],
