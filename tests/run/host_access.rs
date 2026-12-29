@@ -606,6 +606,25 @@ fn gui_and_unix_control_show_the_actual_host_endpoints() -> anyhow::Result<()> {
 }
 
 #[test]
+fn display_size_and_density_leave_the_listener_permissions_unchanged() -> anyhow::Result<()> {
+    for endpoint in ["--gui", "--vnc"] {
+        let original = json_report(&["run", endpoint, "0", "app.tar"])?;
+        let fixed = json_report(&[
+            "run",
+            endpoint,
+            "0",
+            "--display-size",
+            "2560x1440",
+            "--display-density",
+            "2",
+            "app.tar",
+        ])?;
+        assert_eq!(fixed, original);
+    }
+    Ok(())
+}
+
+#[test]
 fn vnc_exposes_only_the_requested_display_listener() -> anyhow::Result<()> {
     for (value, bind, automatic) in [
         ("0", "127.0.0.1:0", true),

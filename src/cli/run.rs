@@ -9,6 +9,7 @@ use super::resources::parse_memory;
 use super::resources::{CpuArgs, parse_disk};
 use super::{CliError, CliResult};
 use crate::control::Endpoint;
+use crate::host::gui::display::{DisplayDensity, DisplayOptions, DisplaySize};
 use crate::host::gui::{self, GuiAddress};
 use crate::host::volume::UpperFs;
 use crate::host::{
@@ -148,13 +149,17 @@ pub(super) struct RunArgs {
     #[arg(long = "idle", requires = "control_endpoint", conflicts_with_all = ["guest_argv", "force_tty"])]
     start_idle: bool,
     /// Serve the guest GUI over HTTP. Anyone who can connect can control it.
-    #[arg(long = "gui", value_name = "PORT_OR_ADDRESS")]
+    #[arg(
+        long = "gui",
+        value_name = "PORT_OR_ADDRESS",
+        group = "display_endpoint"
+    )]
     gui_bind_address: Option<GuiAddress>,
     /// Serve the guest GUI over VNC. No encryption. Authentication is off by default. Conflicts with --gui.
     #[arg(
         long = "vnc",
         value_name = "PORT_OR_ADDRESS",
-        conflicts_with = "gui_bind_address"
+        group = "display_endpoint"
     )]
     vnc_bind_address: Option<GuiAddress>,
     /// Read one plaintext password (1-8 bytes) at startup. Requires --vnc.
@@ -166,6 +171,20 @@ pub(super) struct RunArgs {
         conflicts_with = "gui_bind_address"
     )]
     vnc_password_file_path: Option<PathBuf>,
+    /// Set a fixed resolution in pixels for --gui or --vnc. Uses 1x density unless --display-density is set.
+    #[arg(
+        long = "display-size",
+        value_name = "WIDTHxHEIGHT",
+        requires = "display_endpoint"
+    )]
+    display_size: Option<DisplaySize>,
+    /// Set the display density for --gui or --vnc (1 to 4). Use 2 for HiDPI.
+    #[arg(
+        long = "display-density",
+        value_name = "FACTOR",
+        requires = "display_endpoint"
+    )]
+    display_density: Option<DisplayDensity>,
     /// Write guest events as JSON Lines to a new file or /dev/stderr.
     #[arg(long = "event-log", value_name = "PATH")]
     event_log_path: Option<PathBuf>,
@@ -234,6 +253,8 @@ impl CliCommand for RunArgs {
             gui_bind_address,
             vnc_bind_address,
             vnc_password_file_path,
+            display_size,
+            display_density,
             event_log_path,
             profile_path,
             network_args,
@@ -293,6 +314,7 @@ impl CliCommand for RunArgs {
             },
             input: RunInput {
                 command: guest_argv,
+                display: DisplayOptions::new(display_size, display_density),
                 guest_kvm: cpu_args.provide_guest_kvm,
                 minimal_devices: cpu_args.use_minimal_devices,
             },
@@ -316,7 +338,10 @@ impl CliCommand for RunArgs {
         };
         // Consume a password pipe before any helpers or registry requests.
         // Opening the listener still waits until the input image is validated.
-        let gui = host_policy.gui.map(gui::prepare).transpose()?;
+        let gui = host_policy
+            .gui
+            .map(|gui_host_policy| gui::prepare(gui_host_policy, input.display))
+            .transpose()?;
         let storage = process::prepare_storage(host_policy.storage)?;
         let env = environment::resolve(host_policy.environment, environment::GuestEnv::default())?;
         let executable = process::current_executable()?;
@@ -425,6 +450,10 @@ mod tests {
             "5900",
             "--vnc-password-file",
             "guest-only",
+            "--display-size",
+            "guest-size",
+            "--display-density",
+            "guest-density",
         ])?
         .build_host_policy_and_input()?;
         assert!(matches!(
@@ -439,6 +468,11 @@ mod tests {
         assert!(run.host_policy.environment.inherited().next().is_none());
         assert!(run.host_policy.control.is_none());
         assert!(run.host_policy.gui.is_none());
+        assert_eq!(run.input.display, DisplayOptions::default());
+        assert_eq!(
+            run.input.command.last(),
+            Some(&OsString::from("guest-density"))
+        );
         assert!(matches!(
             run.host_policy.streams,
             MainStreamHostPolicy::Attached(_)
@@ -517,6 +551,52 @@ mod tests {
                 panic!("Unexpected simultaneous GUI endpoints");
             };
             assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+        }
+    }
+
+    #[test]
+    fn display_settings_require_a_viewer_and_preserve_the_guest_command() -> anyhow::Result<()> {
+        for (option, value) in [("--display-size", "1920x1080"), ("--display-density", "2")] {
+            let Err(error) = parse(&[option, value, "app.tar"]) else {
+                panic!("Accepted {option} without a display");
+            };
+            assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+        }
+        for endpoint in ["--gui", "--vnc"] {
+            let run = parse(&[
+                "--display-density",
+                "1.5",
+                endpoint,
+                "0",
+                "--display-size",
+                "1920x1080",
+                "app.tar",
+                "--",
+                "editor",
+            ])?
+            .build_host_policy_and_input()?;
+            assert_eq!(run.input.command, [OsString::from("editor")]);
+            assert_eq!(
+                run.input.display,
+                DisplayOptions::new(
+                    Some("1920x1080".parse().unwrap()),
+                    Some("1.5".parse().unwrap())
+                )
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reject_explicit_density_below_one_even_if_it_would_round_up() {
+        for endpoint in ["--gui", "--vnc"] {
+            for density in ["0.5", "0.9999"] {
+                let Err(error) = parse(&[endpoint, "0", "--display-density", density, "app.tar"])
+                else {
+                    panic!("Accepted display density {density} for {endpoint}");
+                };
+                assert_eq!(error.kind(), ErrorKind::ValueValidation);
+            }
         }
     }
 

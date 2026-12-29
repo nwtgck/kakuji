@@ -1,6 +1,6 @@
 use std::io;
 
-use super::{Area, Id, MAX_WINDOWS, Rect, Role, Scene, Surface, invalid};
+use super::{Area, DisplayMode, Id, MAX_WINDOWS, Rect, Role, Scene, Surface, invalid};
 use crate::host::gui::wland::{Call, call};
 
 impl Area {
@@ -20,6 +20,31 @@ impl Area {
             && x < self.x.saturating_add(self.width)
             && y >= self.y
             && y < self.y.saturating_add(self.height)
+    }
+    // Painting samples floor(pixel * source / destination). Each source
+    // edge therefore starts at ceil(edge * destination / source), even for
+    // negative positions. Project both edges so adjacent areas share their
+    // boundary, and the last logical edge reaches the last physical edge.
+    fn project(self, source_width: i32, source_height: i32, target: Self) -> Self {
+        fn span(start: i32, len: i32, source: i32, dest: i32) -> (i32, i32) {
+            if source == dest {
+                return (start, len);
+            }
+            let edge = |x: i32| {
+                let numerator = i64::from(x) * i64::from(dest) + i64::from(source) - 1;
+                numerator.div_euclid(i64::from(source)) as i32
+            };
+            let left = edge(start);
+            (left, edge(start + len) - left)
+        }
+        let (x, width) = span(self.x, self.width, source_width, target.width);
+        let (y, height) = span(self.y, self.height, source_height, target.height);
+        Self {
+            x: target.x + x,
+            y: target.y + y,
+            width,
+            height,
+        }
     }
     fn clip(self, bounds: Rect) -> Option<Rect> {
         let x = self.x.max(i32::from(bounds.x));
@@ -59,11 +84,11 @@ pub(super) struct Window {
     restoring: bool,
 }
 impl Window {
-    pub(super) fn place(&mut self, screen: Rect, surface: &Surface, out: &mut Vec<u8>) {
+    pub(super) fn place(&mut self, mode: DisplayMode, surface: &Surface, out: &mut Vec<u8>) {
         // The content origin omits shadows and other decoration margins.
         let g = surface.geometry();
-        let w = i32::from(screen.width);
-        let h = i32::from(screen.height);
+        let w = i32::from(mode.logical_width);
+        let h = i32::from(mode.logical_height);
         self.x = self.x.clamp(0, (w - g.width).max(0));
         self.y = self.y.clamp(0, (h - g.height).max(0));
         let id = self.id;
@@ -98,7 +123,8 @@ impl Window {
 pub(super) struct Layer {
     pub(super) id: Id,
     pub(super) root: Id,
-    pub(super) bounds: Area,
+    pub(super) logical: Area,
+    pub(super) pixels: Area,
 }
 
 impl Scene {
@@ -131,7 +157,7 @@ impl Scene {
             let window = &mut self.windows[i];
             let id = window.id;
             let surface = &self.surfaces[&id];
-            window.place(self.screen, surface, out);
+            window.place(self.mode, surface, out);
             // This desktop has no taskbar. Lower a minimized window once and
             // restore its guest state so even the last window stays reachable.
             let minimized = surface.placement.state & 4 != 0;
@@ -182,7 +208,7 @@ impl Scene {
                 .iter()
                 .chain(&after[..after.len() - suffix])
             {
-                if let Some(rect) = item.bounds.clip(screen) {
+                if let Some(rect) = item.pixels.clip(screen) {
                     mark(&mut self.dirty, rect);
                     mark(&mut self.damage, rect);
                 }
@@ -198,12 +224,21 @@ impl Scene {
         let s = &self.surfaces[&id];
         let p = &s.placement;
         let (width, height) = s.size();
-        let bounds = Area {
+        let logical = Area {
             x: x + p.x,
             y: y + p.y,
             width,
             height,
         };
+        let pixels = logical.project(
+            i32::from(self.mode.logical_width),
+            i32::from(self.mode.logical_height),
+            Area {
+                width: i32::from(self.screen.width),
+                height: i32::from(self.screen.height),
+                ..Area::default()
+            },
+        );
         let mut children = Vec::new();
         if depth < 32 {
             for (&key, child) in &self.surfaces {
@@ -230,7 +265,12 @@ impl Scene {
         for &(_, _, _, child) in &children[..split] {
             self.stack(layers, root, child, x, y, depth + 1)
         }
-        layers.push(Layer { id, root, bounds });
+        layers.push(Layer {
+            id,
+            root,
+            logical,
+            pixels,
+        });
         for &(_, _, _, child) in &children[split..] {
             self.stack(layers, root, child, x, y, depth + 1)
         }
@@ -240,16 +280,12 @@ impl Scene {
         let Some(layer) = self.layers.iter().find(|l| l.id == id) else {
             return;
         };
-        let mut bounds = layer.bounds;
-        let surface = &self.surfaces[&id];
-        if let Some(d) = changed
-            && (bounds.width as usize, bounds.height as usize) == (surface.width, surface.height)
-        {
-            bounds.x += d.x;
-            bounds.y += d.y;
-            bounds.width = d.width;
-            bounds.height = d.height;
-        }
+        // Damage arrives in buffer pixels. A round trip through logical
+        // coordinates could discard a single updated pixel at high density.
+        let bounds = changed.map_or(layer.pixels, |patch| {
+            let surface = &self.surfaces[&id];
+            patch.project(surface.width as i32, surface.height as i32, layer.pixels)
+        });
         if let Some(rect) = bounds.clip(self.screen) {
             mark(&mut self.dirty, rect);
             mark(&mut self.damage, rect);
@@ -267,7 +303,7 @@ impl Scene {
             }
         }
         for layer in &self.layers {
-            let b = layer.bounds;
+            let b = layer.pixels;
             let Some(clip) = b.clip(rect) else { continue };
             let surface = &self.surfaces[&layer.id];
             let x = (i32::from(clip.x) - b.x) as usize;

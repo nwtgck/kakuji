@@ -140,8 +140,21 @@ function renderWindows() {
 reconnect.addEventListener("click", () => location.reload());
 
 try {
+  // wland watches the container for changes in logical size. Keep the
+  // scrollport outside it so the initial handshake and every reconnect
+  // see the same desktop, even when the browser viewport gets smaller.
+  const { width, height, density120 } = desktop.dataset;
+  if (width && height) {
+    const viewport = document.createElement("div");
+    viewport.id = "viewport";
+    desktop.replaceWith(viewport);
+    viewport.append(desktop);
+    desktop.style.width = `${width}px`;
+    desktop.style.height = `${height}px`;
+  }
   viewer = await createWland({
     container: desktop,
+    scale: density120 === undefined ? undefined : Number(density120) / 120,
     interactive: beginResize,
     link: createWsLink(displayUrl),
     onWindowsChange: renderWindows,

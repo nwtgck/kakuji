@@ -1,16 +1,51 @@
 //! Keyboard focus belongs to a top-level. Pointer focus can target an
 //! individual child and remains captured during a button drag.
-use super::{Id, Role, Scene};
+use super::{DisplayMode, Id, Layer, Role, Scene};
 use crate::host::gui::wland::{Call, call};
 
 #[derive(Default)]
 pub(super) struct Seat {
     keyboard: Option<Id>,
     keys: Vec<HeldKey>,
-    pointer: Option<(i32, i32)>,
+    pointer: Option<Pointer>,
     hover: Option<Id>,
     buttons: u8,
     grab: Option<Grab>,
+}
+
+// Keep the physical pixel until the target layer is known. Each layer's
+// projected origin and width may have rounded at a different edge.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Pointer {
+    x: i32,
+    y: i32,
+}
+
+impl Pointer {
+    fn local(self, layer: &Layer) -> (i32, i32) {
+        // Sample in the same rectangle as paint(), retaining Wayland 24.8
+        // precision. At density >= 1 each logical cell spans at least one pixel.
+        fn fixed(pixel: i32, pixels: i32, logical: i32) -> i32 {
+            if logical == pixels {
+                return pixel * 256;
+            }
+            (i64::from(pixel) * 256 * i64::from(logical)).div_euclid(i64::from(pixels)) as i32
+        }
+        let b = layer.pixels;
+        (
+            fixed(self.x - b.x, b.width, layer.logical.width),
+            fixed(self.y - b.y, b.height, layer.logical.height),
+        )
+    }
+
+    fn drag_from(self, start: Self, mode: DisplayMode) -> (i32, i32) {
+        // Moving a window uses the output's ratio, independent of where
+        // the window is currently drawn or which layer is under the cursor.
+        (
+            (self.x - start.x) * i32::from(mode.logical_width) / i32::from(mode.width),
+            (self.y - start.y) * i32::from(mode.logical_height) / i32::from(mode.height),
+        )
+    }
 }
 
 // Keep physical modifiers across a window switch without forwarding a
@@ -37,7 +72,7 @@ fn modifier(code: u32) -> bool {
 struct Grab {
     id: Id,
     edges: u32,
-    pointer: (i32, i32),
+    pointer: Pointer,
     origin: (i32, i32),
     size: (i32, i32),
 }
@@ -164,35 +199,36 @@ impl Scene {
     }
 
     pub(super) fn track_pointer(&mut self, out: &mut Vec<u8>) {
-        let Some((x, y)) = self.seat.pointer else {
+        let Some(pointer) = self.seat.pointer else {
             return;
         };
         // A destroyed target must not pass a held button on to another client.
         if self.seat.buttons != 0 {
             return;
         }
-        let target = self.layers.iter().rev().find(|layer| {
-            let b = layer.bounds;
-            b.contains(x, y)
-                && self.surfaces[&layer.id]
-                    .input
-                    .as_ref()
-                    .is_none_or(|areas| areas.iter().any(|r| r.contains(x - b.x, y - b.y)))
+        let target = self.layers.iter().rev().find_map(|layer| {
+            if !layer.pixels.contains(pointer.x, pointer.y) {
+                return None;
+            }
+            let (x, y) = pointer.local(layer);
+            let hit = self.surfaces[&layer.id]
+                .input
+                .as_ref()
+                .is_none_or(|areas| areas.iter().any(|r| r.contains(x / 256, y / 256)));
+            hit.then_some((layer.id, x, y))
         });
-        if target.map(|l| l.id) == self.seat.hover {
+        if target.map(|(id, _, _)| id) == self.seat.hover {
             return;
         }
         if let Some(old) = self.seat.hover.take() {
             call(out, Call::PointerLeave, &[old.conn]);
         }
-        if let Some(hit) = target {
-            self.seat.hover = Some(hit.id);
-            let local_x = ((x - hit.bounds.x) * 256) as u32;
-            let local_y = ((y - hit.bounds.y) * 256) as u32;
+        if let Some((id, x, y)) = target {
+            self.seat.hover = Some(id);
             call(
                 out,
                 Call::PointerEnter,
-                &[hit.id.conn, hit.id.surface, local_x, local_y],
+                &[id.conn, id.surface, x as u32, y as u32],
             );
         }
     }
@@ -233,20 +269,26 @@ impl Scene {
         buttons: u8,
         commands: &mut Vec<u8>,
     ) {
-        let x = i32::from(x.min(self.screen.width.saturating_sub(1)));
-        let y = i32::from(y.min(self.screen.height.saturating_sub(1)));
+        let pointer = Pointer {
+            x: i32::from(x.min(self.screen.width - 1)),
+            y: i32::from(y.min(self.screen.height - 1)),
+        };
         let buttons = buttons & 7;
-        let (px, py) = self.seat.pointer.replace((x, y)).unwrap_or((x, y));
+        let previous = self.seat.pointer.replace(pointer).unwrap_or(pointer);
         let time = self.time();
         self.track_pointer(commands);
-        if (px, py) != (x, y) {
+        if previous != pointer {
             if let Some(grab) = self.seat.grab {
-                self.move_window(grab, x, y, commands);
+                // Measure from the press, so several subpixel steps add up.
+                let (dx, dy) = pointer.drag_from(grab.pointer, self.mode);
+                if (dx, dy) != previous.drag_from(grab.pointer, self.mode) {
+                    self.move_window(grab, dx, dy, commands);
+                }
             } else if let Some(layer) = self.layers.iter().find(|l| Some(l.id) == self.seat.hover) {
-                let dx = ((x - px) * 256) as u32;
-                let dy = ((y - py) * 256) as u32;
-                let local_x = ((x - layer.bounds.x) * 256) as u32;
-                let local_y = ((y - layer.bounds.y) * 256) as u32;
+                let (local_x, local_y) = pointer.local(layer);
+                let (last_x, last_y) = previous.local(layer);
+                let dx = (local_x - last_x) as u32;
+                let dy = (local_y - last_y) as u32;
                 let micros = (self.epoch.elapsed().as_micros() as f64).to_bits();
                 call(
                     commands,
@@ -254,8 +296,8 @@ impl Scene {
                     &[
                         layer.id.conn,
                         time,
-                        local_x,
-                        local_y,
+                        local_x as u32,
+                        local_y as u32,
                         dx,
                         dy,
                         dx,
@@ -340,12 +382,10 @@ impl Scene {
         });
     }
 
-    fn move_window(&mut self, g: Grab, x: i32, y: i32, out: &mut Vec<u8>) {
+    fn move_window(&mut self, g: Grab, dx: i32, dy: i32, out: &mut Vec<u8>) {
         let Some(win) = self.windows.iter_mut().find(|w| w.id == g.id) else {
             return;
         };
-        let dx = x - g.pointer.0;
-        let dy = y - g.pointer.1;
         if g.edges == 0 {
             win.x = g.origin.0 + dx;
             win.y = g.origin.1 + dy;
@@ -361,8 +401,8 @@ impl Scene {
             } else if g.edges & 2 != 0 {
                 h += dy;
             }
-            w = w.min(i32::from(self.screen.width)).max(1);
-            h = h.min(i32::from(self.screen.height)).max(1);
+            w = w.min(i32::from(self.mode.logical_width)).max(1);
+            h = h.min(i32::from(self.mode.logical_height)).max(1);
             if g.edges & 4 != 0 {
                 win.x = g.origin.0 + g.size.0 - w;
             }
@@ -375,7 +415,7 @@ impl Scene {
                 &[g.id.conn, g.id.surface, w as u32, h as u32, 0],
             );
         }
-        win.place(self.screen, &self.surfaces[&g.id], out);
+        win.place(self.mode, &self.surfaces[&g.id], out);
         self.arrange();
     }
 }

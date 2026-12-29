@@ -6,7 +6,8 @@
 - [Commands and terminals](#commands-and-terminals), [environment variables](#guest-environment-variables), [memory and CPUs](#memory-and-cpus), [temporary disks](#temporary-disk) and [keeping changes](#keep-changes-between-runs)
 - [Host files](#share-host-files), [outbound access](#outbound-network-access) and [port forwarding](#port-forwarding)
 - [Guest mounts and FUSE](#mount-a-directory-inside-the-guest), [disk images](#mount-a-disk-image), [namespaces and cgroups](#use-namespaces-and-cgroups) and [TUN/TAP](#create-a-virtual-network-interface-inside-a-guest)
-- [Control and exec](#run-another-command-in-a-guest), [stdio](#control-a-guest-over-standard-input-and-output), [browser GUI](#browser-gui) and [VNC](#vnc)
+- [Control and exec](#run-another-command-in-a-guest) and [stdio](#control-a-guest-over-standard-input-and-output)
+- [Browser GUI](#browser-gui), [VNC](#vnc) and [display size and density](#display-size-and-density)
 - [Event log](#guest-event-log) and [profiling](#guest-profiling)
 - [Host access preview](#preview-host-access) and [CLI help](#cli-help)
 
@@ -686,11 +687,33 @@ kakuji run --vnc 5900 --vnc-password-file ./vnc-password ./firefox.tar -- firefo
 
 Use a plain text file with one password of 1 to 8 bytes. Kakuji reads it once on the host before starting the guest. Spaces count. The password cannot contain NUL, CR or LF, but the file may end with a single LF or CRLF. For a local demo in Bash or Zsh, try `--vnc-password-file <(echo 'demo')`.
 
-Disconnecting leaves the app running. A new viewer takes over only after completing the VNC handshake, including password authentication if enabled. The desktop is fixed at 1280×720.
+Disconnecting leaves the app running. A new viewer takes over only after completing the VNC handshake, including password authentication if enabled. The default desktop is 1280×720.
 
 Click a window to bring it to the front. If your VNC client forwards the shortcuts, use `Alt+Tab` to cycle through windows and `Alt+Shift+Tab` to go back. Minimizing a window moves it behind the others.
 
 VNC supports a mouse and a US keyboard layout. For host IME input, sound or clipboard sharing, use the [browser GUI](#browser-gui).
+
+## Display size and density
+
+For sharper text and icons on a HiDPI display, try `--display-density 2`. This asks apps to draw with twice as many pixels in each direction while keeping the same workspace. For more room to fit windows, increase `--display-size`.
+
+```bash
+kakuji run --vnc 5900 --display-density 2 ./firefox.tar -- firefox-esr
+```
+
+Both options work with `--gui` and `--vnc`. The following VNC examples all send the same number of pixels.
+
+| VNC options | Workspace seen by apps | Image sent to the viewer |
+| --- | --- | --- |
+| `--display-size 2560x1440` | 2560×1440 | 2560×1440 |
+| `--display-density 2` | 1280×720 | 2560×1440 |
+| `--display-size 2560x1440 --display-density 1.25` | 2048×1152 | 2560×1440 |
+
+The browser GUI follows the browser window size and pixel density by default. Setting only the density keeps the workspace responsive to window resizing. Setting `--display-size WIDTHxHEIGHT` fixes the workspace, with a default density of 1.
+
+`--display-density` accepts values from 1 to 4, including 1.25 and 1.5, rounded to the nearest 1/120. This range applies only to explicit settings. With a fixed size, Kakuji divides each dimension by the density and rounds to the nearest whole unit, with a minimum of 1. VNC sends the exact pixel dimensions you requested. The browser receives each window separately, so its pixel count can vary with rounding and how the app handles the requested density.
+
+`--display-size` allows up to 8192 pixels per side and 14,745,600 pixels in total. High densities use more memory and bandwidth. Apps that round the density to a whole number may hit rendering or buffer limits sooner.
 
 ## Guest event log
 

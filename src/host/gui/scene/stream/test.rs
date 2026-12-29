@@ -1,4 +1,5 @@
 use super::Scene;
+use crate::host::gui::display::DisplayMode;
 
 #[test]
 fn session_records_span_packets_and_reject_unbounded_lengths() -> std::io::Result<()> {
@@ -8,7 +9,7 @@ fn session_records_span_packets_and_reject_unbounded_lengths() -> std::io::Resul
     ];
     let mut expected = Vec::new();
     for split in 0..=hello.len() {
-        let mut view = Scene::new(1280, 720);
+        let mut view = Scene::with_mode(DisplayMode::DEFAULT);
         let mut commands = Vec::new();
         view.feed_bytes(&hello[..split], &mut commands)?;
         view.feed_bytes(&hello[split..], &mut commands)?;
@@ -21,7 +22,7 @@ fn session_records_span_packets_and_reject_unbounded_lengths() -> std::io::Resul
         }
     }
     for length in [0, super::MAX_RECORD as u32 + 1, u32::MAX] {
-        let mut view = Scene::new(1280, 720);
+        let mut view = Scene::with_mode(DisplayMode::DEFAULT);
         let mut commands = Vec::new();
         assert!(
             view.feed_bytes(&length.to_le_bytes(), &mut commands)
@@ -35,7 +36,7 @@ fn session_records_span_packets_and_reject_unbounded_lengths() -> std::io::Resul
 
 #[test]
 fn length_header_alone_does_not_reserve_a_frame() -> std::io::Result<()> {
-    let mut view = Scene::new(1280, 720);
+    let mut view = Scene::with_mode(DisplayMode::DEFAULT);
     let mut commands = Vec::new();
     view.feed_bytes(&(super::MAX_RECORD as u32).to_le_bytes(), &mut commands)?;
     assert!(view.record.capacity() < 100);

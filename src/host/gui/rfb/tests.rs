@@ -1,6 +1,5 @@
-use super::{
-    MAX_RFB_INPUT, PixelFormat, Rect, RfbClient, RfbEvent, VNC_HEIGHT, VNC_WIDTH, VncPassword,
-};
+use super::super::display::DisplayOptions;
+use super::{DisplayMode, MAX_RFB_INPUT, PixelFormat, Rect, RfbClient, RfbEvent, VncPassword};
 use std::io;
 
 const BANNER: &[u8] = b"RFB 003.008\n";
@@ -8,8 +7,8 @@ const REQUEST: [u8; 10] = [3, 0, 0, 0, 0, 0, 5, 0, 2, 208];
 const FULL: Rect = Rect {
     x: 0,
     y: 0,
-    width: VNC_WIDTH,
-    height: VNC_HEIGHT,
+    width: DisplayMode::DEFAULT.width,
+    height: DisplayMode::DEFAULT.height,
 };
 const SERVER_INIT: &[u8] = &[
     5, 0, 2, 208, // 1280 x 720
@@ -18,14 +17,22 @@ const SERVER_INIT: &[u8] = &[
 ];
 
 fn connected() -> RfbClient<'static> {
+    connected_with_mode(DisplayMode::DEFAULT)
+}
+
+fn connected_with_mode(mode: DisplayMode) -> RfbClient<'static> {
     let mut out = vec![];
-    let mut client = RfbClient::new(&mut out, None);
+    let mut client = RfbClient::new(&mut out, None, mode);
     assert_eq!(client.consume(BANNER, &mut out).unwrap(), (12, None));
     assert_eq!(client.consume(&[1], &mut out).unwrap(), (1, None));
+    out.clear();
     assert_eq!(
         client.consume(&[0], &mut out).unwrap(),
         (1, Some(RfbEvent::Ready))
     );
+    assert_eq!(&out[..2], &mode.width.to_be_bytes());
+    assert_eq!(&out[2..4], &mode.height.to_be_bytes());
+    assert_eq!(&out[4..], &SERVER_INIT[4..]);
     client
 }
 
@@ -46,7 +53,7 @@ fn none_security_uses_the_negotiated_version() {
         (b"RFB 003.008\n", true, true),
     ] {
         let mut out = vec![];
-        let mut client = RfbClient::new(&mut out, None);
+        let mut client = RfbClient::new(&mut out, None, DisplayMode::DEFAULT);
         assert_eq!(out, BANNER);
         out.clear();
         for prefix in 0..12 {
@@ -83,7 +90,7 @@ fn password_mode_requires_vnc_authentication_in_every_version() {
     let password = VncPassword::new(b"test").unwrap();
     for version in [b"RFB 003.003\n", b"RFB 003.007\n", b"RFB 003.008\n"] {
         let mut out = vec![];
-        let mut client = RfbClient::new(&mut out, Some(&password));
+        let mut client = RfbClient::new(&mut out, Some(&password), DisplayMode::DEFAULT);
         out.clear();
         assert_eq!(client.consume(version, &mut out).unwrap(), (12, None));
         if version == b"RFB 003.003\n" {
@@ -123,7 +130,7 @@ fn password_mode_never_offers_none() {
     let password = VncPassword::new(b"test").unwrap();
     for version in [b"RFB 003.007\n", b"RFB 003.008\n"] {
         let mut out = vec![];
-        let mut client = RfbClient::new(&mut out, Some(&password));
+        let mut client = RfbClient::new(&mut out, Some(&password), DisplayMode::DEFAULT);
         client.consume(version, &mut out).unwrap();
         assert_eq!(&out[12..], &[1, 2]);
         assert!(client.consume(&[1], &mut out).is_err());
@@ -134,14 +141,14 @@ fn password_mode_never_offers_none() {
 fn rejects_bad_envelopes_and_unoffered_security() {
     for bytes in [b"RFB 003.0A8\n", b"bad 003.008\n", b"RFB 003.008\r"] {
         let mut out = vec![];
-        let mut client = RfbClient::new(&mut out, None);
+        let mut client = RfbClient::new(&mut out, None, DisplayMode::DEFAULT);
         assert_eq!(
             client.consume(bytes, &mut out).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
     }
     let mut out = vec![];
-    let mut client = RfbClient::new(&mut out, None);
+    let mut client = RfbClient::new(&mut out, None, DisplayMode::DEFAULT);
     client.consume(BANNER, &mut out).unwrap();
     assert!(client.consume(&[2], &mut out).is_err());
     let mut client = connected();
@@ -169,7 +176,7 @@ fn every_fragment_size_including_pipelined_handshake() {
     .concat();
     for chunk in 1..=bytes.len() {
         let mut out = vec![];
-        let mut client = RfbClient::new(&mut out, None);
+        let mut client = RfbClient::new(&mut out, None, DisplayMode::DEFAULT);
         let mut buffered = vec![];
         let mut events = vec![];
         for piece in bytes.chunks(chunk) {
@@ -299,13 +306,118 @@ fn requests_clip_without_wrapping_coordinates_or_extents() {
 }
 
 fn frame() -> Vec<u8> {
-    vec![0; usize::from(VNC_WIDTH) * usize::from(VNC_HEIGHT) * 4]
+    vec![0; usize::from(DisplayMode::DEFAULT.width) * usize::from(DisplayMode::DEFAULT.height) * 4]
 }
 
 fn set_format(client: &mut RfbClient, format: [u8; 16]) {
     let mut msg = vec![0; 4];
     msg.extend_from_slice(&format);
     assert!(message(client, &msg).is_none());
+}
+
+#[test]
+fn input_and_refresh_stay_in_physical_pixels_at_each_density() {
+    for (size, density) in [
+        ("1x1", "1"),
+        ("641x359", "4"),
+        ("1600x900", "1.25"),
+        ("1920x1080", "1.5"),
+        ("3840x2160", "2"),
+        ("8192x32", "1"),
+    ] {
+        let mode = DisplayOptions::new(Some(size.parse().unwrap()), Some(density.parse().unwrap()))
+            .vnc_mode();
+        let mut client = connected_with_mode(mode);
+        let x = mode.width - 1;
+        let y = mode.height - 1;
+        for (px, py) in [(x / 2, y / 2), (u16::MAX, u16::MAX)] {
+            let mut pointer = [5, 1, 0, 0, 0, 0];
+            pointer[2..4].copy_from_slice(&px.to_be_bytes());
+            pointer[4..].copy_from_slice(&py.to_be_bytes());
+            assert_eq!(
+                message(&mut client, &pointer),
+                Some(RfbEvent::Pointer {
+                    x: px.min(x),
+                    y: py.min(y),
+                    buttons: 1,
+                    horizontal: 0,
+                    vertical: 0
+                })
+            );
+        }
+        let mut request = [3, 0, 0, 0, 0, 0, 255, 255, 255, 255];
+        request[2..4].copy_from_slice(&x.to_be_bytes());
+        request[4..6].copy_from_slice(&y.to_be_bytes());
+        assert_eq!(
+            message(&mut client, &request),
+            Some(RfbEvent::Request {
+                incremental: false,
+                area: Rect {
+                    x,
+                    y,
+                    width: 1,
+                    height: 1
+                },
+            })
+        );
+    }
+}
+
+#[test]
+fn last_two_rows_of_a_4k_frame_use_the_negotiated_pixel_format() {
+    let mode = DisplayOptions::new(
+        Some("3840x2160".parse().unwrap()),
+        Some("2".parse().unwrap()),
+    )
+    .vnc_mode();
+    let mut client = connected_with_mode(mode);
+    let mut buf = vec![0; 3840 * 2160 * 4];
+    for (row, pixels) in buf.rchunks_exact_mut(3840 * 4).take(2).zip([
+        [0, 0, 255, 255, 255, 255, 255, 255], // blue, white
+        [255, 0, 0, 255, 0, 255, 0, 255],     // red, green
+    ]) {
+        row[3838 * 4..].copy_from_slice(&pixels);
+    }
+    let corner = Rect {
+        x: 3838,
+        y: 2158,
+        width: 2,
+        height: 2,
+    };
+    let mut out = vec![];
+    for (format, expected) in [
+        (
+            PixelFormat::DEFAULT_BYTES,
+            &[0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0][..],
+        ),
+        (
+            [16, 16, 1, 1, 0, 31, 0, 63, 0, 31, 11, 5, 0, 0, 0, 0],
+            &[248, 0, 7, 224, 0, 31, 255, 255],
+        ),
+        (
+            [8, 8, 0, 1, 0, 7, 0, 7, 0, 3, 0, 3, 6, 0, 0, 0],
+            &[7, 56, 192, 255],
+        ),
+    ] {
+        set_format(&mut client, format);
+        out.clear();
+        client.encode(&buf, &[corner], &mut out).unwrap();
+        assert_eq!(&out[4..6], &3838_u16.to_be_bytes());
+        assert_eq!(&out[6..8], &2158_u16.to_be_bytes());
+        assert_eq!(&out[16..], expected);
+    }
+    out.clear();
+    assert!(
+        client
+            .encode(&buf[..buf.len() - 4], &[corner], &mut out)
+            .is_err()
+    );
+    assert!(
+        client
+            .encode(&buf, &[Rect { y: 2159, ..corner }], &mut out)
+            .is_err()
+    );
+    assert!(out.is_empty());
 }
 
 #[test]
@@ -378,8 +490,8 @@ fn rejects_invalid_pixel_width_masks_and_shift_before_encoding() {
 #[test]
 fn multiple_raw_rectangles_keep_guest_stride_and_wire_order() {
     let mut buf = frame();
-    let width = usize::from(VNC_WIDTH);
-    for (n, pixel) in [1, 2, 1 + width, 2 + width, width * 720 - 1]
+    let width = usize::from(DisplayMode::DEFAULT.width);
+    for (n, pixel) in [1, 2, 1 + width, 2 + width, buf.len() / 4 - 1]
         .into_iter()
         .enumerate()
     {
@@ -447,7 +559,7 @@ fn invalid_geometry_or_excessive_area_does_not_append_a_partial_reply() {
     assert_eq!(out, [7]);
     client.encode(&buf, &strips[..64], &mut out).unwrap();
     assert_eq!(&out[1..5], &[0, 0, 0, 64]);
-    assert_eq!(out.len(), 5 + (12 + 1280 * 4) * 64);
+    assert_eq!(out.len(), 5 + (12 + usize::from(FULL.width) * 4) * 64);
 }
 
 #[test]

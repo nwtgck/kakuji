@@ -115,9 +115,13 @@ impl Scene {
                             return Err(invalid());
                         }
                         self.started = true;
-                        let w = u32::from(self.screen.width);
-                        let h = u32::from(self.screen.height);
-                        call(commands, Call::Init, &[1, 120, 0]); // Scale 1, client decorations.
+                        let w = u32::from(self.mode.logical_width);
+                        let h = u32::from(self.mode.logical_height);
+                        let density = u32::from(self.mode.density_120);
+                        // Integer output scale for older clients, plus the
+                        // exact preference in 120ths for fractional scaling.
+                        let scale = (density + 60) / 120;
+                        call(commands, Call::Init, &[scale, density, 0]);
                         call(commands, Call::SetGpuSource, &[0]); // CPU buffers only.
                         call(commands, Call::DesktopSize, &[w, h]);
                         call(commands, Call::SetBounds, &[w, h, w, h]);

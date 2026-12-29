@@ -1,6 +1,8 @@
 use std::io;
 
-use super::{MAX_COMMANDS, MAX_SURFACES, MAX_WINDOWS, Rect, Scene};
+use super::{DisplayMode, MAX_COMMANDS, MAX_SURFACES, MAX_WINDOWS, Rect, Scene};
+
+mod density;
 
 fn words(values: &[u32]) -> Vec<u8> {
     values.iter().flat_map(|x| x.to_le_bytes()).collect()
@@ -65,8 +67,18 @@ const HELLO: &[u8] = &[12, 4, 0, 0, 0, 8, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
 const BLACK: [u8; 4] = [0, 0, 0, 255];
 const WHITE: [u8; 4] = [255; 4];
 
+fn unscaled(width: u16, height: u16) -> Scene {
+    Scene::with_mode(DisplayMode {
+        width,
+        height,
+        logical_width: width,
+        logical_height: height,
+        density_120: 120,
+    })
+}
+
 fn desktop(w: u16, h: u16) -> Scene {
-    let mut scene = Scene::new(w, h);
+    let mut scene = unscaled(w, h);
     let mut replies = Vec::new();
     scene.feed(HELLO, &mut replies).unwrap();
     let (w, h) = (u32::from(w), u32::from(h));
@@ -239,7 +251,7 @@ fn new_viewer_waits_for_replay_and_inherits_no_pixels_or_input() {
     scene.feed(&window(1, 2, 1, WHITE), &mut replies).unwrap();
     scene.key(42, true, &mut replies);
     drop(scene);
-    let mut next = Scene::new(2, 1);
+    let mut next = unscaled(2, 1);
     replies.clear();
     next.key(42, false, &mut replies);
     next.pointer(1, 0, 0, &mut replies);

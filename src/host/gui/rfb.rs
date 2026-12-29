@@ -7,8 +7,8 @@ mod pixels;
 
 use std::io;
 
+use super::display::DisplayMode;
 use super::scene::Rect;
-use super::{VNC_HEIGHT, VNC_WIDTH};
 use auth::VncChallenge;
 pub(super) use auth::VncPassword;
 use keyboard::{KeyEvents, Keyboard};
@@ -112,6 +112,7 @@ impl<'password> Phase<'password> {
 
 pub(super) struct RfbClient<'password> {
     phase: Phase<'password>,
+    mode: DisplayMode,
     format: PixelFormat,
     keyboard: Keyboard,
     buttons: u8,
@@ -119,15 +120,26 @@ pub(super) struct RfbClient<'password> {
 }
 
 impl<'password> RfbClient<'password> {
-    pub(super) fn new(out: &mut Vec<u8>, password: Option<&'password VncPassword>) -> Self {
+    pub(super) fn new(
+        out: &mut Vec<u8>,
+        password: Option<&'password VncPassword>,
+        mode: DisplayMode,
+    ) -> Self {
         out.extend_from_slice(b"RFB 003.008\n");
         Self {
             phase: Phase::Version(password),
+            mode,
             format: PixelFormat::DEFAULT,
             keyboard: Keyboard::default(),
             buttons: 0,
             cursor_pending: false,
         }
+    }
+
+    // The negotiated framebuffer and pointer coordinates are in physical
+    // pixels. Only the compositor converts them to guest logical coordinates.
+    pub(super) fn display_mode(&self) -> DisplayMode {
+        self.mode
     }
 
     pub(super) fn rejected(&self) -> bool {
@@ -197,8 +209,8 @@ impl<'password> RfbClient<'password> {
             Phase::ClientInit => {
                 // The shared flag cannot displace a viewer. Ownership is decided
                 // by the session, independently of any client-provided flag.
-                out.extend_from_slice(&VNC_WIDTH.to_be_bytes());
-                out.extend_from_slice(&VNC_HEIGHT.to_be_bytes());
+                out.extend_from_slice(&self.mode.width.to_be_bytes());
+                out.extend_from_slice(&self.mode.height.to_be_bytes());
                 out.extend_from_slice(&PixelFormat::DEFAULT_BYTES);
                 out.extend_from_slice(&(NAME.len() as u32).to_be_bytes());
                 out.extend_from_slice(NAME);
@@ -270,15 +282,15 @@ impl<'password> RfbClient<'password> {
             }
             3 => {
                 // Intersect before adding dimensions, even for u16::MAX.
-                let x = word(2).min(VNC_WIDTH);
-                let y = word(4).min(VNC_HEIGHT);
+                let x = word(2).min(self.mode.width);
+                let y = word(4).min(self.mode.height);
                 Some(RfbEvent::Request {
                     incremental: bytes[1] != 0,
                     area: Rect {
                         x,
                         y,
-                        width: word(6).min(VNC_WIDTH - x),
-                        height: word(8).min(VNC_HEIGHT - y),
+                        width: word(6).min(self.mode.width - x),
+                        height: word(8).min(self.mode.height - y),
                     },
                 })
             }
@@ -292,8 +304,8 @@ impl<'password> RfbClient<'password> {
                 self.buttons = mask;
                 let step = |button: u8| i32::from(pressed & (1 << (button - 1)) != 0);
                 Some(RfbEvent::Pointer {
-                    x: word(2).min(VNC_WIDTH - 1),
-                    y: word(4).min(VNC_HEIGHT - 1),
+                    x: word(2).min(self.mode.width - 1),
+                    y: word(4).min(self.mode.height - 1),
                     buttons: mask & 7,
                     horizontal: step(7) - step(6),
                     vertical: step(5) - step(4),
@@ -323,7 +335,7 @@ impl<'password> RfbClient<'password> {
         out: &mut Vec<u8>,
     ) -> io::Result<()> {
         self.format
-            .update(framebuffer, areas, self.cursor_pending, out)?;
+            .update(self.mode, framebuffer, areas, self.cursor_pending, out)?;
         self.cursor_pending = false;
         Ok(())
     }

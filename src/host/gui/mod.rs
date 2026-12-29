@@ -1,6 +1,7 @@
 use crate::host::{HostError, HostResult, policy::GuiListenerHostPolicy};
 mod audio;
 pub(crate) mod bridge;
+pub(crate) mod display;
 mod http;
 mod password_file;
 mod rfb;
@@ -25,13 +26,12 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 
 use self::bridge::{GuiChannel, MAX_PAYLOAD, PACKET_CAPACITY};
+use self::display::DisplayOptions;
 use self::http::{MAX_HEADER, Response, Route, ViewerTag, WebSocketRoute, header_end, route};
 use self::rfb::VncPassword;
 use self::session::{DisplayEvent, DisplaySession};
 use self::websocket::{ClientAction, ClientDecoder, RecordEncoder};
 
-const VNC_WIDTH: u16 = 1280;
-const VNC_HEIGHT: u16 = 720;
 const MAX_HTTP_CONNECTIONS: usize = 16;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const DISPLAY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -69,9 +69,13 @@ enum Transport {
 pub(crate) struct PreparedGui {
     gui_host_policy: GuiListenerHostPolicy,
     password: Option<VncPassword>,
+    display: DisplayOptions,
 }
 
-pub(crate) fn prepare(mut gui_host_policy: GuiListenerHostPolicy) -> HostResult<PreparedGui> {
+pub(crate) fn prepare(
+    mut gui_host_policy: GuiListenerHostPolicy,
+    display: DisplayOptions,
+) -> HostResult<PreparedGui> {
     let password = match &mut gui_host_policy {
         GuiListenerHostPolicy::Http(_) => None,
         GuiListenerHostPolicy::Vnc { password_file, .. } => {
@@ -81,6 +85,7 @@ pub(crate) fn prepare(mut gui_host_policy: GuiListenerHostPolicy) -> HostResult<
     Ok(PreparedGui {
         gui_host_policy,
         password,
+        display,
     })
 }
 
@@ -88,6 +93,7 @@ pub(super) struct GuiListener {
     tcp: TcpListener,
     channel: GuiChannel,
     transport: Transport,
+    display: DisplayOptions,
 }
 
 pub(super) struct GuiWorker {
@@ -100,6 +106,7 @@ impl GuiListener {
         let PreparedGui {
             gui_host_policy,
             password,
+            display,
         } = gui;
         let (name, address) = match gui_host_policy {
             GuiListenerHostPolicy::Http(address) => ("GUI", address),
@@ -127,6 +134,7 @@ impl GuiListener {
                 tcp,
                 channel: GuiChannel(launcher),
                 transport,
+                display,
             },
             GuiWorker {
                 display: GuiChannel(worker),
@@ -162,12 +170,17 @@ impl GuiListener {
                         audio: Some(audio),
                         pending: Vec::new(),
                         viewer: None,
+                        display_options: self.display,
                         display: DisplaySession::default(),
                     }
                     .run(&stop),
-                    Transport::Vnc(password) => {
-                        vnc::run(self.tcp, self.channel, &stop, password.as_ref())
-                    }
+                    Transport::Vnc(password) => vnc::run(
+                        self.tcp,
+                        self.channel,
+                        &stop,
+                        password.as_ref(),
+                        self.display.vnc_mode(),
+                    ),
                 };
                 if let Err(error) = result
                     && !matches!(
@@ -210,6 +223,7 @@ struct Server {
     audio: Option<UnixDatagram>,
     pending: Vec<HttpClient>,
     viewer: Option<Viewer>,
+    display_options: DisplayOptions,
     display: DisplaySession,
 }
 
@@ -246,7 +260,7 @@ impl Server {
         // tab control of the display. The queue is capped at 16 requests.
         let mut index = 0;
         while index < self.pending.len() {
-            match self.pending[index].drive(self.address) {
+            match self.pending[index].drive(self.address, self.display_options) {
                 Ok(HttpStep::Keep) => index += 1,
                 Ok(HttpStep::Upgrade(WebSocketRoute::Display(tag), response)) => {
                     let client = self.pending.remove(index);
@@ -475,7 +489,7 @@ enum HttpStep {
 }
 
 impl HttpClient {
-    fn drive(&mut self, address: SocketAddr) -> io::Result<HttpStep> {
+    fn drive(&mut self, address: SocketAddr, display: DisplayOptions) -> io::Result<HttpStep> {
         if Instant::now() >= self.deadline {
             return Ok(HttpStep::Done);
         }
@@ -501,7 +515,7 @@ impl HttpClient {
             if end != request.len() {
                 return Ok(HttpStep::Done);
             }
-            match route(request, address) {
+            match route(request, address, display) {
                 Route::Upgrade(target, header) => return Ok(HttpStep::Upgrade(target, header)),
                 Route::Reply(response) => self.exchange = Exchange::Reply(response),
             }
@@ -636,9 +650,10 @@ mod tests {
 
     #[test]
     fn listener_serves_ui_and_relays_the_same_origin_viewer() -> anyhow::Result<()> {
-        let (listener, worker) = GuiListener::bind(prepare(GuiListenerHostPolicy::Http(
-            "127.0.0.1:0".parse()?,
-        ))?)?;
+        let (listener, worker) = GuiListener::bind(prepare(
+            GuiListenerHostPolicy::Http("127.0.0.1:0".parse()?),
+            DisplayOptions::default(),
+        )?)?;
         let mut guest = worker.display;
         let address = listener.tcp.local_addr()?;
         assert!(address.ip().is_loopback());
@@ -759,9 +774,10 @@ mod tests {
 
     #[test]
     fn simultaneous_upgrades_leave_the_last_accepted_viewer_in_control() -> anyhow::Result<()> {
-        let (listener, _worker) = GuiListener::bind(prepare(GuiListenerHostPolicy::Http(
-            "127.0.0.1:0".parse()?,
-        ))?)?;
+        let (listener, _worker) = GuiListener::bind(prepare(
+            GuiListenerHostPolicy::Http("127.0.0.1:0".parse()?),
+            DisplayOptions::default(),
+        )?)?;
         let channel = listener.channel;
         let address = listener.tcp.local_addr()?;
         let mut server = Server {
@@ -771,6 +787,7 @@ mod tests {
             audio: None,
             pending: Vec::new(),
             viewer: None,
+            display_options: listener.display,
             display: DisplaySession::default(),
         };
         // Finish three requests in the same pass, independent of TCP segmentation.
@@ -804,9 +821,10 @@ mod tests {
 
     #[test]
     fn slow_viewer_stops_guest_reads_until_output_drains() -> anyhow::Result<()> {
-        let (listener, worker) = GuiListener::bind(prepare(GuiListenerHostPolicy::Http(
-            "127.0.0.1:0".parse()?,
-        ))?)?;
+        let (listener, worker) = GuiListener::bind(prepare(
+            GuiListenerHostPolicy::Http("127.0.0.1:0".parse()?),
+            DisplayOptions::default(),
+        )?)?;
         let mut guest = worker.display;
         let mut channel = listener.channel;
         let address = listener.tcp.local_addr()?;
@@ -826,6 +844,7 @@ mod tests {
             audio: None,
             pending: Vec::new(),
             viewer: Some(viewer),
+            display_options: listener.display,
             display,
         };
         assert!(guest.try_send(Packet::Bytes(1, b"\x01\0\0\0x"))?);

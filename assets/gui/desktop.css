@@ -61,6 +61,13 @@ button:enabled:hover, button.focused { background: #364351; }
 
 #status[data-state="open"] { color: #a2c9a9; }
 
+#viewport {
+  contain: size;
+  overflow: auto;
+  display: grid;
+  place-items: safe center;
+}
+
 #desktop {
   position: relative;
   min-width: 0;

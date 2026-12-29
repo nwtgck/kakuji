@@ -83,4 +83,6 @@ pub(super) struct RunInput {
     pub command: Vec<std::ffi::OsString>,
     pub minimal_devices: bool,
     pub guest_kvm: bool,
+    #[cfg(unix)]
+    pub display: crate::host::gui::display::DisplayOptions,
 }

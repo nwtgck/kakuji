@@ -1,6 +1,7 @@
 use super::super::bridge::{GuiChannel, PACKET_CAPACITY, Packet};
+use super::super::display::{DisplayMode, DisplayOptions};
 use super::super::scene::Rect;
-use super::super::{GuiListener, PreparedGui, VNC_HEIGHT, VNC_WIDTH, VncPassword};
+use super::super::{GuiListener, PreparedGui, VncPassword};
 use super::updates::Updates;
 use super::{Peer, Viewer};
 use crate::host::policy::GuiListenerHostPolicy;
@@ -14,8 +15,8 @@ const REQUEST: &[u8] = &[3, 0, 0, 5, 0, 4, 0, 1, 0, 1];
 const SCREEN: Rect = Rect {
     x: 0,
     y: 0,
-    width: VNC_WIDTH,
-    height: VNC_HEIGHT,
+    width: DisplayMode::DEFAULT.width,
+    height: DisplayMode::DEFAULT.height,
 };
 
 fn connect(address: SocketAddr) -> anyhow::Result<TcpStream> {
@@ -34,8 +35,8 @@ fn handshake(stream: &mut TcpStream) -> anyhow::Result<()> {
     let mut data = [0; 36];
     stream.read_exact(&mut data)?;
     assert_eq!(&data[..6], &[1, 1, 0, 0, 0, 0]);
-    assert_eq!(&data[6..8], &VNC_WIDTH.to_be_bytes());
-    assert_eq!(&data[8..10], &VNC_HEIGHT.to_be_bytes());
+    assert_eq!(&data[6..8], &DisplayMode::DEFAULT.width.to_be_bytes());
+    assert_eq!(&data[8..10], &DisplayMode::DEFAULT.height.to_be_bytes());
     assert_eq!(&data[30..], b"Kakuji");
     pixel(stream)
 }
@@ -64,11 +65,13 @@ fn expect(guest: &mut GuiChannel, expected: Packet<'_>) -> anyhow::Result<()> {
 
 #[test]
 fn takeover_waits_for_client_init_and_resets_the_display_without_audio() -> anyhow::Result<()> {
-    let (listener, worker) =
-        GuiListener::bind(super::super::prepare(GuiListenerHostPolicy::Vnc {
+    let (listener, worker) = GuiListener::bind(super::super::prepare(
+        GuiListenerHostPolicy::Vnc {
             address: "127.0.0.1:0".parse()?,
             password_file: None,
-        })?)?;
+        },
+        DisplayOptions::default(),
+    )?)?;
     let address = listener.tcp.local_addr()?;
     assert!(address.ip().is_loopback());
     assert!(worker.playback.is_none());
@@ -107,7 +110,7 @@ fn viewer() -> anyhow::Result<(Viewer<'static>, TcpStream)> {
     let client = TcpStream::connect(listener.local_addr()?)?;
     let server = listener.accept()?.0;
     server.set_nonblocking(true)?;
-    let mut peer = Peer::new(server, None);
+    let mut peer = Peer::new(server, None, DisplayMode::DEFAULT);
     peer.output.clear();
     Ok((Viewer::new(peer), client))
 }
@@ -140,6 +143,10 @@ fn only_an_authenticated_and_initialized_viewer_can_take_over() -> anyhow::Resul
             password_file: None,
         },
         password: Some(VncPassword::new(b"test")?),
+        display: DisplayOptions::new(
+            Some("1600x900".parse().unwrap()),
+            Some("1.25".parse().unwrap()),
+        ),
     })?;
     let address = listener.tcp.local_addr()?;
     let mut guest = worker.display;
@@ -167,6 +174,8 @@ fn only_an_authenticated_and_initialized_viewer_can_take_over() -> anyhow::Resul
         next.write_all(&[&[1], REQUEST].concat())?;
         let mut init = [0; 30];
         next.read_exact(&mut init)?;
+        assert_eq!(&init[..2], &1600_u16.to_be_bytes());
+        assert_eq!(&init[2..4], &900_u16.to_be_bytes());
         assert_eq!(&init[24..], b"Kakuji");
         pixel(&mut next)?;
         if active.is_some() {
@@ -204,7 +213,7 @@ fn partial_updates_leave_the_rest_of_the_desktop_dirty() {
         width: 112,
         height: 25,
     };
-    let mut changes = Updates::default();
+    let mut changes = Updates::new(DisplayMode::DEFAULT);
     changes.request(false, center);
     assert_eq!(changes.take(Some(SCREEN)), Some(center));
     changes.request(true, center);
@@ -225,11 +234,41 @@ fn partial_updates_leave_the_rest_of_the_desktop_dirty() {
 }
 
 #[test]
+fn a_fragmented_4k_update_keeps_the_far_corner_dirty() {
+    let mode = DisplayOptions::new(
+        Some("3840x2160".parse().unwrap()),
+        Some("2".parse().unwrap()),
+    )
+    .vnc_mode();
+    let mut changes = Updates::new(mode);
+    let corner = Rect {
+        x: 3839,
+        y: 2159,
+        width: 1,
+        height: 1,
+    };
+    changes.request(true, corner);
+    // Fill the bounded dirty region list with unrelated changes, forcing
+    // the fallback to mark the whole negotiated display as dirty.
+    for x in 0..64 {
+        assert_eq!(changes.take(Some(Rect { x, y: 0, ..corner })), None);
+    }
+    assert_eq!(changes.take(Some(corner)), Some(corner));
+    changes.request(true, corner);
+    assert_eq!(changes.take(None), None);
+    let next = Rect { x: 3838, ..corner };
+    assert_eq!(changes.take(Some(next)), None);
+    changes.request(true, next);
+    assert_eq!(changes.take(None), Some(next));
+}
+
+#[test]
 fn stalled_tcp_output_keeps_one_frame_and_one_coalesced_request() -> anyhow::Result<()> {
     let (mut view, client) = viewer()?;
     rustix::net::sockopt::set_socket_send_buffer_size(&view.peer.stream, 4096)?;
     rustix::net::sockopt::set_socket_recv_buffer_size(&client, 4096)?;
-    let frame_bytes = 16 + usize::from(VNC_WIDTH) * usize::from(VNC_HEIGHT) * 4;
+    let frame_bytes =
+        16 + usize::from(DisplayMode::DEFAULT.width) * usize::from(DisplayMode::DEFAULT.height) * 4;
     for _ in 0..128 {
         view.updates.request(false, SCREEN);
         view.update()?;

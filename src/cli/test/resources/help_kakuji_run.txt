@@ -47,6 +47,10 @@ Options:
           Serve the guest GUI over VNC. No encryption. Authentication is off by default. Conflicts with --gui
       --vnc-password-file <PATH>
           Read one plaintext password (1-8 bytes) at startup. Requires --vnc. Supports Bash and Zsh process substitution, e.g. <(echo 'demo')
+      --display-size <WIDTHxHEIGHT>
+          Set a fixed resolution in pixels for --gui or --vnc. Uses 1x density unless --display-density is set
+      --display-density <FACTOR>
+          Set the display density for --gui or --vnc (1 to 4). Use 2 for HiDPI
       --event-log <PATH>
           Write guest events as JSON Lines to a new file or /dev/stderr
       --profile <PATH>

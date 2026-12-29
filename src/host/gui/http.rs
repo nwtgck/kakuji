@@ -1,8 +1,11 @@
+use std::borrow::Cow;
 use std::io::{self, IoSlice, Write as _};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use sha1::{Digest as _, Sha1};
+
+use super::display::DisplayOptions;
 
 pub(super) const MAX_HEADER: usize = super::bridge::MAX_PAYLOAD;
 
@@ -30,7 +33,7 @@ pub(super) enum WebSocketRoute {
 
 pub(super) struct Response {
     header: Vec<u8>,
-    body: &'static [u8],
+    body: Cow<'static, [u8]>,
     skip_body: bool,
     written: usize,
 }
@@ -39,10 +42,11 @@ impl Response {
     fn new(
         status: &'static str,
         content_type: &'static str,
-        body: &'static [u8],
+        body: impl Into<Cow<'static, [u8]>>,
         skip_body: bool,
         document_host: Option<&str>,
     ) -> Self {
+        let body = body.into();
         let mut header = format!(
             "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
              Connection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\
@@ -103,7 +107,11 @@ impl Response {
     pub(super) fn try_write(&mut self, stream: &mut TcpStream) -> io::Result<bool> {
         let header_offset = self.written.min(self.header.len());
         let body_offset = self.written.saturating_sub(self.header.len());
-        let body = if self.skip_body { &[] } else { self.body };
+        let body = if self.skip_body {
+            &[]
+        } else {
+            self.body.as_ref()
+        };
         let parts = [
             IoSlice::new(&self.header[header_offset..]),
             IoSlice::new(&body[body_offset..]),
@@ -134,8 +142,8 @@ pub(super) fn header_end(bytes: &[u8]) -> Option<usize> {
         .map(|index| index + 4)
 }
 
-pub(super) fn route(bytes: &[u8], address: SocketAddr) -> Route {
-    parse(bytes, address).unwrap_or_else(|| {
+pub(super) fn route(bytes: &[u8], address: SocketAddr, display: DisplayOptions) -> Route {
+    parse(bytes, address, display).unwrap_or_else(|| {
         Route::Reply(Response::new(
             "400 Bad Request",
             "text/plain; charset=utf-8",
@@ -146,7 +154,7 @@ pub(super) fn route(bytes: &[u8], address: SocketAddr) -> Route {
     })
 }
 
-fn parse(bytes: &[u8], address: SocketAddr) -> Option<Route> {
+fn parse(bytes: &[u8], address: SocketAddr, display: DisplayOptions) -> Option<Route> {
     let text = std::str::from_utf8(bytes).ok()?.strip_suffix("\r\n\r\n")?;
     let mut lines = text.split("\r\n");
     let mut request_line = lines.next()?.split(' ');
@@ -247,6 +255,15 @@ fn parse(bytes: &[u8], address: SocketAddr) -> Option<Route> {
     if method != "GET" && method != "HEAD" {
         return None;
     }
+    if matches!(path, "/" | "/index.html") {
+        return Some(Route::Reply(Response::new(
+            "200 OK",
+            "text/html; charset=utf-8",
+            index(display),
+            method == "HEAD",
+            Some(host),
+        )));
+    }
     let (status, mime, body) = match asset(path) {
         Some((mime, body)) => ("200 OK", mime, body),
         None => (
@@ -260,7 +277,7 @@ fn parse(bytes: &[u8], address: SocketAddr) -> Option<Route> {
         mime,
         body,
         method == "HEAD",
-        (matches!(path, "/" | "/index.html") && status == "200 OK").then_some(host),
+        None,
     )))
 }
 
@@ -292,6 +309,23 @@ fn allow_host(host: &str, address: SocketAddr) -> bool {
         .is_ok_and(|(ip, port)| ip.is_loopback() && port == address.port())
 }
 
+// Only validated numbers from this launch reach the page. A viewer cannot
+// select a different output through the URL or a previously saved setting.
+fn index(display: DisplayOptions) -> Cow<'static, [u8]> {
+    const INDEX: &str = include_str!("../../../assets/gui/index.html");
+    let Some(density) = display.density_120() else {
+        return Cow::Borrowed(INDEX.as_bytes());
+    };
+    let attributes = match display.fixed_mode() {
+        Some(mode) => format!(
+            r#"<main data-density120="{density}" data-width="{}" data-height="{}""#,
+            mode.logical_width, mode.logical_height
+        ),
+        None => format!(r#"<main data-density120="{density}""#),
+    };
+    Cow::Owned(INDEX.replacen("<main", &attributes, 1).into_bytes())
+}
+
 // The server and its embedded UI ship together. This interface may change
 // incompatibly between Kakuji versions. The wland assets match the guest relay.
 fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
@@ -306,10 +340,6 @@ fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         };
     }
     Some(match path {
-        "/" | "/index.html" => (
-            "text/html; charset=utf-8",
-            include_bytes!("../../../assets/gui/index.html").as_slice(),
-        ),
         "/desktop.css" => (
             "text/css; charset=utf-8",
             include_bytes!("../../../assets/gui/desktop.css").as_slice(),
@@ -343,4 +373,76 @@ fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         ),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cow, DisplayOptions, Response, Route, route};
+
+    fn request(method: &str, path: &str, display: DisplayOptions) -> Response {
+        let address = "127.0.0.1:9000".parse().unwrap();
+        let request = format!("{method} {path} HTTP/1.1\r\nHost: {address}\r\n\r\n");
+        let Route::Reply(response) = route(request.as_bytes(), address, display) else {
+            panic!("Expected an HTTP response");
+        };
+        let header = std::str::from_utf8(&response.header).unwrap();
+        assert!(header.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(header.contains(&format!("Content-Length: {}\r\n", response.body.len())));
+        response
+    }
+
+    #[test]
+    fn default_page_and_scripts_stay_static() {
+        let default = DisplayOptions::default();
+        let page = request("GET", "/?density=2", default);
+        assert!(matches!(page.body, Cow::Borrowed(_)));
+        assert_eq!(
+            page.body.as_ref(),
+            include_bytes!("../../../assets/gui/index.html")
+        );
+        let fixed = DisplayOptions::new(Some("800x600".parse().unwrap()), None);
+        for path in ["/desktop.mjs", "/input.mjs", "/wland.wasm"] {
+            let script = request("GET", path, fixed);
+            assert!(matches!(script.body, Cow::Borrowed(_)));
+            assert_eq!(script.body, request("GET", path, default).body);
+        }
+    }
+
+    #[test]
+    fn page_reports_logical_dimensions_and_density_independently() {
+        for (size, density, attrs) in [
+            (None, Some("1"), r#"data-density120="120""#),
+            (None, Some("4"), r#"data-density120="480""#),
+            (
+                Some("1920x1080"),
+                None,
+                r#"data-density120="120" data-width="1920" data-height="1080""#,
+            ),
+            (
+                Some("1600x900"),
+                Some("1.25"),
+                r#"data-density120="150" data-width="1280" data-height="720""#,
+            ),
+            (
+                Some("2560x1440"),
+                Some("2"),
+                r#"data-density120="240" data-width="1280" data-height="720""#,
+            ),
+        ] {
+            let display = DisplayOptions::new(
+                size.map(|s| s.parse().unwrap()),
+                density.map(|d| d.parse().unwrap()),
+            );
+            let page = request("GET", "/", display);
+            let head = request("HEAD", "/index.html", display);
+            assert!(!page.skip_body && head.skip_body);
+            assert_eq!(head.header, page.header);
+            assert_eq!(head.body, page.body);
+            let header = std::str::from_utf8(&page.header).unwrap();
+            assert!(header.contains("frame-ancestors 'none'"));
+            assert!(header.contains("Cache-Control: no-store"));
+            let html = std::str::from_utf8(&page.body).unwrap();
+            assert!(html.contains(&format!(r#"<main {attrs} id="desktop""#)));
+        }
+    }
 }

@@ -1,23 +1,30 @@
 //! RFB requests can cover less than the screen. Remember changes outside
 //! the requested region without buffering old copies of the framebuffer.
 use super::super::scene::Rect;
-use super::{VNC_HEIGHT, VNC_WIDTH};
+use super::DisplayMode;
 
-const SCREEN: Rect = Rect {
-    x: 0,
-    y: 0,
-    width: VNC_WIDTH,
-    height: VNC_HEIGHT,
-};
 const MAX_REGIONS: usize = 64;
 
-#[derive(Default)]
 pub(super) struct Updates {
+    screen: Rect,
     request: Option<(bool, Rect)>,
     dirty: Vec<Rect>,
 }
 
 impl Updates {
+    pub(super) fn new(mode: DisplayMode) -> Self {
+        Self {
+            screen: Rect {
+                x: 0,
+                y: 0,
+                width: mode.width,
+                height: mode.height,
+            },
+            request: None,
+            dirty: Vec::new(),
+        }
+    }
+
     pub(super) fn requested(&self) -> bool {
         self.request.is_some()
     }
@@ -34,7 +41,7 @@ impl Updates {
     pub(super) fn take(&mut self, damage: Option<Rect>) -> Option<Rect> {
         let (incremental, area) = self.request?;
         if let Some(rect) = damage {
-            if rect == SCREEN {
+            if rect == self.screen {
                 self.dirty.clear();
             }
             self.dirty.push(rect);
@@ -43,7 +50,7 @@ impl Updates {
         // fresh pixels for the affected area, keeping the rest marked dirty.
         if self.dirty.len() > MAX_REGIONS {
             self.dirty.clear();
-            self.dirty.push(SCREEN);
+            self.dirty.push(self.screen);
         }
         let reply = if incremental && area.width != 0 && area.height != 0 {
             self.dirty
@@ -54,7 +61,7 @@ impl Updates {
             area
         };
         self.request = None;
-        if area == SCREEN {
+        if area == self.screen {
             self.dirty.clear();
         } else {
             self.clear_sent(area);

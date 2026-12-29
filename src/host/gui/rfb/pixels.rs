@@ -1,10 +1,9 @@
 use std::io;
 
-use super::{CURSOR, Rect, VNC_HEIGHT, VNC_WIDTH, invalid};
+use super::{CURSOR, DisplayMode, Rect, invalid};
 
-const WIDTH: usize = VNC_WIDTH as usize;
-const PIXELS: usize = WIDTH * VNC_HEIGHT as usize;
 const RECT_HEADER: usize = 12;
+const MAX_RECTS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct PixelFormat {
@@ -90,6 +89,7 @@ impl PixelFormat {
 
     pub(super) fn update(
         self,
+        mode: DisplayMode,
         framebuffer: &[u8],
         areas: &[Rect],
         cursor: bool,
@@ -97,37 +97,51 @@ impl PixelFormat {
     ) -> io::Result<()> {
         // One update can carry several disjoint rectangles. Check geometry
         // and account for the whole reply before appending any bytes.
-        if areas.len() > 64 || (!areas.is_empty() && framebuffer.len() != PIXELS * 4) {
+        let stride = usize::from(mode.width);
+        let screen_pixels = stride * usize::from(mode.height);
+        if areas.len() > MAX_RECTS || (!areas.is_empty() && framebuffer.len() != screen_pixels * 4)
+        {
             return Err(invalid("Invalid RFB framebuffer"));
         }
         let mut pixels = 0;
         for rect in areas {
             if rect.width == 0
                 || rect.height == 0
-                || rect.width > VNC_WIDTH.saturating_sub(rect.x)
-                || rect.height > VNC_HEIGHT.saturating_sub(rect.y)
+                || rect.width > mode.width.saturating_sub(rect.x)
+                || rect.height > mode.height.saturating_sub(rect.y)
             {
                 return Err(invalid("Invalid RFB update region"));
             }
             pixels += usize::from(rect.width) * usize::from(rect.height);
         }
-        if pixels > PIXELS {
+        if pixels > screen_pixels {
             return Err(invalid("Excessive RFB update area"));
         }
         let count = areas.len() + usize::from(cursor);
         let mut needed = 4 + count * RECT_HEADER + pixels * self.bytes;
+        let cursor_bytes = ARROW.len() * (8 * self.bytes + 1);
         if cursor {
-            needed += ARROW.len() * (8 * self.bytes + 1);
+            needed += cursor_bytes;
         }
-        out.try_reserve(needed)
+        if out.capacity() - out.len() < needed {
+            // A cursor added to a full frame must not double a multi-MiB
+            // buffer. Keep ordinary growth for small partial updates.
+            let maximum =
+                4 + (MAX_RECTS + 1) * RECT_HEADER + screen_pixels * self.bytes + cursor_bytes;
+            if out.capacity() > maximum / 2 {
+                out.try_reserve_exact(maximum)
+            } else {
+                out.try_reserve(needed)
+            }
             .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        }
         out.extend_from_slice(&[0, 0]); // FramebufferUpdate
         out.extend_from_slice(&(count as u16).to_be_bytes());
         for rect in areas {
             rect_header(*rect, 0, out); // Raw, one scanline at a time
             let left = usize::from(rect.x);
             for row in rect.y..rect.y + rect.height {
-                let start = (usize::from(row) * WIDTH + left) * 4;
+                let start = (usize::from(row) * stride + left) * 4;
                 let line = &framebuffer[start..start + usize::from(rect.width) * 4];
                 if self == Self::DEFAULT {
                     // Reserve the row as a slice so channel swaps can be vectorized.

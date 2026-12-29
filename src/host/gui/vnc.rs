@@ -12,10 +12,11 @@ use rustix::io::Errno;
 use zeroize::Zeroizing;
 
 use super::bridge::{GuiChannel, PACKET_CAPACITY};
+use super::display::DisplayMode;
 use super::rfb::{MAX_RFB_INPUT, RfbClient, RfbEvent, VncPassword};
 use super::scene::{MAX_COMMAND_BATCH, Scene};
 use super::session::{DisplayEvent, DisplaySession};
-use super::{REQUEST_TIMEOUT, VNC_HEIGHT, VNC_WIDTH, retry, write_pending};
+use super::{REQUEST_TIMEOUT, retry, write_pending};
 use crate::secret::Secret;
 use updates::Updates;
 
@@ -26,6 +27,7 @@ pub(super) fn run(
     mut channel: GuiChannel,
     stop: &AtomicBool,
     password: Option<&VncPassword>,
+    mode: DisplayMode,
 ) -> io::Result<()> {
     let mut display = DisplaySession::default();
     let mut handshake = None;
@@ -36,7 +38,7 @@ pub(super) fn run(
         // A probe or an incomplete handshake must not take over the display.
         // Keep at most one incoming candidate alongside the current viewer.
         if let Some(stream) = crate::host::tcp::accept(&listener)? {
-            handshake = Some(PendingViewer::new(stream, password));
+            handshake = Some(PendingViewer::new(stream, password, mode));
         }
         if let Some(mut pending) = handshake.take()
             && Instant::now() < pending.deadline
@@ -143,9 +145,9 @@ struct Peer<'password> {
 }
 
 impl<'password> Peer<'password> {
-    fn new(stream: TcpStream, password: Option<&'password VncPassword>) -> Self {
+    fn new(stream: TcpStream, password: Option<&'password VncPassword>, mode: DisplayMode) -> Self {
         let mut output = Vec::new();
-        let protocol = RfbClient::new(&mut output, password);
+        let protocol = RfbClient::new(&mut output, password, mode);
         Self {
             stream,
             protocol,
@@ -214,7 +216,7 @@ struct PendingViewer<'password> {
 }
 
 impl<'password> PendingViewer<'password> {
-    fn new(stream: TcpStream, password: Option<&'password VncPassword>) -> Self {
+    fn new(stream: TcpStream, password: Option<&'password VncPassword>, mode: DisplayMode) -> Self {
         // Allow time to enter a password, without extending the deadline on
         // every partial read or delaying input from the current viewer.
         let timeout = match password {
@@ -222,7 +224,7 @@ impl<'password> PendingViewer<'password> {
             None => REQUEST_TIMEOUT,
         };
         Self {
-            peer: Peer::new(stream, password),
+            peer: Peer::new(stream, password, mode),
             deadline: Instant::now() + timeout,
             handshake_bytes: Secret::new(Zeroizing::new([0; MAX_HANDSHAKE])),
             received: 0,
@@ -278,10 +280,11 @@ struct Viewer<'password> {
 
 impl<'password> Viewer<'password> {
     fn new(peer: Peer<'password>) -> Self {
+        let mode = peer.protocol.display_mode();
         Self {
             peer,
-            scene: Scene::new(VNC_WIDTH, VNC_HEIGHT),
-            updates: Updates::default(),
+            scene: Scene::with_mode(mode),
+            updates: Updates::new(mode),
         }
     }
 

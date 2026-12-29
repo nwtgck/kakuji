@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::time::Instant;
 
+use super::display::DisplayMode;
 use input::Seat;
 use layout::{Layer, Window};
 
@@ -114,6 +115,8 @@ impl Surface {
 }
 
 pub(super) struct Scene {
+    mode: DisplayMode,
+    // RFB requests, damage and the framebuffer use physical pixels.
     screen: Rect,
     record: Vec<u8>,
     output: Vec<u8>,
@@ -133,14 +136,15 @@ pub(super) struct Scene {
 }
 
 impl Scene {
-    pub(super) fn new(width: u16, height: u16) -> Self {
+    pub(super) fn with_mode(mode: DisplayMode) -> Self {
         let screen = Rect {
             x: 0,
             y: 0,
-            width,
-            height,
+            width: mode.width,
+            height: mode.height,
         };
         Self {
+            mode,
             screen,
             record: Vec::new(),
             output: Vec::new(),
