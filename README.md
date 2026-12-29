@@ -686,4 +686,4 @@ Kakuji's source code and prebuilt binaries are both available for free under ope
 - **Source code** — Kakuji's original code uses the [MIT License](LICENSE).
 - **Prebuilt binaries** — Each executable includes Linux and is distributed as a whole under [GPLv2 only](https://opensource.org/license/gpl-2-0).
 
-For the corresponding source, download `kakuji-source-with-linux.tar.gz` from the same release or Actions run. GitHub's automatic source downloads omit the Linux, Graviola and crosvm submodules. [License details](docs/distribution/licenses.md)
+For the corresponding source, download `kakuji-source-with-linux.tar.gz` from the same release or Actions run. GitHub's automatic source downloads omit the Linux, Graviola and crosvm submodules. [Verify a download](docs/distribution/attestation.md) · [License details](docs/distribution/licenses.md)

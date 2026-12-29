@@ -41,7 +41,7 @@ jobs:
           path: |
             ${{ runner.temp }}/kakuji/cargo/registry/cache
             ${{ runner.temp }}/kakuji/npm/_cacache
-          key: downloads-guest-v1-${{ hashFiles('Cargo.lock', 'guest/init/Cargo.lock', 'tools/kernel-build/Cargo.lock', 'assets/gui/package-lock.json') }}
+          key: downloads-guest-v1-${{ hashFiles('Cargo.lock', 'guest/init/Cargo.lock', 'tools/kernel-build/Cargo.lock', 'tools/release-integrity/Cargo.lock', 'assets/gui/package-lock.json') }}
       - name: Fetch the test toolchain and dependencies
         run: |
           git submodule update --init --depth 1 -- third-party/graviola third-party/crosvm

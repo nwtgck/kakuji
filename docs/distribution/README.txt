@@ -31,6 +31,16 @@ Installation
     Move kakuji or kakuji.exe to a directory on your PATH. On Linux and
     macOS, run chmod +x kakuji if extraction removed execute permission.
 
+Verify your download
+
+    For official Kakuji builds, verify the executable with GitHub CLI
+    before running it. Manual workflow runs do not issue attestations.
+
+    gh attestation verify ./kakuji --repo nwtgck/kakuji
+
+    On Windows, use .\kakuji.exe. To verify a specific release and commit,
+    see docs/distribution/attestation.md
+
 Licenses and source
 
     The kakuji executable includes a modified Linux kernel. You may copy,
@@ -47,8 +57,8 @@ Licenses and source
 
     For the corresponding source, download kakuji-source-with-linux.tar.gz
     from the same release or Actions run. Both archives include REVISIONS
-    with the Kakuji, Linux, Graviola and MinGW-w64 commits. Build instructions are
-    in docs/development.md in the source archive.
+    with the Kakuji, Linux, Graviola, crosvm and MinGW-w64 commits. See
+    docs/development.md in the source archive for build instructions.
 
     https://github.com/nwtgck/kakuji/releases
     https://github.com/nwtgck/kakuji/actions/workflows/build.yml

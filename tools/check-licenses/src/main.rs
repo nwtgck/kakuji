@@ -172,7 +172,6 @@ fn findings(runtime: &Tree, all: &Tree) -> io::Result<String> {
 fn inspect() -> io::Result<String> {
     // Keep these targets and the default feature selection in sync with build.yml.
     const HOST: &str = "Cargo.toml";
-    const TOOL: &str = "tools/kernel-build/Cargo.toml";
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     for (manifest, target) in [
         (HOST, "aarch64-unknown-linux-musl"),
@@ -181,9 +180,13 @@ fn inspect() -> io::Result<String> {
         (HOST, "x86_64-pc-windows-gnullvm"),
         (HOST, "aarch64-pc-windows-gnullvm"),
         ("guest/init/Cargo.toml", "aarch64-unknown-linux-musl"),
-        (TOOL, "aarch64-unknown-linux-gnu"),
+        ("tools/kernel-build/Cargo.toml", "aarch64-unknown-linux-gnu"),
+        (
+            "tools/release-integrity/Cargo.toml",
+            "aarch64-unknown-linux-gnu",
+        ),
     ] {
-        let runtime = if manifest == TOOL {
+        let runtime = if manifest.starts_with("tools/") {
             Tree::new()
         } else {
             tree(manifest, target, "normal,no-proc-macro")?
