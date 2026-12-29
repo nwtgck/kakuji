@@ -1,26 +1,9 @@
 //! wland calls sent over the guest display link by any kind of viewer.
 
-pub(super) const CALL: u8 = 15;
+#[path = "../../guest/display_call.rs"]
+mod display_call;
 
-#[repr(u16)]
-pub(super) enum Call {
-    Init = 1,
-    SetGpuSource = 2,
-    DesktopSize = 4,
-    PointerEnter = 6,
-    PointerLeave = 7,
-    PointerMotion = 8,
-    PointerButton = 11,
-    PointerAxis = 12,
-    KeyboardEnter = 13,
-    KeyboardLeave = 14,
-    Key = 15,
-    SetMinimized = 21,
-    PopupDismiss = 22,
-    RequestResize = 23,
-    SetBounds = 30,
-    SetWindowPosition = 33,
-}
+pub(super) use display_call::{CALL, Call};
 
 pub(super) fn call(out: &mut Vec<u8>, op: Call, words: &[u32]) {
     let bytes = words.len() as u32 * 4;

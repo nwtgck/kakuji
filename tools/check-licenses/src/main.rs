@@ -179,6 +179,7 @@ fn inspect() -> io::Result<String> {
         (HOST, "aarch64-apple-darwin"),
         (HOST, "x86_64-pc-windows-gnullvm"),
         (HOST, "aarch64-pc-windows-gnullvm"),
+        ("guest/display/Cargo.toml", "aarch64-unknown-linux-musl"),
         ("guest/init/Cargo.toml", "aarch64-unknown-linux-musl"),
         ("tools/kernel-build/Cargo.toml", "aarch64-unknown-linux-gnu"),
         (

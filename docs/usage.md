@@ -646,7 +646,7 @@ You can also [browse the protocol by topic](../src/cli/test/resources/spec/) or 
 
 ## Browser GUI
 
-On Linux and macOS, `--gui` provides a Wayland display and a virtual sound card. Use a standard `linux/arm64` image with the app installed. The image does not need a desktop environment or `wlandr`. X11-only apps are unsupported.
+On Linux and macOS, `--gui` starts Kakuji's Wayland display server inside the guest and provides a virtual sound card. Use a standard `linux/arm64` image with the app installed. You don't need to install a desktop environment or a display server in the image. X11-only apps are unsupported.
 
 For example, start Firefox from a Debian image with `firefox-esr` installed. Open the printed URL in your host browser.
 

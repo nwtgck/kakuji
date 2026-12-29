@@ -4,11 +4,11 @@
 
 ## Build
 
-Build the guest kernel on Linux ARM64. You need Git, tar, Rust and Cargo, Node.js 18 or later, Clang, GNU binutils, Make, Flex, Bison, M4 and the usual Linux kernel build prerequisites. The build was tested with Rust 1.100.1 and Clang 18.1.3.
+Build the guest kernel on Linux ARM64. You need Git, tar, Rust and Cargo, Clang, GNU binutils, Make, Flex, Bison, M4 and the usual Linux kernel build prerequisites. The build was tested with Rust 1.100.1 and Clang 18.1.3.
 
 Run the commands below from the repository root. Use a case-sensitive filesystem for the kernel build directory. The artifact output directory must not already exist.
 
-For a Git checkout, fetch the pinned Linux, Graviola and crosvm sources and the locked GUI assets. Skip this step if you extracted `kakuji-source-with-linux.tar.gz` on a case-sensitive filesystem. The archive includes these sources and the vendored Rust dependencies.
+For a Git checkout, fetch the pinned Linux, Graviola and crosvm sources and the locked GUI assets. Fetching the viewer requires Node.js 18 or later and npm. Skip this step if you extracted `kakuji-source-with-linux.tar.gz` on a case-sensitive filesystem. The archive includes these sources and the vendored Rust dependencies.
 
 ```bash
 git submodule sync -- kernel/linux third-party/graviola third-party/crosvm
@@ -16,7 +16,7 @@ git submodule update --init --depth 1 -- kernel/linux third-party/graviola third
 npm ci --prefix assets/gui --ignore-scripts
 ```
 
-Install the Rust target for the guest's static `/init` and build Kakuji.
+Install the Rust target for the guest's static `/init` and Wayland server, then build Kakuji.
 
 ```bash
 rustup target add aarch64-unknown-linux-musl
@@ -30,7 +30,7 @@ kakuji --version
 
 The [build tool](../tools/kernel-build/) uses `git apply` to apply the [kernel patches](../kernel/patches/) to a private copy of the pinned [Linux kernel](../kernel/linux), then translates it to Safe Rust. This also works with the source archive outside a Git checkout. The guest artifacts can be reused across hosts. Cargo compiles the Linux worker for the target CPU when it builds the CLI.
 
-The guest build uses Node.js to [unpack and verify](../assets/gui/relay.mjs) the Linux ARM64 Wayland relay from the locked `wland` package. Linux and macOS executables embed it alongside the viewer. Kakuji copies the relay into the initial RAM disk only for `--gui` or `--vnc`. Running Kakuji requires no Node.js installation.
+Linux and macOS executables embed the [Wayland server](../guest/display/) alongside the browser viewer. Kakuji copies the server into the initial RAM disk only for `--gui` or `--vnc`. The server includes its US keyboard layout. Building it requires no X11 tools or system Wayland libraries.
 
 Cargo reads dependency manifests when resolving the lockfile for all targets. On Unix it builds the [TLS provider](../third-party/rustls-graviola/KAKUJI.md). On Linux arm64 it also builds [KVM support from crosvm](../third-party/crosvm-kvm/KAKUJI.md). The patches apply to private copies in the build directory. Neither checkout needs its nested submodules.
 
@@ -39,6 +39,16 @@ On Linux, Kakuji applies Landlock and seccomp to its workers independently when 
 Cargo looks in `target/kakuji-artifacts` by default. If you regenerate the artifacts, choose a fresh output directory and set `KAKUJI_ARTIFACTS_DIR` to that path when building the CLI. You can reuse `$build_dir` for incremental builds with the same kernel revision.
 
 When building from `kakuji-source-with-linux.tar.gz`, choose a fresh `build_dir` after editing `kernel/linux/`. The build tool caches a copy of the Linux sources by the revision in `REVISIONS`. In a Git checkout it always reads the Linux commit pinned by the repository.
+
+### Rebuild guest programs
+
+When only the guest init or display server changes, build both programs into a new directory. This skips the kernel build.
+
+```bash
+cargo run --release --locked --manifest-path tools/kernel-build/Cargo.toml -- --guest-programs "$build_dir/programs"
+```
+
+The directory contains only `guest-init` and `kakuji-display`. To use them, replace both files in a copy of the matching guest artifacts and point `KAKUJI_ARTIFACTS_DIR` at that copy before rebuilding the CLI. Use the full build if the kernel, translator or artifact format changed.
 
 ### Guest kernel modules
 
@@ -191,6 +201,7 @@ The [Linux ARM64 workflow](../.github/workflows/tests.yml) also runs two normall
 KAKUJI_TEST_CLI="$PWD/target/aarch64-unknown-linux-gnu/release/kakuji" \
   cargo test --release --no-fail-fast -- --include-ignored --skip guest_tracing::
 cargo test --release --manifest-path tools/kernel-build/Cargo.toml
+cargo test --release --manifest-path guest/display/Cargo.toml
 ```
 
 CI disables external networking during tests. It splits Cargo's list across runners and checks both the combined assignments and the names that passed on each runner. New tests join automatically.

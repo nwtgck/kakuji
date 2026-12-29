@@ -17,7 +17,7 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-const COMPOSITOR: &str = "/wlandr";
+const COMPOSITOR: &str = "/kakuji-display";
 const LINK_TIMEOUT: Timespec = Timespec {
     tv_sec: 10,
     tv_nsec: 0,
@@ -67,7 +67,7 @@ impl Display {
         };
         drop(startup);
         let compositor = start_compositor(user)?;
-        // In session mode the compositor creates its Wayland socket, then
+        // The compositor creates its Wayland socket, then
         // connects the viewer link, even if no browser has connected yet.
         let mut initial = Some(compositor.viewer()?);
         if !fs::symlink_metadata(display_env::socket_path())?
@@ -99,15 +99,7 @@ fn start_compositor(user: UCred) -> io::Result<ChildLink> {
     chown("/viewer", Some(uid), Some(gid))?;
     // PID 1 reaps this child along with orphaned guest processes.
     let child = Command::new(COMPOSITOR)
-        .args(["--profile", "session", "--display", display_env::NAME])
-        .args([
-            "--link",
-            "unix:/viewer",
-            "--buffers",
-            "copy",
-            "--xwayland",
-            "off",
-        ])
+        .args(["--display", display_env::NAME, "--link", "unix:/viewer"])
         .env_clear()
         .env("XDG_RUNTIME_DIR", display_env::RUNTIME_DIR)
         .uid(uid)

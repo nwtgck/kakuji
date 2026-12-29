@@ -6,6 +6,7 @@ updates:
   - package-ecosystem: cargo
     directories:
       - /
+      - /guest/display
       - /guest/init
       - /tools/check-licenses
       - /tools/kernel-build

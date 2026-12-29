@@ -1,0 +1,18 @@
+[package]
+name = "kakuji-display"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+rustix = { version = "1", features = ["event", "fs", "pipe", "time"] }
+wayland-backend = "0.3.17"
+# Protocol descriptors are shared by both ends of a Wayland connection.
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
+
+[profile.release]
+strip = "symbols"
+debug = false
+
+[workspace]

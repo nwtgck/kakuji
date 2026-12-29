@@ -41,7 +41,7 @@ jobs:
           path: |
             ${{ runner.temp }}/kakuji/cargo/registry/cache
             ${{ runner.temp }}/kakuji/npm/_cacache
-          key: downloads-guest-v1-${{ hashFiles('Cargo.lock', 'guest/init/Cargo.lock', 'tools/kernel-build/Cargo.lock', 'tools/release-integrity/Cargo.lock', 'assets/gui/package-lock.json') }}
+          key: downloads-guest-v1-${{ hashFiles('Cargo.lock', 'guest/display/Cargo.lock', 'guest/init/Cargo.lock', 'tools/kernel-build/Cargo.lock', 'tools/release-integrity/Cargo.lock', 'assets/gui/package-lock.json') }}
       - name: Fetch the test toolchain and dependencies
         run: |
           git submodule update --init --depth 1 -- third-party/graviola third-party/crosvm
@@ -49,6 +49,7 @@ jobs:
           export CARGO_HOME="$RUNNER_TEMP/kakuji/cargo"
           cargo fetch --locked --target host-tuple
           if [[ "$SHARD" == 0 ]]; then
+            cargo fetch --locked --manifest-path guest/display/Cargo.toml --target host-tuple
             cargo fetch --locked --manifest-path tools/kernel-build/Cargo.toml --target host-tuple
           fi
           npm ci --prefix assets/gui --ignore-scripts --no-audit --no-fund --cache "$RUNNER_TEMP/kakuji/npm" --prefer-offline
@@ -78,7 +79,7 @@ jobs:
         run: |
           docker build --platform linux/arm64 -t kakuji-test-tools - < "$TOOLS_DOCKERFILE"
           docker save kakuji-test-tools > "$RUNNER_TEMP/images/debian-tools.tar"
-      # Cache dependencies only. Rebuild Kakuji and its tests against this run's guest.
+      # Cache dependencies only. Shard 0 also builds the display server tests.
       - name: Identify the test build environment
         id: rust
         if: github.event_name == 'push' && github.ref_type == 'branch'
@@ -88,7 +89,7 @@ jobs:
             echo "$ImageVersion"
             rustc -vV
             git ls-tree HEAD -- .cargo .github/workflows/tests.yml .github/workflows/actions.lock \
-              Cargo.toml Cargo.lock third-party
+              Cargo.toml Cargo.lock guest/display/Cargo.toml guest/display/Cargo.lock third-party
           } | sha256sum | awk '{print "digest=" $1}' >> "$GITHUB_OUTPUT"
       - name: Cache compiled Rust dependencies
         if: github.event_name == 'push' && github.ref_type == 'branch'
@@ -97,8 +98,10 @@ jobs:
           path: |
             ${{ runner.temp }}/kakuji/cache/release/build/*
             !${{ runner.temp }}/kakuji/cache/release/build/kakuji
+            !${{ runner.temp }}/kakuji/cache/release/build/kakuji-display
             ${{ runner.temp }}/kakuji/cache/aarch64-unknown-linux-gnu/release/build/*
             !${{ runner.temp }}/kakuji/cache/aarch64-unknown-linux-gnu/release/build/kakuji
+            !${{ runner.temp }}/kakuji/cache/aarch64-unknown-linux-gnu/release/build/kakuji-display
           key: test-rust-arm64-v1-${{ steps.rust.outputs.digest }}
       - name: '[OFFLINE] Run the Linux ARM64 tests'
         shell: bash
@@ -133,6 +136,7 @@ jobs:
                 | sort | diff -u "/tmp/shard-$SHARD" -
 
               if [[ "$SHARD" == 0 ]]; then
+                cargo test --release --frozen --manifest-path guest/display/Cargo.toml
                 # Docker mounts /tmp with noexec. These tests compile and run a C helper.
                 TMPDIR=/scratch CARGO_BUILD_BUILD_DIR=/scratch/kernel-cache \
                   cargo test --release --frozen --manifest-path tools/kernel-build/Cargo.toml

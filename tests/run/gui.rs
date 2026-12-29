@@ -32,7 +32,7 @@ fn gui_supplies_a_ready_wayland_display_without_a_viewer_or_a_guest_tcp_port() -
 {
     let script = r#"
 import os, socket, stat, struct, sys
-assert not os.path.exists('/wlandr')
+assert not os.path.exists('/kakuji-display')
 assert os.environ['XDG_SESSION_TYPE'] == 'wayland'
 runtime = os.stat(os.environ['XDG_RUNTIME_DIR'])
 assert stat.S_IMODE(runtime.st_mode) == 0o700
@@ -48,6 +48,8 @@ with socket.socket() as server, socket.socket(socket.AF_UNIX) as display:
     creds = display.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
     pid, uid, gid = struct.unpack('iII', creds)
     assert (uid, gid) == (os.getuid(), os.getgid())
+    with open(f'/proc/{pid}/comm') as peer:
+        assert peer.read().strip() == 'kakuji-display'
     # wl_display.sync with a new wl_callback object, followed by its done event.
     display.sendall(struct.pack('IHHI', 1, 0, 12, 2))
     with display.makefile('rb') as events:

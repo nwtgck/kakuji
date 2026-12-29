@@ -222,12 +222,12 @@ impl Guest {
             "board.dtb",
             "format",
             "guest-init",
+            "kakuji-display",
             "kernel.rs",
             "linux.bin",
             "observation.rs",
             "operands.bin",
             "sites.bin",
-            "wlandr",
         ]) {
             return Err(invalid("Unexpected set of guest inputs"));
         }

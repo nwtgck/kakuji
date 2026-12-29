@@ -1,9 +1,9 @@
-wland browser viewer and Wayland relay
+wland browser viewer
 Copyright (c) 2026 Pooya Parsa <pooya@pi0.io>
 
-Kakuji for Linux and macOS embeds the JavaScript, wland.wasm and the Linux
-ARM64 wlandr executable from npm wland@0.1.0-261124-100fbf2.
-The JavaScript uses the MIT License. Both wland.wasm and wlandr use the
+Kakuji for Linux and macOS embeds the JavaScript viewer and wland.wasm
+from npm wland@0.1.0-261124-100fbf2.
+The JavaScript uses the MIT License. The WebAssembly module uses the
 Mozilla Public License, version 2.0. The package LICENSE contains both texts.
 
 The matching kakuji-source-with-linux.tar.gz includes the corresponding

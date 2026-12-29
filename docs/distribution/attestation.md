@@ -97,8 +97,8 @@ See [distribution licenses](licenses.md).
 
 The [Build workflow](../../.github/workflows/build.yml) checks a shared
 inventory of Linux guest inputs before each platform build. This includes
-the Wayland relay (`guest.inputs_sha256.wlandr`) on all five targets.
-Only the Linux and macOS executables embed the relay. The Linux
+the guest Wayland server (`guest.inputs_sha256.kakuji-display`) on all five
+targets. Only the Linux and macOS executables embed the server. The Linux
 smoke tests check the running guest's kernel release and configuration
 against the build outputs. After the tests
 and Windows smoke checks pass, it assembles the manifest and checksums from

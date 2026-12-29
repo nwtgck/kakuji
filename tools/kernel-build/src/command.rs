@@ -5,28 +5,26 @@ use std::process::Command;
 
 use anyhow::Context as _;
 
-pub(crate) fn extract_guest_relay(repo: &Path, output: &Path) -> BuildResult<()> {
-    checked(
-        Command::new("node")
-            .arg(repo.join("assets/gui/relay.mjs"))
-            .arg(output),
-    )
-}
-
-pub(crate) fn compile_guest_init(repo: &Path, output: &Path) -> BuildResult<()> {
-    // PID 1 ships inside every host executable and runs before the image
-    // supplies a userspace. Use the same self-contained musl target on all hosts.
-    const INIT_TARGET: &str = "aarch64-unknown-linux-musl";
+pub(crate) fn compile_guest_programs(repo: &Path, output: &Path) -> BuildResult<()> {
+    // These programs run from the initramfs, independent of the application's
+    // rootfs. Neither program can depend on a dynamic loader from the image.
+    const GUEST_TARGET: &str = "aarch64-unknown-linux-musl";
     let target = repo.join("target/guest-init");
-    checked(
-        Command::new(env!("CARGO"))
-            .args(["rustc", "--release", "--locked", "--manifest-path"])
-            .arg(repo.join("guest/init/Cargo.toml"))
-            .args(["--target", INIT_TARGET, "--"])
-            .args(["-C", "linker=rust-lld", "-C", "strip=symbols"])
-            .env("CARGO_TARGET_DIR", &target),
-    )?;
-    std::fs::copy(target.join(INIT_TARGET).join("release/kakuji-init"), output)?;
+    let release = target.join(GUEST_TARGET).join("release");
+    for (package, binary, artifact) in [
+        ("init", "kakuji-init", "guest-init"),
+        ("display", "kakuji-display", "kakuji-display"),
+    ] {
+        checked(
+            Command::new(env!("CARGO"))
+                .args(["rustc", "--release", "--locked", "--manifest-path"])
+                .arg(repo.join("guest").join(package).join("Cargo.toml"))
+                .args(["--bin", binary, "--target", GUEST_TARGET, "--"])
+                .args(["-C", "linker=rust-lld", "-C", "strip=symbols"])
+                .env("CARGO_TARGET_DIR", &target),
+        )?;
+        std::fs::copy(release.join(binary), output.join(artifact))?;
+    }
     Ok(())
 }
 

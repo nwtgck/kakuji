@@ -281,6 +281,7 @@ fn implementation_returns_typed_errors() -> anyhow::Result<()> {
         "src",
         "build.rs",
         "guest/init/src",
+        "guest/display/src",
         "tools/kernel-build/src",
     ] {
         scan(Path::new(path), &mut report)?;

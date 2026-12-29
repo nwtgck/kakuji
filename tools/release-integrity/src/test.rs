@@ -135,6 +135,7 @@ impl Fixture {
             "board.dtb",
             "format",
             "guest-init",
+            "kakuji-display",
             "kernel.release",
             "kernel.rs",
             "linux.bin",
@@ -142,7 +143,6 @@ impl Fixture {
             "observation.rs",
             "operands.bin",
             "sites.bin",
-            "wlandr",
         ] {
             fs::write(dir.join(name), name)?;
         }
@@ -210,7 +210,10 @@ fn checksums_link_the_manifest_to_the_source_and_unpacked_executables() -> io::R
     assert!(yaml.contains(&format!("config_sha256: \"{}\"", digest("linux.config"))));
     assert!(yaml.contains(&format!("wland_commit: \"{}\"", wland_commit()?)));
     assert!(yaml.contains(&format!("mingw_w64_commit: \"{}\"", "e".repeat(40))));
-    assert!(yaml.contains(&format!("    wlandr: \"{}\"", digest("wlandr"))));
+    assert!(yaml.contains(&format!(
+        "    kakuji-display: \"{}\"",
+        digest("kakuji-display")
+    )));
     assert!(yaml.contains(&digest(sums)));
     assert_eq!(fs::read_to_string(dir.join("artifact-ids"))?, "1,2,3,4,5,6");
     Ok(())
@@ -290,7 +293,7 @@ fn revisions_require_each_source_in_order_and_the_noticed_wland_commit() -> io::
     let dir = fixture.root.path();
     let path = dir.join("REVISIONS");
     let original = fs::read_to_string(&path)?;
-    let relay = format!("wland {}\n", wland_commit()?);
+    let viewer = format!("wland {}\n", wland_commit()?);
     for line in original.lines() {
         let (label, _) = line.split_once(' ').unwrap();
         // MinGW has no gitlink. Its ID must be lowercase hexadecimal.
@@ -298,12 +301,12 @@ fn revisions_require_each_source_in_order_and_the_noticed_wland_commit() -> io::
         fs::write(&path, original.replace(line, &format!("{label} {wrong}")))?;
         assert!(Guest::load(dir, &fixture.run).is_err(), "{label}");
     }
-    let prefix = original.strip_suffix(&relay).unwrap();
+    let prefix = original.strip_suffix(&viewer).unwrap();
     let (before_mingw, mingw) = prefix.split_once("MinGW-w64 ").unwrap();
     for bad in [
         prefix.to_owned(),
-        format!("{original}{relay}"),
-        format!("{before_mingw}{relay}MinGW-w64 {mingw}"),
+        format!("{original}{viewer}"),
+        format!("{before_mingw}{viewer}MinGW-w64 {mingw}"),
         original.trim_end().to_owned(),
     ] {
         fs::write(&path, &bad)?;
@@ -313,15 +316,15 @@ fn revisions_require_each_source_in_order_and_the_noticed_wland_commit() -> io::
 }
 
 #[test]
-fn guest_inventory_requires_one_regular_nonempty_relay() -> io::Result<()> {
+fn guest_inventory_requires_one_regular_nonempty_display_server() -> io::Result<()> {
     let mut fixture = Fixture::create("nwtgck/kakuji")?;
     let dir = fixture.root.path();
     let inventory = dir.join("guest.sha256");
     let good = fs::read_to_string(&inventory)?;
-    let relay = format!("{}  wlandr\n", digest("wlandr"));
+    let display = format!("{}  kakuji-display\n", digest("kakuji-display"));
     for bad in [
-        good.replace(&relay, ""),
-        format!("{good}{relay}"),
+        good.replace(&display, ""),
+        format!("{good}{display}"),
         format!("{good}{}  unexpected\n", digest("extra")),
     ] {
         // Recompute the digest to exercise the collector's input list itself.
@@ -330,7 +333,7 @@ fn guest_inventory_requires_one_regular_nonempty_relay() -> io::Result<()> {
         assert!(Guest::load(dir, &fixture.run).is_err());
     }
 
-    let file = dir.join("wlandr");
+    let file = dir.join("kakuji-display");
     let inventory_fails = || -> io::Result<bool> {
         Ok(!Command::new("bash")
             .arg("guest.sh")

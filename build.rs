@@ -4,7 +4,7 @@ use std::env;
 use std::io;
 use std::path::PathBuf;
 
-const ARTIFACT_FORMAT: &str = "linux-aarch64-machine-v41";
+const ARTIFACT_FORMAT: &str = "linux-aarch64-machine-v42";
 const ARTIFACTS_DIR_ENV: &str = "KAKUJI_ARTIFACTS_DIR";
 
 fn main() -> io::Result<()> {
@@ -111,7 +111,7 @@ fn main() -> io::Result<()> {
         require_artifact(&artifact_dir, file)?;
     }
     if target_os != "windows" {
-        require_artifact(&artifact_dir, "wlandr")?;
+        require_artifact(&artifact_dir, "kakuji-display")?;
     }
     Ok(())
 }

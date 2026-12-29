@@ -1,5 +1,5 @@
-//! The desktop seen by a single viewer of wlandr's session/copy link.
-//! Linux and wlandr retain clients while a viewer is absent. Rebuild the
+//! The desktop seen by a single viewer of the guest's session link.
+//! The guest Wayland server retains clients while a viewer is absent. Rebuild the
 //! desktop from the guest's initial snapshot on each new connection.
 mod input;
 mod layout;

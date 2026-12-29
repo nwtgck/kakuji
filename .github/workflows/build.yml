@@ -93,13 +93,14 @@ jobs:
           path: |
             ${{ runner.temp }}/kakuji/cargo/registry/cache
             ${{ runner.temp }}/kakuji/npm/_cacache
-          key: downloads-guest-v1-${{ hashFiles('Cargo.lock', 'guest/init/Cargo.lock', 'tools/kernel-build/Cargo.lock', 'tools/release-integrity/Cargo.lock', 'assets/gui/package-lock.json') }}
+          key: downloads-guest-v1-${{ hashFiles('Cargo.lock', 'guest/display/Cargo.lock', 'guest/init/Cargo.lock', 'tools/kernel-build/Cargo.lock', 'tools/release-integrity/Cargo.lock', 'assets/gui/package-lock.json') }}
       - name: Fetch dependencies for the guest and source package
         run: |
           export CARGO_HOME="$RUNNER_TEMP/kakuji/cargo"
           cargo fetch --locked
           cargo fetch --locked --manifest-path tools/kernel-build/Cargo.toml
           cargo fetch --locked --manifest-path tools/release-integrity/Cargo.toml
+          cargo fetch --locked --manifest-path guest/display/Cargo.toml
           cargo fetch --locked --manifest-path guest/init/Cargo.toml
           npm ci --prefix assets/gui --ignore-scripts --no-audit --no-fund --cache "$RUNNER_TEMP/kakuji/npm" --prefer-offline
       - name: Check the embedded viewer notice
@@ -114,8 +115,8 @@ jobs:
             exit 1
           fi
           echo "revision=$revision" >> "$GITHUB_OUTPUT"
-      # The npm package contains the binaries but omits their Zig sources.
-      - name: Fetch the sources for wland.wasm and wlandr
+      # The npm package contains wland.wasm but omits its Zig sources.
+      - name: Fetch the sources for wland.wasm
         uses: actions/checkout@v7.0.1
         with:
           repository: pithings/wland
@@ -178,14 +179,20 @@ jobs:
               grep -Fxq "https://github.com/pithings/wland/tree/$wland" assets/gui/NOTICE
               git -C wland archive --prefix=third-party/wland/ "$wland" | tar -xf - -C "$dir"
               cmp assets/gui/node_modules/wland/LICENSE "$dir/third-party/wland/LICENSE"
+              cmp assets/gui/node_modules/wland/dist/wland.wasm "$dir/third-party/wland/lib/wland.wasm"
               test -s "$dir/third-party/wland/build.zig"
               test -s "$dir/third-party/wland/core/src/wasm.zig"
-              test -s "$dir/third-party/wland/server/src/main.zig"
               printf 'Kakuji %s\nLinux %s\nGraviola %s\ncrosvm %s\nMinGW-w64 %s\nwland %s\n' \
                 "$GITHUB_SHA" "$linux" "$graviola" "$crosvm" "$mingw" "$wland" > "$dir/REVISIONS"
-              cp -a assets/gui/node_modules "$dir/assets/gui/"
+              # Keep the locked viewer intact without shipping the unused Linux relays.
+              tar -C assets/gui --exclude='node_modules/wland/dist/wlandr-linux-*.br' -cf - node_modules/wland \
+                | tar -xf - -C "$dir/assets/gui/"
+              for asset in assets/gui/node_modules/wland/dist/{*.mjs,wland.wasm}; do
+                cmp "$asset" "$dir/$asset"
+              done
               cd "$dir"
-              cargo vendor --frozen --versioned-dirs --sync guest/init/Cargo.toml \
+              cargo vendor --frozen --versioned-dirs \
+                --sync guest/display/Cargo.toml --sync guest/init/Cargo.toml \
                 --sync tools/kernel-build/Cargo.toml --sync tools/check-licenses/Cargo.toml \
                 --sync tools/release-integrity/Cargo.toml \
                 vendor > vendor-config.toml
@@ -214,6 +221,21 @@ jobs:
                 third-party/graviola/LICENSE third-party/graviola/rustls-graviola/{Cargo.toml,README.md} \
                 third-party/crosvm/{LICENSE,common/data_model/LICENSE} third-party/crosvm-kvm/KAKUJI.md
               mv "$notices/vendor" "$notices/LICENSES/crates"
+              # The generated bindings also carry the protocol authors' notices.
+              python3 - <<'PY' > "$notices/LICENSES/wayland-protocols.txt"
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          for pattern in ("wayland-client-*/wayland.xml", "wayland-protocols-*/protocols/**/*.xml"):
+              files = sorted(Path("vendor").glob(pattern))
+              if not files:
+                  raise SystemExit(f"Missing Wayland protocols for {pattern}")
+              for path in files:
+                  text = ElementTree.parse(path).findtext("copyright", "").strip()
+                  if not text:
+                      raise SystemExit(f"Missing protocol notice in {path}")
+                  print(path, text, "", sep="\n")
+          PY
               # CDLA-Permissive-2.0 section 2.1 requires the agreement with
               # the certificate data. Check the source and binary notices.
               roots=webpki-roots-1.0.12/LICENSE
@@ -229,7 +251,7 @@ jobs:
                 third-party/crosvm/LICENSE third-party/crosvm/common/data_model/LICENSE \
                 windows/LLVM.txt windows/MinGW-w64-COPYING windows/COPYING.MinGW-w64-runtime.txt \
                 linux/LICENSES/preferred/GPL-2.0 linux/LICENSES/exceptions/Linux-syscall-note \
-                wland/NOTICE wland/LICENSE; do
+                wland/NOTICE wland/LICENSE wayland-protocols.txt; do
                 test -s "$notices/LICENSES/$file"
               done
               tar -C "$notices" -czf /scratch/licenses.tar.gz LICENSE LICENSES REVISIONS
@@ -246,18 +268,15 @@ jobs:
         id: guest-inputs
         shell: bash
         run: |
-          # The kernel tree includes the Linux gitlink. Both init and the
-          # translator compile shared Rust modules outside their own crates.
+          # The kernel tree includes the Linux gitlink. Rebuild the two
+          # guest programs from this checkout even on a kernel cache hit.
           {
             echo "$GITHUB_REF"
             git ls-tree HEAD -- .cargo .github/workflows/build.yml .github/workflows/actions.lock \
-              kernel guest tools/kernel-build \
-              assets/gui/relay.mjs assets/gui/package.json assets/gui/package-lock.json \
-              src/machine src/diagnostic src/control/bridge src/framed.rs src/guest \
-              src/host/egress src/host/gui/bridge.rs src/host/tcp.rs
+              kernel tools/kernel-build src/machine src/diagnostic
             # The container uses the runner's /usr and Rust toolchain.
             rustc -vV
-            dpkg-query -W bc binutils bison clang-18 flex gcc libelf-dev libssl-dev m4 make nodejs
+            dpkg-query -W bc binutils bison clang-18 flex gcc libelf-dev libssl-dev m4 make
           } | sha256sum | awk '{print "digest=" $1}' >> "$GITHUB_OUTPUT"
       - name: Cache the Linux ARM64 guest and smoke image
         if: github.event_name == 'push' && github.ref_type == 'branch'
@@ -301,10 +320,10 @@ jobs:
       # scripts and the translator in the container with networking off.
       # The staged source and metadata are awaiting the final kernel config.
       # Keep both read-only for the duration of this build.
-      - name: '[OFFLINE] Build the guest kernel, init and smoke image'
-        if: steps.restored.outputs.verified != 'true'
+      - name: '[OFFLINE] Build the guest programs and any missing kernel and smoke image'
         shell: bash
         env:
+          REUSE_KERNEL: ${{ steps.restored.outputs.verified == 'true' }}
           USE_CCACHE: ${{ steps.ccache.outcome == 'success' }}
         run: |
           mkdir -p target/guest-init
@@ -319,12 +338,25 @@ jobs:
             -v "$(rustc --print sysroot):/rust:ro" \
             -v /usr:/usr:ro -v /etc/alternatives:/etc/alternatives:ro \
             -e PATH=/rust/bin:/usr/lib/llvm-18/bin:/usr/bin:/bin -e HOME=/tmp \
-            -e USE_CCACHE \
+            -e REUSE_KERNEL -e USE_CCACHE \
             -e CCACHE_DIR=/scratch/ccache -e CCACHE_CONFIGPATH=/dev/null \
             -e CCACHE_COMPILERCHECK=content -e CCACHE_MAXSIZE=256M \
             -e CARGO_HOME=/scratch/cargo -e CARGO_NET_OFFLINE=true \
             -e CARGO_TARGET_DIR=/scratch/target -e 'CARGO_BUILD_BUILD_DIR=/scratch/cache/{workspace-path-hash}' \
             ubuntu:24.04 bash -eu -s <<'OFFLINE'
+
+              if [[ "$REUSE_KERNEL" == true ]]; then
+                cargo run --release --frozen --manifest-path tools/kernel-build/Cargo.toml -- \
+                  --guest-programs /scratch/programs </dev/null
+                cp /scratch/programs/{guest-init,kakuji-display} /scratch/guest/
+                bash tools/release-integrity/guest.sh /scratch/guest > /scratch/updated.sha256
+                programs='  (guest-init|kakuji-display)$'
+                grep -Ev "$programs" /scratch/guest/guest.sha256 > /scratch/before.sha256
+                grep -Ev "$programs" /scratch/updated.sha256 > /scratch/after.sha256
+                cmp /scratch/before.sha256 /scratch/after.sha256
+                mv /scratch/updated.sha256 /scratch/guest/guest.sha256
+                exit 0
+              fi
 
               # A partial restore must never seed a fresh guest build.
               if [[ -e /scratch/guest ]]; then mv /scratch/guest /scratch/unused-guest; fi

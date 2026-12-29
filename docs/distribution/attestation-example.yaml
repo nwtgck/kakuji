@@ -35,7 +35,7 @@ build:
     mingw_w64_commit: "<mingw-w64-commit>"
 guest:
   architecture: aarch64
-  format: "linux-aarch64-machine-v41"
+  format: "linux-aarch64-machine-v42"
   linux:
     release: "<kernel.release>"
     source: kernel/linux
@@ -48,12 +48,12 @@ guest:
     board.dtb: "<sha256>"
     format: "<sha256>"
     guest-init: "<sha256>"
+    kakuji-display: "<sha256>"
     kernel.rs: "<sha256>"
     linux.bin: "<sha256>"
     observation.rs: "<sha256>"
     operands.bin: "<sha256>"
     sites.bin: "<sha256>"
-    wlandr: "<sha256>"
 artifacts:
   - name: kakuji-linux-arm64.zip
     target: aarch64-unknown-linux-musl

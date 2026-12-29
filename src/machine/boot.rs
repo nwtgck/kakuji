@@ -12,12 +12,12 @@ pub(super) struct HostServices {
     pub stdin: Option<[u8; 9]>,
 }
 
-// Keep the relay out of /init so a headless boot never copies it into guest RAM.
+// Keep the Wayland server out of /init so a headless boot never copies it into guest RAM.
 #[cfg(unix)]
-static WLANDR: &[u8] = crate::artifacts::bytes!("wlandr");
+static DISPLAY_SERVER: &[u8] = crate::artifacts::bytes!("kakuji-display");
 
 // Kakuji's guest programs and their input live in the initramfs. The image's
-// files, including any /init or /wlandr, are on the separate root disk.
+// files, including any /init or /kakuji-display, are on the separate root disk.
 pub(super) fn initramfs(
     launch: &[u8],
     disks: &crate::host::volume::Disks,
@@ -60,7 +60,7 @@ pub(super) fn initramfs(
         ("in-place", 0o100400, 0, 0, &[][..]),
         ("build-layer", 0o100400, 0, 0, &[][..]),
         #[cfg(unix)]
-        ("wlandr", 0o100755, 0, 0, WLANDR),
+        ("kakuji-display", 0o100755, 0, 0, DISPLAY_SERVER),
         ("control", 0o100400, 0, 0, control.unwrap_or_default()),
         ("shares", 0o100400, 0, 0, shares),
         ("ports", 0o100400, 0, 0, ports),
@@ -78,7 +78,7 @@ pub(super) fn initramfs(
     .filter(|(name, ..)| disks.mode == DiskMode::Persistent || *name != "persistent")
     .filter(|(name, ..)| disks.mode == DiskMode::InPlace || *name != "in-place")
     .filter(|(name, ..)| disks.mode == DiskMode::Build || *name != "build-layer")
-    .filter(|(name, ..)| *gui || *name != "wlandr")
+    .filter(|(name, ..)| *gui || *name != "kakuji-display")
     .filter(|(name, ..)| control.is_some() || *name != "control")
     .filter(|(name, ..)| !shares.is_empty() || *name != "shares")
     .filter(|(name, ..)| stdin.is_some() || *name != "stdin")
@@ -126,7 +126,7 @@ pub(super) fn initramfs(
 
 #[cfg(all(test, unix))]
 #[test]
-fn only_gui_boots_include_the_executable_arm64_relay() {
+fn only_gui_boots_include_the_executable_arm64_display_server() {
     let disks = crate::host::volume::Disks {
         upper: UpperFs::Tmpfs,
         tmpfs_size: None,
@@ -149,14 +149,14 @@ fn only_gui_boots_include_the_executable_arm64_relay() {
             let size = field(54);
             let end_name = 110 + field(94);
             let start = end_name.next_multiple_of(4);
-            if &bytes[110..end_name] == b"wlandr\0" {
+            if &bytes[110..end_name] == b"kakuji-display\0" {
                 assert!(!found);
                 found = true;
                 assert_eq!(field(14), 0o100755);
                 let program = &bytes[start..start + size];
                 assert_eq!(&program[..6], b"\x7fELF\x02\x01");
                 assert_eq!(&program[18..20], &183u16.to_le_bytes()); // EM_AARCH64
-                assert!(program == WLANDR);
+                assert!(program == DISPLAY_SERVER);
             }
             bytes = &bytes[(start + size).next_multiple_of(4)..];
         }

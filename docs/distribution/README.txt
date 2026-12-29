@@ -51,8 +51,8 @@ Licenses and source
     Kakuji's original source code is available under the MIT License in
     LICENSE. The Linux kernel, overlay and patches are covered by GPLv2.
     Third-party components retain their own licenses. See LICENSES/ for
-    their notices and LICENSES/wland/NOTICE for the sources of the browser
-    viewer and guest Wayland relay.
+    their notices and LICENSES/wland/NOTICE for the browser viewer sources.
+    LICENSES/wayland-protocols.txt contains the protocol authors' notices.
     The shared notices include LICENSES/windows/ for the LLVM and
     MinGW-w64 components used by the Windows builds.
 

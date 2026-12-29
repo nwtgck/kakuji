@@ -73,16 +73,34 @@ fn sections(build: &Path, output: &Path, artifacts: &Path) -> BuildResult<()> {
     sections::write(&elf, output)
 }
 
-fn inputs(args: &[OsString]) -> BuildResult<(&Path, &Path, bool)> {
+#[derive(Debug, PartialEq, Eq)]
+enum GuestBuild<'a> {
+    Complete { work: &'a Path, tracing: bool },
+    Programs,
+}
+
+fn inputs(args: &[OsString]) -> BuildResult<(GuestBuild<'_>, &Path)> {
+    if let [flag, output] = args
+        && flag == "--guest-programs"
+        && !output.as_encoded_bytes().starts_with(b"--")
+    {
+        return Ok((GuestBuild::Programs, Path::new(output)));
+    }
     let (tracing, dirs) = match args {
         [flag, dirs @ ..] if flag == "--tracing" => (true, dirs),
         dirs => (false, dirs),
     };
     ensure!(
         dirs.len() == 2 && !dirs.iter().any(|p| p.as_encoded_bytes().starts_with(b"--")),
-        "Usage: kakuji-kernel-build [--tracing] <build directory> <new artifact directory>"
+        "Usage: kakuji-kernel-build [--tracing] <build directory> <new artifact directory>\n       kakuji-kernel-build --guest-programs <new program directory>"
     );
-    Ok((Path::new(&dirs[0]), Path::new(&dirs[1]), tracing))
+    Ok((
+        GuestBuild::Complete {
+            work: Path::new(&dirs[0]),
+            tracing,
+        },
+        Path::new(&dirs[1]),
+    ))
 }
 
 fn configure_build(repo: &Path, work: &Path, tracing: bool) -> std::io::Result<()> {
@@ -107,13 +125,12 @@ fn configure_build(repo: &Path, work: &Path, tracing: bool) -> std::io::Result<(
 
 fn main() -> BuildResult<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let (work, output, tracing) = inputs(&args)?;
+    let (build, output) = inputs(&args)?;
     ensure!(
         cfg!(all(target_os = "linux", target_arch = "aarch64")),
         "The kernel build tool requires Linux AArch64"
     );
     let repo = Path::new(REPO).canonicalize()?;
-    let work = std::path::absolute(work)?;
     let output = std::path::absolute(output)?;
     ensure!(
         !output.try_exists()?,
@@ -129,18 +146,38 @@ fn main() -> BuildResult<()> {
         .tempdir_in(parent)?;
     let artifacts = scratch.path().join("artifacts");
     fs::create_dir(&artifacts)?;
-    // Validate the pinned GUI package before spending time on a kernel build.
-    command::extract_guest_relay(&repo, &artifacts.join("wlandr"))?;
+    command::compile_guest_programs(&repo, &artifacts)?;
+    match build {
+        GuestBuild::Complete { work, tracing } => {
+            build_kernel(&repo, work, tracing, scratch.path(), &artifacts)?;
+            fs::write(artifacts.join("format"), "linux-aarch64-machine-v42\n")?;
+        }
+        // Programs alone are never marked as a complete kernel artifact bundle.
+        GuestBuild::Programs => {}
+    }
+    fs::rename(&artifacts, &output)?;
+    println!("{}", output.display());
+    Ok(())
+}
+
+fn build_kernel(
+    repo: &Path,
+    work: &Path,
+    tracing: bool,
+    scratch: &Path,
+    artifacts: &Path,
+) -> BuildResult<()> {
+    let work = std::path::absolute(work)?;
     fs::create_dir_all(&work)?;
     let work = work.canonicalize()?;
-    let source = command::linux_source(&repo, &work)?;
-    configure(&repo, &source)?;
+    let source = command::linux_source(repo, &work)?;
+    configure(repo, &source)?;
     let kernel = work.join("out");
     fs::create_dir_all(&kernel)?;
-    configure_build(&repo, &work, tracing)?;
+    configure_build(repo, &work, tracing)?;
     command::linux(&source, &kernel)?;
-    sections(&kernel, &scratch.path().join("sections.txt"), &artifacts)?;
-    command::translate(&repo, &kernel, scratch.path())?;
+    sections(&kernel, &scratch.join("sections.txt"), artifacts)?;
+    command::translate(repo, &kernel, scratch)?;
     for name in [
         "kernel.rs",
         "sites.bin",
@@ -151,12 +188,8 @@ fn main() -> BuildResult<()> {
         "board-kvm-v2.dtb",
         "board-kvm-v3.dtb",
     ] {
-        fs::rename(scratch.path().join(name), artifacts.join(name))?;
+        fs::rename(scratch.join(name), artifacts.join(name))?;
     }
-    command::compile_guest_init(&repo, &artifacts.join("guest-init"))?;
-    fs::write(artifacts.join("format"), "linux-aarch64-machine-v41\n")?;
-    fs::rename(&artifacts, &output)?;
-    println!("{}", output.display());
     Ok(())
 }
 
@@ -165,11 +198,42 @@ fn tracing_is_an_explicit_build_option() -> anyhow::Result<()> {
     let work = Path::new("build");
     let output = Path::new("artifacts");
     let args = ["build", "artifacts"].map(OsString::from);
-    assert_eq!(inputs(&args)?, (work, output, false));
+    assert_eq!(
+        inputs(&args)?,
+        (
+            GuestBuild::Complete {
+                work,
+                tracing: false
+            },
+            output
+        )
+    );
     let args = ["--tracing", "build", "artifacts"].map(OsString::from);
-    assert_eq!(inputs(&args)?, (work, output, true));
+    assert_eq!(
+        inputs(&args)?,
+        (
+            GuestBuild::Complete {
+                work,
+                tracing: true
+            },
+            output
+        )
+    );
     assert!(inputs(&args[..2]).is_err());
     assert!(inputs(&["--unknown".into(), "build".into()]).is_err());
+    Ok(())
+}
+
+#[test]
+fn guest_programs_need_no_kernel_tree_or_tracing_mode() -> anyhow::Result<()> {
+    let args = ["--guest-programs", "programs"].map(OsString::from);
+    assert_eq!(
+        inputs(&args)?,
+        (GuestBuild::Programs, Path::new("programs"))
+    );
+    assert!(inputs(&args[..1]).is_err());
+    assert!(inputs(&["--tracing".into(), "--guest-programs".into(), "out".into()]).is_err());
+    assert!(inputs(&["--guest-programs".into(), "--tracing".into()]).is_err());
     Ok(())
 }
 
