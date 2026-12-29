@@ -127,7 +127,8 @@ jobs:
             -e CARGO_TARGET_DIR=/scratch/license-target -e CARGO_BUILD_BUILD_DIR=/scratch/license-build \
             ubuntu:24.04 bash -euo pipefail -s <<'OFFLINE'
 
-              python3 -B -m unittest discover -s scripts/tests
+              # The temporary Git repositories run post-checkout hooks. Docker mounts /tmp noexec.
+              TMPDIR=/scratch python3 -B -m unittest discover -s scripts/tests
 
               # Always require a clean review before publishing any artifacts.
               cargo test --manifest-path tools/check-licenses/Cargo.toml --frozen
