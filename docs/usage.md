@@ -6,7 +6,8 @@
 - [Commands and terminals](#commands-and-terminals), [environment variables](#guest-environment-variables), [memory and CPUs](#memory-and-cpus), [temporary disks](#temporary-disk) and [keeping changes](#keep-changes-between-runs)
 - [Host files](#share-host-files), [outbound access](#outbound-network-access) and [port forwarding](#port-forwarding)
 - [Guest mounts and FUSE](#mount-a-directory-inside-the-guest), [disk images](#mount-a-disk-image), [namespaces and cgroups](#use-namespaces-and-cgroups) and [TUN/TAP](#create-a-virtual-network-interface-inside-a-guest)
-- [Control and exec](#run-another-command-in-a-guest), [stdio](#control-a-guest-over-standard-input-and-output) and [the browser GUI](#browser-gui)
+- [Control and exec](#run-another-command-in-a-guest) and [stdio](#control-a-guest-over-standard-input-and-output)
+- [Browser GUI](#browser-gui), [VNC](#vnc) and [display size and density](#display-size-and-density)
 - [Event log](#guest-event-log) and [profiling](#guest-profiling)
 - [Host access preview](#preview-host-access) and [CLI help](#cli-help)
 
@@ -37,7 +38,7 @@ Use `-o` with a new filename to avoid shell conversion of binary output. Docker 
 
 - The guest has 1 GiB of RAM by default. The temporary disk defaults to 256 MiB and may occupy its full size on the host. Change these limits with `--memory` and `--disk`. For small, temporary writes, [`--disk-fs tmpfs`](#temporary-disk) uses guest RAM.
 - Standard input, output and error are separate byte streams. Terminal emulation and job control are unavailable. Use pipes or files for binary data.
-- Windows supports local [`run`](../src/cli/test/resources/windows/help_kakuji_run.txt) and [`prepare`](../src/cli/test/resources/windows/help_kakuji_prepare.txt). Named images, container commands, persistent writes, host mounts, external networking, Control and the browser GUI are unavailable. The CLI rejects unsupported options.
+- Windows supports local [`run`](../src/cli/test/resources/windows/help_kakuji_run.txt) and [`prepare`](../src/cli/test/resources/windows/help_kakuji_prepare.txt). Named images, container commands, persistent writes, host mounts, external networking, Control, the browser GUI and VNC are unavailable. The CLI rejects unsupported options.
 
 ## Local images
 
@@ -641,13 +642,23 @@ You can also [browse the protocol by topic](../src/cli/test/resources/spec/) or 
 
 ## Browser GUI
 
-Export the wland desktop image and open the URL printed by Kakuji.
+On Linux and macOS, `--gui` provides a Wayland display and a virtual sound card. Use a standard `linux/arm64` image with the app installed. The image does not need a desktop environment or `wlandr`. X11-only apps are unsupported.
+
+For example, start Firefox from a Debian image with `firefox-esr` installed. Open the printed URL in your host browser.
 
 ```bash
-docker pull --platform linux/arm64 ghcr.io/pithings/wland:0.1.0-261124-100fbf2
-docker save --platform linux/arm64 -o wland.tar ghcr.io/pithings/wland:0.1.0-261124-100fbf2
-kakuji run --gui 8080 ./wland.tar -- l3afpad
+kakuji run --gui 8080 ./firefox.tar -- firefox-esr
 ```
+
+`--gui` does not grant [outbound network access](#outbound-network-access). To visit a specific site, allow its HTTPS endpoint. Use `--gui 0` to let the host pick a free port.
+
+```bash
+kakuji run --gui 0 --allow-net example.com:443 ./firefox.tar -- firefox-esr https://example.com
+```
+
+- **Reconnect.** Closing the viewer tab leaves the app running. Open the URL again or click **Reconnect** after a disconnect. Opening the viewer in another tab transfers control to that tab.
+- **Sound.** Click the speaker icon (**Enable sound**) to hear guest audio. Click it again (**Mute sound**) to mute it. Sound starts muted on each connection.
+- **Text input.** You can use your host's input method (IME) in supported apps. The guest needs fonts for the characters you type, such as `fonts-noto-cjk` on Debian for Japanese.
 
 A bare port binds to `127.0.0.1`. An explicit address such as
 `--gui 0.0.0.0:8080` or `--gui '[::1]:8080'` selects a host interface.
@@ -655,6 +666,54 @@ Anyone who can reach the HTTP listener can view and control the guest.
 Kakuji serves the embedded viewer over plain HTTP without authentication. The [asset notice](../assets/gui/NOTICE) identifies the embedded npm package, its licenses and the corresponding sources.
 
 The viewer supports copying and pasting plain text between the browser and the guest. Copying in the guest can replace the browser's clipboard. On browsers that enforce the `clipboard-read` permissions policy, focusing the viewer alone does not share your clipboard with the guest.
+
+For a wland image that serves its own viewer on port 8080, run `kakuji run --port 59080=8080 ./wland.tar -- l3afpad` and open `http://127.0.0.1:59080/`.
+
+## VNC
+
+On Linux and macOS, use `--vnc` instead of `--gui` to open a Wayland app in a VNC client. Kakuji provides the VNC server, so the guest image only needs the app and its dependencies.
+
+```bash
+kakuji run --vnc 5900 ./firefox.tar -- firefox-esr
+```
+
+Connect to `127.0.0.1` on TCP port `5900`. Use `--vnc 0` to let the host pick a free port and print the address. You can also specify an IP address and port, such as `--vnc '[::1]:5900'`. This does not grant the guest [outbound network access](#outbound-network-access).
+
+**Keep the listener on loopback.** By default, anyone who can connect can view and control the guest. To require a password, use `--vnc-password-file`. Classic VNC authentication does not encrypt the session.
+
+```bash
+kakuji run --vnc 5900 --vnc-password-file ./vnc-password ./firefox.tar -- firefox-esr
+```
+
+Use a plain text file with one password of 1 to 8 bytes. Kakuji reads it once on the host before starting the guest. Spaces count. The password cannot contain NUL, CR or LF, but the file may end with a single LF or CRLF. For a local demo in Bash or Zsh, try `--vnc-password-file <(echo 'demo')`.
+
+Disconnecting leaves the app running. A new viewer takes over only after completing the VNC handshake, including password authentication if enabled. The default desktop is 1280×720.
+
+Click a window to bring it to the front. If your VNC client forwards the shortcuts, use `Alt+Tab` to cycle through windows and `Alt+Shift+Tab` to go back. Minimizing a window moves it behind the others.
+
+VNC supports a mouse and a US keyboard layout. For host IME input, sound or clipboard sharing, use the [browser GUI](#browser-gui).
+
+## Display size and density
+
+For sharper text and icons on a HiDPI display, try `--display-density 2`. This asks apps to draw with twice as many pixels in each direction while keeping the same workspace. For more room to fit windows, increase `--display-size`.
+
+```bash
+kakuji run --vnc 5900 --display-density 2 ./firefox.tar -- firefox-esr
+```
+
+Both options work with `--gui` and `--vnc`. The following VNC examples all send the same number of pixels.
+
+| VNC options | Workspace seen by apps | Image sent to the viewer |
+| --- | --- | --- |
+| `--display-size 2560x1440` | 2560×1440 | 2560×1440 |
+| `--display-density 2` | 1280×720 | 2560×1440 |
+| `--display-size 2560x1440 --display-density 1.25` | 2048×1152 | 2560×1440 |
+
+The browser GUI follows the browser window size and pixel density by default. Setting only the density keeps the workspace responsive to window resizing. Setting `--display-size WIDTHxHEIGHT` fixes the workspace, with a default density of 1.
+
+`--display-density` accepts values from 1 to 4, including 1.25 and 1.5, rounded to the nearest 1/120. This range applies only to explicit settings. With a fixed size, Kakuji divides each dimension by the density and rounds to the nearest whole unit, with a minimum of 1. VNC sends the exact pixel dimensions you requested. The browser receives each window separately, so its pixel count can vary with rounding and how the app handles the requested density.
+
+`--display-size` allows up to 8192 pixels per side and 14,745,600 pixels in total. High densities use more memory and bandwidth. Apps that round the density to a whole number may hit rendering or buffer limits sooner.
 
 ## Guest event log
 

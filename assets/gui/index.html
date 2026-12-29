@@ -10,6 +10,14 @@
   <header>
     <strong>Kakuji</strong>
     <nav id="windows" aria-label="Guest windows"></nav>
+    <span id="sound-status" role="status" hidden></span>
+    <button id="sound" type="button" aria-label="Guest sound" aria-pressed="false" title="Enable sound" disabled>
+      <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round">
+        <path d="M3 9h4l5-4v14l-5-4H3z"/>
+        <path class="muted" d="m16 10 5 5m0-5-5 5"/>
+        <path class="playing" d="M16 9a5 5 0 0 1 0 6m3-9a9 9 0 0 1 0 12"/>
+      </svg>
+    </button>
     <span id="status" role="status" data-state="connecting">Connecting</span>
     <button id="reconnect" type="button" hidden>Reconnect</button>
   </header>

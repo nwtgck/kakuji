@@ -1,9 +1,19 @@
-use crate::host::{HostError, HostResult};
+use crate::host::{HostError, HostResult, policy::GuiListenerHostPolicy};
+mod audio;
 pub(crate) mod bridge;
+pub(crate) mod display;
 mod http;
+mod password_file;
+mod rfb;
+mod scene;
+mod session;
+mod vnc;
+mod websocket;
+mod wland;
 
 use std::io::{self, Read as _, Write as _};
-use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::os::unix::net::UnixDatagram;
 use std::str::FromStr;
 use std::sync::{
     Arc,
@@ -15,8 +25,12 @@ use std::time::{Duration, Instant};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 
-use self::bridge::{GuiChannel, MAX_PAYLOAD, PACKET_CAPACITY, Packet};
-use self::http::{MAX_HEADER, Response, Route, header_end, route};
+use self::bridge::{GuiChannel, MAX_PAYLOAD, PACKET_CAPACITY};
+use self::display::DisplayOptions;
+use self::http::{MAX_HEADER, Response, Route, ViewerTag, WebSocketRoute, header_end, route};
+use self::rfb::VncPassword;
+use self::session::{DisplayEvent, DisplaySession};
+use self::websocket::{ClientAction, ClientDecoder, RecordEncoder};
 
 const MAX_HTTP_CONNECTIONS: usize = 16;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -44,21 +58,93 @@ impl FromStr for GuiAddress {
     }
 }
 
-pub(super) struct GuiListener(TcpListener);
+enum Transport {
+    Http(UnixDatagram),
+    Vnc(Option<VncPassword>),
+}
+
+// The launcher consumes the read grant once, before starting any helpers.
+// Only the listener grant is needed later. Neither the password nor its path
+// is part of GuiWorker or the guest display protocol.
+pub(crate) struct PreparedGui {
+    gui_host_policy: GuiListenerHostPolicy,
+    password: Option<VncPassword>,
+    display: DisplayOptions,
+}
+
+pub(crate) fn prepare(
+    mut gui_host_policy: GuiListenerHostPolicy,
+    display: DisplayOptions,
+) -> HostResult<PreparedGui> {
+    let password = match &mut gui_host_policy {
+        GuiListenerHostPolicy::Http(_) => None,
+        GuiListenerHostPolicy::Vnc { password_file, .. } => {
+            password_file.take().map(password_file::read).transpose()?
+        }
+    };
+    Ok(PreparedGui {
+        gui_host_policy,
+        password,
+        display,
+    })
+}
+
+pub(super) struct GuiListener {
+    tcp: TcpListener,
+    channel: GuiChannel,
+    transport: Transport,
+    display: DisplayOptions,
+}
+
+pub(super) struct GuiWorker {
+    pub(super) display: GuiChannel,
+    pub(super) playback: Option<UnixDatagram>,
+}
 
 impl GuiListener {
-    pub(super) fn bind(address: GuiAddress) -> HostResult<(Self, GuiChannel, GuiChannel)> {
-        let listener = TcpListener::bind(address.0).map_err(|e| {
-            HostError::Io(e).context(format!("Opening GUI listener on {}", address.0))
+    pub(super) fn bind(gui: PreparedGui) -> HostResult<(Self, GuiWorker)> {
+        let PreparedGui {
+            gui_host_policy,
+            password,
+            display,
+        } = gui;
+        let (name, address) = match gui_host_policy {
+            GuiListenerHostPolicy::Http(address) => ("GUI", address),
+            GuiListenerHostPolicy::Vnc { address, .. } => ("VNC", address),
+        };
+        let tcp = TcpListener::bind(address).map_err(|e| {
+            HostError::Io(e).context(format!("Opening {name} listener on {address}"))
         })?;
-        listener.set_nonblocking(true)?;
+        tcp.set_nonblocking(true)?;
         let (launcher, worker) = crate::framed::FramedChannel::pair()
             .map_err(|e| HostError::Io(e).context("Creating the GUI bridge"))?;
-        Ok((Self(listener), GuiChannel(launcher), GuiChannel(worker)))
+        let (transport, playback) = match gui_host_policy {
+            GuiListenerHostPolicy::Http(_) => {
+                // Lossy audio must never block the worker or compete with the
+                // reliable display and input channel for buffer space.
+                let (source, audio) = UnixDatagram::pair()?;
+                source.set_nonblocking(true)?;
+                audio.set_nonblocking(true)?;
+                (Transport::Http(audio), Some(source))
+            }
+            GuiListenerHostPolicy::Vnc { .. } => (Transport::Vnc(password), None),
+        };
+        Ok((
+            Self {
+                tcp,
+                channel: GuiChannel(launcher),
+                transport,
+                display,
+            },
+            GuiWorker {
+                display: GuiChannel(worker),
+                playback,
+            },
+        ))
     }
 
-    pub(super) fn serve(self, channel: GuiChannel) -> HostResult<GuiServer> {
-        let address = self.0.local_addr()?;
+    pub(super) fn serve(self) -> HostResult<GuiServer> {
+        let address = self.tcp.local_addr()?;
         let mut url_address = address;
         if address.ip().is_unspecified() {
             url_address.set_ip(if address.is_ipv4() {
@@ -67,21 +153,36 @@ impl GuiListener {
                 Ipv6Addr::LOCALHOST.into()
             });
         }
+        let announcement = match self.transport {
+            Transport::Http(_) => format!("GUI at http://{url_address}/"),
+            Transport::Vnc(_) => format!("VNC at {url_address}"),
+        };
         let stopped = Arc::new(AtomicBool::new(false));
         let stop = stopped.clone();
         let thread = thread::Builder::new()
             .name("kakuji-gui".into())
             .spawn(move || {
-                let mut server = Server {
-                    listener: self.0,
-                    address,
-                    channel,
-                    pending: Vec::new(),
-                    viewer: None,
-                    closing: None,
-                    generation: 0,
+                let result = match self.transport {
+                    Transport::Http(audio) => Server {
+                        listener: self.tcp,
+                        address,
+                        channel: self.channel,
+                        audio: Some(audio),
+                        pending: Vec::new(),
+                        viewer: None,
+                        display_options: self.display,
+                        display: DisplaySession::default(),
+                    }
+                    .run(&stop),
+                    Transport::Vnc(password) => vnc::run(
+                        self.tcp,
+                        self.channel,
+                        &stop,
+                        password.as_ref(),
+                        self.display.vnc_mode(),
+                    ),
                 };
-                if let Err(error) = server.run(&stop)
+                if let Err(error) = result
                     && !matches!(
                         error.kind(),
                         io::ErrorKind::UnexpectedEof
@@ -93,7 +194,7 @@ impl GuiListener {
                 }
             })
             .map_err(|e| HostError::Io(e).context("Starting the GUI server"))?;
-        eprintln!("GUI at http://{url_address}/");
+        eprintln!("{announcement}");
         Ok(GuiServer {
             stopped,
             thread: Some(thread),
@@ -119,10 +220,11 @@ struct Server {
     listener: TcpListener,
     address: SocketAddr,
     channel: GuiChannel,
+    audio: Option<UnixDatagram>,
     pending: Vec<HttpClient>,
     viewer: Option<Viewer>,
-    closing: Option<u32>,
-    generation: u32,
+    display_options: DisplayOptions,
+    display: DisplaySession,
 }
 
 impl Server {
@@ -153,52 +255,73 @@ impl Server {
     }
 
     fn handle_http(&mut self) {
+        // Keep acceptance order when several upgrades are ready together.
+        // Swapping a removed request with the last one could give an older
+        // tab control of the display. The queue is capped at 16 requests.
         let mut index = 0;
         while index < self.pending.len() {
-            match self.pending[index].drive(self.address) {
+            match self.pending[index].drive(self.address, self.display_options) {
                 Ok(HttpStep::Keep) => index += 1,
-                Ok(HttpStep::Upgrade(request)) => {
-                    let client = self.pending.swap_remove(index);
-                    self.remove_viewer();
-                    self.generation = self.generation.wrapping_add(1).max(1);
-                    self.viewer = Some(Viewer::new(self.generation, client.stream, request));
+                Ok(HttpStep::Upgrade(WebSocketRoute::Display(tag), response)) => {
+                    let client = self.pending.remove(index);
+                    if let Some(viewer) = &mut self.viewer {
+                        // wland treats 4000 as takeover. Don't wait for a slow
+                        // old tab before letting a new viewer take its place.
+                        viewer.close(4000);
+                        let _ = viewer.flush_client();
+                    }
+                    self.display.attach();
+                    self.viewer = Some(Viewer::new(client.stream, response, tag));
+                }
+                Ok(HttpStep::Upgrade(WebSocketRoute::Audio(tag), response)) => {
+                    // Opening audio never takes over the display. Discard a
+                    // late request from the previous tab after a handoff.
+                    if let Some(viewer) = &mut self.viewer
+                        && viewer.tag == Some(tag)
+                        && viewer.responded
+                        && !viewer.closed
+                        && self.audio.is_some()
+                    {
+                        let client = self.pending.remove(index);
+                        viewer.playback = Some(audio::Playback::new(client.stream, response));
+                    } else {
+                        self.pending[index].exchange = Exchange::Reply(Response::inactive_viewer());
+                        index += 1;
+                    }
                 }
                 _ => {
-                    self.pending.swap_remove(index);
+                    self.pending.remove(index);
                 }
             }
         }
     }
 
-    fn remove_viewer(&mut self) {
-        if let Some(viewer) = self.viewer.take()
-            && viewer.opened
-        {
-            self.closing = Some(viewer.id);
-        }
+    fn remove_viewer(&mut self) -> Option<Viewer> {
+        self.display.detach();
+        self.viewer.take()
     }
 
     fn handle_viewer(&mut self) -> io::Result<()> {
-        if let Some(id) = self.closing {
-            if !self.channel.try_send(Packet::Close(id))? {
-                return Ok(());
-            }
-            self.closing = None;
-        }
         let Some(viewer) = &mut self.viewer else {
-            return Ok(());
+            return self.display.flush(&mut self.channel, false);
         };
         if !viewer.responded && Instant::now() >= viewer.deadline {
             self.guest_disconnected();
             return Ok(());
         }
-        if viewer.flush_client().is_err()
-            || viewer.read_client().is_err()
-            || viewer.browser_eof && viewer.guest_eof && viewer.to_browser.is_empty()
+        if viewer.closed && Instant::now() >= viewer.deadline
+            || viewer.flush_client().is_err()
+            || viewer.read_client(&mut self.display).is_err()
         {
             self.remove_viewer();
         } else {
-            viewer.flush_guest(&mut self.channel)?;
+            self.display.flush(&mut self.channel, viewer.closed)?;
+            if viewer.closed
+                && !self.display.has_pending(viewer.closed)
+                && viewer.to_browser.is_empty()
+            {
+                self.remove_viewer();
+            }
         }
         Ok(())
     }
@@ -206,80 +329,98 @@ impl Server {
     fn receive_guest(&mut self) -> io::Result<()> {
         let mut buffer = [0; PACKET_CAPACITY];
         for _ in 0..32 {
-            if self
-                .viewer
-                .as_ref()
-                .is_some_and(|viewer| !viewer.to_browser.is_empty())
+            if !self.display.draining()
+                && self.viewer.as_ref().is_some_and(Viewer::has_pending_client)
             {
                 break;
             }
             let Some(packet) = self.channel.try_receive(&mut buffer)? else {
                 break;
             };
+            let event = self.display.event(packet);
             let Some(viewer) = &mut self.viewer else {
                 continue;
             };
-            match packet {
-                Packet::Bytes(id, data) if id == viewer.id => {
-                    viewer.responded = true;
-                    viewer.to_browser.extend_from_slice(data);
+            if viewer.closed {
+                continue;
+            }
+            match event {
+                Some(DisplayEvent::Bytes(data)) => {
+                    let before = viewer.to_browser.len();
+                    if let Err(error) = viewer.encoder.encode(data, &mut viewer.to_browser) {
+                        if !viewer.responded {
+                            self.guest_disconnected();
+                            continue;
+                        }
+                        viewer.close(error.close_code());
+                    }
+                    // Keep the upgrade pending until the first record starts.
+                    // A relay that never becomes ready gets an HTTP 503, so
+                    // the viewer can retry without claiming it was connected.
+                    viewer.responded |= viewer.to_browser.len() > before;
                     if viewer.flush_client().is_err() {
                         self.remove_viewer();
                     }
                 }
-                Packet::End(id) if id == viewer.id => {
+                Some(DisplayEvent::End) => {
                     if viewer.responded {
-                        viewer.guest_eof = true;
-                        if viewer.stream.shutdown(Shutdown::Write).is_err() {
-                            self.remove_viewer();
-                        }
+                        viewer.close(if viewer.encoder.complete() {
+                            1000
+                        } else {
+                            1011
+                        });
                     } else {
                         self.guest_disconnected();
                     }
                 }
-                Packet::Close(id) if id == viewer.id => self.guest_disconnected(),
-                _ => {}
+                Some(DisplayEvent::Close) => self.guest_disconnected(),
+                None => {}
             }
         }
         Ok(())
     }
 
     fn guest_disconnected(&mut self) {
-        if let Some(viewer) = self.viewer.take() {
-            if viewer.opened {
-                self.closing = Some(viewer.id);
-            }
-            if !viewer.responded && self.pending.len() < MAX_HTTP_CONNECTIONS {
-                self.pending.push(HttpClient {
-                    stream: viewer.stream,
-                    exchange: Exchange::Reply(Response::unavailable()),
-                    deadline: Instant::now() + REQUEST_TIMEOUT,
-                });
-            }
+        if let Some(viewer) = &mut self.viewer
+            && viewer.responded
+        {
+            viewer.close(1011);
+            return;
+        }
+        if let Some(viewer) = self.remove_viewer()
+            && self.pending.len() < MAX_HTTP_CONNECTIONS
+        {
+            self.pending.push(HttpClient {
+                stream: viewer.stream,
+                exchange: Exchange::Reply(Response::unavailable()),
+                deadline: Instant::now() + REQUEST_TIMEOUT,
+            });
         }
     }
 
-    fn wait(&self) -> io::Result<()> {
-        let mut descriptors = Vec::with_capacity(self.pending.len() + 3);
+    fn wait(&mut self) -> io::Result<()> {
+        let mut descriptors = Vec::with_capacity(self.pending.len() + 5);
         if self.pending.len() < MAX_HTTP_CONNECTIONS {
             descriptors.push(PollFd::new(&self.listener, PollFlags::IN));
         }
         let mut bridge_events = PollFlags::empty();
-        if self.closing.is_some() || self.channel.has_pending() {
+        if self.channel.has_pending()
+            || (!self.display.draining()
+                && self
+                    .display
+                    .has_pending(self.viewer.as_ref().is_some_and(|v| v.closed)))
+        {
             bridge_events |= PollFlags::OUT;
         }
         if let Some(viewer) = &self.viewer {
-            if viewer.to_browser.is_empty() {
+            if !viewer.has_pending_client() || self.display.draining() {
                 bridge_events |= PollFlags::IN;
             }
-            if viewer.has_pending_guest() {
-                bridge_events |= PollFlags::OUT;
-            }
             let mut events = PollFlags::empty();
-            if viewer.request.is_empty() && !viewer.browser_eof {
+            if viewer.can_read_client(&self.display) {
                 events |= PollFlags::IN;
             }
-            if !viewer.to_browser.is_empty() {
+            if viewer.has_pending_client() {
                 events |= PollFlags::OUT;
             }
             if !events.is_empty() {
@@ -298,15 +439,35 @@ impl Server {
             };
             descriptors.push(PollFd::new(&client.stream, events));
         }
+        let audio_index = descriptors.len();
+        if let Some(source) = &self.audio {
+            descriptors.push(PollFd::new(source, PollFlags::IN));
+            if let Some(playback) = self.viewer.as_ref().and_then(|v| v.playback.as_ref()) {
+                descriptors.push(playback.poll_fd());
+            }
+        }
         // The launcher checks for shutdown while no socket is active.
         let timeout = Timespec {
             tv_sec: 0,
             tv_nsec: 50_000_000,
         };
         match poll(&mut descriptors, Some(&timeout)) {
-            Ok(_) | Err(Errno::INTR) => Ok(()),
-            Err(error) => Err(error.into()),
+            Ok(_) => {}
+            Err(Errno::INTR) => return Ok(()),
+            Err(error) => return Err(error.into()),
         }
+        let ready = |i| {
+            descriptors
+                .get(i)
+                .is_some_and(|fd: &PollFd<'_>| !fd.revents().is_empty())
+        };
+        let incoming = ready(audio_index);
+        let browser = ready(audio_index + 1);
+        drop(descriptors);
+        if incoming || browser {
+            audio::service(&mut self.audio, self.viewer.as_mut(), incoming, browser);
+        }
+        Ok(())
     }
 }
 
@@ -324,11 +485,11 @@ enum Exchange {
 enum HttpStep {
     Keep,
     Done,
-    Upgrade(Vec<u8>),
+    Upgrade(WebSocketRoute, Vec<u8>),
 }
 
 impl HttpClient {
-    fn drive(&mut self, address: SocketAddr) -> io::Result<HttpStep> {
+    fn drive(&mut self, address: SocketAddr, display: DisplayOptions) -> io::Result<HttpStep> {
         if Instant::now() >= self.deadline {
             return Ok(HttpStep::Done);
         }
@@ -354,8 +515,8 @@ impl HttpClient {
             if end != request.len() {
                 return Ok(HttpStep::Done);
             }
-            match route(request, address) {
-                Route::Upgrade(header) => return Ok(HttpStep::Upgrade(header)),
+            match route(request, address, display) {
+                Route::Upgrade(target, header) => return Ok(HttpStep::Upgrade(target, header)),
                 Route::Reply(response) => self.exchange = Exchange::Reply(response),
             }
         }
@@ -369,111 +530,134 @@ impl HttpClient {
 }
 
 struct Viewer {
-    id: u32,
+    tag: Option<ViewerTag>,
+    playback: Option<audio::Playback>,
     stream: TcpStream,
-    request: Vec<u8>,
+    encoder: RecordEncoder,
+    decoder: ClientDecoder,
     to_browser: Vec<u8>,
     written: usize,
-    opened: bool,
     responded: bool,
-    browser_eof: bool,
-    end_forwarded: bool,
-    guest_eof: bool,
+    closed: bool,
     deadline: Instant,
 }
 
 impl Viewer {
-    fn new(id: u32, stream: TcpStream, request: Vec<u8>) -> Self {
+    fn new(stream: TcpStream, response: Vec<u8>, tag: Option<ViewerTag>) -> Self {
         Self {
-            id,
+            tag,
+            playback: None,
             stream,
-            request,
-            to_browser: Vec::new(),
+            encoder: RecordEncoder::default(),
+            decoder: ClientDecoder::default(),
+            to_browser: response,
             written: 0,
-            opened: false,
             responded: false,
-            browser_eof: false,
-            end_forwarded: false,
-            guest_eof: false,
+            closed: false,
             deadline: Instant::now() + DISPLAY_TIMEOUT,
         }
     }
 
-    fn has_pending_guest(&self) -> bool {
-        !self.opened || !self.request.is_empty() || self.browser_eof && !self.end_forwarded
+    fn has_pending_client(&self) -> bool {
+        self.responded && !self.to_browser.is_empty()
     }
 
-    fn read_client(&mut self) -> io::Result<()> {
-        if self.browser_eof || !self.request.is_empty() {
+    fn can_read_client(&self, display: &DisplaySession) -> bool {
+        // A read may produce both input records and control replies (pong,
+        // close). Never build up either queue while its consumer is blocked.
+        !self.closed && !display.input_pending() && !self.has_pending_client()
+    }
+
+    fn close(&mut self, code: u16) {
+        if !self.closed {
+            self.playback = None;
+            websocket::close(&mut self.to_browser, code);
+            self.responded = true;
+            self.closed = true;
+            self.deadline = Instant::now() + REQUEST_TIMEOUT;
+        }
+    }
+
+    fn read_client(&mut self, display: &mut DisplaySession) -> io::Result<()> {
+        if !self.can_read_client(display) {
             return Ok(());
         }
         let mut buffer = [0; MAX_PAYLOAD];
         match self.stream.read(&mut buffer) {
-            Ok(0) => self.browser_eof = true,
-            Ok(n) => self.request.extend_from_slice(&buffer[..n]),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                ) => {}
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(_) if !self.responded => return Err(io::ErrorKind::InvalidData.into()),
+            Ok(n) => match self.decoder.decode(
+                &mut buffer[..n],
+                display.input_buffer(),
+                &mut self.to_browser,
+            ) {
+                Ok(ClientAction::Continue) => {}
+                Ok(ClientAction::Close) => {
+                    self.playback = None;
+                    self.closed = true;
+                    self.deadline = Instant::now() + REQUEST_TIMEOUT;
+                }
+                Err(error) => self.close(error.close_code()),
+            },
+            Err(error) if retry(&error) => {}
             Err(error) => return Err(error),
-        }
-        Ok(())
-    }
-
-    fn flush_guest(&mut self, channel: &mut GuiChannel) -> io::Result<()> {
-        if !self.opened {
-            if !channel.try_send(Packet::Open(self.id))? {
-                return Ok(());
-            }
-            self.opened = true;
-        }
-        if !self.request.is_empty() {
-            let end = self.request.len().min(MAX_PAYLOAD);
-            if channel.try_send(Packet::Bytes(self.id, &self.request[..end]))? {
-                self.request.drain(..end);
-            }
-        }
-        if self.browser_eof && !self.end_forwarded && self.request.is_empty() {
-            self.end_forwarded = channel.try_send(Packet::End(self.id))?;
         }
         Ok(())
     }
 
     fn flush_client(&mut self) -> io::Result<()> {
-        if self.to_browser.is_empty() {
+        if !self.responded {
             return Ok(());
         }
-        match self.stream.write(&self.to_browser[self.written..]) {
-            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-            Ok(n) => {
-                self.written += n;
-                if self.written == self.to_browser.len() {
-                    self.to_browser.clear();
-                    self.written = 0;
-                }
+        write_pending(&mut self.stream, &mut self.to_browser, &mut self.written)
+    }
+}
+
+fn retry(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+    )
+}
+
+fn write_pending(
+    stream: &mut TcpStream,
+    pending: &mut Vec<u8>,
+    written: &mut usize,
+) -> io::Result<()> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    match stream.write(&pending[*written..]) {
+        Ok(0) => Err(io::ErrorKind::WriteZero.into()),
+        Ok(n) => {
+            *written += n;
+            if *written == pending.len() {
+                pending.clear();
+                *written = 0;
             }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                ) => {}
-            Err(error) => return Err(error),
+            Ok(())
         }
-        Ok(())
+        Err(error) if retry(&error) => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::bridge::Packet;
     use super::*;
 
     #[test]
     fn listener_serves_ui_and_relays_the_same_origin_viewer() -> anyhow::Result<()> {
-        let (listener, launcher, mut guest) = GuiListener::bind("0".parse().unwrap())?;
-        let address = listener.0.local_addr()?;
+        let (listener, worker) = GuiListener::bind(prepare(
+            GuiListenerHostPolicy::Http("127.0.0.1:0".parse()?),
+            DisplayOptions::default(),
+        )?)?;
+        let mut guest = worker.display;
+        let address = listener.tcp.local_addr()?;
         assert!(address.ip().is_loopback());
-        let _server = listener.serve(launcher)?;
+        let _server = listener.serve()?;
 
         let connect = || -> io::Result<TcpStream> {
             let stream = TcpStream::connect(address)?;
@@ -518,16 +702,7 @@ mod tests {
             tv_sec: 2,
             tv_nsec: 0,
         };
-        let mut wait = |buffer: &mut [u8; PACKET_CAPACITY]| -> io::Result<()> {
-            let ready = poll(&mut [PollFd::new(&guest, PollFlags::IN)], Some(&timeout))?;
-            assert_ne!(ready, 0, "Timed out waiting for the GUI bridge");
-            match guest.try_receive(buffer)? {
-                Some(Packet::Open(1)) => Ok(()),
-                other => panic!("Expected a new viewer, got {other:?}"),
-            }
-        };
         let mut packet = [0; PACKET_CAPACITY];
-        wait(&mut packet)?;
         let ready = |guest: &GuiChannel| -> io::Result<()> {
             assert_ne!(
                 poll(&mut [PollFd::new(guest, PollFlags::IN)], Some(&timeout))?,
@@ -536,29 +711,152 @@ mod tests {
             Ok(())
         };
         ready(&guest)?;
-        let Some(Packet::Bytes(1, bytes)) = guest.try_receive(&mut packet)? else {
-            panic!("Expected the WebSocket upgrade");
-        };
-        assert!(bytes.starts_with(b"GET /ws HTTP/1.1\r\n"));
-        assert!(!bytes.windows(10).any(|window| window == b"keep-alive"));
-
-        let upgrade_reply = b"HTTP/1.1 101 Switching Protocols\r\n\r\n";
-        assert!(guest.try_send(Packet::Bytes(1, upgrade_reply))?);
-        reply.resize(upgrade_reply.len(), 0);
+        assert_eq!(guest.try_receive(&mut packet)?, Some(Packet::Open(1)));
+        // No HTTP request or any other input is needed to start the session.
+        assert!(guest.try_send(Packet::Bytes(1, b"\x02\0"))?);
+        assert!(guest.try_send(Packet::Bytes(1, b"\0\0hi"))?);
+        let upgrade_reply = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\
+            Upgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+        reply.resize(upgrade_reply.len() + 4, 0);
         browser.read_exact(&mut reply)?;
-        assert_eq!(reply, upgrade_reply);
+        assert_eq!(&reply[..upgrade_reply.len()], upgrade_reply);
+        assert_eq!(&reply[upgrade_reply.len()..], b"\x82\x02hi");
 
-        browser.write_all(b"input")?;
-        ready(&guest)?;
-        assert_eq!(
-            guest.try_receive(&mut packet)?,
-            Some(Packet::Bytes(1, b"input"))
-        );
-        assert!(guest.try_send(Packet::Bytes(1, b"pixels"))?);
-        assert!(guest.try_send(Packet::End(1))?);
+        browser.write_all(b"\x82\x85\x01\x01\x01\x01hoqtu")?;
+        let mut input = Vec::new();
+        while input.len() < 9 {
+            ready(&guest)?;
+            let Some(Packet::Bytes(1, bytes)) = guest.try_receive(&mut packet)? else {
+                panic!("Expected guest input");
+            };
+            input.extend_from_slice(bytes);
+        }
+        assert_eq!(input, b"\x05\0\0\0input");
+
+        let mut second = connect()?;
+        upgrade(&mut second, &format!("http://{address}"))?;
         reply.clear();
         browser.read_to_end(&mut reply)?;
-        assert_eq!(reply, b"pixels");
+        assert_eq!(reply, b"\x88\x02\x0f\xa0"); // taken over, code 4000
+        ready(&guest)?;
+        assert_eq!(guest.try_receive(&mut packet)?, Some(Packet::Close(1)));
+        ready(&guest)?;
+        assert_eq!(guest.try_receive(&mut packet)?, Some(Packet::Open(2)));
+        // Late bytes from an old viewer, even malformed ones, are irrelevant.
+        assert!(guest.try_send(Packet::Bytes(1, &[0xff; 4]))?);
+        assert!(guest.try_send(Packet::Bytes(2, b"\x03\0\0\0new"))?);
+        assert!(guest.try_send(Packet::End(2))?);
+        reply.clear();
+        second.read_to_end(&mut reply)?;
+        assert_eq!(&reply[..upgrade_reply.len()], upgrade_reply);
+        assert_eq!(
+            &reply[upgrade_reply.len()..],
+            b"\x82\x03new\x88\x02\x03\xe8"
+        );
+
+        let mut third = connect()?;
+        upgrade(&mut third, &format!("http://{address}"))?;
+        loop {
+            ready(&guest)?;
+            match guest.try_receive(&mut packet)? {
+                Some(Packet::End(2) | Packet::Close(2)) => {}
+                Some(Packet::Open(3)) => break,
+                other => panic!("Expected a new viewer, got {other:?}"),
+            }
+        }
+        assert!(guest.try_send(Packet::Bytes(3, b"\x01\0"))?);
+        assert!(guest.try_send(Packet::Close(3))?);
+        reply.clear();
+        third.read_to_end(&mut reply)?;
+        assert!(reply.starts_with(b"HTTP/1.1 503 Service Unavailable\r\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn simultaneous_upgrades_leave_the_last_accepted_viewer_in_control() -> anyhow::Result<()> {
+        let (listener, _worker) = GuiListener::bind(prepare(
+            GuiListenerHostPolicy::Http("127.0.0.1:0".parse()?),
+            DisplayOptions::default(),
+        )?)?;
+        let channel = listener.channel;
+        let address = listener.tcp.local_addr()?;
+        let mut server = Server {
+            listener: listener.tcp,
+            address,
+            channel,
+            audio: None,
+            pending: Vec::new(),
+            viewer: None,
+            display_options: listener.display,
+            display: DisplaySession::default(),
+        };
+        // Finish three requests in the same pass, independent of TCP segmentation.
+        let request = format!(
+            "GET /ws HTTP/1.1\r\nHost: {address}\r\nOrigin: http://{address}\r\n\
+             Connection: Upgrade\r\nUpgrade: websocket\r\n\
+             Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r"
+        );
+        let mut tabs = Vec::new();
+        for _ in 0..3 {
+            let mut tab = TcpStream::connect(address)?;
+            let (stream, _) = server.listener.accept()?;
+            stream.set_nonblocking(false)?;
+            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+            server.pending.push(HttpClient {
+                stream,
+                exchange: Exchange::Request(request.as_bytes().to_vec()),
+                deadline: Instant::now() + REQUEST_TIMEOUT,
+            });
+            tab.write_all(b"\n")?;
+            tabs.push(tab);
+        }
+        server.handle_http();
+        assert!(server.pending.is_empty());
+        assert_eq!(
+            server.viewer.unwrap().stream.peer_addr()?,
+            tabs[2].local_addr()?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn slow_viewer_stops_guest_reads_until_output_drains() -> anyhow::Result<()> {
+        let (listener, worker) = GuiListener::bind(prepare(
+            GuiListenerHostPolicy::Http("127.0.0.1:0".parse()?),
+            DisplayOptions::default(),
+        )?)?;
+        let mut guest = worker.display;
+        let mut channel = listener.channel;
+        let address = listener.tcp.local_addr()?;
+        let _browser = TcpStream::connect(address)?;
+        let stream = crate::host::tcp::accept(&listener.tcp)?.unwrap();
+        let mut display = DisplaySession::default();
+        display.attach();
+        display.flush(&mut channel, false)?;
+        let mut viewer = Viewer::new(stream, vec![0; MAX_PAYLOAD], None);
+        viewer.responded = true;
+        viewer.written = MAX_PAYLOAD - 1;
+        assert!(!viewer.can_read_client(&display));
+        let mut server = Server {
+            listener: listener.tcp,
+            address,
+            channel,
+            audio: None,
+            pending: Vec::new(),
+            viewer: Some(viewer),
+            display_options: listener.display,
+            display,
+        };
+        assert!(guest.try_send(Packet::Bytes(1, b"\x01\0\0\0x"))?);
+        server.receive_guest()?;
+        assert_eq!(
+            server.viewer.as_ref().unwrap().to_browser.len(),
+            MAX_PAYLOAD
+        );
+        assert_eq!(
+            server.channel.try_receive(&mut [0; PACKET_CAPACITY])?,
+            Some(Packet::Bytes(1, b"\x01\0\0\0x"))
+        );
         Ok(())
     }
 }

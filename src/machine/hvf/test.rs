@@ -88,13 +88,13 @@ fn malformed_accesses_do_not_reach_device_registers() {
         VIRTIO + 1,
         VIRTIO - 2,
         0x0900_1000,
-        0x0a00_5000,
+        0x0a00_6000,
         0x1000_0000,
         0x4000_0000,
     ] {
         assert!(Transfer::decode(word, addr).is_none());
     }
-    for addr in [0x0900_0000, 0x0900_0ffc, 0x0a00_0000, 0x0a00_4ffc] {
+    for addr in [0x0900_0000, 0x0900_0ffc, 0x0a00_0000, 0x0a00_5ffc] {
         assert!(Transfer::decode(word, addr).is_some());
     }
 }

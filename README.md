@@ -653,13 +653,13 @@ kakuji cont run -it python:3.14-slim bash
 
 ## GUI
 
-Run a graphical Linux application with [wland](https://github.com/pithings/wland) and open the URL printed by Kakuji in your browser.
+Run a Wayland app directly from a standard `linux/arm64` image. This example uses a Debian image with `firefox-esr` installed.
 
 ```bash
-kakuji run --gui 8080 --image ghcr.io/pithings/wland:0.1.0-261124-100fbf2 -- l3afpad
+kakuji run --gui 8080 ./firefox.tar -- firefox-esr
 ```
 
-The viewer listens on `127.0.0.1` by default. [Run the GUI from a local archive](docs/usage.md#browser-gui).
+Open the printed URL in your [browser](docs/usage.md#browser-gui). To use a [VNC client](docs/usage.md#vnc) instead, replace `--gui 8080` with `--vnc 5900`. In either mode, Kakuji listens on `127.0.0.1` by default.
 
 ## Observability
 

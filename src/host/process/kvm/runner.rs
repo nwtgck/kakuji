@@ -59,9 +59,9 @@ fn interrupts(vm: Arc<KvmVm>, mut channel: File) -> HostResult<()> {
             Err(err) => return Err(HostError::Io(err)),
         }
         let levels = u32::from_le_bytes(data);
-        // Only the five virtio devices at SPI 16..20 are connected.
+        // Only the six virtio devices at SPI 16..21 are connected.
         ensure!(
-            levels & !(0b11111 << 16) == 0,
+            levels & !(0b111111 << 16) == 0,
             "Invalid KVM interrupt source"
         );
         let mut changed = levels ^ active;

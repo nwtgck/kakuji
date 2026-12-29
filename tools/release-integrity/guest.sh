@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$1"
 inputs=(
   board-el2.dtb board-kvm-v2.dtb board-kvm-v3.dtb board.dtb format guest-init
-  kernel.release kernel.rs linux.bin linux.config observation.rs operands.bin sites.bin
+  kernel.release kernel.rs linux.bin linux.config observation.rs operands.bin sites.bin wlandr
 )
 for file in "${inputs[@]}"; do
   [[ -f "$file" && ! -L "$file" && -s "$file" ]] || { echo "Invalid guest file $file" >&2; exit 1; }

@@ -106,16 +106,26 @@ impl Fixture {
         let dir = root.path();
         fs::create_dir(dir.join("platforms"))?;
         let id = "d".repeat(40);
-        let modules: Vec<_> = ["kernel/linux", "third-party/crosvm", "third-party/graviola"]
-            .iter()
-            .map(|path| json!({"path":path,"commit":id,"tree_sha256":digest(path)}))
-            .collect();
+        let linux = "a".repeat(40);
+        let crosvm = "b".repeat(40);
+        let graviola = "c".repeat(40);
+        let mingw = "e".repeat(40);
+        let wland = wland_commit()?;
+        let modules: Vec<_> = [
+            ("kernel/linux", &linux),
+            ("third-party/crosvm", &crosvm),
+            ("third-party/graviola", &graviola),
+        ]
+        .into_iter()
+        .map(|(path, commit)| json!({"path":path,"commit":commit,"tree_sha256":digest(path)}))
+        .collect();
         fs::write(
             dir.join("tree.json"),
             json!({"commit":id,"sha256":digest(b"tree"),"submodules":modules}).to_string(),
         )?;
-        let revisions =
-            format!("Kakuji {id}\nLinux {id}\nGraviola {id}\ncrosvm {id}\nMinGW-w64 {id}\n");
+        let revisions = format!(
+            "Kakuji {id}\nLinux {linux}\nGraviola {graviola}\ncrosvm {crosvm}\nMinGW-w64 {mingw}\nwland {wland}\n"
+        );
         fs::write(dir.join("REVISIONS"), &revisions)?;
         fs::write(dir.join("version"), "0.3.2-dev\n")?;
         for name in [
@@ -132,6 +142,7 @@ impl Fixture {
             "observation.rs",
             "operands.bin",
             "sites.bin",
+            "wlandr",
         ] {
             fs::write(dir.join(name), name)?;
         }
@@ -197,6 +208,9 @@ fn checksums_link_the_manifest_to_the_source_and_unpacked_executables() -> io::R
     assert!(yaml.contains("release_tag: null\n"));
     assert!(yaml.contains("ref: \"refs/heads/test\\\"branch\""));
     assert!(yaml.contains(&format!("config_sha256: \"{}\"", digest("linux.config"))));
+    assert!(yaml.contains(&format!("wland_commit: \"{}\"", wland_commit()?)));
+    assert!(yaml.contains(&format!("mingw_w64_commit: \"{}\"", "e".repeat(40))));
+    assert!(yaml.contains(&format!("    wlandr: \"{}\"", digest("wlandr"))));
     assert!(yaml.contains(&digest(sums)));
     assert_eq!(fs::read_to_string(dir.join("artifact-ids"))?, "1,2,3,4,5,6");
     Ok(())
@@ -267,5 +281,69 @@ fn reject_changed_guest_metadata() -> io::Result<()> {
         assert!(fixture.assemble().is_err(), "{name}");
         fs::write(&path, original)?;
     }
+    Ok(())
+}
+
+#[test]
+fn revisions_require_each_source_in_order_and_the_noticed_wland_commit() -> io::Result<()> {
+    let fixture = Fixture::create("nwtgck/kakuji")?;
+    let dir = fixture.root.path();
+    let path = dir.join("REVISIONS");
+    let original = fs::read_to_string(&path)?;
+    let relay = format!("wland {}\n", wland_commit()?);
+    for line in original.lines() {
+        let (label, _) = line.split_once(' ').unwrap();
+        // MinGW has no gitlink. Its ID must be lowercase hexadecimal.
+        let wrong = if label == "MinGW-w64" { "G" } else { "0" }.repeat(40);
+        fs::write(&path, original.replace(line, &format!("{label} {wrong}")))?;
+        assert!(Guest::load(dir, &fixture.run).is_err(), "{label}");
+    }
+    let prefix = original.strip_suffix(&relay).unwrap();
+    let (before_mingw, mingw) = prefix.split_once("MinGW-w64 ").unwrap();
+    for bad in [
+        prefix.to_owned(),
+        format!("{original}{relay}"),
+        format!("{before_mingw}{relay}MinGW-w64 {mingw}"),
+        original.trim_end().to_owned(),
+    ] {
+        fs::write(&path, &bad)?;
+        assert!(Guest::load(dir, &fixture.run).is_err(), "{bad}");
+    }
+    Ok(())
+}
+
+#[test]
+fn guest_inventory_requires_one_regular_nonempty_relay() -> io::Result<()> {
+    let mut fixture = Fixture::create("nwtgck/kakuji")?;
+    let dir = fixture.root.path();
+    let inventory = dir.join("guest.sha256");
+    let good = fs::read_to_string(&inventory)?;
+    let relay = format!("{}  wlandr\n", digest("wlandr"));
+    for bad in [
+        good.replace(&relay, ""),
+        format!("{good}{relay}"),
+        format!("{good}{}  unexpected\n", digest("extra")),
+    ] {
+        // Recompute the digest to exercise the collector's input list itself.
+        fixture.run.inventory = digest(&bad);
+        fs::write(&inventory, bad)?;
+        assert!(Guest::load(dir, &fixture.run).is_err());
+    }
+
+    let file = dir.join("wlandr");
+    let inventory_fails = || -> io::Result<bool> {
+        Ok(!Command::new("bash")
+            .arg("guest.sh")
+            .arg(dir)
+            .output()?
+            .status
+            .success())
+    };
+    fs::write(&file, "")?;
+    assert!(inventory_fails()?);
+    fs::remove_file(&file)?;
+    assert!(inventory_fails()?);
+    symlink("guest-init", file)?;
+    assert!(inventory_fails()?);
     Ok(())
 }

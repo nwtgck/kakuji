@@ -3,10 +3,8 @@
 #[cfg(unix)]
 use crate::control::Endpoint;
 #[cfg(unix)]
-use crate::host::gui::GuiAddress;
-#[cfg(unix)]
 use crate::host::policy::{
-    AccelerationHostPolicy, NetworkHostPolicy, StdioHostPolicy,
+    AccelerationHostPolicy, GuiListenerHostPolicy, NetworkHostPolicy, StdioHostPolicy,
     images::{
         BuildContextReadHostPolicy, BuildStepHostPolicy, ImageTagPublishHostPolicy,
         NamedImageHostPolicy, RegistryFetchHostPolicy, StoredArchivesReadHostPolicy,
@@ -42,7 +40,7 @@ pub(in crate::cli) struct RunHostPolicy {
     pub environment: EnvironmentHostPolicy,
     pub streams: MainStreamHostPolicy,
     pub control: Option<Endpoint>,
-    pub gui: Option<GuiAddress>,
+    pub gui: Option<GuiListenerHostPolicy>,
     pub acceleration: AccelerationHostPolicy,
     pub memory: Option<u64>,
     pub storage: StorageHostPolicy,

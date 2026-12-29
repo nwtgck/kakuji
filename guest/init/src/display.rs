@@ -1,181 +1,182 @@
-//! Bridge one viewer at a time to a TCP service on this guest's loopback.
-//! The host cannot supply a destination or a port. Each direction buffers
-//! at most one application packet in addition to the serial framing.
-use crate::bridge::{GuiChannel, MAX_PAYLOAD, PACKET_CAPACITY, Packet};
-use rustix::event::{PollFd, PollFlags, poll};
-use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream};
-use std::time::{Duration, Instant};
+//! Supply a guest-local Wayland display without installing anything into
+//! the image. PID 1 keeps the compositor outside the application's root.
+mod viewer;
 
-struct Viewer {
-    id: u32,
-    stream: TcpStream,
-    input: Vec<u8>,
-    eof: bool,
+use crate::bridge::GuiChannel;
+use crate::display_env;
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::net::{UCred, sockopt::socket_peercred};
+use rustix::process::{Pid, PidfdFlags, pidfd_open};
+use std::fs;
+use std::io::{self, Read, Write};
+use std::os::fd::OwnedFd;
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, chown};
+use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+const COMPOSITOR: &str = "/wlandr";
+const LINK_TIMEOUT: Timespec = Timespec {
+    tv_sec: 10,
+    tv_nsec: 0,
+};
+
+pub(super) struct Display {
+    launcher: UnixListener,
+    channel: GuiChannel,
 }
 
-impl Viewer {
-    fn connect(id: u32) -> io::Result<Self> {
-        let target = SocketAddr::from((Ipv4Addr::LOCALHOST, 8080));
-        let deadline = Instant::now() + Duration::from_secs(10);
-        // The browser can arrive before the guest has started its compositor.
-        let stream = loop {
-            match TcpStream::connect_timeout(&target, Duration::from_secs(1)) {
-                Ok(stream) => break stream,
-                Err(e)
-                    if e.kind() == io::ErrorKind::ConnectionRefused
-                        && Instant::now() < deadline =>
-                {
-                    std::thread::sleep(Duration::from_millis(30));
-                }
-                Err(e) => return Err(e),
-            }
+// The launcher resolves the image's USER after switching roots. This socket
+// lives in the guest network namespace and works on both sides of the switch.
+fn rendezvous() -> io::Result<SocketAddr> {
+    SocketAddr::from_abstract_name(b"kakuji-display-init")
+}
+
+pub(super) fn prepare() -> io::Result<Option<Display>> {
+    if !Path::new(COMPOSITOR).try_exists()? {
+        return Ok(None);
+    }
+    let stream = crate::device("/dev/vport0p4", true, true)?;
+    rustix::fs::fcntl_setfl(&stream, rustix::fs::OFlags::NONBLOCK)?;
+    Ok(Some(Display {
+        launcher: UnixListener::bind_addr(&rendezvous()?)?,
+        channel: stream.into(),
+    }))
+}
+
+// Called by the launcher after applying the application's UID and GID.
+// The parent sends the acknowledgement only after Wayland is listening.
+pub(super) fn wait_ready() -> io::Result<()> {
+    let mut socket = UnixStream::connect_addr(&rendezvous()?)?;
+    let mut ready = [0];
+    socket.read_exact(&mut ready)?;
+    if ready != [1] {
+        return Err(io::Error::other("Guest display did not start"));
+    }
+    Ok(())
+}
+
+impl Display {
+    pub(super) fn serve(self, launcher: Pid) -> io::Result<()> {
+        let startup = ChildLink::new(self.launcher, launcher)?;
+        let Some((mut ack, user)) = startup.accept(None)? else {
+            // The launcher already reported its own setup failure.
+            return Ok(());
         };
-        stream.set_nonblocking(true)?;
-        stream.set_nodelay(true)?;
+        drop(startup);
+        let compositor = start_compositor(user)?;
+        // In session mode the compositor creates its Wayland socket, then
+        // connects the viewer link, even if no browser has connected yet.
+        let mut initial = Some(compositor.viewer()?);
+        if !fs::symlink_metadata(display_env::socket_path())?
+            .file_type()
+            .is_socket()
+        {
+            return Err(io::Error::other("Missing guest Wayland socket"));
+        }
+        ack.write_all(&[1])?;
+        drop(ack);
+        viewer::serve(self.channel, || match initial.take() {
+            Some(stream) => Ok(stream),
+            None => compositor.viewer(),
+        })
+    }
+}
+
+fn start_compositor(user: UCred) -> io::Result<ChildLink> {
+    let uid = user.uid.as_raw();
+    let gid = user.gid.as_raw();
+    grant_playback(uid, gid)?;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(display_env::RUNTIME_DIR)?;
+    chown(display_env::RUNTIME_DIR, Some(uid), Some(gid))?;
+    // Only the public Wayland socket lives on the guest devtmpfs. The
+    // viewer transport stays in the initramfs and consumes no guest port.
+    let link = UnixListener::bind("/viewer")?;
+    chown("/viewer", Some(uid), Some(gid))?;
+    // PID 1 reaps this child along with orphaned guest processes.
+    let child = Command::new(COMPOSITOR)
+        .args(["--profile", "session", "--display", display_env::NAME])
+        .args([
+            "--link",
+            "unix:/viewer",
+            "--buffers",
+            "copy",
+            "--xwayland",
+            "off",
+        ])
+        .env_clear()
+        .env("XDG_RUNTIME_DIR", display_env::RUNTIME_DIR)
+        .uid(uid)
+        .gid(gid)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    ChildLink::new(link, Pid::from_child(&child))
+}
+
+fn grant_playback(uid: u32, gid: u32) -> io::Result<()> {
+    // The guest's devtmpfs creates ALSA nodes with mode 0600. Hand only the
+    // playback device and its card control to the session owner before any
+    // application runs. A guest without a sound card can still display apps.
+    for path in ["/dev/snd/pcmC0D0p", "/dev/snd/controlC0"] {
+        match std::os::unix::fs::lchown(path, Some(uid), Some(gid)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+struct ChildLink {
+    listener: UnixListener,
+    pid: Pid,
+    exit: OwnedFd,
+}
+
+impl ChildLink {
+    fn new(listener: UnixListener, pid: Pid) -> io::Result<Self> {
+        let exit = pidfd_open(pid, PidfdFlags::empty())?;
         Ok(Self {
-            id,
-            stream,
-            input: Vec::new(),
-            eof: false,
+            listener,
+            pid,
+            exit,
         })
     }
 
-    fn write_input(&mut self) -> io::Result<bool> {
-        if self.input.is_empty() {
-            return Ok(false);
-        }
-        match self.stream.write(&self.input) {
-            Ok(0) => Err(io::ErrorKind::WriteZero.into()),
-            Ok(n) => {
-                self.input.drain(..n);
-                Ok(true)
-            }
-            Err(e) if retry(&e) => Ok(false),
-            Err(e) => Err(e),
+    fn viewer(&self) -> io::Result<UnixStream> {
+        match self.accept(Some(&LINK_TIMEOUT))? {
+            Some((stream, _)) => Ok(stream),
+            None => Err(io::Error::other("Guest compositor exited")),
         }
     }
-}
 
-fn retry(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-    )
-}
-
-enum Reply {
-    Data(u32, usize),
-    End(u32),
-    Close(u32),
-}
-
-pub(super) fn serve(mut channel: GuiChannel) -> io::Result<()> {
-    let mut viewer: Option<Viewer> = None;
-    let mut request = [0; PACKET_CAPACITY];
-    let mut response = [0; MAX_PAYLOAD];
-    let mut reply = None;
-    loop {
-        let mut progress = channel.has_pending() && channel.flush_pending()?;
-        if viewer.as_ref().is_none_or(|v| v.input.is_empty())
-            && let Some(packet) = channel.try_receive(&mut request)?
-        {
-            progress = true;
-            match packet {
-                Packet::Open(id) => {
-                    viewer = Viewer::connect(id).ok();
-                    reply = viewer.is_none().then_some(Reply::Close(id));
-                }
-                Packet::Bytes(id, bytes) => {
-                    if let Some(v) = &mut viewer
-                        && v.id == id
-                    {
-                        v.input.extend_from_slice(bytes);
-                    }
-                }
-                Packet::End(id) => {
-                    if let Some(v) = &viewer
-                        && v.id == id
-                    {
-                        let _ = v.stream.shutdown(Shutdown::Write);
-                    }
-                }
-                Packet::Close(id) => {
-                    if viewer.as_ref().is_some_and(|v| v.id == id) {
-                        viewer = None;
-                        reply = None;
-                    }
-                }
-            }
-        }
-        if let Some(v) = &mut viewer {
-            match v.write_input() {
-                Ok(wrote) => progress |= wrote,
-                Err(_) => {
-                    reply = Some(Reply::Close(v.id));
-                    viewer = None;
-                }
-            }
-        }
-        if let Some(v) = &mut viewer
-            && !v.eof
-            && reply.is_none()
-        {
-            match v.stream.read(&mut response) {
-                Ok(0) => {
-                    v.eof = true;
-                    reply = Some(Reply::End(v.id));
-                }
-                Ok(n) => reply = Some(Reply::Data(v.id, n)),
-                Err(e) if retry(&e) => {}
-                Err(_) => {
-                    reply = Some(Reply::Close(v.id));
-                    viewer = None;
-                }
-            }
-        }
-        if let Some(out) = &reply {
-            let packet = match *out {
-                Reply::Data(id, n) => Packet::Bytes(id, &response[..n]),
-                Reply::End(id) => Packet::End(id),
-                Reply::Close(id) => Packet::Close(id),
-            };
-            if channel.try_send(packet)? {
-                progress = true;
-                reply = None;
-            }
-        }
-        if progress {
-            continue;
-        }
-        let mut serial = PollFlags::empty();
-        let mut tcp = PollFlags::empty();
-        if channel.has_pending() || reply.is_some() {
-            serial |= PollFlags::OUT;
-        }
-        if viewer.as_ref().is_none_or(|v| v.input.is_empty()) {
-            serial |= PollFlags::IN;
-        } else {
-            tcp |= PollFlags::OUT;
-        }
-        if viewer.as_ref().is_some_and(|v| !v.eof) && reply.is_none() {
-            tcp |= PollFlags::IN;
-        }
+    // Keep the pidfd for all reconnects. A different process cannot take
+    // over the link by obtaining the same PID after the child is reaped.
+    fn accept(&self, timeout: Option<&Timespec>) -> io::Result<Option<(UnixStream, UCred)>> {
         let mut fds = [
-            PollFd::new(&channel, serial),
-            PollFd::new(&channel, PollFlags::empty()),
+            PollFd::new(&self.listener, PollFlags::IN),
+            PollFd::new(&self.exit, PollFlags::IN),
         ];
-        let n = if let Some(v) = &viewer
-            && !tcp.is_empty()
-        {
-            fds[1] = PollFd::new(&v.stream, tcp);
-            2
-        } else {
-            1
-        };
-        match poll(&mut fds[..n], None) {
-            Ok(_) | Err(rustix::io::Errno::INTR) => {}
-            Err(e) => return Err(e.into()),
+        loop {
+            match poll(&mut fds, timeout) {
+                Ok(0) => return Err(io::ErrorKind::TimedOut.into()),
+                Ok(_) if !fds[1].revents().is_empty() => return Ok(None),
+                Ok(_) => break,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(error) => return Err(error.into()),
+            }
         }
+        let (socket, _) = self.listener.accept()?;
+        let user = socket_peercred(&socket)?;
+        if user.pid != self.pid {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(Some((socket, user)))
     }
 }

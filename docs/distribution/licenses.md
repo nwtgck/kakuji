@@ -2,7 +2,19 @@
 
 Kakuji's original code uses the [MIT License](../../LICENSE). The [Linux kernel](https://docs.kernel.org/process/license-rules.html), [kernel overlay](../../kernel/overlay/) and [patches](../../kernel/patches/) are covered by GPLv2. The executable includes this kernel and is distributed as a whole under the [GNU GPL version 2 only](https://opensource.org/license/gpl-2-0) (`GPL-2.0-only`), without warranty.
 
-Each ZIP includes the full terms in `LICENSES/linux/LICENSES/preferred/GPL-2.0`. Third-party components retain their own licenses, including [musl](../../LICENSES/musl-COPYRIGHT) and the [viewer](../../assets/gui/NOTICE). See the [ZIP instructions](README.txt) for notices and corresponding source.
+Each ZIP includes the full terms in `LICENSES/linux/LICENSES/preferred/GPL-2.0`. Third-party components retain their own licenses, including [musl](../../LICENSES/musl-COPYRIGHT) and [wland](../../assets/gui/NOTICE). See the [ZIP instructions](README.txt) for notices and corresponding source.
+
+## Browser GUI
+
+The Linux and macOS builds embed the JavaScript viewer under MIT and the `wland.wasm` and `wlandr` binaries under MPL-2.0. The source archive includes the npm package in `assets/gui/node_modules` and the matching upstream sources in `third-party/wland`. The ZIPs include the package license and [source notice](../../assets/gui/NOTICE) in `LICENSES/wland/`.
+
+When updating the [locked package](../../assets/gui/package-lock.json), review its license, update the relay digest in [relay.mjs](../../assets/gui/relay.mjs) and pin the corresponding source revision in both the notice and the [distribution workflow](../../.github/workflows/build.yml).
+
+The WebSocket opening handshake uses RustCrypto's `sha1` under its MIT option.
+
+## VNC
+
+VNC password authentication on Linux and macOS uses `des`, `cipher`, `inout` and `zeroize` under their MIT options and `subtle` under BSD-3-Clause. The ZIPs include their license files in `LICENSES/crates/`.
 
 ## Apple Hypervisor
 

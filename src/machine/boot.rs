@@ -12,8 +12,12 @@ pub(super) struct HostServices {
     pub stdin: Option<[u8; 9]>,
 }
 
-// Only the init program and its input live in the initramfs. The image's
-// files, including a possible /init, are on the separate root disk.
+// Keep the relay out of /init so a headless boot never copies it into guest RAM.
+#[cfg(unix)]
+static WLANDR: &[u8] = crate::artifacts::bytes!("wlandr");
+
+// Kakuji's guest programs and their input live in the initramfs. The image's
+// files, including any /init or /wlandr, are on the separate root disk.
 pub(super) fn initramfs(
     launch: &[u8],
     disks: &crate::host::volume::Disks,
@@ -27,16 +31,12 @@ pub(super) fn initramfs(
         stdin,
     } = &services;
     let init = crate::artifacts::bytes!("guest-init");
-    if init.len() + launch.len() + ports.len() + shares.len() > 24 * 1024 * 1024 {
-        return Err(MachineError::Boot("initramfs too large"));
-    }
     let upper = match disks.upper {
         UpperFs::Disk(fs) => fs.name(),
         UpperFs::Tmpfs => "tmpfs",
     };
     let tmpfs_size = disks.tmpfs_size.map(u64::to_le_bytes);
-    let mut bytes = Vec::with_capacity(init.len() + launch.len() + ports.len() + 1024);
-    for (i, (name, mode, major, minor, data)) in [
+    let entries = [
         ("dev", 0o40755, 0, 0, &[][..]),
         ("dev/console", 0o20600, 5, 1, &[][..]),
         ("init", 0o100755, 0, 0, init.as_slice()),
@@ -59,7 +59,8 @@ pub(super) fn initramfs(
         ("persistent", 0o100400, 0, 0, &[][..]),
         ("in-place", 0o100400, 0, 0, &[][..]),
         ("build-layer", 0o100400, 0, 0, &[][..]),
-        ("gui", 0o100400, 0, 0, &[][..]),
+        #[cfg(unix)]
+        ("wlandr", 0o100755, 0, 0, WLANDR),
         ("control", 0o100400, 0, 0, control.unwrap_or_default()),
         ("shares", 0o100400, 0, 0, shares),
         ("ports", 0o100400, 0, 0, ports),
@@ -77,13 +78,24 @@ pub(super) fn initramfs(
     .filter(|(name, ..)| disks.mode == DiskMode::Persistent || *name != "persistent")
     .filter(|(name, ..)| disks.mode == DiskMode::InPlace || *name != "in-place")
     .filter(|(name, ..)| disks.mode == DiskMode::Build || *name != "build-layer")
-    .filter(|(name, ..)| *gui || *name != "gui")
+    .filter(|(name, ..)| *gui || *name != "wlandr")
     .filter(|(name, ..)| control.is_some() || *name != "control")
     .filter(|(name, ..)| !shares.is_empty() || *name != "shares")
     .filter(|(name, ..)| stdin.is_some() || *name != "stdin")
-    .filter(|(name, ..)| !ports.is_empty() || *name != "ports")
-    .enumerate()
-    {
+    .filter(|(name, ..)| !ports.is_empty() || *name != "ports");
+    // Each newc header and NUL-terminated name is padded together. The
+    // payload is padded separately. Account for exactly the selected files.
+    let size = entries
+        .clone()
+        .map(|(name, .., data)| {
+            (110 + name.len() + 1).next_multiple_of(4) + data.len().next_multiple_of(4)
+        })
+        .sum::<usize>();
+    if size > 24 * 1024 * 1024 {
+        return Err(MachineError::Boot("initramfs too large"));
+    }
+    let mut bytes = Vec::with_capacity(size);
+    for (i, (name, mode, major, minor, data)) in entries.enumerate() {
         bytes.extend(b"070701");
         for number in [
             i + 1,
@@ -108,7 +120,48 @@ pub(super) fn initramfs(
         bytes.extend(data);
         bytes.resize(bytes.len().next_multiple_of(4), 0);
     }
+    debug_assert_eq!(bytes.len(), size);
     Ok(bytes)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn only_gui_boots_include_the_executable_arm64_relay() {
+    let disks = crate::host::volume::Disks {
+        upper: UpperFs::Tmpfs,
+        tmpfs_size: None,
+        raw: None,
+        mode: DiskMode::Temporary,
+    };
+    for gui in [false, true] {
+        let services = HostServices {
+            gui,
+            ..HostServices::default()
+        };
+        let archive = initramfs(&[], &disks, services).unwrap();
+        let mut bytes = archive.as_slice();
+        let mut found = false;
+        while !bytes.is_empty() {
+            assert!(bytes.starts_with(b"070701"));
+            let field = |at: usize| {
+                usize::from_str_radix(std::str::from_utf8(&bytes[at..at + 8]).unwrap(), 16).unwrap()
+            };
+            let size = field(54);
+            let end_name = 110 + field(94);
+            let start = end_name.next_multiple_of(4);
+            if &bytes[110..end_name] == b"wlandr\0" {
+                assert!(!found);
+                found = true;
+                assert_eq!(field(14), 0o100755);
+                let program = &bytes[start..start + size];
+                assert_eq!(&program[..6], b"\x7fELF\x02\x01");
+                assert_eq!(&program[18..20], &183u16.to_le_bytes()); // EM_AARCH64
+                assert!(program == WLANDR);
+            }
+            bytes = &bytes[(start + size).next_multiple_of(4)..];
+        }
+        assert_eq!(found, gui);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -231,6 +284,25 @@ fn configure_hvf_gic(
     )
 }
 
+// Only the playback node is disabled in the fixed board template. Remove
+// its status property (FDT_PROP, length, name offset, padded value) using
+// FDT_NOPs. All following properties and string offsets stay in place.
+pub(super) fn enable_playback(dtb: &mut [u8]) -> Result<(), MachineError> {
+    let mut hits = dtb.windows(24).enumerate().filter_map(|(i, p)| {
+        (i % 4 == 0 && p[..8] == [0, 0, 0, 3, 0, 0, 0, 9] && p[12..] == *b"disabled\0\0\0\0")
+            .then_some(i)
+    });
+    match (hits.next(), hits.next()) {
+        (Some(i), None) => {
+            for word in dtb[i..i + 24].chunks_exact_mut(4) {
+                word.copy_from_slice(&4u32.to_be_bytes());
+            }
+            Ok(())
+        }
+        _ => Err(MachineError::Boot("invalid audio device template")),
+    }
+}
+
 // Patch only unique placeholders in the fixed, build-time device tree.
 fn patch<const N: usize>(
     dtb: &mut [u8],
@@ -279,11 +351,33 @@ mod hvf_tests {
         assert!(contains(timer.as_flattened()));
         // SPI cells are relative to INTID 32. The hardware receives the
         // full device interrupt ID, including the 32 private interrupts.
-        for irq in 48..=52u32 {
+        for irq in 48..=53u32 {
             let spi = [0, irq - 32, 4].map(u32::to_be_bytes);
             assert!(contains(spi.as_flattened()));
         }
         assert!(contains(b"loglevel=4 earlycon=pl011,"));
+    }
+
+    #[test]
+    fn playback_is_disabled_until_the_launcher_attaches_an_audio_output() {
+        for kind in [
+            Board::El1,
+            Board::El2,
+            #[cfg(host_kvm)]
+            Board::Kvm { v3: false },
+            #[cfg(host_kvm)]
+            Board::Kvm { v3: true },
+            Board::Hvf {
+                distributor_size: 0x10000,
+                redistributor_size: 32 << 20,
+            },
+        ] {
+            let mut dtb = board(kind, 128 << 20, 4096, false).unwrap();
+            assert!(dtb.windows(8).any(|p| p == b"disabled"));
+            enable_playback(&mut dtb).unwrap();
+            assert!(!dtb.windows(8).any(|p| p == b"disabled"));
+            assert!(enable_playback(&mut dtb).is_err());
+        }
     }
 
     #[test]

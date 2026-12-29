@@ -94,6 +94,7 @@ impl HostOperation {
     pub const CONTROL_GUEST: Self = Client.operation("control.guest");
     pub const CONTROL_LISTEN: Self = Client.operation("control.listen");
     pub const CONTROL_STDIO: Self = Client.operation("control.stdio");
+    pub const VNC_PASSWORD_READ: Self = Kakuji.operation("vnc.password.read");
     pub const GUI_LISTEN: Self = Client.operation("gui.listen");
     pub const PORT_LISTEN: Self = Client.operation("port.listen");
     pub const SESSION_CONNECT: Self = Kakuji.operation("session.connect");

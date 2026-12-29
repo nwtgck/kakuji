@@ -716,6 +716,29 @@ fn a_bound_system_word_retires_at_the_end_of_the_batch() {
 
 #[cfg(all(unix, not(kakuji_probe)))]
 #[test]
+fn display_without_a_playback_channel_needs_no_sound_device_or_timer() -> std::io::Result<()> {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let (display, _viewer) = UnixStream::pair()?;
+    let mut guest = cpu();
+    guest.console = Some(super::super::console::Console::new(
+        tempfile::tempfile()?,
+        false,
+        [false; 2],
+        false,
+        [Some(OwnedFd::from(display).into()), None, None],
+    ));
+    assert_eq!(guest.device(0x0a00_1104, 4, None).unwrap(), 5);
+    assert_eq!(guest.device(0x0a00_5008, 4, None).unwrap(), 0);
+    let idle = Duration::from_secs(1);
+    assert_eq!(guest.playback_timeout(idle), idle);
+    Ok(())
+}
+
+#[cfg(all(unix, not(kakuji_probe)))]
+#[test]
 fn unverified_boot_cannot_reach_virtio_devices() -> anyhow::Result<()> {
     use crate::image::Stream;
     use std::io::{Seek as _, Write as _};
@@ -726,6 +749,7 @@ fn unverified_boot_cannot_reach_virtio_devices() -> anyhow::Result<()> {
         0x0a00_2000,
         0x0a00_3000,
         0x0a00_4000,
+        0x0a00_5000,
     ] {
         let mut channel = tempfile::tempfile()?;
         let config = br#"{"Cmd":["sh"]}"#;

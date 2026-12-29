@@ -109,7 +109,7 @@ impl Transfer {
         if esr & (ISV | INVALID) != ISV
             || bytes > 4
             || !address.is_multiple_of(bytes as u64)
-            || !matches!(address, 0x0900_0000..=0x0900_0fff | 0x0a00_0000..=0x0a00_4fff)
+            || !matches!(address, 0x0900_0000..=0x0900_0fff | 0x0a00_0000..=0x0a00_5fff)
         {
             return None;
         }

@@ -89,12 +89,16 @@ concatenated in order. Local edits and untracked files have no effect.
 The source archive has its own digest. It packages the Linux source,
 selected portions of other submodules, MinGW-w64 sources, vendored Rust
 dependencies, GUI assets, notices and the generated kernel configuration.
+The workflow checks out wland separately. Its revision appears in
+`source.wland_commit` and in the archive's `REVISIONS` file.
 See [distribution licenses](licenses.md).
 
 ## How the workflow signs a build
 
 The [Build workflow](../../.github/workflows/build.yml) checks a shared
-inventory of Linux guest inputs before each platform build. The Linux
+inventory of Linux guest inputs before each platform build. This includes
+the Wayland relay (`guest.inputs_sha256.wlandr`) on all five targets.
+Only the Linux and macOS executables embed the relay. The Linux
 smoke tests check the running guest's kernel release and configuration
 against the build outputs. After the tests
 and Windows smoke checks pass, it assembles the manifest and checksums from

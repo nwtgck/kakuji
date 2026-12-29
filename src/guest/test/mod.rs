@@ -106,3 +106,82 @@ fn image_and_command_can_override_guest_defaults() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn gui_provides_an_absolute_socket_only_when_requested() {
+    for gui in [false, true] {
+        let launch = super::launch(
+            vec!["editor".into()],
+            vec![],
+            "/".into(),
+            String::new(),
+            Default::default(),
+            super::streams::TTY,
+            gui,
+        );
+        let fields = launch.split(|b| *b == 0).collect::<Vec<_>>();
+        assert_eq!(
+            fields.contains(&b"XDG_RUNTIME_DIR=/dev/kakuji-display".as_slice()),
+            gui
+        );
+        assert_eq!(
+            fields.contains(&b"WAYLAND_DISPLAY=/dev/kakuji-display/wayland-0".as_slice()),
+            gui
+        );
+        assert_eq!(
+            fields.contains(&b"XDG_SESSION_TYPE=wayland".as_slice()),
+            gui
+        );
+    }
+}
+
+#[test]
+fn gui_environment_respects_image_values_empty_values_and_removals() {
+    let mut config = super::EnvironmentConfig {
+        configured: vec![
+            "XDG_RUNTIME_DIR=/run/user/1000".into(),
+            "WAYLAND_DISPLAY=existing".into(),
+            "XDG_SESSION_TYPE=x11".into(),
+        ],
+        overrides: Default::default(),
+    };
+    config.configure_display();
+    assert_eq!(
+        config.configured,
+        [
+            "XDG_RUNTIME_DIR=/run/user/1000",
+            "WAYLAND_DISPLAY=existing",
+            "XDG_SESSION_TYPE=x11"
+        ]
+    );
+    assert_eq!(
+        guest_environment(
+            &config.configured,
+            false,
+            [
+                b"XDG_RUNTIME_DIR".as_slice(),
+                b"WAYLAND_DISPLAY=",
+                b"XDG_SESSION_TYPE=tty"
+            ]
+        ),
+        [b"WAYLAND_DISPLAY=".as_slice(), b"XDG_SESSION_TYPE=tty"]
+    );
+    config.configured = vec!["XDG_RUNTIME_DIR=/existing".into()];
+    config.configure_display();
+    assert_eq!(
+        config.configured,
+        [
+            "XDG_RUNTIME_DIR=/existing",
+            "WAYLAND_DISPLAY=/dev/kakuji-display/wayland-0",
+            "XDG_SESSION_TYPE=wayland"
+        ]
+    );
+    assert_eq!(
+        guest_environment(
+            &config.configured,
+            false,
+            [b"WAYLAND_DISPLAY".as_slice(), b"XDG_SESSION_TYPE"]
+        ),
+        [b"XDG_RUNTIME_DIR=/existing"]
+    );
+}

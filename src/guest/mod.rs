@@ -1,6 +1,7 @@
 #[cfg(unix)]
 pub(crate) mod account;
 pub(crate) mod diagnostic;
+mod display;
 #[cfg(unix)]
 pub(crate) mod layer;
 pub(crate) mod streams;
@@ -13,6 +14,21 @@ pub(crate) struct EnvironmentConfig {
 }
 
 impl EnvironmentConfig {
+    fn configure_display(&mut self) {
+        // An image can already have its own XDG_RUNTIME_DIR. A full path
+        // keeps the supplied display independent of that setting. Some
+        // clients select their display backend from the session type.
+        for (name, value) in [
+            ("XDG_RUNTIME_DIR=", display::RUNTIME_DIR),
+            ("WAYLAND_DISPLAY=", &display::socket_path()),
+            ("XDG_SESSION_TYPE=", "wayland"),
+        ] {
+            if !self.configured.iter().any(|s| s.starts_with(name)) {
+                self.configured.push(format!("{name}{value}"));
+            }
+        }
+    }
+
     pub(crate) fn resolve(&mut self, home: &str, tty: bool, control: bool) -> Environments<'_> {
         // Supply guest defaults before applying overrides. An explicit empty
         // value or a request to remove a variable must survive this step.
@@ -114,6 +130,7 @@ pub(crate) fn launch(
     user: String,
     overrides: crate::host::environment::GuestEnv,
     streams: [u8; 3],
+    gui: bool,
 ) -> Vec<u8> {
     let tty = streams == streams::TTY;
     let default_home = !env.iter().any(|x| x.starts_with("HOME="))
@@ -124,6 +141,9 @@ pub(crate) fn launch(
         configured: env,
         overrides,
     };
+    if gui {
+        config.configure_display();
+    }
     let env = config.resolve("", tty, false);
     let mut data = Vec::new();
     let mut push = |s: &[u8]| {

@@ -592,13 +592,99 @@ fn gui_and_unix_control_show_the_actual_host_endpoints() -> anyhow::Result<()> {
     ])?;
     let gui = &entries(&report, "gui.listen").next().unwrap()["target"];
     assert_eq!(gui["transport"], "tcp");
+    assert_eq!(gui["protocols"], json!(["http", "websocket"]));
     assert_eq!(gui["bind"], "127.0.0.1:0");
     assert_eq!(gui["clipboard"]["text"], "bidirectional");
+    assert_eq!(gui["audio"]["direction"], "guest_to_viewer");
+    assert_eq!(gui["audio"]["when"], "viewer_requests_playback");
     let control = &entries(&report, "control.listen").next().unwrap()["target"];
     assert_eq!(control["mode"], "0600");
     assert_eq!(control["remove_on_close"], true);
     #[cfg(target_os = "linux")]
     assert_eq!(control["chmod_via"], "/proc/self/fd");
+    Ok(())
+}
+
+#[test]
+fn display_size_and_density_leave_the_listener_permissions_unchanged() -> anyhow::Result<()> {
+    for endpoint in ["--gui", "--vnc"] {
+        let original = json_report(&["run", endpoint, "0", "app.tar"])?;
+        let fixed = json_report(&[
+            "run",
+            endpoint,
+            "0",
+            "--display-size",
+            "2560x1440",
+            "--display-density",
+            "2",
+            "app.tar",
+        ])?;
+        assert_eq!(fixed, original);
+    }
+    Ok(())
+}
+
+#[test]
+fn vnc_exposes_only_the_requested_display_listener() -> anyhow::Result<()> {
+    for (value, bind, automatic) in [
+        ("0", "127.0.0.1:0", true),
+        ("5900", "127.0.0.1:5900", false),
+        ("[::1]:0", "[::1]:0", true),
+        ("192.0.2.7:5901", "192.0.2.7:5901", false),
+    ] {
+        let args = ["run", "--vnc", value, "app.tar"];
+        let report = json_report(&args)?;
+        let mut listeners = entries(&report, "gui.listen");
+        let vnc = listeners.next().unwrap();
+        assert!(listeners.next().is_none());
+        assert_eq!(vnc["subject"], "client");
+        assert_eq!(vnc["reason"], "--vnc");
+        assert_eq!(
+            vnc["target"],
+            json!({
+                "bind": bind, "auto_port": automatic, "transport": "tcp",
+                "protocols": ["rfb"], "authentication": "none", "encryption": "none",
+            })
+        );
+        assert_eq!(entries(&report, "port.listen").count(), 0);
+        let outbound = entries(&report, "network.outbound").next().unwrap();
+        assert_eq!(outbound["target"]["protocols"], json!([]));
+        let text = preview("--show-policy", &args)?;
+        assert!(text.contains(&format!("Serve VNC on {bind}/tcp")));
+        assert_eq!(entries(&report, "vnc.password.read").count(), 0);
+        assert_eq!(text.contains("OS-assigned port"), automatic);
+        assert!(text.contains("without authentication or encryption"));
+        assert!(text.contains("No audio or clipboard sharing."));
+    }
+    Ok(())
+}
+
+#[test]
+fn vnc_password_preview_reports_a_launcher_read_without_opening_the_file() -> anyhow::Result<()> {
+    let args = [
+        "run",
+        "--vnc",
+        "0",
+        "--vnc-password-file",
+        "./missing",
+        "app.tar",
+    ];
+    let report = json_report(&args)?;
+    let mut grants = entries(&report, "vnc.password.read");
+    let grant = grants.next().unwrap();
+    assert!(grants.next().is_none());
+    assert_eq!(grant["subject"], "kakuji");
+    assert_eq!(grant["lifetime"], "setup");
+    assert_eq!(grant["reason"], "--vnc-password-file");
+    assert_eq!(grant["target"], json!({"path":"./missing"}));
+    let listener = entries(&report, "gui.listen").next().unwrap();
+    assert_eq!(listener["subject"], "client");
+    assert_eq!(listener["target"]["authentication"], "vnc");
+    assert_eq!(listener["target"]["encryption"], "none");
+    let text = preview("--show-policy", &args)?;
+    assert!(text.contains("./missing"));
+    assert!(text.contains("VNC password authentication"));
+    assert!(!text.contains("without authentication"));
     Ok(())
 }
 

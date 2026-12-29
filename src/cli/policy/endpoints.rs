@@ -1,7 +1,7 @@
 //! Describe the selected rules. No resolver, listener, or client is opened here.
 use super::{HostOperation, HostPolicyReport, display, path};
 use crate::control::{DirectEndpoint, Endpoint};
-use crate::host::{gui::GuiAddress, policy::AccelerationHostPolicy, policy::NetworkHostPolicy};
+use crate::host::policy::{AccelerationHostPolicy, GuiListenerHostPolicy, NetworkHostPolicy};
 use crate::network::{Direction, Forward, Host, NameScope, Transport};
 use serde_json::json;
 use std::io::{self, Write};
@@ -148,27 +148,70 @@ impl<W: Write> HostPolicyReport<W> {
         }
     }
 
-    pub(in crate::cli) fn gui(&mut self, address: &GuiAddress) -> io::Result<()> {
-        let bind = address.bind_address();
+    pub(in crate::cli) fn gui(
+        &mut self,
+        gui_host_policy: &GuiListenerHostPolicy,
+    ) -> io::Result<()> {
+        let bind = match gui_host_policy {
+            GuiListenerHostPolicy::Http(address) | GuiListenerHostPolicy::Vnc { address, .. } => {
+                address
+            }
+        };
         let automatic = if bind.port() == 0 {
             " (OS-assigned port)"
         } else {
             ""
         };
-        self.add(
-            HostOperation::GUI_LISTEN.at(
-                json!({
-                    "bind":bind, "auto_port":bind.port()==0, "transport":"tcp",
-                    "protocols":["http","websocket"],
-                    "clipboard":{"text":"bidirectional", "when":"browser_and_guest_support"},
-                }),
-                "--gui",
-                "run",
+        match gui_host_policy {
+            GuiListenerHostPolicy::Http(_) => self.add(
+                HostOperation::GUI_LISTEN.at(
+                    json!({
+                        "bind":bind, "auto_port":bind.port()==0, "transport":"tcp",
+                        "protocols":["http","websocket"],
+                        "audio":{"direction":"guest_to_viewer", "when":"viewer_requests_playback"},
+                        "clipboard":{"text":"bidirectional", "when":"browser_and_guest_support"},
+                    }),
+                    "--gui",
+                    "run",
+                ),
+                format_args!(
+                    "Serve the GUI on {bind}/tcp{automatic} over HTTP and WebSocket. Clients can view and control the guest and opt in to hearing its audio. The browser and guest can exchange clipboard text when both support it."
+                ),
             ),
-            format_args!(
-                "Serve the GUI on {bind}/tcp{automatic} over HTTP and WebSocket. Clients can view and control the guest. The browser and guest can exchange clipboard text when both support it."
-            ),
-        )
+            GuiListenerHostPolicy::Vnc { password_file, .. } => {
+                let (authentication, access) = match password_file {
+                    Some(file_host_policy) => {
+                        let source = file_host_policy.path();
+                        self.add(
+                            HostOperation::VNC_PASSWORD_READ.at(
+                                json!({"path": path(source)}),
+                                "--vnc-password-file",
+                                "setup",
+                            ),
+                            format_args!("Read the VNC password once from {}.", display(source)),
+                        )?;
+                        ("vnc", "with VNC password authentication and no encryption.")
+                    }
+                    None => (
+                        "none",
+                        "without authentication or encryption. Anyone who can connect can view and control the guest.",
+                    ),
+                };
+                self.add(
+                    HostOperation::GUI_LISTEN.at(
+                        json!({
+                            "bind":bind, "auto_port":bind.port()==0, "transport":"tcp",
+                            "protocols":["rfb"], "authentication":authentication, "encryption":"none",
+                        }),
+                        "--vnc",
+                        "run",
+                    ),
+                    format_args!(
+                        "Serve VNC on {bind}/tcp{automatic} {access} No audio or clipboard sharing."
+                    ),
+                )
+            }
+        }
     }
 
     pub(in crate::cli) fn control(&mut self, endpoint: &Endpoint) -> io::Result<()> {
