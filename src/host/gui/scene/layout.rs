@@ -164,6 +164,9 @@ impl Scene {
             let lower = minimized && !window.restoring;
             window.restoring = minimized;
             if lower {
+                // Minimizing dropped guest focus. Even if this is the last
+                // window, focus_top must send a fresh enter after restoring it.
+                self.unfocus_window(id, out);
                 call(out, Call::SetMinimized, &[id.conn, id.surface, 0]);
                 self.windows[..=i].rotate_right(1);
             }

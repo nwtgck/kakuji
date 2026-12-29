@@ -12,10 +12,13 @@ export class Clipboard {
     this.display = display;
     this.notice = notice;
     this.nextId = 0;
+    this.writes = 0;
   }
 
   reset() {
     this.pasteKey = null;
+    // Drop the authority to write a late reply. Keep the unfinished-copy
+    // marker across focus changes so paste cannot silently use older text.
     this.copy = null;
   }
 
@@ -23,8 +26,22 @@ export class Clipboard {
   // Never issue a guest paste on a timer, keyup, or failed transfer. It
   // would paste the previous content, potentially into a different app.
   waitForPaste(chord) {
+    // Ctrl+C alone may just interrupt a terminal. A matching selection
+    // offer tells us there is actually a copy in flight. Until its bytes
+    // reach the browser, a native paste would supply the preceding text.
+    if (this.copy && performance.now() > this.copy.until) this.copy = null;
+    if (this.writes || this.copy?.id !== undefined) {
+      this.notice("Copy in progress. Try pasting again.");
+      return false;
+    }
     this.copy = null;
+    if (this.unfinished) {
+      this.unfinished = null;
+      this.notice("Copy did not finish. Check your clipboard before pasting again.");
+      return false;
+    }
     this.pasteKey = chord;
+    return true;
   }
 
   cancelPaste() {
@@ -77,23 +94,30 @@ export class Clipboard {
       this.nextId = (this.nextId + 1) >>> 0;
       request.id = this.nextId;
       this.copy = request;
-      this.display.readSelection(mime, request.id);
+      this.unfinished = request;
+      if (!this.display.readSelection(mime, request.id)) {
+        this.copy = null;
+        this.notice("Could not copy guest text to the browser.");
+      }
     } else if (event.type === "selection-data" && event.id === request.id) {
       this.copy = null;
       if (event.status !== 0 || event.data.length > maxText) {
         this.notice("Could not copy guest text to the browser.");
         return;
       }
-      try {
-        const text = decoder.decode(event.data);
-        navigator.clipboard.writeText(text).catch(() => this.copyDenied());
-      } catch {
-        this.copyDenied();
-      }
+      this.writeText(request, event.data);
     }
   }
 
-  copyDenied() {
-    this.notice("Browser copy unavailable. Use Paste in the guest app.");
+  async writeText(request, data) {
+    ++this.writes;
+    try {
+      await navigator.clipboard.writeText(decoder.decode(data));
+      if (this.unfinished === request) this.unfinished = null;
+    } catch {
+      this.notice("Browser copy unavailable. Use Paste in the guest app.");
+    } finally {
+      --this.writes;
+    }
   }
 }

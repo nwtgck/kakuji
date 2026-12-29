@@ -152,6 +152,7 @@ fn parent_first_geometry_and_destroy() -> io::Result<()> {
     root.view = (1, 1);
     root.scale = 2;
     let mut menu = window(2, POPUP);
+    menu.popup_grabbed = true;
     menu.parent = Some(top.clone());
     menu.position = (14, 16);
     menu.geometry = (2, 5);
@@ -170,7 +171,7 @@ fn parent_first_geometry_and_destroy() -> io::Result<()> {
     viewer.replay = true;
     for fields in [
         [2, 3, 1, 2, 1, 1, 0, 3, 0, 0, 0, 0],
-        [2, 2, 4, 1, 0, 0, 0, 3, 3, 21, 18, 0],
+        [2, 2, 4, 1, 0, 0, 0x10, 3, 3, 21, 18, 0],
         [2, 1, 2, 1, 0, 0, 0, 3, 2, 20, 22, -2],
     ] {
         assert!(viewer.pack(&mut session)?);

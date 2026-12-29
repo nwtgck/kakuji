@@ -200,17 +200,21 @@ test("Ctrl+Shift+V, Shift+Insert and Command+V preserve the intended Linux short
     [29, 42, 47, -47, -29, 110, -110, -42, 125, -125, 29, 47, -47, -29, 125, -125]);
 });
 
-test("only a requested copy reaches the browser and stale replies cannot follow focus", t => {
-  const { key, by, input } = fixture(t);
-  const navigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
-  const writes = [];
+function browserClipboard(t, writeText) {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "navigator");
   Object.defineProperty(globalThis, "navigator", {
-    configurable: true, value: { clipboard: { writeText: async value => writes.push(value) } },
+    configurable: true, value: { clipboard: { writeText } },
   });
   t.after(() => {
-    if (navigator) Object.defineProperty(globalThis, "navigator", navigator);
+    if (original) Object.defineProperty(globalThis, "navigator", original);
     else delete globalThis.navigator;
   });
+}
+
+test("only a requested copy reaches the browser and stale replies cannot follow focus", t => {
+  const { key, by, input } = fixture(t);
+  const writes = [];
+  browserClipboard(t, async value => writes.push(value));
   const offer = { type: "selection", conn: 1, mimes: ["image/png", "text/plain"] };
   const data = new TextEncoder().encode("日本");
   input.handle(offer);
@@ -248,6 +252,44 @@ test("enter preserves physical motion but clicks and window placement never dupl
   root.send("pointerup", { buttons: 0, clientX: 110, clientY: 30 });
   assert.equal(by("pointerEnter").length, 3);
   assert.equal(by("pointerMotion").length, 2);
+});
+
+test("closing a hovered popup enters the newly exposed surface after layout", t => {
+  const { input, root, windows, calls } = fixture(t);
+  windows.hit = () => ({ conn: 1, surface: 8, x: 4, y: 3 });
+  root.send("pointermove");
+  calls.length = 0;
+  input.handle({ type: "destroy", conn: 1, surface: 8 });
+  assert.deepEqual(calls, [["pointerLeave", 1]]);
+  windows.hit = (x, y) => ({ ...first, x: x - 2, y: y - 8 });
+  input.layoutChanged();
+  input.layoutChanged();
+  assert.deepEqual(calls, [["pointerLeave", 1], ["pointerEnter", 1, 11, 19, 10]]);
+  input.handle({ type: "disconnect", conn: 1 });
+  windows.hit = () => ({ ...second, x: 5, y: 4 });
+  input.layoutChanged();
+  assert.deepEqual(calls.at(-1), ["pointerEnter", 2, 22, 5, 4]);
+});
+
+test("a removed grab or a pointer leaving the page cannot enter a new surface", t => {
+  const { input, root, windows, calls, by } = fixture(t);
+  for (const reason of ["press", "leave", "hidden", "blur"]) {
+    windows.hit = () => ({ ...first, x: 10, y: 8 });
+    root.send("pointermove");
+    if (reason === "press") root.send("pointerdown", { buttons: 1 });
+    calls.length = 0;
+    if (reason === "leave") root.send("pointerleave");
+    if (reason === "blur") window.send("blur");
+    document.hidden = reason === "hidden";
+    input.handle({ type: "destroy", ...first });
+    windows.hit = () => ({ ...second, x: 10, y: 8 });
+    input.layoutChanged();
+    document.hidden = false;
+    input.layoutChanged();
+    assert.equal(by("pointerEnter").length, 0, reason);
+    assert.deepEqual(by("pointerButton").map(call => [call[1], call[4]]),
+      reason === "press" ? [[1, false]] : [], reason);
+  }
 });
 
 test("an implicit grab retains local motion and button order, then enters the next client", t => {
@@ -335,4 +377,243 @@ test("pointer lock waits for a click and browser confirmation; disposal releases
   root.send("pointerdown", { buttons: 1 });
   assert.equal(by("pointerButton").length, 2);
   assert.deepEqual(by("key").at(-1).slice(3), [97, false]);
+});
+
+test("Ctrl+Insert copies on an explicit gesture and paste waits for both transfers", async t => {
+  const { input, key, paste, by, notices } = fixture(t);
+  const writes = [];
+  let finish;
+  browserClipboard(t, text => new Promise(resolve => {
+    writes.push(text);
+    finish = resolve;
+  }));
+  const offer = { type: "selection", conn: 1, mimes: ["text/plain"] };
+  const data = new TextEncoder().encode("current");
+  key("Insert", true, { ctrlKey: true, isTrusted: false });
+  input.handle(offer);
+  assert.equal(by("readSelection").length, 0);
+  key("ControlLeft", true);
+  key("Insert", true, { ctrlKey: true, isTrusted: true });
+  key("Insert", false);
+  key("ControlLeft", false);
+  assert.deepEqual(by("key").slice(-4).map(([, , , code, down]) => down ? code : -code),
+    [29, 110, -110, -29]);
+  input.handle(offer);
+  assert.deepEqual(by("readSelection"), [["readSelection", "text/plain", 1]]);
+  const pending = () => {
+    const count = by("key").length;
+    assert(key("Insert", true, { shiftKey: true }).prevented);
+    paste("previous");
+    key("Insert", false);
+    assert.equal(by("key").length, count);
+    assert.equal(by("setSelection").length, 0);
+  };
+  pending();
+  input.handle({ type: "selection-data", id: 1, status: 0, data });
+  assert.deepEqual(writes, ["current"]);
+  pending();
+  finish();
+  await Promise.resolve();
+  assert(!key("Insert", true, { shiftKey: true }).prevented);
+  paste("current");
+  assert.equal(by("setSelection").length, 1);
+  assert.deepEqual(by("setSelection")[0][1][0].data, data);
+  assert.equal(notices.length, 2);
+});
+
+test("Ctrl+C without a guest selection leaves terminal paste available", t => {
+  const { input, key, paste, by, notices } = fixture(t);
+  key("ControlLeft", true);
+  key("KeyC", true, { ctrlKey: true, isTrusted: true });
+  key("KeyC", false);
+  assert(!key("KeyV", true, { ctrlKey: true }).prevented);
+  paste("next command");
+  input.handle({ type: "selection", conn: 1, mimes: ["text/plain"] });
+  key("ControlLeft", false);
+  assert.equal(by("setSelection").length, 1);
+  assert.equal(by("readSelection").length, 0);
+  assert.equal(notices.length, 0);
+});
+
+test("an interrupted copy warns once, even across surfaces of the same client", async t => {
+  const { input, key, paste, by, notices } = fixture(t);
+  const writes = [];
+  browserClipboard(t, async text => writes.push(text));
+  const begin = conn => {
+    key("KeyC", true, { ctrlKey: true, isTrusted: true });
+    input.handle({ type: "selection", conn, mimes: ["text/plain"] });
+  };
+  const reply = (id, value) => input.handle({
+    type: "selection-data", id, status: 0, data: new TextEncoder().encode(value),
+  });
+  const other = { conn: first.conn, surface: 33 };
+  begin(1);
+  input.focusChanged(first, other);
+  assert(key("KeyV", true, { ctrlKey: true }).prevented);
+  paste("stale");
+  reply(1, "late");
+  assert.deepEqual(writes, []);
+  assert.equal(by("setSelection").length, 0);
+  assert.equal(notices.length, 1);
+  assert(!key("KeyV", true, { ctrlKey: true }).prevented);
+  paste("checked");
+  assert.equal(by("setSelection").length, 1);
+
+  begin(1);
+  input.focusChanged(other, second);
+  begin(2);
+  reply(2, "late again");
+  reply(3, "latest");
+  await Promise.resolve();
+  assert.deepEqual(writes, ["latest"]);
+  assert(!key("KeyV", true, { ctrlKey: true }).prevented);
+  paste("latest");
+  assert.equal(by("setSelection").length, 2);
+  assert.equal(notices.length, 1);
+});
+
+test("a denied clipboard write cannot silently paste previous text", async t => {
+  const { input, key, paste, by } = fixture(t);
+  browserClipboard(t, async () => { throw new Error("denied"); });
+  key("KeyX", true, { metaKey: true, isTrusted: true });
+  input.handle({ type: "selection", conn: 1, mimes: ["text/plain"] });
+  input.handle({ type: "selection-data", id: 1, status: 0, data: new TextEncoder().encode("cut") });
+  await Promise.resolve();
+  assert(key("KeyV", true, { metaKey: true }).prevented);
+  paste("old");
+  assert.equal(by("setSelection").length, 0);
+  assert(!key("KeyV", true, { metaKey: true }).prevented);
+});
+
+test("a held modifier follows a window switch only on confirmation by the next event", t => {
+  const { input, root, key, by } = fixture(t);
+  const keys = () => by("key").map(([, conn, , code, down]) => [conn, down ? code : -code]);
+  key("ControlRight", true);
+  input.focusChanged(first, second);
+  assert.deepEqual(keys(), [[1, 97], [1, -97]]);
+  key("KeyS", true, { ctrlKey: true });
+  key("KeyS", false, { ctrlKey: true });
+  key("ControlRight", false);
+  assert.deepEqual(keys().slice(2), [[2, 97], [2, 31], [2, -31], [2, -97]]);
+
+  key("ShiftLeft", true);
+  root.send("pointerdown", { shiftKey: true, buttons: 1 });
+  root.send("pointerup", { shiftKey: true, buttons: 0 });
+  key("KeyA", true, { shiftKey: true });
+  key("KeyA", false, { shiftKey: true });
+  key("ShiftLeft", false);
+  assert.deepEqual(keys().slice(-6), [[2, 42], [2, -42], [1, 42], [1, 30], [1, -30], [1, -42]]);
+});
+
+test("released, unconfirmed and blurred modifiers do not leak into another window", t => {
+  const { input, key, by } = fixture(t);
+  key("ControlLeft", true);
+  key("AltLeft", true);
+  input.focusChanged(first, second);
+  key("AltLeft", false);
+  key("KeyA", true);
+  key("KeyA", false);
+  assert.deepEqual(by("key").filter(([, conn]) => conn === 2).map(c => c[3]), [30, 30]);
+  key("MetaLeft", true);
+  input.focusChanged(second, first);
+  window.send("blur");
+  window.send("focus");
+  key("KeyA", true, { metaKey: true });
+  key("KeyA", false);
+  assert.equal(by("key").filter(c => c[3] === 125).length, 2);
+});
+
+test("closing a dialog or exiting a guest app preserves a confirmed Ctrl+A", t => {
+  const { input, key, calls } = fixture(t);
+  for (const [type, next] of [
+    ["destroy", { conn: 1, surface: 33 }], ["destroy", second], ["disconnect", second],
+  ]) {
+    input.focusChanged(null, first);
+    key("ControlLeft", true);
+    key("Enter", true, { ctrlKey: true });
+    key("Enter", false, { ctrlKey: true });
+    calls.length = 0;
+    input.handle({ type, ...first });
+    input.focusChanged(first, next);
+    key("KeyA", true, { ctrlKey: true });
+    key("KeyA", false, { ctrlKey: true });
+    key("ControlLeft", false);
+    assert.deepEqual(calls.map(call =>
+      call[0] === "key" ? [call[1], call[4] ? call[3] : -call[3]] : call), [
+      [1, -29], ["keyboardLeave", 1], ["keyboardEnter", next.conn, next.surface],
+      [next.conn, 29], [next.conn, 30], [next.conn, -30], [next.conn, -29],
+    ]);
+  }
+});
+
+test("release, blur, hiding or ending the browser session forgets held modifiers", t => {
+  const { input, key, calls, by } = fixture(t);
+  for (const interrupt of [
+    () => key("ControlLeft", false),
+    () => window.send("blur"),
+    () => {
+      document.hidden = true;
+      document.send("visibilitychange");
+      document.hidden = false;
+    },
+    () => input.release(),
+  ]) {
+    input.focusChanged(null, first);
+    key("ControlLeft", true);
+    input.handle({ type: "destroy", ...first });
+    interrupt();
+    input.focusChanged(first, second);
+    calls.length = 0;
+    key("KeyA", true, { ctrlKey: true });
+    key("KeyA", false);
+    assert.deepEqual(by("key").map(c => c[3]), [30, 30]);
+  }
+});
+
+test("a cancelled touch sequence cannot turn a remaining finger into a pointer", t => {
+  const { input, root, by } = fixture(t);
+  input.handle({ type: "touch-bound", conn: 1, bound: true });
+  const a = { pointerType: "touch", pointerId: 21 };
+  const b = { pointerType: "touch", pointerId: 22, isPrimary: false };
+  root.send("pointerdown", a);
+  root.send("pointerdown", b);
+  root.send("pointercancel", b);
+  root.send("pointermove", a);
+  root.send("pointerup", a);
+  assert.deepEqual(by("touchCancel"), [["touchCancel", 1]]);
+  assert.equal(by("pointerEnter").length, 0);
+  assert.equal(by("pointerMotion").length, 0);
+  assert.equal(input.press(), null);
+
+  input.handle({ type: "touch-bound", conn: 1, bound: false });
+  root.send("pointerdown", { ...a, buttons: 1 });
+  root.send("pointermove", { ...a, buttons: 1, clientX: 32 });
+  root.send("pointerup", { ...a, buttons: 0, clientX: 32 });
+  assert.equal(by("pointerMotion").length, 1);
+  assert.deepEqual(by("pointerButton").map(c => c.slice(3)), [[272, true], [272, false]]);
+});
+
+test("a press consumed by a popup grab leaves no button or touch for the next client", t => {
+  const { input, root, windows, by } = fixture(t);
+  input.handle({ type: "touch-bound", conn: 2, bound: true });
+  const press = pointerType => {
+    const event = { pointerType, clientX: 120, buttons: 1 };
+    root.send("pointerdown", event);
+    root.send("pointermove", event);
+    root.send("pointerup", { ...event, buttons: 0 });
+    assert.equal(input.press(), null);
+  };
+  const activate = windows.activate;
+  windows.activate = () => false;
+  press("mouse");
+  press("touch");
+  for (const name of ["pointerButton", "touchDown", "touchMotion", "touchUp"]) {
+    assert.equal(by(name).length, 0);
+  }
+  windows.activate = activate;
+  press("mouse");
+  press("touch");
+  assert.deepEqual(by("pointerButton").map(c => [c[1], c[4]]), [[2, true], [2, false]]);
+  assert.equal(by("touchDown").length, 1);
+  assert.equal(by("touchUp").length, 1);
 });

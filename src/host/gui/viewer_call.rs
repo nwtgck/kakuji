@@ -3,7 +3,7 @@
 #[path = "../../guest/display_call.rs"]
 mod display_call;
 
-pub(super) use display_call::{CALL, Call};
+pub(super) use display_call::{CALL, Call, POPUP_GRABBED};
 
 pub(super) fn call(out: &mut Vec<u8>, op: Call, words: &[u32]) {
     let bytes = words.len() as u32 * 4;

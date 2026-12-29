@@ -246,12 +246,13 @@ impl Viewer {
                 };
                 let rest = &data[8..];
                 if op == POPUP_DISMISS {
-                    if let Some(w) = s.windows.get(&id)
+                    if let Some(w) = s.windows.get_mut(&id)
                         && w.kind == Some(POPUP)
                         && let Some(role) = &w.role
                         && h.object_info(role.clone()).is_ok()
                     {
                         emit(h, role, "popup_done", vec![])?;
+                        w.popup_grabbed = false;
                     }
                     return Ok(());
                 }

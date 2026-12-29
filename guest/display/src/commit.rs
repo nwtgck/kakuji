@@ -328,6 +328,7 @@ impl Session {
                 let w = self.window(id)?;
                 w.frame = Frame::default();
                 w.configured = false;
+                w.popup_grabbed = false;
                 self.seat.unmap(h, id);
                 if !first {
                     self.output.surface(h, id, false)?;

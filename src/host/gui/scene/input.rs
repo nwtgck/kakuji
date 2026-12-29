@@ -1,7 +1,7 @@
 //! Keyboard focus belongs to a top-level. Pointer focus can target an
 //! individual child and remains captured during a button drag.
 use super::{DisplayMode, Id, Layer, Role, Scene};
-use crate::host::gui::viewer_call::{Call, call};
+use crate::host::gui::viewer_call::{Call, POPUP_GRABBED, call};
 
 #[derive(Default)]
 pub(super) struct Seat {
@@ -9,7 +9,11 @@ pub(super) struct Seat {
     keys: Vec<HeldKey>,
     pointer: Option<Pointer>,
     hover: Option<Id>,
+    // Last 24.8 coordinates delivered to the hovered surface. Its origin or
+    // viewport can change without a physical pointer event.
+    local: (i32, i32),
     buttons: u8,
+    dismissing: bool,
     grab: Option<Grab>,
 }
 
@@ -81,13 +85,29 @@ impl Seat {
     pub(super) fn forget(&mut self, id: Id) {
         if self.keyboard == Some(id) {
             self.keyboard = None;
-            self.keys.clear();
+            // A Wayland client disconnected while the viewer is still here.
+            // The old target cannot receive releases, but physical keys may
+            // still be held until the viewer sends their matching key-up.
+            for key in &mut self.keys {
+                key.delivered = false;
+            }
         }
         if self.hover == Some(id) {
             self.hover = None;
         }
         if self.grab.is_some_and(|g| g.id == id) {
             self.grab = None;
+        }
+    }
+
+    // Restore held modifiers on the first click or keystroke that uses
+    // them. A focus change alone (e.g. Alt+Tab) must not press keys.
+    fn restore_modifiers(&mut self, conn: u32, time: u32, out: &mut Vec<u8>) {
+        for key in &mut self.keys {
+            if !key.delivered && modifier(key.code) {
+                call(out, Call::Key, &[conn, time, key.code, 1]);
+                key.delivered = true;
+            }
         }
     }
 }
@@ -106,14 +126,18 @@ impl Scene {
         }
     }
 
+    pub(super) fn unfocus_window(&mut self, id: Id, out: &mut Vec<u8>) {
+        if self.seat.keyboard == Some(id) {
+            self.leave_keyboard(out);
+        }
+    }
+
     pub(super) fn leave_destroyed(&mut self, id: Id, out: &mut Vec<u8>) {
         if self.seat.hover == Some(id) {
             self.pointer_buttons(0, self.time(), out);
             call(out, Call::PointerLeave, &[id.conn]);
         }
-        if self.seat.keyboard == Some(id) {
-            self.leave_keyboard(out);
-        }
+        self.unfocus_window(id, out);
     }
 
     pub(super) fn focus_top(&mut self, out: &mut Vec<u8>) {
@@ -131,7 +155,7 @@ impl Scene {
     // Handle Alt+Tab only when a second window can actually be reached.
     // Reserve neither AltGr nor combinations with Control or other keys.
     fn cycle_windows(&mut self, out: &mut Vec<u8>) -> bool {
-        if self.windows.len() < 2 || self.seat.buttons != 0 {
+        if self.windows.len() < 2 || self.seat.buttons != 0 || self.seat.dismissing {
             return false;
         }
         let (mut alt, mut reverse) = (false, false);
@@ -184,81 +208,125 @@ impl Scene {
         let Some(id) = self.seat.keyboard else {
             return;
         };
-        // A release on its own belongs to the previous window. Only if the
-        // viewer actually types with a still-held modifier should the newly
-        // focused client receive it (e.g. Shift+click, then uppercase A).
         if down && !modifier(code) {
-            for key in held {
-                if !key.delivered && modifier(key.code) {
-                    call(commands, Call::Key, &[id.conn, time, key.code, 1]);
-                    key.delivered = true;
-                }
-            }
+            self.seat.restore_modifiers(id.conn, time, commands);
         }
         call(commands, Call::Key, &[id.conn, time, code, u32::from(down)]);
     }
 
     pub(super) fn track_pointer(&mut self, out: &mut Vec<u8>) {
-        let Some(pointer) = self.seat.pointer else {
-            return;
+        // The compositor owns motion while it is moving a window.
+        if self.seat.grab.is_none()
+            && let Some(pointer) = self.seat.pointer
+        {
+            self.update_pointer(pointer, pointer, out);
+        }
+    }
+
+    fn update_pointer(&mut self, previous: Pointer, pointer: Pointer, out: &mut Vec<u8>) {
+        // During a button drag only the pressed surface receives updates.
+        let target = if self.seat.buttons != 0 {
+            let Some(layer) = self.layers.iter().find(|l| Some(l.id) == self.seat.hover) else {
+                // A destroyed target must not pass a held button to another client.
+                return;
+            };
+            Some((layer, pointer.local(layer)))
+        } else {
+            self.layers.iter().rev().find_map(|layer| {
+                if !layer.pixels.contains(pointer.x, pointer.y) {
+                    return None;
+                }
+                let (x, y) = pointer.local(layer);
+                let hit = self.surfaces[&layer.id]
+                    .input
+                    .as_ref()
+                    .is_none_or(|areas| areas.iter().any(|r| r.contains(x / 256, y / 256)));
+                hit.then_some((layer, (x, y)))
+            })
         };
-        // A destroyed target must not pass a held button on to another client.
-        if self.seat.buttons != 0 {
-            return;
-        }
-        let target = self.layers.iter().rev().find_map(|layer| {
-            if !layer.pixels.contains(pointer.x, pointer.y) {
-                return None;
-            }
-            let (x, y) = pointer.local(layer);
-            let hit = self.surfaces[&layer.id]
-                .input
-                .as_ref()
-                .is_none_or(|areas| areas.iter().any(|r| r.contains(x / 256, y / 256)));
-            hit.then_some((layer.id, x, y))
-        });
-        if target.map(|(id, _, _)| id) == self.seat.hover {
-            return;
-        }
-        if let Some(old) = self.seat.hover.take() {
+        let next = target.map(|(layer, _)| layer.id);
+        let changed = next != self.seat.hover;
+        if changed && let Some(old) = self.seat.hover {
             call(out, Call::PointerLeave, &[old.conn]);
         }
-        if let Some((id, x, y)) = target {
-            self.seat.hover = Some(id);
+        self.seat.hover = next;
+        let Some((layer, (x, y))) = target else {
+            return;
+        };
+        if changed {
             call(
                 out,
                 Call::PointerEnter,
-                &[id.conn, id.surface, x as u32, y as u32],
+                &[layer.id.conn, layer.id.surface, x as u32, y as u32],
+            );
+        }
+        // Enter already establishes the new location. On the same surface,
+        // refresh changed coordinates before the next button, with zero
+        // relative motion if only the surface moved.
+        let relocated = !changed && self.seat.local != (x, y);
+        self.seat.local = (x, y);
+        if previous != pointer || relocated {
+            let (last_x, last_y) = previous.local(layer);
+            let dx = (x - last_x) as u32;
+            let dy = (y - last_y) as u32;
+            let elapsed = self.epoch.elapsed();
+            let micros = (elapsed.as_micros() as f64).to_bits();
+            call(
+                out,
+                Call::PointerMotion,
+                &[
+                    layer.id.conn,
+                    elapsed.as_millis() as u32,
+                    x as u32,
+                    y as u32,
+                    dx,
+                    dy,
+                    dx,
+                    dy,
+                    micros as u32,
+                    (micros >> 32) as u32,
+                ],
             );
         }
     }
 
-    fn dismiss_popups(&self, target: Option<Id>, out: &mut Vec<u8>) {
-        // Dismiss from leaf to parent. Keep the target popup and its parents.
-        let mut keep = target;
+    fn dismiss_popups(&self, keep_conn: Option<u32>, out: &mut Vec<u8>) -> bool {
+        // Even with xdg_popup.grab, the owner receives pointer events on
+        // all its own surfaces and decides when to dismiss its popups.
+        let mut grabbed = false;
         for layer in self.layers.iter().rev() {
-            let p = &self.surfaces[&layer.id].placement;
-            if keep == Some(layer.id) {
-                keep = Some(layer.id.sibling(p.parent));
-            } else if p.role == Role::Popup {
+            if keep_conn == Some(layer.id.conn) {
+                continue;
+            }
+            let placement = &self.surfaces[&layer.id].placement;
+            if placement.role == Role::Popup {
                 call(out, Call::PopupDismiss, &[layer.id.conn, layer.id.surface]);
+                grabbed |= placement.state & POPUP_GRABBED != 0;
             }
         }
+        grabbed
     }
 
     fn press(&mut self, out: &mut Vec<u8>) {
         let target = self.seat.hover;
-        self.dismiss_popups(target, out);
+        if self.dismiss_popups(target.map(|id| id.conn), out) {
+            self.seat.dismissing = true;
+            return;
+        }
         let Some(layer) = self.layers.iter().find(|l| Some(l.id) == target) else {
             return;
         };
-        if let Some(i) = self.windows.iter().position(|w| w.id == layer.root)
+        let root = layer.root;
+        if let Some(i) = self.windows.iter().position(|w| w.id == root)
             && i + 1 < self.windows.len()
         {
             let window = self.windows.remove(i);
             self.windows.push(window);
             self.arrange();
             self.focus_top(out);
+        }
+        if self.seat.keyboard == Some(root) {
+            self.seat.restore_modifiers(root.conn, self.time(), out);
         }
     }
 
@@ -275,45 +343,28 @@ impl Scene {
         };
         let buttons = buttons & 7;
         let previous = self.seat.pointer.replace(pointer).unwrap_or(pointer);
-        let time = self.time();
-        self.track_pointer(commands);
-        if previous != pointer {
-            if let Some(grab) = self.seat.grab {
-                // Measure from the press, so several subpixel steps add up.
-                let (dx, dy) = pointer.drag_from(grab.pointer, self.mode);
-                if (dx, dy) != previous.drag_from(grab.pointer, self.mode) {
-                    self.move_window(grab, dx, dy, commands);
-                }
-            } else if let Some(layer) = self.layers.iter().find(|l| Some(l.id) == self.seat.hover) {
-                let (local_x, local_y) = pointer.local(layer);
-                let (last_x, last_y) = previous.local(layer);
-                let dx = (local_x - last_x) as u32;
-                let dy = (local_y - last_y) as u32;
-                let micros = (self.epoch.elapsed().as_micros() as f64).to_bits();
-                call(
-                    commands,
-                    Call::PointerMotion,
-                    &[
-                        layer.id.conn,
-                        time,
-                        local_x as u32,
-                        local_y as u32,
-                        dx,
-                        dy,
-                        dx,
-                        dy,
-                        micros as u32,
-                        (micros >> 32) as u32,
-                    ],
-                );
+        if let Some(grab) = self.seat.grab {
+            // Measure from the press, so several subpixel steps add up.
+            let (dx, dy) = pointer.drag_from(grab.pointer, self.mode);
+            if (dx, dy) != previous.drag_from(grab.pointer, self.mode) {
+                self.move_window(grab, dx, dy, commands);
             }
+        } else {
+            self.update_pointer(previous, pointer, commands);
         }
-        if self.seat.buttons == 0 && buttons != 0 {
+        if !self.seat.dismissing && self.seat.buttons == 0 && buttons != 0 {
             self.press(commands);
         }
-        self.pointer_buttons(buttons, time, commands);
+        // RFB sends the whole button mask. Don't deliver an orphan release
+        // or a second button of a consumed press to another client.
+        if self.seat.dismissing {
+            self.seat.dismissing = buttons != 0;
+            return;
+        }
+        self.pointer_buttons(buttons, self.time(), commands);
+        let released = self.seat.buttons != 0 && buttons == 0;
         self.seat.buttons = buttons;
-        if buttons == 0 {
+        if released {
             self.seat.grab = None;
             self.track_pointer(commands);
         }
@@ -339,6 +390,9 @@ impl Scene {
         vertical: i32,
         commands: &mut Vec<u8>,
     ) {
+        if self.seat.dismissing {
+            return;
+        }
         let Some(id) = self.seat.hover else { return };
         for (axis, delta) in [(0, vertical), (1, horizontal)] {
             if delta != 0 {

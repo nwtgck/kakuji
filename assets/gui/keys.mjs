@@ -35,12 +35,19 @@ const encoder = new TextEncoder();
 const ctrl = codes.get("ControlLeft");
 const shift = codes.get("ShiftLeft");
 const metaKeys = [codes.get("MetaLeft"), codes.get("MetaRight")];
-const modifiers = new Set([...metaKeys, ctrl, shift, codes.get("AltLeft"),
-  codes.get("AltRight"), codes.get("ControlRight"), codes.get("ShiftRight")]);
+const modifiers = new Map([
+  [ctrl, "ctrlKey"], [codes.get("ControlRight"), "ctrlKey"],
+  [shift, "shiftKey"], [codes.get("ShiftRight"), "shiftKey"],
+  [codes.get("AltLeft"), "altKey"], [codes.get("AltRight"), "altKey"],
+  [metaKeys[0], "metaKey"], [metaKeys[1], "metaKey"],
+]);
 
 function shortcut(event) {
   if (event.altKey) return;
-  if (event.code === "Insert" && event.shiftKey && !event.ctrlKey && !event.metaKey) return "paste";
+  if (event.code === "Insert" && !event.metaKey) {
+    if (event.shiftKey && !event.ctrlKey) return "paste";
+    if (event.ctrlKey && !event.shiftKey) return "copy";
+  }
   if (!event.ctrlKey && !event.metaKey) return;
   if (event.code === "KeyV") return "paste";
   if (event.code === "KeyC" || event.code === "KeyX") return "copy";
@@ -53,6 +60,7 @@ export class Keys {
     this.windows = windows;
     this.clipboard = new Clipboard(display, notice);
     this.held = new Set();
+    this.pendingModifiers = new Set();
     this.metaChord = new Set();
     this.focus = null;
     const on = (type, fn) => keyboard.addEventListener(type, fn, { signal });
@@ -87,20 +95,45 @@ export class Keys {
   }
 
   setFocus(next) {
-    if (this.focus?.conn === next?.conn && this.focus?.surface === next?.surface) return;
-    if (this.focus) {
-      const now = performance.now();
-      for (const code of this.held) this.display.key(this.focus.conn, now, code, false);
-      this.held.clear();
-      this.metaChord.clear();
-      this.clipboard.reset();
-      this.composing = false;
-      this.field = null;
-      this.keyboard.value = "";
-      this.display.keyboardLeave(this.focus.conn);
-    }
+    if (next && this.focus?.conn === next.conn && this.focus.surface === next.surface) return;
+    this.leaveSurface();
     this.focus = next;
     if (next) this.display.keyboardEnter(next.conn, next.surface);
+    else this.pendingModifiers.clear();
+  }
+
+  // When a dialog closes, its surface is destroyed before the window
+  // manager chooses the next target. Drop the old focus immediately.
+  leaveSurface() {
+    if (!this.focus) return;
+    const { conn } = this.focus;
+    const now = performance.now();
+    for (const code of this.held) {
+      if (modifiers.has(code)) this.pendingModifiers.add(code);
+      this.display.key(conn, now, code, false);
+    }
+    this.held.clear();
+    this.metaChord.clear();
+    this.clipboard.reset();
+    this.composing = false;
+    this.field = null;
+    this.keyboard.value = "";
+    this.display.keyboardLeave(conn);
+    this.focus = null;
+  }
+
+  // A window switch releases every key in the old window. Only restore
+  // modifiers we saw go down and the next physical event confirms are
+  // still held. A browser blur forgets them all.
+  resumeModifiers(event) {
+    if (!this.focus || !this.pendingModifiers.size) return;
+    for (const code of this.pendingModifiers) {
+      if (code !== codes.get(event.code) && event[modifiers.get(code)]) {
+        this.held.add(code);
+        this.display.key(this.focus.conn, event.timeStamp, code, true);
+      }
+    }
+    this.pendingModifiers.clear();
   }
 
   handle(event) {
@@ -154,10 +187,12 @@ export class Keys {
     this.syncLocks(event);
     this.clipboard.cancelPaste();
     if (this.windows.windowShortcut(event)) return;
+    this.resumeModifiers(event);
     if (action) {
       const chord = { code, shift: event.shiftKey, time: event.timeStamp };
-      if (action === "paste") this.clipboard.waitForPaste(chord);
-      else {
+      if (action === "paste") {
+        if (!this.clipboard.waitForPaste(chord)) event.preventDefault();
+      } else {
         this.clipboard.requestCopy(this.focus.conn, event.isTrusted);
         this.tap(chord);
       }
@@ -174,7 +209,8 @@ export class Keys {
     const send = (key, pressed) => this.display.key(this.focus.conn, time, key, pressed);
     const meta = metaKeys.filter(key => this.held.has(key));
     for (const key of meta) send(key, false);
-    const addCtrl = code !== codes.get("Insert") && !this.held.has(ctrl) && !this.held.has(codes.get("ControlRight"));
+    const shiftInsert = code === codes.get("Insert") && withShift;
+    const addCtrl = !shiftInsert && !this.held.has(ctrl) && !this.held.has(codes.get("ControlRight"));
     const addShift = withShift && !this.held.has(shift) && !this.held.has(codes.get("ShiftRight"));
     if (addCtrl) send(ctrl, true);
     if (addShift) send(shift, true);
@@ -186,8 +222,9 @@ export class Keys {
   }
 
   up(event) {
-    if (!this.focus) return;
     const code = codes.get(event.code);
+    this.pendingModifiers.delete(code);
+    if (!this.focus) return;
     if (this.clipboard.pasteKey?.code === code || this.held.has(code)) this.clipboard.cancelPaste();
     if (this.held.delete(code)) {
       event.preventDefault();

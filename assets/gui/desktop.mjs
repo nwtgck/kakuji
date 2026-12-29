@@ -28,10 +28,11 @@ function notice(message) {
 
 function start() {
   const { width, height, density120 } = desktop.dataset;
+  let viewport;
   // Scrolling and browser zoom change the outside viewport. A fixed guest
   // desktop always negotiates the same logical resolution on reconnect.
   if (width && height) {
-    const viewport = document.createElement("div");
+    viewport = document.createElement("div");
     viewport.id = "viewport";
     desktop.replaceWith(viewport);
     viewport.append(desktop);
@@ -46,15 +47,16 @@ function start() {
     hidden: document.hidden,
   });
 
-  let connected = false;
+  let sessionStarted = false;
   let failed = false;
   function onEvent(event) {
     if (event.type === "error") {
       failed = true;
       setStatus("closed", event.detail);
       return;
+    } else if (event.type === "session") {
+      sessionStarted = true;
     } else if (event.type === "open") {
-      connected = true;
       setStatus("open", "Connected");
     } else if (event.type === "close") {
       observer.disconnect();
@@ -63,7 +65,9 @@ function start() {
       input.dispose();
       windows.dispose();
       if (failed) return;
-      if (connected || event.takenOver) {
+      // The first repaint can still be in flight when another tab takes
+      // over. If its close frame never arrives, retrying would steal focus.
+      if (sessionStarted || event.takenOver) {
         setStatus("closed", event.takenOver ? "Open in another tab" : "Disconnected");
       } else {
         setStatus("connecting", "Waiting for guest display");
@@ -88,11 +92,14 @@ function start() {
     display.updateMonitor();
     windows.resize();
   }
-  const observer = new ResizeObserver(update);
-  observer.observe(desktop);
+  // Centering moves a fixed desktop under a stationary pointer. Treat
+  // viewport changes like scrolling, without resizing guest windows.
+  const reposition = () => input.layoutChanged();
+  const observer = new ResizeObserver(viewport ? reposition : update);
+  observer.observe(viewport ?? desktop);
   window.addEventListener("pagehide", () => windows.saveLayout(), { signal });
   document.addEventListener("visibilitychange", update, { signal });
-  document.getElementById("viewport")?.addEventListener("scroll", () => input.layoutChanged(), { signal });
+  viewport?.addEventListener("scroll", reposition, { signal });
   // Moving to another monitor can change density without a resize.
   function watchDensity() {
     const query = matchMedia(`(resolution: ${devicePixelRatio}dppx)`);

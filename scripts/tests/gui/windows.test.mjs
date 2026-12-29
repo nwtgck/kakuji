@@ -31,6 +31,45 @@ test("a popup's subtree stays above siblings and input follows the same order", 
   assert.equal(hitTest(order, 0, 18), null);
 });
 
+test("clicks on the popup client's own surfaces reach it, including another window", () => {
+  const dismissed = [];
+  const windows = new Windows({ clientWidth: 640, clientHeight: 480 }, null, {
+    popupDismiss: (conn, surface) => dismissed.push([conn, surface]),
+  });
+  const add = (conn, surface, role, root = surface) => {
+    const layer = { conn, surface, place: { role, root }, element: {} };
+    windows.surfaces.set(conn + ":" + surface, layer);
+    windows.layers.push(layer);
+    return layer;
+  };
+  const otherClient = add(4, 1, Role.TOPLEVEL);
+  const second = add(3, 2, Role.TOPLEVEL);
+  const first = add(3, 1, Role.TOPLEVEL);
+  const content = add(3, 3, Role.SUBSURFACE, 1);
+  const popup = add(3, 4, Role.POPUP, 1);
+  popup.place.state = State.POPUP_GRABBED;
+  const submenu = add(3, 5, Role.POPUP, 1);
+  windows.active = first;
+  windows.raise = root => { windows.active = root; };
+  for (const target of [submenu, popup, content, first, second]) {
+    assert.equal(windows.activate(target), true);
+  }
+  assert.equal(windows.active, second);
+  assert.deepEqual(dismissed, []);
+
+  // A grabbed parent consumes the click even with an ungrabbed popup above it.
+  for (const target of [otherClient, null]) {
+    assert.equal(windows.activate(target), false);
+    assert.deepEqual(dismissed.splice(0), [[3, 5], [3, 4]]);
+    assert.equal(windows.active, second);
+  }
+  // A tooltip from a different client must not swallow the first click.
+  popup.place.state = 0;
+  assert.equal(windows.activate(otherClient), true);
+  assert.deepEqual(dismissed, [[3, 5], [3, 4]]);
+  assert.equal(windows.active, otherClient);
+});
+
 test("corner resizing keeps the opposite edges fixed and stays on the desktop", () => {
   const start = { x: 20, y: 50, width: 300, height: 200 };
   assert.deepEqual(resizeRect(start, Edge.LEFT | Edge.TOP, -60, 5, 800, 600),
@@ -39,6 +78,37 @@ test("corner resizing keeps the opposite edges fixed and stays on the desktop", 
     { x: 20, y: 50, width: 780, height: 550 });
   assert.deepEqual(resizeRect(start, Edge.LEFT, 700, 50, 800, 600),
     { x: 240, y: 50, width: 80, height: 200 });
+});
+
+test("restore waits for the floating geometry without losing the requested position", () => {
+  const sent = [];
+  const windows = new Windows({ clientWidth: 640, clientHeight: 480 }, null, {
+    setWindowPosition: (...args) => sent.push(args),
+  });
+  const element = { style: {} };
+  const root = {
+    conn: 4, surface: 7, floatingX: 113, floatingY: 57, pixels: 1,
+    place: { role: Role.TOPLEVEL, x: 0, y: 0 },
+    element, canvas: { style: {}, parentNode: element },
+  };
+  const place = (state, width, height) => {
+    root.place.state = state;
+    root.geometry = { x: 0, y: 0, width, height };
+    windows.arrange(root);
+    return [root.left, root.top];
+  };
+  assert.deepEqual(place(0, 300, 200), [113, 57]);
+  for (const state of [State.MAXIMIZED, State.FULLSCREEN]) {
+    assert.deepEqual(place(state, 300, 200), [0, 0]);
+    assert.deepEqual(place(state, 640, 480), [0, 0]);
+    assert.deepEqual(place(0, 640, 480), [0, 0]);
+    assert.deepEqual(place(0, 300, 200), [113, 57]);
+    assert.equal(element.style.left, "113px");
+    assert.equal(element.style.top, "57px");
+  }
+  assert.deepEqual(sent, [
+    [4, 7, 113, 57], [4, 7, 0, 0], [4, 7, 113, 57], [4, 7, 0, 0], [4, 7, 113, 57],
+  ]);
 });
 
 test("only the same guest on reload restores its stack, without titles or pixels", t => {
@@ -56,8 +126,8 @@ test("only the same guest on reload restores its stack, without titles or pixels
   windows.handle({ type: "session", id: "0123456789abcdef" });
   windows.ready = true;
   windows.roots = [
-    { conn: 4, surface: 10, x: 43, y: 16, title: "not for storage" },
-    { conn: 4, surface: 2, x: 0, y: 0, expanded: true, restore: { x: 87, y: 42 } },
+    { conn: 4, surface: 10, floatingX: 43, floatingY: 16, title: "not for storage" },
+    { conn: 4, surface: 2, x: 0, y: 0, expanded: true, floatingX: 87, floatingY: 42 },
   ];
   windows.saveLayout();
   const positions = [[4, 10, 43, 16], [4, 2, 87, 42]];

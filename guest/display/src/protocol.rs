@@ -138,6 +138,7 @@ impl ObjectData<Session> for Handler {
                         w.role = None;
                         w.kind = None;
                         w.configured = false;
+                        w.popup_grabbed = false;
                         w.frame = Default::default();
                         w.parent = None;
                         s.seat.unmap(h, &surface);

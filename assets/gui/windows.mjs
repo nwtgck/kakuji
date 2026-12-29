@@ -47,7 +47,7 @@ const size = (element, width, height) => {
 };
 
 // Placement offsets have already been accumulated relative to the root by
-// the guest. Parentage determines stacking and dismissal, never another offset.
+// the guest. Parentage determines stacking, never another offset.
 export function stackingOrder(root, surfaces) {
   const children = new Map();
   for (const child of surfaces) {
@@ -270,10 +270,8 @@ export class Windows {
   saveLayout() {
     if (!this.ready || !this.session) return;
     // Back to front. Do not store window titles, pixels or user input.
-    const positions = this.roots.map(root => {
-      const { x, y } = root.expanded ? root.restore : root;
-      return [root.conn, root.surface, x, y];
-    });
+    const positions = this.roots.map(root =>
+      [root.conn, root.surface, root.floatingX, root.floatingY]);
     try {
       sessionStorage.setItem(layoutKey, JSON.stringify({ id: this.session, positions }));
     } catch {
@@ -293,8 +291,8 @@ export class Windows {
     if (this.roots.length >= MAX_WINDOWS) throw new Error("Too many windows");
     const n = this.roots.length;
     const saved = this.positions?.find(([conn, surface]) => conn === root.conn && surface === root.surface);
-    root.x = saved?.[2] ?? 24 + (n % 8) * 40;
-    root.y = saved?.[3] ?? 48 + (n % 6) * 36;
+    root.floatingX = saved?.[2] ?? 24 + (n % 8) * 40;
+    root.floatingY = saved?.[3] ?? 48 + (n % 6) * 36;
     root.element = document.createElement("div");
     root.element.className = "window";
     this.desktop.append(root.element);
@@ -303,7 +301,7 @@ export class Windows {
     this.label(root);
     button.addEventListener("pointerdown", e => e.preventDefault());
     button.addEventListener("click", () => {
-      this.dismiss(null);
+      this.dismiss();
       if (this.active === root) {
         this.display.minimize(root.conn, root.surface, true);
       } else {
@@ -366,12 +364,6 @@ export class Windows {
   arrange(root) {
     const g = root.geometry;
     const expanded = root.place.state & (State.MAXIMIZED | State.FULLSCREEN);
-    if (expanded && !root.expanded) {
-      root.restore = { x: root.x, y: root.y };
-      root.x = root.y = 0;
-    } else if (!expanded && root.expanded) {
-      Object.assign(root, root.restore);
-    }
     root.expanded = expanded;
     if (this.grab?.root === root && expanded) this.grab.clear();
     // A minimum size may exceed the desktop. Ask once per target and let the
@@ -397,17 +389,19 @@ export class Windows {
   }
 
   place(root, g) {
-    root.x = Math.max(0, Math.min(root.x, this.width - g.width));
-    root.y = Math.max(0, Math.min(root.y, this.height - g.height));
-    position(root.element, root.x, root.y);
+    // Unmaximize can arrive before the app commits its smaller buffer.
+    // Clamp the visible origin without overwriting the floating position.
+    const x = root.expanded ? 0 : Math.max(0, Math.min(root.floatingX, this.width - g.width));
+    const y = root.expanded ? 0 : Math.max(0, Math.min(root.floatingY, this.height - g.height));
+    position(root.element, x, y);
     for (const layer of root.layers) {
-      layer.left = root.x - g.x + layer.place.x;
-      layer.top = root.y - g.y + layer.place.y;
+      layer.left = x - g.x + layer.place.x;
+      layer.top = y - g.y + layer.place.y;
     }
-    if (root.x !== root.sentX || root.y !== root.sentY) {
-      this.display.setWindowPosition(root.conn, root.surface, root.x, root.y);
-      root.sentX = root.x;
-      root.sentY = root.y;
+    if (x !== root.x || y !== root.y) {
+      this.display.setWindowPosition(root.conn, root.surface, x, y);
+      root.x = x;
+      root.y = y;
     }
   }
 
@@ -441,28 +435,24 @@ export class Windows {
     this.flush();
   }
 
-  dismiss(target) {
-    let dismissed = false;
-    // A subsurface may be below its parent in paint order. Keep its popup
-    // ancestors regardless of z order, then dismiss other popups top down.
-    const keep = new Set();
-    while (target && !keep.has(target)) {
-      keep.add(target);
-      target = this.surfaces.get(key(target.conn, target.place.parent));
-    }
+  dismiss(keepClient) {
+    let grabbed = false;
+    // xdg_popup.grab keeps events on all of the client's own surfaces.
+    // The client decides which menus or tooltips to destroy on such a click.
+    // Outside the client, dismiss top down. Only a grab consumes the click.
     for (let i = this.layers.length - 1; i >= 0; i--) {
       const layer = this.layers[i];
-      if (layer.place.role === Role.POPUP && !keep.has(layer)) {
+      if (layer.place.role === Role.POPUP && layer.conn !== keepClient) {
         this.display.popupDismiss(layer.conn, layer.surface);
-        dismissed = true;
+        if (layer.place.state & State.POPUP_GRABBED) grabbed = true;
       }
     }
-    return dismissed;
+    return grabbed;
   }
 
   activate(hit) {
     const layer = hit && this.surfaces.get(key(hit.conn, hit.surface));
-    if (this.dismiss(layer)) return false;
+    if (this.dismiss(layer?.conn)) return false;
     if (!layer) return false;
     const root = this.surfaces.get(key(layer.conn, layer.place.root));
     if (!root?.element) return false;
@@ -560,8 +550,8 @@ export class Windows {
     const send = () => {
       if (target.width === sent.width && target.height === sent.height) return;
       sent = target;
-      root.x = target.x;
-      root.y = target.y;
+      root.floatingX = target.x;
+      root.floatingY = target.y;
       serial = undefined;
       cause = this.display.requestResize(root.conn, root.surface, target.width, target.height);
     };
@@ -578,8 +568,8 @@ export class Windows {
         clearTimeout(timer);
         timer = setTimeout(send, 150);
       } else {
-        root.x = start.x + dx;
-        root.y = start.y + dy;
+        root.floatingX = start.x + dx;
+        root.floatingY = start.y + dy;
         this.place(root, root.geometry);
         // Alt+drag has no guest button grab. Hit-test the new window
         // position against this pointer, not the one before the drag.

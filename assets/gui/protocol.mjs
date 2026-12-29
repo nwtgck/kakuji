@@ -2,7 +2,8 @@
 // binary WebSocket message. The host handles the Unix link's length prefix.
 // All fields are little-endian, including those after an unaligned string.
 export const Role = Object.freeze({ TOPLEVEL: 1, SUBSURFACE: 2, CURSOR: 3, POPUP: 4, DRAG_ICON: 5 });
-export const State = Object.freeze({ MAXIMIZED: 1, FULLSCREEN: 2, MINIMIZED: 4 });
+// Placement flags. Configure events use a different set of bits.
+export const State = Object.freeze({ MAXIMIZED: 1, FULLSCREEN: 2, MINIMIZED: 4, POPUP_GRABBED: 0x10 });
 export const Edge = Object.freeze({ TOP: 1, BOTTOM: 2, LEFT: 4, RIGHT: 8 });
 export const Interactive = Object.freeze({
   MOVE: 0, RESIZE: 1, MAXIMIZE: 2, UNMAXIMIZE: 3, DRAG_START: 4, DRAG_END: 5,

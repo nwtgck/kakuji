@@ -101,8 +101,11 @@ impl Session {
                 self.configure(h, &surface, 0)?;
                 self.reposition_popups(h, &surface)?;
             }
-            // The viewer owns the popup stack, including click-away dismissal.
-            ("xdg_popup", "grab", [Object(_), Uint(_)]) => {}
+            // The viewer needs to distinguish a menu from a passive tooltip
+            // when the user clicks a different Wayland client's window.
+            ("xdg_popup", "grab", [Object(_), Uint(_)]) => {
+                self.role(id)?.popup_grabbed = true;
+            }
             ("xdg_surface", "set_window_geometry", [Int(x), Int(y), Int(w), Int(height)]) => {
                 coordinates(*x, *y)?;
                 coordinates(*w, *height)?;

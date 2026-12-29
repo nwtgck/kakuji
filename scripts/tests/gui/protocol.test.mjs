@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { connectDisplay, decodeRecord } from "../../../assets/gui/protocol.mjs";
+import { State, connectDisplay, decodeRecord } from "../../../assets/gui/protocol.mjs";
 
 // Build independent byte fixtures for the guest/display server protocol.
 const words = (...values) => {
@@ -14,7 +14,7 @@ const tag = (op, ...fields) => concat(Buffer.of(op), words(...fields));
 const event = (op, ...parts) => concat(Buffer.of(16, op, 0), blob(concat(...parts)));
 const session = tag(12, 4, 8, 0xffcc3344, 0x11223344);
 const synced = event(13);
-const placement = tag(17, 2, 7, 4, 2, 300, 120, 0, 6, 6, -9, 10, -5, 1, 2, 298, 118);
+const placement = tag(17, 2, 7, 4, 2, 300, 120, 0x10, 6, 6, -9, 10, -5, 1, 2, 298, 118);
 const pixels = concat(tag(2, 2, 7, 3, 2, 2), words(1, 0, 2, 1, 0, 1, 1, 1),
   Buffer.of(4, 3, 2, 128, 8, 7, 6, 255, 0, 0, 0, 0));
 
@@ -26,7 +26,7 @@ test("one message contains placement, variable-length events and disjoint RGBA v
   assert.deepEqual(events.map(e => e.type), ["connect", "surface", "title", "pixels", "open"]);
   assert.deepEqual(events[1], {
     type: "surface", conn: 2, surface: 7, role: 4, scale: 2, viewWidth: 300, viewHeight: 120,
-    state: 0, root: 6, parent: 6, x: -9, y: 10, z: -5, geometryX: 1, geometryY: 2,
+    state: State.POPUP_GRABBED, root: 6, parent: 6, x: -9, y: 10, z: -5, geometryX: 1, geometryY: 2,
     geometryWidth: 298, geometryHeight: 118,
   });
   assert.equal(events[2].title, "編集!");

@@ -147,6 +147,7 @@ fn feedback_only_reports_a_completed_virtual_output_update() {
 
 delegate_noop!(Events: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
 delegate_noop!(Events: ignore xdg_positioner::XdgPositioner);
+delegate_noop!(Events: ignore wayland_client::protocol::wl_seat::WlSeat);
 
 impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ()> for Events {
     fn event(
@@ -212,6 +213,42 @@ fn client_side_decoration_is_negotiated_with_the_initial_configure() {
     surface.destroy();
     app.send(&mut server);
     assert!(server.state.windows.is_empty());
+}
+
+#[test]
+fn explicit_grab_belongs_to_the_popup_role() {
+    let mut server = Server::new();
+    let mut app = App::new(&mut server, 1);
+    let shell = app.bind::<xdg_wm_base::XdgWmBase>();
+    let seat = app.bind::<wayland_client::protocol::wl_seat::WlSeat>();
+    let q = app.queue.handle();
+    let top = app.surface();
+    let main = shell.get_xdg_surface(&top, &q, ());
+    let _role = main.get_toplevel(&q, ());
+    top.commit();
+    app.send(&mut server);
+    app.receive();
+    paint(&app, &top, 0x33);
+    let positioner = shell.create_positioner(&q, ());
+    positioner.set_size(2, 2);
+    positioner.set_anchor_rect(0, 0, 1, 1);
+    let child = app.surface();
+    for grab in [true, false] {
+        let xdg = shell.get_xdg_surface(&child, &q, ());
+        let popup = xdg.get_popup(Some(&main), &positioner, &q, ());
+        if grab {
+            popup.grab(&seat, 8);
+        }
+        child.commit();
+        app.send(&mut server);
+        app.receive();
+        let id = app.id(&server, &child);
+        assert_eq!(server.state.windows[&id].popup_grabbed, grab);
+        popup.destroy();
+        xdg.destroy();
+        app.send(&mut server);
+        assert!(!server.state.windows[&id].popup_grabbed);
+    }
 }
 
 #[test]

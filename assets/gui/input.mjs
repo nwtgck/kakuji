@@ -102,10 +102,18 @@ export class Input {
       case "destroy": {
         const removed = target => target?.conn === event.conn &&
           (event.type === "disconnect" || event.surface === target.surface);
+        // Disconnect means a Wayland app exited inside this desktop.
+        // Losing the browser session instead goes through dispose().
         if (event.type === "disconnect") this.touchClients.delete(event.conn);
-        if (removed(this.keys.focus)) this.keys.setFocus(null);
+        if (removed(this.keys.focus)) this.keys.leaveSurface();
         if (removed(this.lockRequest)) this.lockRequest = null;
-        if (removed(this.hover) || removed(this.drag)) this.cancelPointer();
+        if (removed(this.hover) || removed(this.drag)) {
+          // A menu may vanish under a stationary mouse. Re-hit the exposed
+          // surface after layout, but never transfer a grab to another client.
+          const point = this.mouse || this.drag || this.locked ? null : this.position;
+          this.cancelPointer();
+          if (!document.hidden && document.hasFocus()) this.position = point;
+        }
         for (const contact of this.contacts.values()) {
           if (removed(contact)) this.cancelTouches(contact.conn);
         }
@@ -131,6 +139,7 @@ export class Input {
     if (!this.locked) this.root.setPointerCapture(event.pointerId);
     if (!this.locked && event.pointerType === "mouse" && !this.keys.composing &&
         this.windows.startAltMove(event, hit)) return;
+    this.keys.resumeModifiers(event);
     if (touch) {
       this.contacts.set(event.pointerId, { ...hit, press: event });
       this.display.touchDown(hit.conn, event.timeStamp, hit.surface, event.pointerId, hit.x, hit.y);
@@ -232,6 +241,9 @@ export class Input {
       this.display.touchFrame(touch.conn);
       return;
     }
+    // Cancelling one Wayland touch sequence cancels all its contacts.
+    // A remaining finger must not become a mouse halfway through a gesture.
+    if (event.pointerType === "touch" && !this.mouse) return;
     if (!event.isPrimary || (this.mouse && event.pointerId !== this.mouse.pointerId)) return;
     if (this.drag) {
       this.dragPoint(event);
