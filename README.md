@@ -677,7 +677,7 @@ Kakuji allocates memory on demand and can return free pages to the host while th
 
 ## Development
 
-[Build from source](docs/development.md#build) · [Run tests](docs/development.md#tests) · [CLI guide](docs/usage.md)
+[Build from source](docs/development.md#build) · [Run tests](docs/development.md#tests) · [CLI guide](docs/usage.md) · [Changelog](CHANGELOG.md)
 
 ## Licenses
 

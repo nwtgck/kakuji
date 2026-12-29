@@ -1,0 +1,10 @@
+# Request reviews for dependency and CI changes, including Dependabot PRs.
+Cargo.toml @nwtgck
+Cargo.lock @nwtgck
+/.gitmodules @nwtgck
+/assets/gui/package.json @nwtgck
+/assets/gui/package-lock.json @nwtgck
+/assets/gui/NOTICE @nwtgck
+/.github/workflows/ @nwtgck
+/.github/dependabot.yml @nwtgck
+/.github/CODEOWNERS @nwtgck

@@ -18,3 +18,8 @@
 - Implement `CliCommand` for each public command. Split permissions from ordinary input in `build_host_policy_and_input` without host I/O. Route the command through `launcher.dispatch`.
 - Use `*HostPolicy` for permissions and `host_policy` or `*_host_policy` at decisions and calls. Keep ordinary inputs, reports and open handles distinct.
 - Policies describe and check permissions. Pass only the required policy to each host operation. Preview the same policy without execution-only inputs.
+
+## Changelog
+
+- When implementing a notable change, follow [changelog-unreleased/AGENTS.md](changelog-unreleased/AGENTS.md). Add or update a Markdown entry in that directory in the same change.
+- Keep the entries accurate relative to the last release. Do not edit the `[Unreleased]` section of `CHANGELOG.md` directly during ordinary development.

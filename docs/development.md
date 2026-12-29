@@ -1,6 +1,6 @@
 # Building and testing Kakuji
 
-[Back to Kakuji](../README.md) · [Using Kakuji](usage.md) · [Host resource policy](host-resource-policy.md)
+[Back to Kakuji](../README.md) · [Using Kakuji](usage.md) · [Host resource policy](host-resource-policy.md) · [Release notes](../scripts/README.md)
 
 ## Build
 
