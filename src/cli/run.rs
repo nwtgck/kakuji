@@ -30,9 +30,9 @@ use std::process::ExitCode;
 impl CpuArgs {
     fn acceleration_host_policy(&self) -> AccelerationHostPolicy {
         // Clap rejects conflicting flags on both the launcher and worker.
-        if self.host_hvf {
+        if self.use_host_hvf {
             AccelerationHostPolicy::Hvf
-        } else if self.host_kvm {
+        } else if self.use_host_kvm {
             AccelerationHostPolicy::Kvm
         } else {
             AccelerationHostPolicy::None
@@ -40,7 +40,7 @@ impl CpuArgs {
     }
 
     fn mode(&self) -> process::CpuMode {
-        cpu_mode(self.acceleration_host_policy(), self.guest_kvm)
+        cpu_mode(self.acceleration_host_policy(), self.provide_guest_kvm)
     }
 }
 
@@ -56,43 +56,45 @@ fn cpu_mode(host_policy: AccelerationHostPolicy, guest_kvm: bool) -> process::Cp
 #[derive(Args)]
 struct NetworkArgs {
     /// Allow outbound TCP and UDP to a hostname, IPv4 address, CIDR, or ** for all destinations. Append :PORT to restrict the port. Use *.example.com for one level and **.example.com for any depth. Patch releases may add more protocols.
-    #[arg(long, value_name = "DESTINATION")]
-    allow_net: Vec<NetworkRule>,
+    #[arg(long = "allow-net", value_name = "DESTINATION")]
+    allowed_network_rules: Vec<NetworkRule>,
     /// Allow only TCP for this rule. Same destinations as --allow-net.
-    #[arg(long, value_name = "DESTINATION")]
-    allow_tcp: Vec<NetworkRule>,
+    #[arg(long = "allow-tcp", value_name = "DESTINATION")]
+    allowed_tcp_rules: Vec<NetworkRule>,
     /// Allow only UDP for this rule. Same destinations as --allow-net.
-    #[arg(long, value_name = "DESTINATION")]
-    allow_udp: Vec<NetworkRule>,
+    #[arg(long = "allow-udp", value_name = "DESTINATION")]
+    allowed_udp_rules: Vec<NetworkRule>,
     /// Allow outbound TCP and UDP to all destinations. Equivalent to --allow-net '**'. Patch releases may add more protocols.
-    #[arg(long)]
-    allow_net_all: bool,
+    #[arg(long = "allow-net-all")]
+    allow_all_outbound: bool,
     /// Forward a TCP or UDP port between host and guest.
-    #[arg(long, value_name = "SOURCE=DESTINATION[/PROTOCOL]")]
-    port: Vec<Forward>,
+    #[arg(long = "port", value_name = "SOURCE=DESTINATION[/PROTOCOL]")]
+    port_forwards: Vec<Forward>,
 }
 
 impl NetworkArgs {
     fn host_policy(self) -> CliResult<NetworkHostPolicy> {
         let NetworkArgs {
-            allow_net: mut rules,
-            allow_tcp,
-            allow_udp,
-            allow_net_all,
-            port: forwards,
+            allowed_network_rules: mut rules,
+            allowed_tcp_rules,
+            allowed_udp_rules,
+            allow_all_outbound,
+            port_forwards,
         } = self;
-        for (transport, destinations) in [(Transport::Tcp, allow_tcp), (Transport::Udp, allow_udp)]
-        {
+        for (transport, destinations) in [
+            (Transport::Tcp, allowed_tcp_rules),
+            (Transport::Udp, allowed_udp_rules),
+        ] {
             rules.extend(
                 destinations
                     .into_iter()
                     .map(|rule| rule.for_transport(transport)),
             );
         }
-        if allow_net_all {
+        if allow_all_outbound {
             rules.push(NetworkRule::ALL);
         }
-        Ok(NetworkHostPolicy::new(rules, forwards)?)
+        Ok(NetworkHostPolicy::new(rules, port_forwards)?)
     }
 }
 
@@ -102,82 +104,88 @@ impl NetworkArgs {
 )]
 pub(super) struct RunArgs {
     /// Interpret SOURCE as an image name. The registry defaults to Docker Hub. Reuse images from pull and container pull.
-    #[arg(long, requires = "source")]
-    image: bool,
+    #[arg(long = "image", requires = "image_source")]
+    use_named_image: bool,
     /// Control when to pull a named image. Requires --image.
-    #[arg(long, value_enum, requires = "image", default_value = "missing")]
-    pull: PullPolicy,
+    #[arg(
+        long = "pull",
+        value_name = "PULL",
+        value_enum,
+        requires = "use_named_image",
+        default_value = "missing"
+    )]
+    pull_policy: PullPolicy,
     // Keep --env-file specific to container run. File syntax and expansion
     // rules vary across tools, so run needs a deliberate choice of format.
     /// Set a guest variable, or inherit it from the host by name. Repeatable.
-    #[arg(short = 'e', long, value_name = "NAME[=VALUE]")]
-    env: Vec<OsString>,
+    #[arg(short = 'e', long = "env", value_name = "NAME[=VALUE]")]
+    guest_env_specs: Vec<OsString>,
     /// Force a guest pseudoterminal.
-    #[arg(long, conflicts_with = "no_tty")]
-    tty: bool,
+    #[arg(long = "tty", conflicts_with = "disable_tty")]
+    force_tty: bool,
     /// Keep guest streams separate even when all three use the same terminal.
-    #[arg(long)]
-    no_tty: bool,
+    #[arg(long = "no-tty")]
+    disable_tty: bool,
     #[command(flatten)]
-    cpu: CpuArgs,
+    cpu_args: CpuArgs,
     /// Set the disk size for guest changes (64 MiB to 1 TiB in bytes, K, M, G, or T). New disks default to 64 GiB.
-    #[arg(long, value_name = "SIZE", value_parser = parse_disk)]
-    disk: Option<u64>,
+    #[arg(long = "disk", value_name = "SIZE", value_parser = parse_disk)]
+    guest_disk_bytes: Option<u64>,
     /// Choose the filesystem for guest changes. New disks default to ext4. With tmpfs, --disk caps usage of guest RAM (default: half of RAM).
-    #[arg(long, value_name = "TYPE", value_enum)]
-    disk_fs: Option<UpperFs>,
+    #[arg(long = "disk-fs", value_name = "TYPE", value_enum)]
+    writable_layer_fs: Option<UpperFs>,
     /// Keep guest changes in a raw disk file. Create it if absent or reuse it as is.
-    #[arg(long, value_name = "PATH")]
-    disk_file: Option<PathBuf>,
+    #[arg(long = "disk-file", value_name = "PATH")]
+    disk_file_path: Option<PathBuf>,
     /// Write directly to an existing raw ext4 or Btrfs SOURCE. This modifies the original file.
-    #[arg(long, requires = "source", conflicts_with_all = ["image", "disk", "disk_fs", "disk_file"])]
-    in_place: bool,
+    #[arg(long = "in-place", requires = "image_source", conflicts_with_all = ["use_named_image", "guest_disk_bytes", "writable_layer_fs", "disk_file_path"])]
+    write_image_in_place: bool,
     /// Accept guest commands at a Unix path, loopback PORT or IP:PORT, stdio:, http://IP:PORT or http+unix:PATH.
     /// Anyone who can connect can run commands and access shared files.
-    #[arg(long, value_name = "ENDPOINT")]
-    control: Option<Endpoint>,
+    #[arg(long = "control", value_name = "ENDPOINT")]
+    control_endpoint: Option<Endpoint>,
     /// Wait for control requests without a main command. Omit SOURCE for an empty guest.
-    #[arg(long, requires = "control", conflicts_with_all = ["command", "tty"])]
-    idle: bool,
+    #[arg(long = "idle", requires = "control_endpoint", conflicts_with_all = ["guest_argv", "force_tty"])]
+    start_idle: bool,
     /// Serve the guest GUI over HTTP. Anyone who can connect can control it.
-    #[arg(long, value_name = "PORT_OR_ADDRESS")]
-    gui: Option<GuiAddress>,
+    #[arg(long = "gui", value_name = "PORT_OR_ADDRESS")]
+    gui_bind_address: Option<GuiAddress>,
     /// Write guest events as JSON Lines to a new file or /dev/stderr.
-    #[arg(long, value_name = "PATH")]
-    event_log: Option<PathBuf>,
+    #[arg(long = "event-log", value_name = "PATH")]
+    event_log_path: Option<PathBuf>,
     /// Write guest timing and syscall statistics to a new JSON Lines file.
-    #[arg(long, value_name = "PATH")]
-    profile: Option<PathBuf>,
+    #[arg(long = "profile", id = "profile", value_name = "PATH")]
+    profile_path: Option<PathBuf>,
     #[command(flatten)]
-    network: NetworkArgs,
+    network_args: NetworkArgs,
     #[command(flatten)]
-    mounts: super::mount::MountArgs,
+    mount_args: super::mount::MountArgs,
     /// Docker tar (plain, gzip or zstd), prepared image, raw ext4 or Btrfs filesystem, or image name with --image. Required unless --idle is set.
-    #[arg(value_name = "SOURCE", required_unless_present = "idle")]
-    source: Option<OsString>,
+    #[arg(value_name = "SOURCE", required_unless_present = "start_idle")]
+    image_source: Option<OsString>,
     /// Replace the image's Cmd. Raw filesystems default to /bin/sh.
     #[arg(trailing_var_arg = true, value_name = "COMMAND", num_args = 1..)]
-    pub(super) command: Vec<OsString>,
+    pub(super) guest_argv: Vec<OsString>,
 }
 
 #[derive(Args)]
 pub(super) struct WorkerArgs {
-    #[arg(long)]
-    control: bool,
-    #[arg(long, requires = "control")]
-    control_stdio: bool,
+    #[arg(long = "control")]
+    control_enabled: bool,
+    #[arg(long = "control-stdio", requires = "control_enabled")]
+    use_control_stdio: bool,
     #[command(flatten)]
-    cpu: CpuArgs,
-    #[arg(long)]
-    gui: bool,
-    #[arg(long)]
-    event_log: bool,
-    #[arg(long)]
-    profile: bool,
-    #[arg(long)]
-    mounts: bool,
-    #[arg(last = true, num_args = 1..)]
-    command: Vec<OsString>,
+    cpu_args: CpuArgs,
+    #[arg(long = "gui")]
+    gui_enabled: bool,
+    #[arg(long = "event-log")]
+    event_log_enabled: bool,
+    #[arg(long = "profile", id = "profile")]
+    profiling_enabled: bool,
+    #[arg(long = "mounts")]
+    has_mounts: bool,
+    #[arg(value_name = "COMMAND", last = true, num_args = 1..)]
+    guest_argv: Vec<OsString>,
 }
 
 impl CliCommand for RunArgs {
@@ -186,7 +194,7 @@ impl CliCommand for RunArgs {
     type Input = RunInput;
 
     fn stdout_on_error(&self) -> ErrorStdout {
-        if matches!(self.control, Some(Endpoint::Stdio)) {
+        if matches!(self.control_endpoint, Some(Endpoint::Stdio)) {
             ErrorStdout::Control
         } else {
             ErrorStdout::Ordinary
@@ -195,63 +203,74 @@ impl CliCommand for RunArgs {
 
     fn build_host_policy_and_input(self) -> CliResult<CommandRequest<Self>> {
         let RunArgs {
-            image,
-            pull,
-            env,
-            tty,
-            no_tty,
-            cpu,
-            disk,
-            disk_fs,
-            disk_file,
-            in_place,
-            control,
-            idle,
-            gui,
-            event_log,
-            profile,
-            network,
-            mounts,
-            source,
-            command,
+            use_named_image,
+            pull_policy,
+            guest_env_specs,
+            force_tty,
+            disable_tty,
+            cpu_args,
+            guest_disk_bytes,
+            writable_layer_fs,
+            disk_file_path,
+            write_image_in_place,
+            control_endpoint,
+            start_idle,
+            gui_bind_address,
+            event_log_path,
+            profile_path,
+            network_args,
+            mount_args,
+            image_source,
+            guest_argv,
         } = self;
-        let stdio = matches!(control, Some(Endpoint::Stdio));
-        crate::diagnostic::ensure!(!stdio || !tty, "Use a separate control socket with --tty");
-        let storage_host_policy =
-            StorageHostPolicy::new(disk, disk_fs, disk_file, in_place, event_log, profile)?;
-        let network_host_policy = network.host_policy()?;
-        let shares_host_policy = mounts.host_policy()?;
-        let environment_host_policy = EnvironmentHostPolicy::new(env)?;
-        cpu.mode().validate(cpu.memory)?;
-        let image_host_policy = match source {
-            Some(name) if image => RunImageHostPolicy::Stored(pull.host_policy(&name)?),
+        let stdio = matches!(control_endpoint, Some(Endpoint::Stdio));
+        crate::diagnostic::ensure!(
+            !stdio || !force_tty,
+            "Use a separate control socket with --tty"
+        );
+        let storage_host_policy = StorageHostPolicy::new(
+            guest_disk_bytes,
+            writable_layer_fs,
+            disk_file_path,
+            write_image_in_place,
+            event_log_path,
+            profile_path,
+        )?;
+        let network_host_policy = network_args.host_policy()?;
+        let shares_host_policy = mount_args.host_policy()?;
+        let environment_host_policy = EnvironmentHostPolicy::new(guest_env_specs)?;
+        cpu_args.mode().validate(cpu_args.guest_memory_bytes)?;
+        let image_host_policy = match image_source {
+            Some(name) if use_named_image => {
+                RunImageHostPolicy::Stored(pull_policy.host_policy(&name)?)
+            }
             Some(path) => RunImageHostPolicy::Local(storage_host_policy.local_image(path.into())),
             None => RunImageHostPolicy::Empty,
         };
-        let streams_host_policy = if idle {
+        let streams_host_policy = if start_idle {
             MainStreamHostPolicy::Idle
         } else if stdio {
             MainStreamHostPolicy::ControlStream
         } else {
-            MainStreamHostPolicy::Attached(StdioHostPolicy::auto(tty, no_tty))
+            MainStreamHostPolicy::Attached(StdioHostPolicy::auto(force_tty, disable_tty))
         };
         Ok(CommandRequest {
             host_policy: RunHostPolicy {
                 image: image_host_policy,
                 environment: environment_host_policy,
                 streams: streams_host_policy,
-                control,
-                gui,
-                acceleration: cpu.acceleration_host_policy(),
-                memory: cpu.memory,
+                control: control_endpoint,
+                gui: gui_bind_address,
+                acceleration: cpu_args.acceleration_host_policy(),
+                memory: cpu_args.guest_memory_bytes,
                 storage: storage_host_policy,
                 shares: shares_host_policy,
                 network: network_host_policy,
             },
             input: RunInput {
-                command,
-                guest_kvm: cpu.guest_kvm,
-                minimal_devices: cpu.minimal_devices,
+                command: guest_argv,
+                guest_kvm: cpu_args.provide_guest_kvm,
+                minimal_devices: cpu_args.use_minimal_devices,
             },
         })
     }
@@ -323,18 +342,18 @@ impl CliCommand for RunArgs {
 }
 
 pub(super) fn worker(args: WorkerArgs) -> CliResult<u8> {
-    let command = (!args.command.is_empty()).then_some(args.command);
+    let command = (!args.guest_argv.is_empty()).then_some(args.guest_argv);
     run_image(
         process::receive_worker_files(
-            args.cpu.memory,
-            args.gui,
-            args.event_log,
-            args.profile,
-            args.mounts,
-            args.control,
-            args.control_stdio,
-            args.cpu.mode(),
-            args.cpu.minimal_devices,
+            args.cpu_args.guest_memory_bytes,
+            args.gui_enabled,
+            args.event_log_enabled,
+            args.profiling_enabled,
+            args.has_mounts,
+            args.control_enabled,
+            args.use_control_stdio,
+            args.cpu_args.mode(),
+            args.cpu_args.use_minimal_devices,
         )?,
         command,
     )
@@ -426,7 +445,7 @@ mod tests {
             &["--allow-net-all", "app.tar"][..],
             &["--allow-net", "**", "app.tar"],
         ] {
-            let policy = parse(args)?.network.host_policy()?;
+            let policy = parse(args)?.network_args.host_policy()?;
             assert_eq!(policy.rules().len(), 1);
             assert_eq!(policy.rules()[0].to_string(), "**");
         }
@@ -455,7 +474,7 @@ mod tests {
             "example.test:80",
             "app.tar",
         ])?
-        .network
+        .network_args
         .host_policy()?;
         for (name, port, tcp, udp) in [
             ("example.test", 80, true, true),
@@ -489,7 +508,9 @@ mod tests {
             ("--allow-tcp", Transport::Tcp, Transport::Udp),
             ("--allow-udp", Transport::Udp, Transport::Tcp),
         ] {
-            let policy = parse(&[option, "**", "app.tar"])?.network.host_policy()?;
+            let policy = parse(&[option, "**", "app.tar"])?
+                .network_args
+                .host_policy()?;
             for peer in [
                 Destination::Name("example.test", 443),
                 Destination::Ip("192.0.2.10:53".parse()?),
@@ -511,14 +532,14 @@ mod tests {
 
     #[test]
     fn disk_size_is_independent_of_memory() -> anyhow::Result<()> {
-        assert_eq!(parse(&["app.tar"])?.disk, None);
-        assert_eq!(parse(&["app.tar"])?.disk_fs, None);
+        assert_eq!(parse(&["app.tar"])?.guest_disk_bytes, None);
+        assert_eq!(parse(&["app.tar"])?.writable_layer_fs, None);
         assert_eq!(
-            parse(&["--disk-fs", "btrfs", "app.tar"])?.disk_fs,
+            parse(&["--disk-fs", "btrfs", "app.tar"])?.writable_layer_fs,
             Some(UpperFs::Disk(DiskFs::Btrfs))
         );
         assert_eq!(
-            parse(&["--disk-fs", "tmpfs", "app.tar"])?.disk_fs,
+            parse(&["--disk-fs", "tmpfs", "app.tar"])?.writable_layer_fs,
             Some(UpperFs::Tmpfs)
         );
         assert!(parse(&["--disk-fs", "unknown", "app.tar"]).is_err());
@@ -530,8 +551,8 @@ mod tests {
             assert!(Cli::try_parse_from(["kakuji", "cont", "run", flag, value, "image"]).is_err());
         }
         let args = parse(&["--disk", "64G", "--memory", "1g", "app.tar"])?;
-        assert_eq!(args.disk, Some(crate::host::disk::DEFAULT_DISK));
-        assert_eq!(args.cpu.memory, Some(1 << 30));
+        assert_eq!(args.guest_disk_bytes, Some(crate::host::disk::DEFAULT_DISK));
+        assert_eq!(args.cpu_args.guest_memory_bytes, Some(1 << 30));
         for (size, bytes) in [
             ("64M", 64 << 20),
             ("65540k", 65540 << 10),
@@ -548,11 +569,11 @@ mod tests {
 
     #[test]
     fn in_place_needs_an_explicit_local_source_and_no_other_disk() -> anyhow::Result<()> {
-        assert!(parse(&["--in-place", "rootfs"])?.in_place);
-        assert!(!parse(&["rootfs"])?.in_place);
+        assert!(parse(&["--in-place", "rootfs"])?.write_image_in_place);
+        assert!(!parse(&["rootfs"])?.write_image_in_place);
         let idle = ["--control", "stdio:", "--idle", "--in-place"];
         assert!(parse(&idle).is_err());
-        assert!(parse(&[idle.as_slice(), &["rootfs"]].concat())?.in_place);
+        assert!(parse(&[idle.as_slice(), &["rootfs"]].concat())?.write_image_in_place);
         for other in [
             &["--image"][..],
             &["--disk", "1G"],
@@ -570,10 +591,13 @@ mod tests {
     fn disk_file_preserves_explicit_options() -> anyhow::Result<()> {
         let args = parse(&["--disk-file", "work.img", "--image", "alpine:3"])?;
         assert_eq!(
-            args.disk_file.as_deref(),
+            args.disk_file_path.as_deref(),
             Some(std::path::Path::new("work.img"))
         );
-        assert_eq!((args.disk, args.disk_fs), (None, None));
+        assert_eq!(
+            (args.guest_disk_bytes, args.writable_layer_fs),
+            (None, None)
+        );
         let args = parse(&[
             "--disk-file",
             "work.img",
@@ -585,9 +609,9 @@ mod tests {
             "stdio:",
             "--idle",
         ])?;
-        assert_eq!(args.source, None);
+        assert_eq!(args.image_source, None);
         assert_eq!(
-            (args.disk, args.disk_fs),
+            (args.guest_disk_bytes, args.writable_layer_fs),
             (Some(64 << 30), Some(UpperFs::Disk(DiskFs::Ext4)))
         );
         Ok(())
@@ -617,10 +641,10 @@ mod tests {
     fn run_defaults_to_one_host_cpu_and_automatic_memory() -> anyhow::Result<()> {
         for argv in [vec!["app.tar"], vec!["--image", "ubuntu"]] {
             let args = parse(&argv)?;
-            assert_eq!(args.cpu.host_cpus.get(), 1);
-            assert_eq!(args.cpu.memory, None);
-            assert_eq!(args.cpu.mode(), process::CpuMode::Software);
-            assert!(!args.cpu.minimal_devices);
+            assert_eq!(args.cpu_args.max_host_cpu_count.get(), 1);
+            assert_eq!(args.cpu_args.guest_memory_bytes, None);
+            assert_eq!(args.cpu_args.mode(), process::CpuMode::Software);
+            assert!(!args.cpu_args.use_minimal_devices);
         }
         for flag in ["--experimental-rust-cpu", "--cpu"] {
             let Err(error) = parse(&[flag, "app.tar"]) else {
@@ -634,8 +658,8 @@ mod tests {
     #[test]
     fn kvm_options_apply_to_the_selected_level_only() -> anyhow::Result<()> {
         let accelerated = parse(&["--host-kvm", "app.tar"])?;
-        assert!(accelerated.cpu.host_kvm);
-        assert!(!accelerated.cpu.guest_kvm);
+        assert!(accelerated.cpu_args.use_host_kvm);
+        assert!(!accelerated.cpu_args.provide_guest_kvm);
         let outer = parse(&[
             "--kvm",
             "outer.tar",
@@ -645,9 +669,12 @@ mod tests {
             "--host-kvm",
             "inner.tar",
         ])?;
-        assert!(!outer.cpu.host_kvm);
-        assert!(outer.cpu.guest_kvm);
-        assert_eq!(outer.command, ["kakuji", "run", "--host-kvm", "inner.tar"]);
+        assert!(!outer.cpu_args.use_host_kvm);
+        assert!(outer.cpu_args.provide_guest_kvm);
+        assert_eq!(
+            outer.guest_argv,
+            ["kakuji", "run", "--host-kvm", "inner.tar"]
+        );
         assert!(parse(&["--no-host-kvm", "app.tar"]).is_err());
         assert!(parse(&["--host-kvm", "--kvm", "app.tar"]).is_err());
         assert!(parse(&["--profile", "p.jsonl", "--host-kvm", "app.tar"]).is_err());
@@ -670,8 +697,8 @@ mod tests {
             (&["--host-hvf"], CpuMode::HostHvf),
         ] {
             let guest = parse(&[&["--minimal-devices"][..], flags, &["app.tar"]].concat())?;
-            assert_eq!(guest.cpu.mode(), mode);
-            assert!(guest.cpu.minimal_devices);
+            assert_eq!(guest.cpu_args.mode(), mode);
+            assert!(guest.cpu_args.use_minimal_devices);
             let worker = Cli::try_parse_from(
                 [
                     &["kakuji", process::RUN_WORKER_COMMAND][..],
@@ -683,8 +710,8 @@ mod tests {
             let Command::Worker(crate::cli::WorkerCommand::RunWorker(args)) = worker.command else {
                 panic!("Expected run worker");
             };
-            assert_eq!(args.cpu.mode(), mode);
-            assert!(args.cpu.minimal_devices);
+            assert_eq!(args.cpu_args.mode(), mode);
+            assert!(args.cpu_args.use_minimal_devices);
         }
         Ok(())
     }
@@ -692,20 +719,37 @@ mod tests {
     #[test]
     fn host_hvf_selects_one_backend_in_both_launcher_and_worker() -> anyhow::Result<()> {
         let guest = parse(&["--host-hvf", "app.tar", "--", "echo", "--kvm"])?;
-        assert_eq!(guest.cpu.mode(), process::CpuMode::HostHvf);
-        assert_eq!(guest.command, ["echo", "--kvm"]);
+        assert_eq!(guest.cpu_args.mode(), process::CpuMode::HostHvf);
+        assert_eq!(guest.guest_argv, ["echo", "--kvm"]);
         assert_eq!(
-            parse(&["app.tar", "echo", "--host-hvf"])?.cpu.mode(),
+            parse(&["app.tar", "echo", "--host-hvf"])?.cpu_args.mode(),
             process::CpuMode::Software
         );
         let worker = Cli::try_parse_from(["kakuji", process::RUN_WORKER_COMMAND, "--host-hvf"])?;
         let Command::Worker(crate::cli::WorkerCommand::RunWorker(args)) = worker.command else {
             panic!("Expected run worker");
         };
-        assert_eq!(args.cpu.mode(), guest.cpu.mode());
+        assert_eq!(args.cpu_args.mode(), guest.cpu_args.mode());
         for conflict in [&["--kvm"][..], &["--host-kvm"], &["--profile", "p.jsonl"]] {
             let Err(error) = parse(&[&["--host-hvf"], conflict, &["app.tar"]].concat()) else {
                 panic!("Unexpected --host-hvf with {conflict:?}");
+            };
+            assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn worker_profile_flag_conflicts_with_host_acceleration() -> anyhow::Result<()> {
+        let worker = process::RUN_WORKER_COMMAND;
+        let cli = Cli::try_parse_from(["kakuji", worker, "--profile"])?;
+        let Command::Worker(crate::cli::WorkerCommand::RunWorker(args)) = cli.command else {
+            panic!("Expected run worker");
+        };
+        assert!(args.profiling_enabled);
+        for backend in ["--host-kvm", "--host-hvf"] {
+            let Err(error) = Cli::try_parse_from(["kakuji", worker, backend, "--profile"]) else {
+                panic!("Accepted --profile with {backend}");
             };
             assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
         }
@@ -723,19 +767,19 @@ mod tests {
             assert_eq!(error.kind(), ErrorKind::UnknownArgument);
         }
         let args = parse(&["app.tar", "echo", "--process-limit", "4"])?;
-        assert_eq!(args.command, ["echo", "--process-limit", "4"]);
+        assert_eq!(args.guest_argv, ["echo", "--process-limit", "4"]);
         let args = parse(&["--image", "ubuntu", "--", "--process-limit", "4"])?;
-        assert_eq!(args.command, ["--process-limit", "4"]);
+        assert_eq!(args.guest_argv, ["--process-limit", "4"]);
         Ok(())
     }
 
     #[test]
     fn host_cpus_is_a_positive_run_option() -> anyhow::Result<()> {
         let cap = parse(&["--host-cpus=100", "app.tar"])?;
-        assert_eq!(cap.cpu.host_cpus.get(), 100);
+        assert_eq!(cap.cpu_args.max_host_cpu_count.get(), 100);
         let args = parse(&["--host-cpus", "4", "--memory", "1G", "app.tar"])?;
-        assert_eq!(args.cpu.host_cpus.get(), 4);
-        assert_eq!(args.cpu.memory, Some(1 << 30));
+        assert_eq!(args.cpu_args.max_host_cpu_count.get(), 4);
+        assert_eq!(args.cpu_args.guest_memory_bytes, Some(1 << 30));
         let args = parse(&[
             "--image",
             "--host-cpus=2",
@@ -744,8 +788,8 @@ mod tests {
             "--host-cpus",
             "8",
         ])?;
-        assert_eq!(args.cpu.host_cpus.get(), 2);
-        assert_eq!(args.command, ["echo", "--host-cpus", "8"]);
+        assert_eq!(args.cpu_args.max_host_cpu_count.get(), 2);
+        assert_eq!(args.guest_argv, ["echo", "--host-cpus", "8"]);
         for value in ["0", "-1", "1.5", "all", "18446744073709551616"] {
             assert!(parse(&["--host-cpus", value, "app.tar"]).is_err());
         }
@@ -790,7 +834,7 @@ mod tests {
         let Command::Worker(crate::cli::WorkerCommand::RunWorker(args)) = cli.command else {
             panic!("expected a run worker");
         };
-        assert_eq!(args.command, ["echo", "--allow-net-all"]);
+        assert_eq!(args.guest_argv, ["echo", "--allow-net-all"]);
         Ok(())
     }
 
@@ -810,8 +854,8 @@ mod tests {
         let Command::Worker(crate::cli::WorkerCommand::RunWorker(args)) = cli.command else {
             panic!("Expected a run worker");
         };
-        assert_eq!(args.cpu.host_cpus.get(), 3);
-        assert_eq!(args.command, ["echo", "--host-cpus=1"]);
+        assert_eq!(args.cpu_args.max_host_cpu_count.get(), 3);
+        assert_eq!(args.guest_argv, ["echo", "--host-cpus=1"]);
         Ok(())
     }
 
@@ -831,16 +875,16 @@ mod tests {
             assert_eq!(error.kind(), ErrorKind::UnknownArgument);
         }
         let args = parse(&["app.tar", "echo", "--use-kwemu"])?;
-        assert_eq!(args.command, ["echo", "--use-kwemu"]);
+        assert_eq!(args.guest_argv, ["echo", "--use-kwemu"]);
         Ok(())
     }
 
     #[test]
     fn idle_needs_control_but_no_main_command_or_image() -> anyhow::Result<()> {
         let args = parse(&["--control", "stdio:", "--idle"])?;
-        assert!(args.idle && args.source.is_none() && args.command.is_empty());
+        assert!(args.start_idle && args.image_source.is_none() && args.guest_argv.is_empty());
         let args = parse(&["--control", "1234", "--idle", "--image", "alpine"])?;
-        assert_eq!(args.source, Some("alpine".into()));
+        assert_eq!(args.image_source, Some("alpine".into()));
         for args in [
             &["--idle"][..],
             &["--control", "stdio:"],
@@ -864,28 +908,28 @@ mod tests {
             registry_image,
         ] {
             let args = parse(&[name, "--tty"])?;
-            assert!(!args.image);
-            assert_eq!(args.source, Some(name.into()));
-            assert!(args.tty);
+            assert!(!args.use_named_image);
+            assert_eq!(args.image_source, Some(name.into()));
+            assert!(args.force_tty);
         }
         let args = parse(&["--image", registry_image, "bash", "-l"])?;
-        assert!(args.image);
-        assert_eq!(args.source, Some(registry_image.into()));
-        assert_eq!(args.command, ["bash", "-l"]);
+        assert!(args.use_named_image);
+        assert_eq!(args.image_source, Some(registry_image.into()));
+        assert_eq!(args.guest_argv, ["bash", "-l"]);
         let args = parse(&["--image", "--memory", "4G", "ubuntu", "ls", "-la"])?;
-        assert!(args.image);
-        assert_eq!(args.source, Some("ubuntu".into()));
-        assert_eq!(args.pull, PullPolicy::Missing);
-        assert_eq!(args.cpu.memory, Some(4 << 30));
-        assert_eq!(args.command, ["ls", "-la"]);
+        assert!(args.use_named_image);
+        assert_eq!(args.image_source, Some("ubuntu".into()));
+        assert_eq!(args.pull_policy, PullPolicy::Missing);
+        assert_eq!(args.cpu_args.guest_memory_bytes, Some(4 << 30));
+        assert_eq!(args.guest_argv, ["ls", "-la"]);
         Ok(())
     }
 
     #[test]
     fn named_images_preserve_guest_arguments() -> anyhow::Result<()> {
         let args = parse(&["--pull", "never", "--image", "ubuntu", "--", "ls", "-la"])?;
-        assert_eq!(args.pull, PullPolicy::Never);
-        assert_eq!(args.command, ["ls", "-la"]);
+        assert_eq!(args.pull_policy, PullPolicy::Never);
+        assert_eq!(args.guest_argv, ["ls", "-la"]);
         let args = parse(&[
             "--image",
             "--pull=always",
@@ -895,11 +939,11 @@ mod tests {
             "--pull",
             "never",
         ])?;
-        assert_eq!(args.pull, PullPolicy::Always);
-        assert_eq!(args.command, ["echo", "--image", "--pull", "never"]);
+        assert_eq!(args.pull_policy, PullPolicy::Always);
+        assert_eq!(args.guest_argv, ["echo", "--image", "--pull", "never"]);
         let args = parse(&["app.tar", "--", "--image", "--pull=always"])?;
-        assert!(!args.image);
-        assert_eq!(args.command, ["--image", "--pull=always"]);
+        assert!(!args.use_named_image);
+        assert_eq!(args.guest_argv, ["--image", "--pull=always"]);
         Ok(())
     }
 

@@ -23,26 +23,28 @@ impl clap::ValueEnum for UpperFs {
 #[derive(Args)]
 pub(super) struct CpuArgs {
     /// Limit guest RAM (64 MiB to 64 GiB in bytes, K, M, or G).
-    #[arg(long, value_name = "SIZE", value_parser = parse_memory)]
-    pub(super) memory: Option<u64>,
+    #[arg(long = "memory", value_name = "SIZE", value_parser = parse_memory)]
+    pub(super) guest_memory_bytes: Option<u64>,
     // One execution thread satisfies any positive ceiling. It does not
     // change the guest topology or require a worker pool.
     /// Max host CPUs executing guest instructions at once. The runtime currently uses one.
-    #[arg(long, value_name = "COUNT", default_value = "1")]
-    pub(super) host_cpus: NonZeroUsize,
+    #[arg(long = "host-cpus", value_name = "COUNT", default_value = "1")]
+    pub(super) max_host_cpu_count: NonZeroUsize,
     /// Provide the guest's own /dev/kvm through software virtualization.
     #[arg(long = "kvm")]
-    pub(super) guest_kvm: bool,
+    pub(super) provide_guest_kvm: bool,
+    // The launcher takes a path and the worker takes a flag. Both give
+    // --profile the same clap ID for the conflicts below.
     /// Run the guest using the host's /dev/kvm (Linux arm64 hosts only).
-    #[arg(long, conflicts_with_all = ["guest_kvm", "profile"])]
-    pub(super) host_kvm: bool,
+    #[arg(long = "host-kvm", conflicts_with_all = ["provide_guest_kvm", "profile"])]
+    pub(super) use_host_kvm: bool,
     /// Use Hypervisor.framework on Apple silicon (macOS 15 or later). Requires a 16 KiB multiple for --memory.
-    #[arg(long, conflicts_with_all = ["host_kvm", "guest_kvm", "profile"])]
-    pub(super) host_hvf: bool,
+    #[arg(long = "host-hvf", conflicts_with_all = ["use_host_kvm", "provide_guest_kvm", "profile"])]
+    pub(super) use_host_hvf: bool,
     /// Skip devices that slow startup (currently /dev/tty1 through /dev/tty63 and virtual Wi-Fi radios).
     /// PTYs still work. The list may change in minor or patch releases.
-    #[arg(long)]
-    pub(super) minimal_devices: bool,
+    #[arg(long = "minimal-devices")]
+    pub(super) use_minimal_devices: bool,
 }
 
 fn parse_size(size: &str) -> Option<u64> {

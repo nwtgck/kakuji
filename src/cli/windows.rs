@@ -26,39 +26,46 @@ use std::process::ExitCode;
 #[derive(Args)]
 pub(super) struct RunArgs {
     /// Set a guest variable, or inherit it from the host by name. Repeatable.
-    #[arg(short = 'e', long, value_name = "NAME[=VALUE]")]
-    env: Vec<OsString>,
+    #[arg(short = 'e', long = "env", value_name = "NAME[=VALUE]")]
+    guest_env_specs: Vec<OsString>,
     /// Keep guest streams separate (always enabled on Windows).
-    #[arg(long)]
-    no_tty: bool,
+    #[arg(long = "no-tty")]
+    disable_tty: bool,
     #[command(flatten)]
-    cpu: CpuArgs,
+    cpu_args: CpuArgs,
     /// Set the temporary disk size. Defaults to 256 MiB and may use real disk space.
-    #[arg(long, value_name = "SIZE", value_parser = parse_disk)]
-    disk: Option<u64>,
+    #[arg(long = "disk", value_name = "SIZE", value_parser = parse_disk)]
+    guest_disk_bytes: Option<u64>,
     /// Choose the filesystem for guest changes. With tmpfs, --disk caps usage of guest RAM (default: half of RAM).
-    #[arg(long, value_name = "TYPE", value_enum, default_value = "ext4")]
-    disk_fs: UpperFs,
+    #[arg(
+        long = "disk-fs",
+        value_name = "TYPE",
+        value_enum,
+        default_value = "ext4"
+    )]
+    writable_layer_fs: UpperFs,
     /// Write guest events as JSON Lines to a new file.
-    #[arg(long, value_name = "PATH")]
-    event_log: Option<PathBuf>,
+    #[arg(long = "event-log", value_name = "PATH")]
+    event_log_path: Option<PathBuf>,
     /// Write guest timing and syscall statistics to a new JSON Lines file.
-    #[arg(long, value_name = "PATH")]
-    profile: Option<PathBuf>,
+    #[arg(long = "profile", id = "profile", value_name = "PATH")]
+    profile_path: Option<PathBuf>,
     /// Local linux/arm64 Docker tar (plain, gzip or zstd), prepared image, or raw ext4 or Btrfs filesystem.
-    source: PathBuf,
+    #[arg(value_name = "SOURCE")]
+    image_source: PathBuf,
     /// Replace the image's Cmd.
     #[arg(trailing_var_arg = true, value_name = "COMMAND", num_args = 1..)]
-    pub(super) command: Vec<OsString>,
+    pub(super) guest_argv: Vec<OsString>,
 }
 
 #[derive(Args)]
 pub(super) struct PrepareArgs {
     /// Local Docker tar. Omit or use '-' for stdin.
-    source: Option<PathBuf>,
+    #[arg(value_name = "SOURCE")]
+    image_source: Option<PathBuf>,
     /// Create a new file. The default is standard output.
-    #[arg(short, long, value_name = "FILE")]
-    output: Option<PathBuf>,
+    #[arg(short = 'o', long = "output", value_name = "FILE")]
+    output_path: Option<PathBuf>,
 }
 
 pub(super) fn local_image(file: File) -> CliResult<File> {
@@ -76,48 +83,48 @@ impl CliCommand for RunArgs {
     type Input = RunInput;
     fn build_host_policy_and_input(self) -> CliResult<CommandRequest<Self>> {
         let RunArgs {
-            env,
-            no_tty: _,
-            cpu,
-            disk,
-            disk_fs,
-            event_log,
-            profile,
-            source,
-            command,
+            guest_env_specs,
+            disable_tty: _,
+            cpu_args,
+            guest_disk_bytes,
+            writable_layer_fs,
+            event_log_path,
+            profile_path,
+            image_source,
+            guest_argv,
         } = self;
         let CpuArgs {
-            memory,
-            guest_kvm,
-            host_kvm,
-            host_hvf,
-            host_cpus: _,
-            minimal_devices,
-        } = cpu;
-        crate::diagnostic::ensure!(!host_kvm, "--host-kvm requires a Linux arm64 host");
+            guest_memory_bytes,
+            provide_guest_kvm,
+            use_host_kvm,
+            use_host_hvf,
+            max_host_cpu_count: _,
+            use_minimal_devices,
+        } = cpu_args;
+        crate::diagnostic::ensure!(!use_host_kvm, "--host-kvm requires a Linux arm64 host");
         crate::diagnostic::ensure!(
-            !host_hvf,
+            !use_host_hvf,
             "--host-hvf requires Apple silicon and macOS 15 or later"
         );
-        if let (Some(events), Some(profile)) = (&event_log, &profile) {
+        if let (Some(events), Some(profile_path)) = (&event_log_path, &profile_path) {
             crate::diagnostic::ensure!(
-                events != profile,
+                events != profile_path,
                 "Use separate paths for --event-log and --profile"
             );
         }
         let host_policy = RunHostPolicy {
-            environment: EnvironmentHostPolicy::new(env)?,
-            memory,
-            disk,
-            disk_fs,
-            event_log: event_log.map(FileCreateHostPolicy::new),
-            profile: profile.map(FileCreateHostPolicy::new),
-            source: FileReadHostPolicy::new(source),
+            environment: EnvironmentHostPolicy::new(guest_env_specs)?,
+            memory: guest_memory_bytes,
+            disk: guest_disk_bytes,
+            disk_fs: writable_layer_fs,
+            event_log: event_log_path.map(FileCreateHostPolicy::new),
+            profile: profile_path.map(FileCreateHostPolicy::new),
+            source: FileReadHostPolicy::new(image_source),
         };
         let input = RunInput {
-            command,
-            guest_kvm,
-            minimal_devices,
+            command: guest_argv,
+            guest_kvm: provide_guest_kvm,
+            minimal_devices: use_minimal_devices,
         };
         Ok(CommandRequest { host_policy, input })
     }
@@ -168,8 +175,12 @@ impl CliCommand for PrepareArgs {
     type HostPolicy = PrepareHostPolicy;
     type Input = ();
     fn build_host_policy_and_input(self) -> CliResult<CommandRequest<Self>> {
-        let PrepareArgs { source, output } = self;
-        let host_policy = PrepareHostPolicy::new(PrepareSourceHostPolicy::local(source), output)?;
+        let PrepareArgs {
+            image_source,
+            output_path,
+        } = self;
+        let host_policy =
+            PrepareHostPolicy::new(PrepareSourceHostPolicy::local(image_source), output_path)?;
         Ok(CommandRequest {
             host_policy,
             input: (),

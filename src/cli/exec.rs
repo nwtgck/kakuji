@@ -24,16 +24,17 @@ use crate::host::terminal::{RawInput, window_size};
 #[derive(Args)]
 pub(super) struct ExecArgs {
     /// Force a guest pseudoterminal.
-    #[arg(long, conflicts_with = "no_tty")]
-    tty: bool,
+    #[arg(long = "tty", conflicts_with = "disable_tty")]
+    force_tty: bool,
     /// Keep guest streams separate even when all three use the same terminal.
-    #[arg(long)]
-    no_tty: bool,
+    #[arg(long = "no-tty")]
+    disable_tty: bool,
     /// Use a direct Unix socket or loopback TCP endpoint from run --control.
-    endpoint: Endpoint,
+    #[arg(value_name = "ENDPOINT")]
+    control_endpoint: Endpoint,
     /// Run this command and its arguments directly in the guest.
     #[arg(trailing_var_arg = true, required = true, value_name = "COMMAND", num_args = 1..)]
-    command: Vec<OsString>,
+    guest_argv: Vec<OsString>,
 }
 
 fn terminal_size() -> Option<Size> {
@@ -50,18 +51,18 @@ impl CliCommand for ExecArgs {
 
     fn build_host_policy_and_input(self) -> CliResult<CommandRequest<Self>> {
         let ExecArgs {
-            tty,
-            no_tty,
-            endpoint,
-            command,
+            force_tty,
+            disable_tty,
+            control_endpoint,
+            guest_argv,
         } = self;
         let host_policy = DirectTerminalHostPolicy {
-            endpoint: endpoint.into_direct()?,
-            streams: StdioHostPolicy::auto(tty, no_tty),
+            endpoint: control_endpoint.into_direct()?,
+            streams: StdioHostPolicy::auto(force_tty, disable_tty),
         };
         Ok(CommandRequest {
             host_policy,
-            input: command,
+            input: guest_argv,
         })
     }
 

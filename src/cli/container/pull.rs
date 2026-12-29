@@ -13,13 +13,18 @@ use super::Platform;
 pub(super) struct PullArgs {
     /// Image name with an optional registry, tag or digest.
     #[arg(value_name = "IMAGE")]
-    image: ImageReference,
+    image_reference: ImageReference,
     /// Select the platform when the registry offers multiple variants.
-    #[arg(long, value_enum, default_value = "linux/arm64")]
+    #[arg(
+        long = "platform",
+        value_name = "PLATFORM",
+        value_enum,
+        default_value = "linux/arm64"
+    )]
     platform: Platform,
     /// Suppress verbose output.
-    #[arg(short, long)]
-    quiet: bool,
+    #[arg(short = 'q', long = "quiet")]
+    print_reference_only: bool,
 }
 
 impl CliCommand for PullArgs {
@@ -29,22 +34,27 @@ impl CliCommand for PullArgs {
 
     fn build_host_policy_and_input(self) -> CliResult<CommandRequest<Self>> {
         let Self {
-            image,
+            image_reference,
             platform: Platform::LinuxArm64,
-            quiet,
+            print_reference_only,
         } = self;
-        let host_policy = RegistryFetchHostPolicy::Refresh.for_image(image);
+        let host_policy = RegistryFetchHostPolicy::Refresh.for_image(image_reference);
         Ok(CommandRequest {
             host_policy,
-            input: quiet,
+            input: print_reference_only,
         })
     }
 
     fn execute(
         _execution: ExecutionPermit,
         host_policy: Self::HostPolicy,
-        quiet: Self::Input,
+        print_reference_only: Self::Input,
     ) -> CliResult<ExitCode> {
-        named_image::pull(host_policy, PullOutput::Container { quiet })
+        named_image::pull(
+            host_policy,
+            PullOutput::Container {
+                quiet: print_reference_only,
+            },
+        )
     }
 }

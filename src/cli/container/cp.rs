@@ -25,10 +25,10 @@ use local::{Anchor, CopyRoot, Destination, Local, Source};
 pub(super) struct CpArgs {
     /// Local path or CONTAINER:PATH. End a directory with /. to copy its contents.
     #[arg(value_name = "SRC")]
-    source: PathBuf,
+    source_operand: PathBuf,
     /// Destination on the other side. Its parent directory must exist.
     #[arg(value_name = "DEST")]
-    destination: PathBuf,
+    destination_operand: PathBuf,
 }
 
 enum Operand<'a> {
@@ -133,18 +133,19 @@ impl<'a> CliCommand for &'a CpArgs {
 
     fn build_host_policy_and_input(self) -> CliResult<CommandRequest<Self>> {
         let CpArgs {
-            source,
-            destination,
+            source_operand,
+            destination_operand,
         } = self;
-        let (name, path_host_policy, guest) = match (operand(source)?, operand(destination)?) {
-            (Operand::Local(host), Operand::Container(name, guest)) => {
-                (name, CopyPathHostPolicy::ReadTree(host), guest)
-            }
-            (Operand::Container(name, guest), Operand::Local(host)) => {
-                (name, CopyPathHostPolicy::PublishTree(host), guest)
-            }
-            _ => bail!("Specify one local path and one CONTAINER:PATH"),
-        };
+        let (name, path_host_policy, guest) =
+            match (operand(source_operand)?, operand(destination_operand)?) {
+                (Operand::Local(host), Operand::Container(name, guest)) => {
+                    (name, CopyPathHostPolicy::ReadTree(host), guest)
+                }
+                (Operand::Container(name, guest), Operand::Local(host)) => {
+                    (name, CopyPathHostPolicy::PublishTree(host), guest)
+                }
+                _ => bail!("Specify one local path and one CONTAINER:PATH"),
+            };
         let host_policy = SessionCopyHostPolicy {
             session: SessionControlHostPolicy::new(name),
             host: path_host_policy,

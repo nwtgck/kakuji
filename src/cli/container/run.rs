@@ -50,32 +50,46 @@ Options:
 )]
 pub(super) struct RunArgs {
     /// Assign a name to the running container.
-    #[arg(long, value_parser = super::sessions::name)]
-    name: Option<String>,
+    #[arg(long = "name", value_name = "NAME", value_parser = super::sessions::name)]
+    container_name: Option<String>,
     /// Keep standard input open.
-    #[arg(short, long)]
-    interactive: bool,
+    #[arg(short = 'i', long = "interactive")]
+    keep_stdin_open: bool,
     /// Allocate a pseudoterminal.
-    #[arg(short, long)]
-    tty: bool,
+    #[arg(short = 't', long = "tty")]
+    allocate_tty: bool,
     /// Set a guest variable, or inherit it from the host by name. Repeatable.
-    #[arg(short = 'e', long, value_name = "NAME[=VALUE]")]
-    env: Vec<OsString>,
+    #[arg(short = 'e', long = "env", value_name = "NAME[=VALUE]")]
+    guest_env_specs: Vec<OsString>,
     /// Read a Docker environment file. Explicit --env values take precedence.
-    #[arg(long, value_name = "FILE")]
-    env_file: Vec<PathBuf>,
+    #[arg(long = "env-file", value_name = "FILE")]
+    env_file_paths: Vec<PathBuf>,
     /// Control when to pull the image.
-    #[arg(long, value_enum, default_value = "missing")]
-    pull: PullPolicy,
+    #[arg(
+        long = "pull",
+        value_name = "PULL",
+        value_enum,
+        default_value = "missing"
+    )]
+    pull_policy: PullPolicy,
     /// Select the platform when the registry offers multiple variants.
-    #[arg(long, value_enum, default_value = "linux/arm64")]
+    #[arg(
+        long = "platform",
+        value_name = "PLATFORM",
+        value_enum,
+        default_value = "linux/arm64"
+    )]
     platform: Platform,
     /// Publish a guest port using Docker's [IP:]HOST_PORT:CONTAINER_PORT format.
-    #[arg(short = 'p', long, value_name = "[IP:]HOST_PORT:CONTAINER_PORT[/PROTOCOL]", value_parser = parse_publish)]
-    publish: Vec<Forward>,
+    #[arg(short = 'p', long = "publish", value_name = "[IP:]HOST_PORT:CONTAINER_PORT[/PROTOCOL]", value_parser = parse_publish)]
+    port_forwards: Vec<Forward>,
     /// Bind a host path into the guest. Defaults to read-write.
-    #[arg(short = 'v', long, value_name = "HOST_PATH:GUEST_PATH[:ro|rw]")]
-    volume: Vec<OsString>,
+    #[arg(
+        short = 'v',
+        long = "volume",
+        value_name = "HOST_PATH:GUEST_PATH[:ro|rw]"
+    )]
+    volume_specs: Vec<OsString>,
     #[arg(trailing_var_arg = true, required = true, value_name = "IMAGE", num_args = 1..)]
     image_and_command: Vec<OsString>,
 }
@@ -87,15 +101,15 @@ impl CliCommand for RunArgs {
 
     fn build_host_policy_and_input(self) -> CliResult<CommandRequest<Self>> {
         let Self {
-            name,
-            interactive,
-            tty,
-            env,
-            env_file,
-            pull,
+            container_name,
+            keep_stdin_open,
+            allocate_tty,
+            guest_env_specs,
+            env_file_paths,
+            pull_policy,
             platform: Platform::LinuxArm64,
-            publish,
-            volume,
+            port_forwards,
+            volume_specs,
             image_and_command,
         } = self;
         // Consume just IMAGE and the optional separator. Guest arguments
@@ -117,28 +131,31 @@ impl CliCommand for RunArgs {
         if command.as_slice().first().is_some_and(|arg| arg == "--") {
             command.next();
         }
-        let fetch_host_policy = match pull {
+        let fetch_host_policy = match pull_policy {
             PullPolicy::Missing => RegistryFetchHostPolicy::IfMissing,
             PullPolicy::Always => RegistryFetchHostPolicy::Refresh,
             PullPolicy::Never => RegistryFetchHostPolicy::LocalOnly,
         };
-        let bindings = volume
+        let bindings = volume_specs
             .into_iter()
             .map(crate::cli::mount::volume)
             .collect::<CliResult<_>>()?;
-        let network_host_policy = NetworkHostPolicy::new(Vec::new(), publish)?;
+        let network_host_policy = NetworkHostPolicy::new(Vec::new(), port_forwards)?;
         let shares_host_policy = SharesHostPolicy::new(bindings)?;
         // Only container run opts into discovery. Never register a plain
         // kakuji run, even with --image or --control. Its guest must stay
         // private to the caller and the control endpoint they explicitly chose.
         let host_policy = ContainerRunHostPolicy {
             image: fetch_host_policy.for_image(image),
-            registration: SessionRegistrationHostPolicy::new(name),
-            streams: StdioHostPolicy::container(tty, interactive),
+            registration: SessionRegistrationHostPolicy::new(container_name),
+            streams: StdioHostPolicy::container(allocate_tty, keep_stdin_open),
             files: EnvironmentFilesHostPolicy {
-                paths: env_file.into_iter().map(FileReadHostPolicy::new).collect(),
+                paths: env_file_paths
+                    .into_iter()
+                    .map(FileReadHostPolicy::new)
+                    .collect(),
             },
-            environment: EnvironmentHostPolicy::new(env)?,
+            environment: EnvironmentHostPolicy::new(guest_env_specs)?,
             shares: shares_host_policy,
             network: network_host_policy,
             storage: StorageHostPolicy::default(),

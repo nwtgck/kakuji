@@ -18,6 +18,7 @@ pub(super) struct ControlArgs {
 #[derive(Subcommand)]
 pub(super) enum Command {
     /// Print the control protocol or the details of one operation offline.
+    #[command(name = "spec")]
     Spec(SpecArgs),
 }
 
@@ -25,13 +26,13 @@ pub(super) enum Command {
 pub(super) struct SpecArgs {
     /// Follow a topic or operation, such as exec or events subscribe.
     #[arg(value_name="TOPIC", num_args=0..=2)]
-    path: Vec<String>,
+    topic_path: Vec<String>,
     /// Print the complete protocol specification.
-    #[arg(long, conflicts_with = "path")]
-    all: bool,
+    #[arg(long = "all", conflicts_with = "topic_path")]
+    all_topics: bool,
     /// Emit a machine-readable specification.
-    #[arg(long)]
-    json: bool,
+    #[arg(long = "json")]
+    output_json: bool,
 }
 
 pub(super) fn dispatch(args: ControlArgs, launcher: CommandLauncher) -> CommandOutcome {
@@ -47,9 +48,13 @@ impl CliCommand for SpecArgs {
 
     fn build_host_policy_and_input(self) -> CliResult<CommandRequest<Self>> {
         // Rendering is entirely local and validates the requested topic.
-        let Self { path, all, json } = self;
-        let input =
-            crate::control::wire::spec(&path, all, json).map_err(crate::cli::CliError::Control)?;
+        let Self {
+            topic_path,
+            all_topics,
+            output_json,
+        } = self;
+        let input = crate::control::wire::spec(&topic_path, all_topics, output_json)
+            .map_err(crate::cli::CliError::Control)?;
         Ok(CommandRequest {
             host_policy: ControlSpecHostPolicy,
             input,

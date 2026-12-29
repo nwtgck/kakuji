@@ -12,10 +12,10 @@ use crate::image::registry::{self, ImageRemovalTarget};
 pub(super) struct RmiArgs {
     /// Local image name, digest reference or unambiguous image ID.
     #[arg(required = true, value_name = "IMAGE")]
-    images: Vec<ImageRemovalTarget>,
+    removal_targets: Vec<ImageRemovalTarget>,
     /// Allow an image ID to remove all of its references.
-    #[arg(short, long)]
-    force: bool,
+    #[arg(short = 'f', long = "force")]
+    allow_multi_reference_id: bool,
 }
 
 impl CliCommand for RmiArgs {
@@ -24,10 +24,13 @@ impl CliCommand for RmiArgs {
     type Input = ();
 
     fn build_host_policy_and_input(self) -> CliResult<CommandRequest<Self>> {
-        let Self { images, force } = self;
+        let Self {
+            removal_targets,
+            allow_multi_reference_id,
+        } = self;
         let host_policy = ImageRemovalHostPolicy {
-            images,
-            all_references: force,
+            images: removal_targets,
+            all_references: allow_multi_reference_id,
         };
         Ok(CommandRequest {
             host_policy,

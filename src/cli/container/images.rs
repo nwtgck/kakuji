@@ -12,16 +12,16 @@ use crate::image::registry::{self, ImageSelector, LocalImage};
 pub(super) struct ImagesArgs {
     /// Filter by repository or a single tag.
     #[arg(value_name = "REPOSITORY[:TAG]")]
-    reference: Option<ImageSelector>,
+    image_filter: Option<ImageSelector>,
     /// Only show image IDs.
-    #[arg(short, long)]
-    quiet: bool,
+    #[arg(short = 'q', long = "quiet")]
+    ids_only: bool,
     /// Show full image IDs.
-    #[arg(long)]
-    no_trunc: bool,
+    #[arg(long = "no-trunc")]
+    show_full_ids: bool,
     /// Show registry digests when available.
-    #[arg(long)]
-    digests: bool,
+    #[arg(long = "digests")]
+    show_digests: bool,
 }
 
 fn image_id(image: &LocalImage, full: bool) -> String {
@@ -74,21 +74,21 @@ impl CliCommand for ImagesArgs {
         args: Self::Input,
     ) -> CliResult<ExitCode> {
         let ImagesArgs {
-            reference,
-            quiet,
-            no_trunc,
-            digests,
+            image_filter,
+            ids_only,
+            show_full_ids,
+            show_digests,
         } = args;
-        let (images, unknown) = registry::list(host_policy, reference.as_ref())?;
-        if unknown > 0 && !quiet {
+        let (images, unknown) = registry::list(host_policy, image_filter.as_ref())?;
+        if unknown > 0 && !ids_only {
             eprintln!(
                 "{unknown} prepared-only image(s) have no stored name or ID. Pull or load them again to list them."
             );
         }
         let mut out = io::stdout().lock();
-        if quiet {
+        if ids_only {
             for image in images {
-                writeln!(out, "{}", image_id(&image, no_trunc))?;
+                writeln!(out, "{}", image_id(&image, show_full_ids))?;
             }
             return Ok(ExitCode::SUCCESS);
         }
@@ -104,7 +104,7 @@ impl CliCommand for ImagesArgs {
             .max()
             .unwrap_or(0)
             .max(6);
-        let id = if no_trunc { 71 } else { 12 };
+        let id = if show_full_ids { 71 } else { 12 };
         let mut row = |name: &str,
                        label: &str,
                        digest: &str,
@@ -113,7 +113,7 @@ impl CliCommand for ImagesArgs {
                        size: &str|
          -> io::Result<()> {
             write!(out, "{name:<repository$}   {label:<tag$}   ")?;
-            if digests {
+            if show_digests {
                 write!(out, "{digest:<71}   ")?;
             }
             writeln!(out, "{hash:<id$}   {created:<10}   {size}")
@@ -124,7 +124,7 @@ impl CliCommand for ImagesArgs {
                 &image.repository,
                 image.tag.as_deref().unwrap_or("<none>"),
                 image.digest.as_deref().unwrap_or("<none>"),
-                &image_id(&image, no_trunc),
+                &image_id(&image, show_full_ids),
                 date(image.created.as_deref()),
                 &size(image.size),
             )?;

@@ -17,12 +17,17 @@ use clap::Args;
 pub(super) struct SaveArgs {
     /// Local image name. Omit the tag to save all local tags in the repository.
     #[arg(required = true, value_name = "IMAGE")]
-    images: Vec<ImageSelector>,
+    image_selectors: Vec<ImageSelector>,
     /// Write the tar to FILE instead of standard output.
-    #[arg(short, long, value_name = "FILE")]
-    output: Option<PathBuf>,
+    #[arg(short = 'o', long = "output", value_name = "FILE")]
+    output_path: Option<PathBuf>,
     /// Select the platform to save.
-    #[arg(long, value_enum, default_value = "linux/arm64")]
+    #[arg(
+        long = "platform",
+        value_name = "PLATFORM",
+        value_enum,
+        default_value = "linux/arm64"
+    )]
     platform: Platform,
 }
 
@@ -34,10 +39,10 @@ impl CliCommand for SaveArgs {
     fn build_host_policy_and_input(self) -> CliResult<CommandRequest<Self>> {
         let Self {
             platform: Platform::LinuxArm64,
-            images,
-            output,
+            image_selectors,
+            output_path,
         } = self;
-        let host_policy = ImageExportHostPolicy::new(images, output)?;
+        let host_policy = ImageExportHostPolicy::new(image_selectors, output_path)?;
         Ok(CommandRequest {
             host_policy,
             input: (),

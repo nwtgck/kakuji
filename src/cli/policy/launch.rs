@@ -55,8 +55,8 @@ impl CommandLauncher {
             WorkerCommand::RunWorker(args) => run::worker(args),
             WorkerCommand::PrepareWorker(args) => prepare::worker(args),
             #[cfg(host_kvm)]
-            WorkerCommand::KvmCpu { memory } => {
-                crate::host::process::kvm::run(memory).map_err(CliError::Host)
+            WorkerCommand::KvmCpu { guest_memory_bytes } => {
+                crate::host::process::kvm::run(guest_memory_bytes).map_err(CliError::Host)
             }
         };
         CommandOutcome(status.map(ExitCode::from))
@@ -136,7 +136,7 @@ pub(in crate::cli) fn launch() -> CliResult<ExitCode> {
         Err(error) if preview && error.use_stderr() => return preview_error(&error),
         Err(error) => error.exit(),
     };
-    let format = cli.global_args.show_policy;
+    let format = cli.global_args.host_policy_format;
     let CommandOutcome(result) = dispatch(cli.command, CommandLauncher(format));
     match result {
         Err(error @ CliError::PolicyOutput(_)) => Err(error),

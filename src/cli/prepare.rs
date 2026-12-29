@@ -17,17 +17,23 @@ use crate::image::registry;
 #[derive(Args)]
 pub(super) struct PrepareArgs {
     /// Interpret SOURCE as an image name. The registry defaults to Docker Hub.
-    #[arg(long, requires = "source")]
-    image: bool,
+    #[arg(long = "image", requires = "image_source")]
+    use_named_image: bool,
     /// Control when to pull a named image. Requires --image.
-    #[arg(long, value_enum, requires = "image", default_value = "missing")]
-    pull: PullPolicy,
+    #[arg(
+        long = "pull",
+        value_name = "PULL",
+        value_enum,
+        requires = "use_named_image",
+        default_value = "missing"
+    )]
+    pull_policy: PullPolicy,
     /// Docker tar (plain, gzip or zstd) or an image name with --image. Omit or use '-' to read a tar from stdin.
     #[arg(value_name = "SOURCE")]
-    source: Option<PathBuf>,
+    image_source: Option<PathBuf>,
     /// Write to this file. The default is standard output.
-    #[arg(short, long, value_name = "FILE")]
-    output: Option<PathBuf>,
+    #[arg(short = 'o', long = "output", value_name = "FILE")]
+    output_path: Option<PathBuf>,
 }
 
 impl CliCommand for PrepareArgs {
@@ -36,7 +42,7 @@ impl CliCommand for PrepareArgs {
     type Input = ();
 
     fn stdout_on_error(&self) -> ErrorStdout {
-        if self.output.is_none() {
+        if self.output_path.is_none() {
             ErrorStdout::PreparedImage
         } else {
             ErrorStdout::Ordinary
@@ -45,19 +51,19 @@ impl CliCommand for PrepareArgs {
 
     fn build_host_policy_and_input(self) -> CliResult<CommandRequest<Self>> {
         let PrepareArgs {
-            image,
-            pull,
-            source,
-            output,
+            use_named_image,
+            pull_policy,
+            image_source,
+            output_path,
         } = self;
-        let source_host_policy = match source {
-            Some(name) if image => {
-                PrepareSourceHostPolicy::Stored(pull.host_policy(name.as_os_str())?)
+        let source_host_policy = match image_source {
+            Some(name) if use_named_image => {
+                PrepareSourceHostPolicy::Stored(pull_policy.host_policy(name.as_os_str())?)
             }
-            source => PrepareSourceHostPolicy::local(source),
+            image_source => PrepareSourceHostPolicy::local(image_source),
         };
         Ok(CommandRequest {
-            host_policy: PrepareHostPolicy::new(source_host_policy, output)?,
+            host_policy: PrepareHostPolicy::new(source_host_policy, output_path)?,
             input: (),
         })
     }
@@ -110,35 +116,35 @@ pub(super) fn check_stdout() -> CliResult<()> {
 #[derive(Args)]
 #[group(multiple = false)]
 pub(super) struct WorkerArgs {
-    #[arg(long)]
-    stored: bool,
-    #[arg(long)]
-    stream: bool,
-    #[arg(long)]
-    ahead: bool,
-    #[arg(long)]
-    inflate: bool,
-    #[arg(long)]
-    unpack: bool,
+    #[arg(long = "stored")]
+    copy_stored_image: bool,
+    #[arg(long = "stream")]
+    stream_metadata: bool,
+    #[arg(long = "ahead")]
+    stream_metadata_with_prefetch: bool,
+    #[arg(long = "inflate")]
+    inflate_next_layer: bool,
+    #[arg(long = "unpack")]
+    unpack_archive: bool,
 }
 
 pub(super) fn worker(args: WorkerArgs) -> CliResult<u8> {
     let WorkerArgs {
-        stored,
-        stream,
-        ahead,
-        inflate,
-        unpack,
+        copy_stored_image,
+        stream_metadata,
+        stream_metadata_with_prefetch,
+        inflate_next_layer,
+        unpack_archive,
     } = args;
-    let role = if unpack {
+    let role = if unpack_archive {
         PrepareRole::Unpack
-    } else if inflate {
+    } else if inflate_next_layer {
         PrepareRole::Inflate
-    } else if ahead {
+    } else if stream_metadata_with_prefetch {
         PrepareRole::Ahead
-    } else if stream {
+    } else if stream_metadata {
         PrepareRole::Stream
-    } else if stored {
+    } else if copy_stored_image {
         PrepareRole::Stored
     } else {
         PrepareRole::Tar
@@ -201,8 +207,8 @@ mod tests {
             let Command::Prepare(args) = Cli::try_parse_from(argv)?.command else {
                 panic!("Expected prepare");
             };
-            assert_eq!(args.image, named);
-            assert_eq!(args.source, Some(PathBuf::from(source)));
+            assert_eq!(args.use_named_image, named);
+            assert_eq!(args.image_source, Some(PathBuf::from(source)));
         }
         Ok(())
     }
@@ -224,10 +230,10 @@ mod tests {
             let Command::Prepare(args) = cli.command else {
                 panic!("Expected prepare");
             };
-            assert!(args.image);
-            assert_eq!(args.source, Some(PathBuf::from("ubuntu")));
-            assert_eq!(args.pull, PullPolicy::Never);
-            assert_eq!(args.output, Some(PathBuf::from("app.kakuji")));
+            assert!(args.use_named_image);
+            assert_eq!(args.image_source, Some(PathBuf::from("ubuntu")));
+            assert_eq!(args.pull_policy, PullPolicy::Never);
+            assert_eq!(args.output_path, Some(PathBuf::from("app.kakuji")));
         }
         for args in [
             vec!["--image"],

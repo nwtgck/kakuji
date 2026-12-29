@@ -10,8 +10,8 @@ use crate::image::registry::ImageReference;
 #[derive(Args)]
 pub(super) struct PullArgs {
     /// Public image name with an optional registry, tag or digest.
-    #[arg(long, value_name = "NAME")]
-    image: ImageReference,
+    #[arg(long = "image", value_name = "NAME")]
+    image_reference: ImageReference,
 }
 
 impl CliCommand for PullArgs {
@@ -20,8 +20,8 @@ impl CliCommand for PullArgs {
     type Input = ();
 
     fn build_host_policy_and_input(self) -> CliResult<CommandRequest<Self>> {
-        let Self { image } = self;
-        let host_policy = RegistryFetchHostPolicy::Refresh.for_image(image);
+        let Self { image_reference } = self;
+        let host_policy = RegistryFetchHostPolicy::Refresh.for_image(image_reference);
         Ok(CommandRequest {
             host_policy,
             input: (),
@@ -53,7 +53,7 @@ mod tests {
             let Command::Pull(args) = cli.command else {
                 panic!("Expected pull");
             };
-            assert_eq!(args.image.to_string(), canonical);
+            assert_eq!(args.image_reference.to_string(), canonical);
         }
         for args in [
             vec!["pull"],

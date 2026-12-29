@@ -10,21 +10,24 @@ use std::path::Path;
 #[derive(Args)]
 pub(super) struct MountArgs {
     /// Share a host path with the guest as read-only. Repeat for more paths.
-    #[arg(long, value_name = "SOURCE=DESTINATION")]
-    mount: Vec<OsString>,
+    #[arg(long = "mount", value_name = "SOURCE=DESTINATION")]
+    read_only_mount_specs: Vec<OsString>,
     /// Share a host path with the guest and allow changes to the host.
-    #[arg(long, value_name = "SOURCE=DESTINATION")]
-    mount_rw: Vec<OsString>,
+    #[arg(long = "mount-rw", value_name = "SOURCE=DESTINATION")]
+    read_write_mount_specs: Vec<OsString>,
 }
 
 impl MountArgs {
     pub(super) fn host_policy(self) -> CliResult<SharesHostPolicy> {
-        let Self { mount, mount_rw } = self;
-        let bindings = mount
+        let Self {
+            read_only_mount_specs,
+            read_write_mount_specs,
+        } = self;
+        let bindings = read_only_mount_specs
             .into_iter()
             .map(|v| parse_mount(v, ShareModeHostPolicy::ReadOnly))
             .chain(
-                mount_rw
+                read_write_mount_specs
                     .into_iter()
                     .map(|v| parse_mount(v, ShareModeHostPolicy::ReadWrite)),
             )
@@ -119,8 +122,8 @@ mod test {
     #[test]
     fn share_selection_keeps_each_route_and_its_own_access() -> anyhow::Result<()> {
         let args = MountArgs {
-            mount: vec!["./project=/src".into()],
-            mount_rw: vec!["./project=/work".into(), "./project/dist=/out".into()],
+            read_only_mount_specs: vec!["./project=/src".into()],
+            read_write_mount_specs: vec!["./project=/work".into(), "./project/dist=/out".into()],
         };
         let bindings = args.host_policy()?;
         let [src, work, out] = bindings.entries() else {
@@ -145,8 +148,8 @@ mod test {
             ("/data/files", "/data"),
         ] {
             let args = MountArgs {
-                mount: vec![format!("./missing-a={first}").into()],
-                mount_rw: vec![format!("./missing-b={second}").into()],
+                read_only_mount_specs: vec![format!("./missing-a={first}").into()],
+                read_write_mount_specs: vec![format!("./missing-b={second}").into()],
             };
             let Err(error) = args.host_policy() else {
                 panic!("accepted overlapping guest paths {first} and {second}");

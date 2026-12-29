@@ -36,22 +36,27 @@ use layer::Layer;
 pub(super) struct BuildArgs {
     /// Tag the resulting image. Repeat for additional tags.
     #[arg(short = 't', long = "tag", required = true, value_name = "NAME[:TAG]")]
-    tags: Vec<ImageReference>,
+    image_tags: Vec<ImageReference>,
     /// Read the Dockerfile from FILE or - for standard input.
-    #[arg(short = 'f', long, value_name = "FILE")]
-    file: Option<PathBuf>,
+    #[arg(short = 'f', long = "file", value_name = "FILE")]
+    dockerfile_path: Option<PathBuf>,
     /// Set a build argument. Repeat for additional arguments.
     #[arg(long = "build-arg", value_name = "NAME=VALUE")]
-    args: Vec<String>,
+    build_arg_specs: Vec<String>,
     /// Always pull the base image.
-    #[arg(long)]
-    pull: bool,
+    #[arg(long = "pull")]
+    always_pull_base: bool,
     /// Select the image platform.
-    #[arg(long, value_enum, default_value = "linux/arm64")]
+    #[arg(
+        long = "platform",
+        value_name = "PLATFORM",
+        value_enum,
+        default_value = "linux/arm64"
+    )]
     platform: Platform,
     /// Context directory, or - for a Dockerfile on stdin without a context.
     #[arg(value_name = "CONTEXT")]
-    context: PathBuf,
+    context_path: PathBuf,
 }
 
 impl CliCommand for BuildArgs {
@@ -61,16 +66,17 @@ impl CliCommand for BuildArgs {
 
     fn build_host_policy_and_input(self) -> CliResult<CommandRequest<Self>> {
         let Self {
-            tags: images,
-            args,
-            file,
-            context,
-            pull,
+            image_tags,
+            build_arg_specs,
+            dockerfile_path,
+            context_path,
+            always_pull_base,
             platform: Platform::LinuxArm64,
         } = self;
-        let host_policy = ImageBuildHostPolicy::new(context, file, pull, images)?;
+        let host_policy =
+            ImageBuildHostPolicy::new(context_path, dockerfile_path, always_pull_base, image_tags)?;
         let mut overrides = Vars::new();
-        for argument in &args {
+        for argument in &build_arg_specs {
             let (key, value) = assignment(argument)?;
             overrides.insert(key.to_owned(), value.to_owned());
         }

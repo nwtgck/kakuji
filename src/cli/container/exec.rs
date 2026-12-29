@@ -11,16 +11,17 @@ use crate::host::policy::session::{SessionControlHostPolicy, SessionTerminalHost
 #[derive(Args)]
 pub(super) struct ExecArgs {
     /// Keep standard input open.
-    #[arg(short, long)]
-    interactive: bool,
+    #[arg(short = 'i', long = "interactive")]
+    keep_stdin_open: bool,
     /// Allocate a pseudoterminal.
-    #[arg(short, long)]
-    tty: bool,
+    #[arg(short = 't', long = "tty")]
+    allocate_tty: bool,
     /// Container name or ID.
-    container: String,
+    #[arg(value_name = "CONTAINER")]
+    container_name_or_id: String,
     /// Run this command and its arguments directly in the container.
     #[arg(trailing_var_arg = true, required = true, value_name = "COMMAND", num_args = 1..)]
-    command: Vec<OsString>,
+    guest_argv: Vec<OsString>,
 }
 
 impl CliCommand for ExecArgs {
@@ -30,18 +31,18 @@ impl CliCommand for ExecArgs {
 
     fn build_host_policy_and_input(self) -> CliResult<CommandRequest<Self>> {
         let ExecArgs {
-            interactive,
-            tty,
-            container,
-            command,
+            keep_stdin_open,
+            allocate_tty,
+            container_name_or_id,
+            guest_argv,
         } = self;
         let host_policy = SessionTerminalHostPolicy {
-            session: SessionControlHostPolicy::new(container),
-            streams: StdioHostPolicy::container(tty, interactive),
+            session: SessionControlHostPolicy::new(container_name_or_id),
+            streams: StdioHostPolicy::container(allocate_tty, keep_stdin_open),
         };
         Ok(CommandRequest {
             host_policy,
-            input: command,
+            input: guest_argv,
         })
     }
 

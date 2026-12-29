@@ -11,11 +11,16 @@ use crate::host::policy::session::{SessionDirectoryHostPolicy, SessionStopHostPo
 #[derive(Args)]
 pub(super) struct StopArgs {
     /// Seconds to wait after SIGTERM before sending SIGKILL.
-    #[arg(short = 't', long, default_value_t = 10, value_name = "SECONDS")]
-    timeout: u32,
+    #[arg(
+        short = 't',
+        long = "timeout",
+        default_value_t = 10,
+        value_name = "SECONDS"
+    )]
+    stop_timeout_seconds: u32,
     /// Container names or IDs.
     #[arg(required = true, value_name = "CONTAINER")]
-    containers: Vec<String>,
+    container_names_or_ids: Vec<String>,
 }
 
 impl CliCommand for StopArgs {
@@ -25,16 +30,16 @@ impl CliCommand for StopArgs {
 
     fn build_host_policy_and_input(self) -> CliResult<CommandRequest<Self>> {
         let StopArgs {
-            timeout,
-            containers,
+            stop_timeout_seconds,
+            container_names_or_ids,
         } = self;
         let host_policy = SessionStopHostPolicy {
             directory: SessionDirectoryHostPolicy,
-            containers,
+            containers: container_names_or_ids,
         };
         Ok(CommandRequest {
             host_policy,
-            input: timeout,
+            input: stop_timeout_seconds,
         })
     }
 

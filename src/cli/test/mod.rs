@@ -32,7 +32,7 @@ fn run_accepts_a_command_with_or_without_the_separator() -> anyhow::Result<()> {
         let Command::Run(args) = cli.command else {
             panic!("Expected run");
         };
-        assert_eq!(args.command, ["ls", "-la"]);
+        assert_eq!(args.guest_argv, ["ls", "-la"]);
     }
     Ok(())
 }
@@ -60,6 +60,9 @@ fn run_keeps_environment_options_scoped_to_the_launcher() -> anyhow::Result<()> 
     let Command::Run(args) = cli.command else {
         panic!("Expected run");
     };
-    assert_eq!(args.command, ["node", "-e", "1+2", "--env-file", "app.env"]);
+    assert_eq!(
+        args.guest_argv,
+        ["node", "-e", "1+2", "--env-file", "app.env"]
+    );
     Ok(())
 }

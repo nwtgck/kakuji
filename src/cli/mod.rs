@@ -55,12 +55,11 @@ struct Cli {
 
 #[derive(Args)]
 struct GlobalArgs {
-    #[arg(long, action = ArgAction::Version, help = "Print version")]
-    version: Option<bool>,
+    #[arg(long = "version", action = ArgAction::Version, help = "Print version")]
+    print_version: Option<bool>,
     /// Show what the command may access on the host, then exit. Use --show-policy=json for JSON. Both formats may change incompatibly in minor releases.
-    #[arg(long, num_args = 0..=1, require_equals = true, value_name = "FORMAT",
-          default_missing_value = "text", hide_possible_values = true)]
-    show_policy: Option<policy::HostPolicyFormat>,
+    #[arg(long = "show-policy", num_args = 0..=1, require_equals = true, value_name = "FORMAT", default_missing_value = "text", hide_possible_values = true)]
+    host_policy_format: Option<policy::HostPolicyFormat>,
 }
 
 #[derive(Subcommand)]
@@ -70,25 +69,30 @@ enum Command {
         windows,
         doc = "Run a local image with separate stdin, stdout and stderr."
     )]
+    #[command(name = "run")]
     Run(RunArgs),
     #[cfg(unix)]
     /// Run another command inside a running guest.
+    #[command(name = "exec")]
     Exec(exec::ExecArgs),
     #[cfg(unix)]
     /// Inspect the protocol for controlling a running guest.
+    #[command(name = "control")]
     Control(control::ControlArgs),
     #[cfg(unix)]
     /// Download and prepare a named image without starting a guest.
+    #[command(name = "pull")]
     Pull(pull::PullArgs),
     #[cfg(unix)]
     /// Manage and run container images.
-    #[command(visible_alias = "cont")]
+    #[command(name = "container", visible_alias = "cont")]
     Container(container::ContainerArgs),
     #[cfg_attr(
         unix,
         doc = "Write a prepared Kakuji image from a local Docker tar or a named image."
     )]
     #[cfg_attr(windows, doc = "Write a prepared Kakuji image from a Docker tar.")]
+    #[command(name = "prepare")]
     Prepare(PrepareArgs),
     #[cfg(unix)]
     #[command(flatten)]
@@ -106,8 +110,8 @@ enum WorkerCommand {
     #[cfg(host_kvm)]
     #[command(name = "__kvm-cpu", hide = true)]
     KvmCpu {
-        #[arg(long, value_parser = resources::parse_memory)]
-        memory: u64,
+        #[arg(long = "memory", value_name = "MEMORY", value_parser = resources::parse_memory)]
+        guest_memory_bytes: u64,
     },
 }
 

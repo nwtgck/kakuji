@@ -11,11 +11,11 @@ use crate::host::policy::session::{SessionDirectoryHostPolicy, SessionListingHos
 #[derive(Args)]
 pub(super) struct PsArgs {
     /// Only show container IDs.
-    #[arg(short, long)]
-    quiet: bool,
+    #[arg(short = 'q', long = "quiet")]
+    ids_only: bool,
     /// Show full container IDs.
-    #[arg(long)]
-    no_trunc: bool,
+    #[arg(long = "no-trunc")]
+    show_full_ids: bool,
 }
 
 impl CliCommand for PsArgs {
@@ -39,19 +39,22 @@ impl CliCommand for PsArgs {
         host_policy: Self::HostPolicy,
         input: Self::Input,
     ) -> CliResult<ExitCode> {
-        let PsArgs { quiet, no_trunc } = input;
+        let PsArgs {
+            ids_only,
+            show_full_ids,
+        } = input;
         let mut output = io::stdout().lock();
         let containers = sessions::list(host_policy, &execution)?;
-        if !quiet {
+        if !ids_only {
             writeln!(output, "CONTAINER ID\tIMAGE\tSTATUS\tNAMES")?;
         }
         for container in containers {
-            let id = if no_trunc {
+            let id = if show_full_ids {
                 &container.id
             } else {
                 &container.id[..12]
             };
-            if quiet {
+            if ids_only {
                 writeln!(output, "{id}")?;
             } else {
                 writeln!(

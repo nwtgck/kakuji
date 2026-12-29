@@ -26,26 +26,37 @@ pub(super) struct ContainerArgs {
 #[derive(Subcommand)]
 enum Command {
     /// Build and tag a local image from a Dockerfile.
+    #[command(name = "build")]
     Build(build::BuildArgs),
     /// Download a public image from a registry.
+    #[command(name = "pull")]
     Pull(pull::PullArgs),
     /// Run a command from a named image.
+    #[command(name = "run")]
     Run(run::RunArgs),
     /// List running containers.
+    #[command(name = "ps")]
     Ps(ps::PsArgs),
     /// Run a command in a running container.
+    #[command(name = "exec")]
     Exec(exec::ExecArgs),
     /// Copy files or directories between a container and the host.
+    #[command(name = "cp")]
     Cp(cp::CpArgs),
     /// Stop one or more running containers.
+    #[command(name = "stop")]
     Stop(stop::StopArgs),
     /// Save one or more local images to a Docker tar archive.
+    #[command(name = "save")]
     Save(save::SaveArgs),
     /// Load images and tags from a Docker tar archive.
+    #[command(name = "load")]
     Load(load::LoadArgs),
     /// List local images.
+    #[command(name = "images")]
     Images(images::ImagesArgs),
     /// Remove local image references.
+    #[command(name = "rmi")]
     Rmi(rmi::RmiArgs),
 }
 
