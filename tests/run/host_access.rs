@@ -465,9 +465,13 @@ fn session_access_depends_on_the_host_operation_and_selected_container() -> anyh
 #[test]
 fn guest_only_choices_do_not_expand_host_access() -> anyhow::Result<()> {
     let original = json_report(&["run", "app.tar"])?;
+    // A guest /dev/kvm requires the software CPU even on Apple silicon.
+    assert_eq!(
+        json_report(&["run", "--kvm", "app.tar"])?,
+        json_report(&["run", "--no-host-hvf", "app.tar"])?
+    );
     for options in [
         &["run", "--minimal-devices", "app.tar"][..],
-        &["run", "--kvm", "app.tar"],
         &["run", "-e", "API_TOKEN=sentinel_77_literal", "app.tar"],
         &[
             "run",
@@ -483,6 +487,40 @@ fn guest_only_choices_do_not_expand_host_access() -> anyhow::Result<()> {
     let inherited = json_report(&["run", "-e", "API_TOKEN", "app.tar"])?;
     assert_eq!(entries(&inherited, "environment.inherit").count(), 1);
     assert_eq!(entries(&original, "environment.inherit").count(), 0);
+    Ok(())
+}
+
+#[test]
+fn hvf_preview_distinguishes_required_conditional_and_disabled_access() -> anyhow::Result<()> {
+    for args in [
+        &["run", "--no-host-hvf", "app.tar"][..],
+        &["run", "--kvm", "app.tar"],
+        &["run", "--profile", "p.jsonl", "app.tar"],
+        &["run", "--memory", "65540K", "app.tar"],
+        &["cont", "run", "alpine"],
+        &["cont", "build", "-t", "demo", "."],
+    ] {
+        assert_eq!(
+            entries(&json_report(args)?, "cpu.hvf").count(),
+            0,
+            "{args:?}"
+        );
+    }
+    let automatic = json_report(&["run", "app.tar"])?;
+    let mut operations = entries(&automatic, "cpu.hvf");
+    if cfg!(host_hvf) {
+        let entry = operations.next().unwrap();
+        assert_eq!(entry["condition"], "hvf_available");
+        assert_eq!(entry["target"]["framework"], "Hypervisor.framework");
+        let text = preview("--show-policy", &["run", "app.tar"])?;
+        assert!(text.contains("Hypervisor.framework if available"), "{text}");
+        let required = json_report(&["run", "--host-hvf", "app.tar"])?;
+        assert_eq!(
+            entries(&required, "cpu.hvf").next().unwrap()["condition"],
+            "always"
+        );
+    }
+    assert!(operations.next().is_none());
     Ok(())
 }
 

@@ -13,7 +13,8 @@ Options:
       --host-cpus <COUNT>   Max host CPUs executing guest instructions at once. The runtime currently uses one [default: 1]
       --kvm                 Provide the guest's own /dev/kvm through software virtualization
       --host-kvm            Run the guest using the host's /dev/kvm (Linux arm64 hosts only)
-      --host-hvf            Use Hypervisor.framework on Apple silicon (macOS 15 or later). Requires a 16 KiB multiple for --memory
+      --host-hvf            Require Hypervisor.framework on Apple silicon (macOS 15 or later). Requires a 16 KiB multiple for --memory
+      --no-host-hvf         Disable Hypervisor.framework. By default, Kakuji uses it when available on Apple silicon
       --minimal-devices     Skip devices that slow startup (currently /dev/tty1 through /dev/tty63 and virtual Wi-Fi radios). PTYs still work. The list may change in minor or patch releases
       --disk <SIZE>         Set the temporary disk size. Defaults to 256 MiB and may use real disk space
       --disk-fs <TYPE>      Choose the filesystem for guest changes. With tmpfs, --disk caps usage of guest RAM (default: half of RAM) [default: ext4] [possible values: ext4, btrfs, tmpfs]

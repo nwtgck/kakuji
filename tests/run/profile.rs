@@ -246,6 +246,12 @@ print('private marker')
         assert_eq!(records[0]["event"], "host.sandbox");
         &records[1..]
     };
+    #[cfg(host_hvf)]
+    let records = {
+        assert_eq!(records[0]["event"], "host.cpu");
+        assert_eq!(records[0]["cpu"], "software");
+        &records[1..]
+    };
     // EINVAL alone cannot distinguish an unknown operation from bad
     // arguments to an operation Linux implements.
     assert!(records.iter().all(|r| r["event"] == "cpu.exception"

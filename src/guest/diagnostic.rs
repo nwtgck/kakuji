@@ -81,8 +81,28 @@ impl JsonLines {
         if !self.enabled() {
             return;
         }
+        #[cfg(windows)]
+        let _ = generation;
+        self.record_with(record, |_line| {
+            #[cfg(unix)]
+            if let Some(observer) = &self.observer {
+                observer.record(_line, generation);
+            }
+        });
+    }
+
+    // Host information must never enter the Control observer, even when
+    // a client subscribes to all events.
+    #[cfg(host_hvf)]
+    pub(crate) fn record_local<T: Serialize>(&self, record: impl FnOnce() -> T) {
+        if self.file.is_some() && !self.failed.get() {
+            self.record_with(record(), |_| {});
+        }
+    }
+
+    fn record_with(&self, record: impl Serialize, observe: impl FnOnce(&[u8])) {
         // A full log volume must not change the guest's syscall results.
-        if let Err(error) = self.write(record, generation) {
+        if let Err(error) = self.write(record, observe) {
             self.failed.set(true);
             let _ = writeln!(
                 std::io::stderr(),
@@ -92,14 +112,9 @@ impl JsonLines {
         }
     }
 
-    fn write(&self, record: impl Serialize, generation: Option<u64>) -> std::io::Result<()> {
+    fn write(&self, record: impl Serialize, observe: impl FnOnce(&[u8])) -> std::io::Result<()> {
         let mut line = serde_json::to_vec(&record)?;
-        #[cfg(windows)]
-        let _ = generation;
-        #[cfg(unix)]
-        if let Some(observer) = &self.observer {
-            observer.record(&line, generation);
-        }
+        observe(&line);
         if let Some(mut file) = self.file.as_ref()
             && !self.failed.get()
         {

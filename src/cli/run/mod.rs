@@ -14,7 +14,7 @@ use crate::host::{
     environment, mount,
     policy::{
         AccelerationHostPolicy, EnvironmentHostPolicy, FileReadHostPolicy, GuiListenerHostPolicy,
-        NetworkHostPolicy, StdioHostPolicy, storage::StorageHostPolicy,
+        HvfHostPolicy, NetworkHostPolicy, StdioHostPolicy, storage::StorageHostPolicy,
     },
     process,
 };
@@ -28,25 +28,37 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 impl CpuArgs {
-    fn acceleration_host_policy(&self) -> AccelerationHostPolicy {
+    fn acceleration_host_policy(&self, profiling: bool) -> AccelerationHostPolicy {
         // Clap rejects conflicting flags on both the launcher and worker.
         if self.use_host_hvf {
-            AccelerationHostPolicy::Hvf
+            AccelerationHostPolicy::Hvf(HvfHostPolicy::Required)
         } else if self.use_host_kvm {
             AccelerationHostPolicy::Kvm
+        } else if cfg!(host_hvf)
+            && !self.disable_host_hvf
+            && !self.provide_guest_kvm
+            && !profiling
+            && self
+                .guest_memory_bytes
+                .is_none_or(process::hvf_memory_aligned)
+        {
+            AccelerationHostPolicy::Hvf(HvfHostPolicy::IfAvailable)
         } else {
             AccelerationHostPolicy::None
         }
     }
 
-    fn mode(&self) -> process::CpuMode {
-        cpu_mode(self.acceleration_host_policy(), self.provide_guest_kvm)
+    fn mode(&self, profiling: bool) -> process::CpuMode {
+        cpu_mode(
+            self.acceleration_host_policy(profiling),
+            self.provide_guest_kvm,
+        )
     }
 }
 
 fn cpu_mode(host_policy: AccelerationHostPolicy, guest_kvm: bool) -> process::CpuMode {
     match host_policy {
-        AccelerationHostPolicy::Hvf => process::CpuMode::HostHvf,
+        AccelerationHostPolicy::Hvf(preference) => process::CpuMode::HostHvf(preference),
         AccelerationHostPolicy::Kvm => process::CpuMode::HostKvm,
         AccelerationHostPolicy::None if guest_kvm => process::CpuMode::GuestKvm,
         AccelerationHostPolicy::None => process::CpuMode::Software,
@@ -283,7 +295,8 @@ impl CliCommand for RunArgs {
             }));
         let shares_host_policy = mount_args.host_policy()?;
         let environment_host_policy = EnvironmentHostPolicy::new(guest_env_specs)?;
-        cpu_args.mode().validate(cpu_args.guest_memory_bytes)?;
+        let acceleration = cpu_args.acceleration_host_policy(storage_host_policy.profile.is_some());
+        cpu_mode(acceleration, cpu_args.provide_guest_kvm).validate(cpu_args.guest_memory_bytes)?;
         let image_host_policy = match image_source {
             Some(name) if use_named_image => {
                 RunImageHostPolicy::Stored(pull_policy.host_policy(&name)?)
@@ -305,7 +318,7 @@ impl CliCommand for RunArgs {
                 streams: streams_host_policy,
                 control: control_endpoint,
                 gui: gui_host_policy,
-                acceleration: cpu_args.acceleration_host_policy(),
+                acceleration,
                 memory: cpu_args.guest_memory_bytes,
                 storage: storage_host_policy,
                 shares: shares_host_policy,
@@ -403,7 +416,7 @@ pub(super) fn worker(args: WorkerArgs) -> CliResult<ExitCode> {
             args.has_mounts,
             args.control_enabled,
             args.use_control_stdio,
-            args.cpu_args.mode(),
+            args.cpu_args.mode(args.profiling_enabled),
             args.cpu_args.use_minimal_devices,
         )?,
         command,

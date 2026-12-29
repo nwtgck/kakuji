@@ -56,6 +56,14 @@ struct Stage2Fault {
     table: bool,
 }
 
+#[cfg(host_hvf)]
+#[derive(Debug)]
+struct HvfMappingError {
+    operation: &'static str,
+    address: u64,
+    error: applevisor::error::HypervisorError,
+}
+
 #[derive(Debug)]
 enum Stop {
     Stage2(Box<Stage2Fault>),
@@ -80,6 +88,8 @@ enum Stop {
     Kvm(std::io::Error),
     #[cfg(host_hvf)]
     Hvf(std::io::Error),
+    #[cfg(host_hvf)]
+    HvfMapping(Box<HvfMappingError>),
     #[cfg(all(unix, not(kakuji_probe)))]
     Loading(Box<MachineError>),
     #[cfg(all(unix, not(kakuji_probe)))]
@@ -104,6 +114,12 @@ impl std::fmt::Display for Stop {
             Self::Kvm(e) => write!(f, "communicating with the KVM CPU: {e}"),
             #[cfg(host_hvf)]
             Self::Hvf(e) => write!(f, "running the Hypervisor.framework CPU: {e}"),
+            #[cfg(host_hvf)]
+            Self::HvfMapping(e) => write!(
+                f,
+                "mapping guest memory: HVF {} at {:#x}: {}",
+                e.operation, e.address, e.error
+            ),
             #[cfg(all(unix, not(kakuji_probe)))]
             Self::ShareNotification(e) => write!(f, "reading shared filesystem notifications: {e}"),
             Self::Serial(e) => write!(f, "serial output failed: {e}"),

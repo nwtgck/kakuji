@@ -106,7 +106,7 @@ cargo build --release --locked
 ./target/aarch64-apple-darwin/release/kakuji run --tty ./app.tar -- sh
 ```
 
-For [`--host-hvf`](usage.md#apple-hypervisor), build with the macOS 15 SDK or later and sign the executable after each rebuild. The release workflow does this when packaging the macOS ZIP. The entitlement enables Apple's Hypervisor framework. It grants no network access.
+To let `kakuji run` use [Apple Hypervisor](usage.md#apple-hypervisor) automatically, build with the macOS 15 SDK or later and sign the executable after each rebuild. The release workflow does this when packaging the macOS ZIP. The entitlement enables Apple's Hypervisor framework. It grants no network access. Use `--host-hvf` to verify that the signed executable can start a VM.
 
 ```bash
 binary=./target/aarch64-apple-darwin/release/kakuji

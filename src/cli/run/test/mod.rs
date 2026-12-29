@@ -408,7 +408,7 @@ fn run_defaults_to_one_host_cpu_and_automatic_memory() -> anyhow::Result<()> {
         let args = parse(&argv)?;
         assert_eq!(args.cpu_args.max_host_cpu_count.get(), 1);
         assert_eq!(args.cpu_args.guest_memory_bytes, None);
-        assert_eq!(args.cpu_args.mode(), process::CpuMode::Software);
+        assert_eq!(args.cpu_args.mode(false), default_cpu_mode());
         assert!(!args.cpu_args.use_minimal_devices);
     }
     for flag in ["--experimental-rust-cpu", "--cpu"] {
@@ -443,7 +443,13 @@ fn kvm_options_apply_to_the_selected_level_only() -> anyhow::Result<()> {
     assert!(parse(&["--no-host-kvm", "app.tar"]).is_err());
     assert!(parse(&["--host-kvm", "--kvm", "app.tar"]).is_err());
     assert!(parse(&["--profile", "p.jsonl", "--host-kvm", "app.tar"]).is_err());
-    for flag in ["--host-kvm", "--kvm", "--host-hvf", "--minimal-devices"] {
+    for flag in [
+        "--host-kvm",
+        "--kvm",
+        "--host-hvf",
+        "--no-host-hvf",
+        "--minimal-devices",
+    ] {
         let Err(error) = Cli::try_parse_from(["kakuji", "cont", "run", flag, "ubuntu"]) else {
             panic!("Unexpected {flag} on container run");
         };
@@ -452,17 +458,26 @@ fn kvm_options_apply_to_the_selected_level_only() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn default_cpu_mode() -> process::CpuMode {
+    if cfg!(host_hvf) {
+        process::CpuMode::HostHvf(HvfHostPolicy::IfAvailable)
+    } else {
+        process::CpuMode::Software
+    }
+}
+
 #[test]
 fn minimal_devices_is_independent_of_cpu_mode() -> anyhow::Result<()> {
     use crate::host::process::CpuMode;
     for (flags, mode) in [
-        (&[][..], CpuMode::Software),
+        (&[][..], default_cpu_mode()),
+        (&["--no-host-hvf"], CpuMode::Software),
         (&["--kvm"], CpuMode::GuestKvm),
         (&["--host-kvm"], CpuMode::HostKvm),
-        (&["--host-hvf"], CpuMode::HostHvf),
+        (&["--host-hvf"], CpuMode::HostHvf(HvfHostPolicy::Required)),
     ] {
         let guest = parse(&[&["--minimal-devices"][..], flags, &["app.tar"]].concat())?;
-        assert_eq!(guest.cpu_args.mode(), mode);
+        assert_eq!(guest.cpu_args.mode(false), mode);
         assert!(guest.cpu_args.use_minimal_devices);
         let worker = Cli::try_parse_from(
             [
@@ -475,7 +490,7 @@ fn minimal_devices_is_independent_of_cpu_mode() -> anyhow::Result<()> {
         let Command::Worker(crate::cli::WorkerCommand::RunWorker(args)) = worker.command else {
             panic!("Expected run worker");
         };
-        assert_eq!(args.cpu_args.mode(), mode);
+        assert_eq!(args.cpu_args.mode(false), mode);
         assert!(args.cpu_args.use_minimal_devices);
     }
     Ok(())
@@ -484,22 +499,62 @@ fn minimal_devices_is_independent_of_cpu_mode() -> anyhow::Result<()> {
 #[test]
 fn host_hvf_selects_one_backend_in_both_launcher_and_worker() -> anyhow::Result<()> {
     let guest = parse(&["--host-hvf", "app.tar", "--", "echo", "--kvm"])?;
-    assert_eq!(guest.cpu_args.mode(), process::CpuMode::HostHvf);
+    assert_eq!(
+        guest.cpu_args.mode(false),
+        process::CpuMode::HostHvf(HvfHostPolicy::Required)
+    );
     assert_eq!(guest.guest_argv, ["echo", "--kvm"]);
     assert_eq!(
-        parse(&["app.tar", "echo", "--host-hvf"])?.cpu_args.mode(),
-        process::CpuMode::Software
+        parse(&["app.tar", "echo", "--host-hvf"])?
+            .cpu_args
+            .mode(false),
+        default_cpu_mode()
     );
     let worker = Cli::try_parse_from(["kakuji", process::RUN_WORKER_COMMAND, "--host-hvf"])?;
     let Command::Worker(crate::cli::WorkerCommand::RunWorker(args)) = worker.command else {
         panic!("Expected run worker");
     };
-    assert_eq!(args.cpu_args.mode(), guest.cpu_args.mode());
-    for conflict in [&["--kvm"][..], &["--host-kvm"], &["--profile", "p.jsonl"]] {
+    assert_eq!(args.cpu_args.mode(false), guest.cpu_args.mode(false));
+    for conflict in [
+        &["--kvm"][..],
+        &["--host-kvm"],
+        &["--profile", "p.jsonl"],
+        &["--no-host-hvf"],
+    ] {
         let Err(error) = parse(&[&["--host-hvf"], conflict, &["app.tar"]].concat()) else {
             panic!("Unexpected --host-hvf with {conflict:?}");
         };
         assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+    }
+    Ok(())
+}
+
+#[test]
+fn implicit_hvf_preserves_software_only_features_and_other_cpu_choices() -> anyhow::Result<()> {
+    use process::CpuMode;
+    for (flags, expected) in [
+        (&["--memory", "64M"][..], default_cpu_mode()),
+        (&["--memory", "65540K"], CpuMode::Software),
+        (&["--no-host-hvf"], CpuMode::Software),
+        (&["--profile", "p.jsonl"], CpuMode::Software),
+        (
+            &["--no-host-hvf", "--profile", "p.jsonl"],
+            CpuMode::Software,
+        ),
+        (&["--no-host-hvf", "--kvm"], CpuMode::GuestKvm),
+        (&["--no-host-hvf", "--host-kvm"], CpuMode::HostKvm),
+        (&["--event-log", "e.jsonl"], default_cpu_mode()),
+        (&["--control", "stdio:"], default_cpu_mode()),
+    ] {
+        let args = parse(&[flags, &["app.tar"]].concat())?;
+        assert_eq!(
+            args.cpu_args.mode(args.profile_path.is_some()),
+            expected,
+            "{flags:?}"
+        );
+    }
+    for spelling in ["--auto-host-hvf", "--host-hvf=auto", "--host-hvf=off"] {
+        assert!(parse(&[spelling, "app.tar"]).is_err());
     }
     Ok(())
 }
@@ -512,6 +567,10 @@ fn worker_profile_flag_conflicts_with_host_acceleration() -> anyhow::Result<()> 
         panic!("Expected run worker");
     };
     assert!(args.profiling_enabled);
+    assert_eq!(
+        args.cpu_args.mode(args.profiling_enabled),
+        process::CpuMode::Software
+    );
     for backend in ["--host-kvm", "--host-hvf"] {
         let Err(error) = Cli::try_parse_from(["kakuji", worker, backend, "--profile"]) else {
             panic!("Accepted --profile with {backend}");

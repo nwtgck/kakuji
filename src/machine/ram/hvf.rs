@@ -25,18 +25,19 @@ impl Mapping for applevisor::memory::Memory {
                 "HVF requires guest RAM in multiples of 16 KiB",
             )));
         }
-        let mut mapping = vm.memory_create(size).map_err(|e| {
-            Stop::Mapping(std::io::Error::other(format!(
-                "HVF allocate at {address:#x}: {e}"
-            )))
-        })?;
+        let failure = |operation| {
+            move |error| {
+                Stop::HvfMapping(Box::new(crate::machine::HvfMappingError {
+                    operation,
+                    address,
+                    error,
+                }))
+            }
+        };
+        let mut mapping = vm.memory_create(size).map_err(failure("allocate"))?;
         mapping
             .map(address, applevisor::memory::MemPerms::RWX)
-            .map_err(|e| {
-                Stop::Mapping(std::io::Error::other(format!(
-                    "HVF map at {address:#x}: {e}"
-                )))
-            })?;
+            .map_err(failure("map"))?;
         Ok(mapping)
     }
 

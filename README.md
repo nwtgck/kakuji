@@ -10,7 +10,7 @@
 > [!NOTE]
 > Most of this codebase was written by AI, with less human review than usual but enough for the author to feel comfortable with its security and privacy.
 
-Linux in an unprivileged process. Full root privileges inside, ordinary user privileges outside. Boots to a shell in under a second, powered by a Linux kernel translated into safe Rust.
+Linux in an unprivileged process. Full root privileges inside, ordinary user privileges outside. Boots to a shell in under a second. Translating Linux into safe Rust makes hardware virtualization optional.
 
 ```bash
 kakuji run ./app.tar                 # Run a Docker image archive entirely offline
@@ -665,13 +665,15 @@ Open the printed URL in your [browser](docs/usage.md#browser-gui). To use a [VNC
 
 Diagnose a program without mixing diagnostics into its output.
 
-- [`--event-log events.jsonl`](docs/usage.md#guest-event-log) records denied connections and Linux worker protections. The software CPU also reports unsupported syscalls and socket operations and selected CPU exceptions.
+- [`--event-log events.jsonl`](docs/usage.md#guest-event-log) records denied connections, the selected CPU backend on Apple silicon and worker protections on Linux. The software CPU also reports unsupported syscalls and socket operations and selected CPU exceptions.
 - [`--profile profile.jsonl`](docs/usage.md#guest-profiling) shows time spent in setup, Linux, userspace and idle waits.
 - [Control events](src/cli/test/resources/spec/events/overview.txt) let a client subscribe while a guest is running.
 
 ## How it works
 
-Kakuji [translates Linux to safe Rust](tools/kernel-build/) at build time. By default, a [software CPU](src/machine/) executes ARM64 instructions without generating machine code at runtime. To run on hardware, use [`--host-kvm`](docs/usage.md#kvm) on Linux ARM64 or [`--host-hvf`](docs/usage.md#apple-hypervisor) on Apple silicon with macOS 15 or later. Linux itself handles system calls, scheduling, virtual memory, filesystems and networking.
+Kakuji bundles an ARM64 Linux kernel and [translates it to safe Rust](tools/kernel-build/) at build time. Its [software CPU](src/machine/) uses that translation without generating machine code at runtime. With hardware virtualization, the host CPU runs the ARM64 kernel directly. In both cases, Linux handles system calls, scheduling, virtual memory, filesystems and networking.
+
+On Apple silicon with macOS 15 or later, `kakuji run` uses [Apple Hypervisor](docs/usage.md#apple-hypervisor) when available. Use `--no-host-hvf` to keep using the software CPU. On Linux ARM64, hardware acceleration requires [`--host-kvm`](docs/usage.md#kvm).
 
 Kakuji allocates memory on demand and can return free pages to the host while the guest runs. Each guest has one virtual CPU. Some ARM64 instructions and devices are still unsupported.
 

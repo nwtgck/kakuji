@@ -22,7 +22,10 @@ fn records(path: &Path) -> anyhow::Result<Vec<Value>> {
         assert!(elapsed >= previous);
         previous = elapsed;
         for field in ["pid", "tid"] {
-            if event["event"] == "network.denied" || event["event"] == "host.sandbox" {
+            if matches!(
+                event["event"].as_str(),
+                Some("network.denied" | "host.sandbox" | "host.cpu")
+            ) {
                 assert_eq!(event.get(field), Some(&Value::Null));
             } else {
                 assert!(event[field].as_u64().is_some_and(|id| id > 0));
@@ -144,6 +147,7 @@ print('private marker', file=sys.stderr)
 sys.exit(17)
 "#;
     let output = runner()
+        .arg("--no-host-hvf")
         .arg("--event-log")
         .arg(&path)
         .arg(images::registry::python()?)
@@ -272,6 +276,7 @@ page = mmap.mmap(-1, 4096, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS,
 ctypes.CFUNCTYPE(None)(ctypes.addressof(ctypes.c_char.from_buffer(page)))()
 "#;
     let output = runner()
+        .arg("--no-host-hvf")
         .arg("--event-log")
         .arg(&path)
         .arg(images::registry::python()?)
@@ -425,6 +430,7 @@ for word in (0xd4200000, 0xc8dffc01, 0xc89ffc01, None):
     assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == -expected
 "#;
     let output = runner()
+        .arg("--no-host-hvf")
         .arg("--event-log")
         .arg(&path)
         .arg(images::registry::python()?)
@@ -484,6 +490,7 @@ if os.fork() == 0:
 assert os.wait()[1] == 0
 "#;
     let output = runner()
+        .arg("--no-host-hvf")
         .arg("--event-log")
         .arg(&path)
         .arg(images::registry::python()?)

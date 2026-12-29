@@ -3,11 +3,21 @@ use crate::host::policy::storage::EventLogHostPolicy;
 use std::io::Write as _;
 
 #[test]
-fn worker_acceleration_is_opt_in() {
-    assert_eq!(CpuMode::Software.worker_arg(), None);
+fn worker_preserves_the_cpu_selected_by_the_launcher() {
+    assert_eq!(
+        CpuMode::Software.worker_arg(),
+        cfg!(host_hvf).then_some("--no-host-hvf")
+    );
     assert_eq!(CpuMode::GuestKvm.worker_arg(), Some("--kvm"));
     assert_eq!(CpuMode::HostKvm.worker_arg(), Some("--host-kvm"));
-    assert_eq!(CpuMode::HostHvf.worker_arg(), Some("--host-hvf"));
+    assert_eq!(
+        CpuMode::HostHvf(HvfHostPolicy::Required).worker_arg(),
+        Some("--host-hvf")
+    );
+    assert_eq!(
+        CpuMode::HostHvf(HvfHostPolicy::IfAvailable).worker_arg(),
+        None
+    );
 }
 
 #[test]
@@ -303,6 +313,7 @@ fn prepare_worker_requires_matching_role_count_and_handle_types() -> anyhow::Res
 fn worker_reports_each_host_protection_only_to_the_event_file() -> anyhow::Result<()> {
     use crate::guest::diagnostic::JsonLines;
     assert!(!crate::control::wire::EVENT_NAMES.contains(&"host.sandbox"));
+    assert!(!crate::control::wire::EVENT_NAMES.contains(&"host.cpu"));
 
     for (byte, landlock, seccomp) in [
         (b'0', "unavailable", "unavailable"),

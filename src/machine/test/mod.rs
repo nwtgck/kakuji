@@ -3,6 +3,38 @@ mod bbm;
 
 use super::*;
 
+#[cfg(all(unix, not(kakuji_probe)))]
+#[test]
+fn hvf_fallback_only_handles_unavailability_during_setup() {
+    use crate::host::policy::HvfHostPolicy::{IfAvailable, Required};
+    use crate::machine::{MachineError, select_hvf};
+    use hvf::SetupError;
+
+    let unavailable = || Err(SetupError::Unavailable(MachineError::Boot("unavailable")));
+    let software = || Ok("software");
+    assert_eq!(
+        select_hvf(None, || unreachable!(), software).unwrap(),
+        "software"
+    );
+    assert_eq!(
+        select_hvf(Some(IfAvailable), unavailable, software).unwrap(),
+        "software"
+    );
+    assert!(matches!(
+        select_hvf(Some(Required), unavailable, || unreachable!()),
+        Err(MachineError::Boot("unavailable"))
+    ));
+    for preference in [IfAvailable, Required] {
+        let cpu = select_hvf(Some(preference), || Ok("hvf"), || unreachable!()).unwrap();
+        assert_eq!(cpu, "hvf");
+        let bad_board = || Err(SetupError::Failed(MachineError::Boot("bad board")));
+        assert!(matches!(
+            select_hvf::<()>(Some(preference), bad_board, || unreachable!()),
+            Err(MachineError::Boot("bad board"))
+        ));
+    }
+}
+
 fn cpu() -> Interpreter {
     Interpreter::new(&[], &[], &[])
 }

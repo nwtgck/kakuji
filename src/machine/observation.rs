@@ -78,6 +78,18 @@ impl Diagnostics {
         self.profile.is_some()
     }
 
+    #[cfg(host_hvf)]
+    pub(in crate::machine) fn selected_cpu(&self, cpu: &'static str) {
+        if let Some(log) = &self.events {
+            log.record_local(|| {
+                json!({
+                    "event": "host.cpu", "elapsed_us": log.start.elapsed().as_micros(),
+                    "pid": null, "tid": null, "cpu": cpu,
+                })
+            });
+        }
+    }
+
     pub(in crate::machine) fn enabled(&self) -> bool {
         // Network-only subscriptions are serviced at I/O boundaries. They
         // must not turn on per-instruction CPU observation.

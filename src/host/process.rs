@@ -32,7 +32,7 @@ pub(crate) struct StreamModes {
     pub(crate) readable_input: bool,
     pub(crate) output: [OutputMode; 2],
 }
-use crate::host::policy::{FileReplaceHostPolicy, NetworkHostPolicy};
+use crate::host::policy::{FileReplaceHostPolicy, HvfHostPolicy, NetworkHostPolicy};
 
 use super::disk::DiskFs;
 use super::egress;
@@ -60,12 +60,18 @@ pub(crate) const RUN_WORKER_COMMAND: &str = "__run-worker";
 pub(crate) const PREPARE_WORKER_COMMAND: &str = "__prepare-worker";
 const WORKER_FD_COUNT: usize = 5;
 
+const HVF_PAGE: u64 = 16 * 1024;
+
+pub(crate) fn hvf_memory_aligned(bytes: u64) -> bool {
+    bytes.is_multiple_of(HVF_PAGE)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CpuMode {
     Software,
     GuestKvm,
     HostKvm,
-    HostHvf,
+    HostHvf(HvfHostPolicy),
 }
 
 impl CpuMode {
@@ -75,7 +81,7 @@ impl CpuMode {
         match self {
             Self::Software | Self::GuestKvm => {}
             Self::HostKvm => ensure!(cfg!(host_kvm), "--host-kvm requires a Linux arm64 host"),
-            Self::HostHvf => {
+            Self::HostHvf(_) => {
                 #[cfg(host_hvf)]
                 if let Some(bytes) = memory {
                     hvf::validate_memory(bytes)?;
@@ -89,23 +95,26 @@ impl CpuMode {
         Ok(())
     }
 
-    fn check_target(self) -> HostResult<()> {
+    fn resolve_target(self) -> HostResult<Self> {
         self.validate(None)?;
         // Check both launcher and worker before calling any framework
         // symbol introduced in macOS 15.
         #[cfg(host_hvf)]
-        if self == Self::HostHvf {
-            hvf::check_version(rustix::system::uname().release().to_bytes())?;
+        if let Self::HostHvf(preference) = self {
+            return hvf::mode_on_darwin(preference, rustix::system::uname().release().to_bytes());
         }
-        Ok(())
+        Ok(self)
     }
 
     fn worker_arg(self) -> Option<&'static str> {
         match self {
-            Self::Software => None,
+            // Workers use the same default as `run`. Keep software-only
+            // callers such as container run and build off the HVF path.
+            Self::Software => cfg!(host_hvf).then_some("--no-host-hvf"),
             Self::GuestKvm => Some("--kvm"),
             Self::HostKvm => Some("--host-kvm"),
-            Self::HostHvf => Some("--host-hvf"),
+            Self::HostHvf(HvfHostPolicy::Required) => Some("--host-hvf"),
+            Self::HostHvf(HvfHostPolicy::IfAvailable) => None,
         }
     }
 }
@@ -129,18 +138,17 @@ impl Cpu {
         }
     }
 
-    // Explicit acceleration must either succeed or report why it failed.
-    // If automatic selection returns, fall back to software when initialization
-    // is denied, even if /dev/kvm exists. Decide before boot.
+    // Only an explicit request can select host KVM. The HVF worker creates
+    // its own VM, so the launcher can check the OS but not VM availability.
     pub(crate) fn prepare(
         executable: &Path,
         mode: CpuMode,
         memory: Option<u64>,
     ) -> HostResult<Self> {
-        mode.check_target()?;
+        let mode = mode.resolve_target()?;
         let memory = match mode {
             #[cfg(host_hvf)]
-            CpuMode::HostHvf => hvf::memory(memory, super::memory::default_guest_memory)?,
+            CpuMode::HostHvf(_) => hvf::memory(memory, super::memory::default_guest_memory)?,
             _ => memory.unwrap_or_else(super::memory::default_guest_memory),
         };
         #[cfg(host_kvm)]
@@ -197,7 +205,7 @@ pub(crate) struct WorkerFiles {
     #[cfg(host_kvm)]
     pub(crate) host_kvm: Option<kvm::Devices>,
     #[cfg(host_hvf)]
-    pub(crate) host_hvf: bool,
+    pub(crate) host_hvf: Option<HvfHostPolicy>,
     pub(crate) guest_kvm: bool,
     pub(crate) minimal_devices: bool,
     pub(crate) gui: Option<File>,
@@ -1239,12 +1247,16 @@ pub(crate) fn receive_worker_files(
     minimal_devices: bool,
 ) -> HostResult<WorkerFiles> {
     let tty = environment::worker_mode().or_invariant("Start a guest with kakuji run")?;
-    cpu.check_target()?;
+    let cpu = cpu.resolve_target()?;
     let memory = memory.or_invariant("Missing memory limit from the launcher")?;
     #[cfg(host_hvf)]
-    if cpu == CpuMode::HostHvf {
-        hvf::validate_memory(memory)?;
-    }
+    let host_hvf = match cpu {
+        CpuMode::HostHvf(preference) => {
+            hvf::validate_memory(memory)?;
+            Some(preference)
+        }
+        CpuMode::Software | CpuMode::GuestKvm | CpuMode::HostKvm => None,
+    };
     #[cfg(target_os = "macos")]
     announce_worker_ready()?;
     let marker = if tty { b'T' } else { b'F' };
@@ -1412,7 +1424,7 @@ pub(crate) fn receive_worker_files(
         #[cfg(host_kvm)]
         host_kvm,
         #[cfg(host_hvf)]
-        host_hvf: cpu == CpuMode::HostHvf,
+        host_hvf,
         guest_kvm: cpu == CpuMode::GuestKvm,
         minimal_devices,
         event_log,

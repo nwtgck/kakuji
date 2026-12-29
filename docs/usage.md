@@ -289,7 +289,7 @@ This version skips creating `/dev/tty1` through `/dev/tty63` and the two virtual
 
 ### KVM
 
-By default, Kakuji uses its software CPU and never opens the host's `/dev/kvm`. On Linux ARM64, use `--host-kvm` to run on the host's KVM device. This can speed up CPU-intensive work, but startup can be slower, especially inside a virtual machine. If Kakuji cannot initialize KVM, it reports the reason and exits before starting the guest. It never retries the command on another CPU.
+On Linux, Kakuji uses its software CPU by default and never opens the host's `/dev/kvm` unless you request it. On Linux ARM64, use `--host-kvm` to run on the host's KVM device. This can speed up CPU-intensive work, but startup can be slower, especially inside a virtual machine. If Kakuji cannot initialize KVM, it reports the reason and exits before starting the guest. It never retries the command on another CPU.
 
 Use `--kvm` to give the guest its own KVM device. Kakuji runs the outer guest on the software CPU with ARM virtualization extensions. The guest kernel creates `/dev/kvm` and manages any virtual machines inside it. This works without access to the host's `/dev/kvm`. For an inner Linux VM, use one ARM64 CPU and a GICv2 interrupt controller.
 
@@ -302,15 +302,19 @@ kakuji run --host-kvm ./app.tar -- uname -a
 
 ### Apple Hypervisor
 
-On Apple silicon with macOS 15 or later, use `--host-hvf` to run the guest on a hardware virtual CPU through Apple's Hypervisor framework.
+On Apple silicon with macOS 15 or later, `kakuji run` automatically uses Apple's Hypervisor framework (HVF) when available. If HVF is unavailable or macOS denies access, Kakuji falls back to the software CPU. Other startup errors still stop the command. Once the guest starts, Kakuji never retries the command on another CPU.
 
 ```bash
-kakuji run --host-hvf ./app.tar -- uname -m
+kakuji run ./app.tar -- uname -m                # Choose automatically
+kakuji run --host-hvf ./app.tar -- uname -m     # Require HVF or fail before boot
+kakuji run --no-host-hvf ./app.tar -- uname -m  # Skip HVF
 ```
 
-The guest uses the same Linux kernel and Kakuji devices as the software CPU. External network access still requires [explicit permission](#outbound-network-access). Kakuji allocates RAM on demand and releases whole regions that Linux reports as free. Specify `--memory` in multiples of 16 KiB with this backend.
+With HVF, the host CPU runs the bundled ARM64 Linux kernel directly. The guest uses the same Kakuji devices and external network access still requires [explicit permission](#outbound-network-access). Kakuji allocates RAM on demand and releases whole regions that Linux reports as free.
 
-If the Mac or the enclosing sandbox prevents VM creation, the command fails without retrying on another CPU. Omit `--host-hvf` to use the software CPU. The flag conflicts with `--kvm`, `--host-kvm` and `--profile`. For a local build, [sign the executable](development.md#build-on-apple-silicon) before using this flag.
+If you set `--memory`, choose a multiple of 16 KiB to use HVF. Other valid sizes, `--kvm` and `--profile` select the software CPU. Explicit `--host-hvf` rejects these combinations and conflicts with `--host-kvm` and `--no-host-hvf`. For a local build, [sign the executable](development.md#build-on-apple-silicon) to enable HVF.
+
+Use the [event log](#guest-event-log) to see which CPU ran the guest. Use `--no-host-hvf` for software CPU diagnostics such as unsupported syscalls. `kakuji container run` and `kakuji container build` continue to use the software CPU.
 
 ## Temporary disk
 
@@ -728,13 +732,14 @@ For live diagnostics, use `kakuji run --event-log /dev/stderr ./app.tar bash`. K
 Each record includes the elapsed time in microseconds (`elapsed_us`) and one of these events.
 
 - On Linux hosts, `host.sandbox` is the first record. It identifies the CPU backend (`cpu` is `software` or `kvm`) and reports `landlock` and `seccomp` as `applied` or `unavailable` for the worker before it loads the image. When KVM is active, `kvm` reports the same protections for the virtual CPU process. Only the local event log receives this record.
+- On Apple silicon, `host.cpu` identifies the CPU backend selected for the guest (`cpu` is `hvf` or `software`). Only the local event log receives this record.
 - `syscall.unsupported` records an `ENOSYS` result with the AArch64 syscall number and its name when known. Programs sometimes probe a feature and successfully fall back.
 - `socket.unsupported_family` records the requested address family, socket type and protocol when `socket` returns `EAFNOSUPPORT`.
 - `socket.unsupported_option` records the operation, level and option number when `getsockopt` or `setsockopt` returns `ENOPROTOOPT`. The option value stays private.
 - `cpu.exception` records an undefined instruction, breakpoint or alignment fault. Linux decides how to handle the exception. The program may continue running.
 - `network.denied` records a DNS lookup, TCP connection or UDP datagram rejected by an outbound permission rule. With outbound access disabled, requests stay inside the guest and produce no such event. Failures after authorization also produce no such event.
 
-The guest process and thread IDs (`pid` and `tid`) are available for syscall, socket and CPU events. Both are `null` for network denials and the host sandbox record.
+The guest process and thread IDs (`pid` and `tid`) are available for syscall and socket events and `cpu.exception`. Both are `null` for network denials, `host.sandbox` and `host.cpu`.
 
 The log can contain guest addresses, hostnames and IP addresses. Kakuji omits command text, environment variables and packet contents. Repeated events produce separate lines. A write failure stops logging and produces a warning while the guest continues.
 

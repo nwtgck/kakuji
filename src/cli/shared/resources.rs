@@ -38,9 +38,12 @@ pub(in crate::cli) struct CpuArgs {
     /// Run the guest using the host's /dev/kvm (Linux arm64 hosts only).
     #[arg(long = "host-kvm", conflicts_with_all = ["provide_guest_kvm", "profile"])]
     pub(in crate::cli) use_host_kvm: bool,
-    /// Use Hypervisor.framework on Apple silicon (macOS 15 or later). Requires a 16 KiB multiple for --memory.
-    #[arg(long = "host-hvf", conflicts_with_all = ["use_host_kvm", "provide_guest_kvm", "profile"])]
+    /// Require Hypervisor.framework on Apple silicon (macOS 15 or later). Requires a 16 KiB multiple for --memory.
+    #[arg(long = "host-hvf", conflicts_with_all = ["disable_host_hvf", "use_host_kvm", "provide_guest_kvm", "profile"])]
     pub(in crate::cli) use_host_hvf: bool,
+    /// Disable Hypervisor.framework. By default, Kakuji uses it when available on Apple silicon.
+    #[arg(long = "no-host-hvf")]
+    pub(in crate::cli) disable_host_hvf: bool,
     /// Skip devices that slow startup (currently /dev/tty1 through /dev/tty63 and virtual Wi-Fi radios).
     /// PTYs still work. The list may change in minor or patch releases.
     #[arg(long = "minimal-devices")]

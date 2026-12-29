@@ -322,10 +322,16 @@ fn rejected_layers_never_report_guest_activity() -> anyhow::Result<()> {
             ));
         }
         for line in fs::read_to_string(events)?.lines() {
-            assert_eq!(
-                serde_json::from_str::<Value>(line)?["event"],
-                "host.sandbox"
-            );
+            let record = serde_json::from_str::<Value>(line)?;
+            // Software boot can overlap validation. Host setup records are
+            // allowed before the archive fails, guest activity never is.
+            #[cfg(host_hvf)]
+            if record["event"] == "host.cpu" {
+                assert!(!profile);
+                assert_eq!(record["cpu"], "software");
+                continue;
+            }
+            assert_eq!(record["event"], "host.sandbox");
         }
         if profile {
             let rows = fs::read_to_string(timings)?

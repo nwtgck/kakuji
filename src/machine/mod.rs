@@ -107,6 +107,27 @@ enum BootCpu {
     Hvf(aarch64::hvf::Cpu),
 }
 
+// The HVF constructor owns all provisional VM handles. On failure they
+// have been dropped before we can construct a software CPU. Neither
+// constructor starts the guest or consumes the image a second time.
+#[cfg(all(unix, any(host_hvf, test), not(kakuji_probe)))]
+fn select_hvf<T>(
+    preference: Option<crate::host::policy::HvfHostPolicy>,
+    hardware: impl FnOnce() -> Result<T, aarch64::hvf::SetupError>,
+    software: impl FnOnce() -> Result<T, MachineError>,
+) -> Result<T, MachineError> {
+    use crate::host::policy::HvfHostPolicy;
+    use aarch64::hvf::SetupError;
+    let Some(preference) = preference else {
+        return software();
+    };
+    match hardware() {
+        Ok(cpu) => Ok(cpu),
+        Err(SetupError::Unavailable(_)) if preference == HvfHostPolicy::IfAvailable => software(),
+        Err(SetupError::Unavailable(error) | SetupError::Failed(error)) => Err(error),
+    }
+}
+
 fn launch_image(
     files: WorkerFiles,
     command: Option<Vec<OsString>>,
@@ -251,12 +272,14 @@ fn launch_image(
         }
     };
     #[cfg(host_hvf)]
-    let (mut machine, cpu) = if files.host_hvf {
-        let (machine, cpu) = aarch64::hvf::create(memory, &initrd, build)?;
-        (machine, BootCpu::Hvf(cpu))
-    } else {
-        direct()?
-    };
+    let (mut machine, cpu) = select_hvf(
+        files.host_hvf,
+        || {
+            aarch64::hvf::create(memory, &initrd, build)
+                .map(|(machine, cpu)| (machine, BootCpu::Hvf(cpu)))
+        },
+        direct,
+    )?;
     #[cfg(not(any(host_kvm, host_hvf)))]
     let (mut machine, cpu) = direct()?;
     drop((launch, initrd));
@@ -290,6 +313,11 @@ fn launch_image(
     if diagnostics.profiling() || !matches!(cpu, BootCpu::Software) {
         machine.attach_pending()?;
     }
+    #[cfg(host_hvf)]
+    diagnostics.selected_cpu(match cpu {
+        BootCpu::Software => "software",
+        BootCpu::Hvf(_) => "hvf",
+    });
     let result = match cpu {
         BootCpu::Software => machine.boot(console, diagnostics),
         #[cfg(host_kvm)]

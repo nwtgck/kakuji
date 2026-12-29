@@ -641,7 +641,7 @@ jobs:
 
               git --version
               cargo build --release --frozen --target "$TARGET" --bin kakuji
-              # Enable the opt-in CPU backend without adding network entitlements.
+              # Allow automatic HVF selection without adding network entitlements.
               codesign --force --sign - --entitlements assets/macos/hypervisor.entitlements \
                 "$CARGO_TARGET_DIR/$TARGET/release/kakuji"
 
@@ -771,7 +771,7 @@ jobs:
           cp "$BINARY" "$scratch/kakuji"
           cp target/kakuji-artifacts/smoke.tar "$scratch/image.tar"
           cd "$scratch"
-          env -i HOME="$scratch" TMPDIR="$scratch" PATH=/usr/bin:/bin \
+          env -i HOME="$scratch" TMPDIR="$scratch" PATH=/usr/bin:/bin JQ="$(command -v jq)" \
             /usr/bin/sandbox-exec -D "SCRATCH=$scratch" -p '
               (version 1)
               (allow default)
@@ -781,30 +781,48 @@ jobs:
             ' /bin/bash -eu -s <<'OFFLINE'
 
               ./kakuji --version
-              ./kakuji run image.tar </dev/null >out
-              test "$(cat out)" = 'guest ready'
               ./kakuji prepare < image.tar > image.kakuji
-              status=0
-              ./kakuji run image.kakuji -- /smoke prepared </dev/null >out 2>err || status=$?
-              test "$status" = 23
-              test ! -s out
-              test "$(cat err)" = 'prepared guest'
 
-              # A hosted runner may be a VM without nested virtualization.
-              # Exercise HVF inside the same network-denied sandbox when present.
-              if ! hv_support=$(/usr/sbin/sysctl -n kern.hv_support); then
-                echo '::warning::Skipping the Apple Hypervisor boot test because kern.hv_support could not be read.'
-              elif [ "$hv_support" = 1 ]; then
-                echo 'Booting with --host-hvf (kern.hv_support=1)'
-                ./kakuji run --host-hvf image.tar </dev/null >out
+              guest_cpu() {
+                "$JQ" -ser 'map(select(.event == "host.cpu").cpu)
+                  | if length == 1 then .[0] else error("expected one host.cpu event") end' "$1"
+              }
+
+              boot_pair() {
+                local mode=$1 status=0
+                shift
+                ./kakuji run "$@" --event-log "$mode.tar.jsonl" image.tar </dev/null >out
                 test "$(cat out)" = 'guest ready'
-                status=0
-                ./kakuji run --host-hvf image.kakuji -- /smoke prepared </dev/null >out 2>err || status=$?
+                ./kakuji run "$@" --event-log "$mode.prepared.jsonl" image.kakuji -- /smoke prepared </dev/null >out 2>err || status=$?
                 test "$status" = 23
                 test ! -s out
                 test "$(cat err)" = 'prepared guest'
+                cpu=$(guest_cpu "$mode.tar.jsonl")
+                echo "$mode selected $cpu"
+                test "$(guest_cpu "$mode.prepared.jsonl")" = "$cpu"
+              }
+
+              boot_pair disabled --no-host-hvf
+              test "$cpu" = software
+              boot_pair automatic
+
+              # A hosted runner may be a VM without nested virtualization.
+              hv_support=$(/usr/sbin/sysctl -n kern.hv_support || echo unknown)
+              echo "kern.hv_support=$hv_support"
+              case "$hv_support" in
+                1) test "$cpu" = hvf ;;
+                0) test "$cpu" = software ;;
+              esac
+              if [ "$cpu" = hvf ]; then
+                boot_pair required --host-hvf
+                test "$cpu" = hvf
               else
-                echo "::notice::Skipped the Apple Hypervisor boot test (kern.hv_support=$hv_support). Only the software CPU booted."
+                test "$cpu" = software
+                status=0
+                ./kakuji run --host-hvf image.tar </dev/null >out 2>err || status=$?
+                test "$status" = 125
+                test ! -s out
+                grep -E 'Apple Hypervisor|Hypervisor\.framework|--host-hvf' err
               fi
 
           OFFLINE

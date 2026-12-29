@@ -5,6 +5,15 @@
 mod host;
 #[cfg(host_hvf)]
 pub(in crate::machine) use host::{Cpu, create};
+
+// Only VM setup can report an unavailable backend. Once the VM is
+// running every error is final, even if the host revokes a resource.
+#[cfg(unix)]
+#[derive(Debug)]
+pub(in crate::machine) enum SetupError {
+    Unavailable(crate::machine::MachineError),
+    Failed(crate::machine::MachineError),
+}
 #[cfg(test)]
 #[path = "hvf/test.rs"]
 mod test;

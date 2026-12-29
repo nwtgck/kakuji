@@ -34,6 +34,13 @@ Linux inside the guest decides guest-only operations. For example, enabling
 guest KVM with `--kvm` does not request the host's `/dev/kvm`. The separate
 `--host-kvm` option does.
 
+On Apple silicon, `kakuji run` can select [Apple Hypervisor](usage.md#apple-hypervisor)
+automatically. The preview reports `cpu.hvf` under `runtime` with the condition
+`hvf_available` when the command allows automatic selection. It never probes
+the framework. `--host-hvf` makes this operation mandatory and
+`--no-host-hvf` omits it. The [event log](usage.md#guest-event-log) records
+the actual choice in `host.cpu`.
+
 The preview describes possible access. It does not inspect file contents,
 resolve paths or names, read requested environment values, contact services,
 probe the terminal, or start workers. It reports conditions such as

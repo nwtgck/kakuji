@@ -1,7 +1,9 @@
 //! Describe the selected rules. No resolver, listener, or client is opened here.
 use super::{HostOperation, HostPolicyReport, display, path};
 use crate::control::{DirectEndpoint, Endpoint};
-use crate::host::policy::{AccelerationHostPolicy, GuiListenerHostPolicy, NetworkHostPolicy};
+use crate::host::policy::{
+    AccelerationHostPolicy, GuiListenerHostPolicy, HvfHostPolicy, NetworkHostPolicy,
+};
 use crate::network::{Direction, Forward, Host, NameScope, Transport};
 use serde_json::json;
 use std::io::{self, Write};
@@ -311,12 +313,19 @@ impl<W: Write> HostPolicyReport<W> {
                 ),
                 format_args!("Select /dev/kvm and let the host CPU helper open that device via /proc/self/fd and access guest RAM."),
             ),
-            AccelerationHostPolicy::Hvf => self.add(
+            AccelerationHostPolicy::Hvf(HvfHostPolicy::Required) => self.add(
                 HostOperation::CPU_HVF.at(json!({"framework":"Hypervisor.framework"}),
                     "--host-hvf",
                     "run",
                 ),
                 format_args!("Use Hypervisor.framework on the host."),
+            ),
+            AccelerationHostPolicy::Hvf(HvfHostPolicy::IfAvailable) => self.add(
+                HostOperation::CPU_HVF.at(json!({"framework":"Hypervisor.framework"}),
+                    "default",
+                    "run",
+                ).when("hvf_available"),
+                format_args!("Use Hypervisor.framework if available on the host."),
             ),
             AccelerationHostPolicy::None => Ok(()),
         }

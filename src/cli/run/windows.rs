@@ -74,6 +74,7 @@ impl CliCommand for RunArgs {
             provide_guest_kvm,
             use_host_kvm,
             use_host_hvf,
+            disable_host_hvf: _,
             max_host_cpu_count: _,
             use_minimal_devices,
         } = cpu_args;

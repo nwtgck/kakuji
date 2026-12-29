@@ -30,7 +30,14 @@ pub(crate) mod storage;
 pub(crate) enum AccelerationHostPolicy {
     None,
     Kvm,
-    Hvf,
+    Hvf(HvfHostPolicy),
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HvfHostPolicy {
+    IfAvailable,
+    Required,
 }
 
 /// Permit a single display listener on this host address. Only HTTP
