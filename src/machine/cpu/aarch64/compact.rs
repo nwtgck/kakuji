@@ -1083,13 +1083,13 @@ fn equal_zero(bytes: &[u8; 16]) -> [u8; 16] {
 
 #[inline(never)]
 fn compare_bytes(a: &[u8; 16], b: &[u8; 16]) -> [u8; 16] {
-    std::array::from_fn(|i| if a[i] == b[i] { 0xff } else { 0 })
+    core::array::from_fn(|i| if a[i] == b[i] { 0xff } else { 0 })
 }
 
 #[inline(never)]
 fn narrow_bytes(bytes: &[u8; 16], shift: u8) -> u64 {
     let lanes = bytes.as_chunks::<2>().0;
-    u64::from_le_bytes(std::array::from_fn(|i| {
+    u64::from_le_bytes(core::array::from_fn(|i| {
         (u16::from_le_bytes(lanes[i]) >> shift) as u8
     }))
 }
@@ -1097,11 +1097,11 @@ fn narrow_bytes(bytes: &[u8; 16], shift: u8) -> u64 {
 #[inline(never)]
 fn pair_min(input: &[[u8; 16]; 2]) -> [u8; 16] {
     let bytes = input.as_flattened();
-    std::array::from_fn(|i| bytes[2 * i].min(bytes[2 * i + 1]))
+    core::array::from_fn(|i| bytes[2 * i].min(bytes[2 * i + 1]))
 }
 
 #[inline(never)]
 fn pair_max(input: &[[u8; 16]; 2]) -> [u8; 16] {
     let bytes = input.as_flattened();
-    std::array::from_fn(|i| bytes[2 * i].max(bytes[2 * i + 1]))
+    core::array::from_fn(|i| bytes[2 * i].max(bytes[2 * i + 1]))
 }

@@ -1,7 +1,10 @@
 use crate::diagnostic::Required as _;
-use crate::host::process::Startup;
+use crate::diagnostic::ensure;
+use crate::host::policy::{StdioHostPolicy, TerminalHostPolicy};
+use crate::host::process::{self, Startup};
 use crate::host::{HostError, HostResult};
 use std::fs::File;
+use std::io::IsTerminal as _;
 use std::io::{self, Write as _};
 use std::os::fd::{AsRawFd, RawFd};
 use std::process::Command;
@@ -12,6 +15,21 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{Mode, OFlags};
 use rustix::io::{Errno, retry_on_intr};
 use rustix::termios::{self, OptionalActions, Termios};
+
+// The caller must not probe or change a terminal while explaining a command.
+pub(crate) fn use_tty(host_policy: &StdioHostPolicy) -> HostResult<bool> {
+    match host_policy.terminal {
+        TerminalHostPolicy::DetectShared => Ok(process::stdio_shares_terminal()),
+        TerminalHostPolicy::Separate => Ok(false),
+        TerminalHostPolicy::Pty { require_tty_input } => {
+            ensure!(
+                !require_tty_input || io::stdin().is_terminal(),
+                "The input device is not a TTY"
+            );
+            Ok(true)
+        }
+    }
+}
 
 pub(super) struct Terminal {
     master: OwnedHandle,

@@ -1,4 +1,3 @@
-use crate::host::HostResult;
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::str::FromStr;
@@ -6,19 +5,15 @@ use std::str::FromStr;
 mod forward;
 pub(crate) use forward::{Direction, Forward, Transport, parse_publish};
 
-pub(crate) fn is_reserved(address: Ipv4Addr) -> bool {
-    matches!(address.octets(), [198, 18 | 19, ..])
-}
-
 #[derive(Clone)]
-enum Host {
+pub(crate) enum Host {
     Any,
     Ip { address: Ipv4Addr, prefix: u8 },
     Name { domain: String, scope: NameScope },
 }
 
 #[derive(Clone, Copy)]
-enum NameScope {
+pub(crate) enum NameScope {
     Exact,
     Child,
     Descendant,
@@ -110,86 +105,10 @@ impl fmt::Display for NetworkRule {
     }
 }
 
-#[derive(Clone, Default)]
-pub(crate) struct NetworkPolicy {
-    pub(crate) rules: Vec<NetworkRule>,
-    pub(crate) forwards: Vec<Forward>,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Destination<'a> {
     Ip(SocketAddrV4),
     Name(&'a str, u16),
-}
-
-impl NetworkPolicy {
-    pub(crate) fn enabled(&self) -> bool {
-        self.egress_enabled() || !self.forwards.is_empty()
-    }
-
-    pub(crate) fn egress_enabled(&self) -> bool {
-        !self.rules.is_empty()
-    }
-
-    pub(crate) fn validate_forwards(&self) -> HostResult<()> {
-        for (index, rule) in self.forwards.iter().enumerate() {
-            if rule.direction == Direction::ToHost {
-                crate::diagnostic::ensure!(
-                    !self.forwards[..index]
-                        .iter()
-                        .any(|previous| previous.direction == Direction::ToHost
-                            && previous.transport == rule.transport
-                            && previous.guest == rule.guest),
-                    "Duplicate guest port forwarding rule: {rule}"
-                );
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) fn allows_lookup(&self, name: &str) -> bool {
-        // A lookup only supplies a guest-local alias. Check the actual
-        // transport, port and name together before contacting the host.
-        self.rules.iter().any(|rule| rule.matches_name(name))
-    }
-
-    pub(crate) fn allows(&self, transport: Transport, destination: Destination<'_>) -> bool {
-        let port = match destination {
-            Destination::Ip(address)
-                if is_reserved(*address.ip())
-                    || address.ip().is_unspecified()
-                    || address.ip().is_broadcast()
-                    || address.ip().is_multicast()
-                    || address.ip().is_loopback() =>
-            {
-                return false;
-            }
-            Destination::Ip(address) => address.port(),
-            Destination::Name(name, port) => {
-                if normalize_name(name).as_deref() != Some(name) {
-                    return false;
-                }
-                port
-            }
-        };
-        port != 0
-            && self.rules.iter().any(|rule| {
-                if rule.transport.is_some_and(|allowed| allowed != transport)
-                    || rule.port.is_some_and(|allowed| allowed != port)
-                {
-                    return false;
-                }
-                match (&rule.host, destination) {
-                    (_, Destination::Name(name, _)) => rule.matches_name(name),
-                    (Host::Any, Destination::Ip(_)) => true,
-                    (Host::Ip { address, prefix }, Destination::Ip(peer)) => {
-                        let compare = u32::from(*address) ^ u32::from(*peer.ip());
-                        compare.leading_zeros() >= u32::from(*prefix)
-                    }
-                    (Host::Name { .. }, Destination::Ip(_)) => false,
-                }
-            })
-    }
 }
 
 impl NetworkRule {
@@ -204,7 +123,11 @@ impl NetworkRule {
         self
     }
 
-    fn matches_name(&self, name: &str) -> bool {
+    pub(crate) fn destination(&self) -> (&Host, Option<u16>) {
+        (&self.host, self.port)
+    }
+
+    pub(crate) fn matches_name(&self, name: &str) -> bool {
         let (domain, scope) = match &self.host {
             Host::Any => return true,
             Host::Ip { .. } => return false,
@@ -224,6 +147,16 @@ impl NetworkRule {
 
 pub(crate) fn normalize_name(name: &str) -> Option<String> {
     let name = name.strip_suffix('.').unwrap_or(name);
+    valid_name(name).then(|| name.to_ascii_lowercase())
+}
+
+// The gateway already normalized its aliases. Do not allocate a new string
+// for every datagram sent to the same name.
+pub(crate) fn is_normalized_name(name: &str) -> bool {
+    valid_name(name) && !name.bytes().any(|byte| byte.is_ascii_uppercase())
+}
+
+fn valid_name(name: &str) -> bool {
     // A numeric name must pass the IP rules even when sent in a DNS question.
     if name.len() > 253
         || name.split('.').all(|label| {
@@ -234,23 +167,22 @@ pub(crate) fn normalize_name(name: &str) -> Option<String> {
                     .is_some_and(|digits| digits.bytes().all(|byte| byte.is_ascii_hexdigit()))
         })
     {
-        return None;
+        return false;
     }
-    name.split('.')
-        .all(|label| {
-            (1..=63).contains(&label.len())
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        })
-        .then(|| name.to_ascii_lowercase())
+    name.split('.').all(|label| {
+        (1..=63).contains(&label.len())
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host::policy::NetworkHostPolicy;
 
     #[test]
     fn name_rules_preserve_depth_and_port_when_reparsed() -> Result<(), &'static str> {
@@ -261,10 +193,7 @@ mod tests {
         ] {
             let rule: NetworkRule = format!("{prefix}Demo.Test.:443").parse()?;
             assert_eq!(rule.to_string(), format!("{prefix}demo.test:443"));
-            let policy = NetworkPolicy {
-                rules: vec![rule.to_string().parse()?],
-                ..NetworkPolicy::default()
-            };
+            let policy = NetworkHostPolicy::new(vec![rule.to_string().parse()?], vec![]).unwrap();
             for (name, allowed) in [
                 ("demo.test", parent),
                 ("a.demo.test", child),
@@ -291,10 +220,7 @@ mod tests {
     fn all_destinations_can_be_restricted_to_one_port() -> Result<(), &'static str> {
         let rule: NetworkRule = "**:443".parse()?;
         assert_eq!(rule.to_string(), "**:443");
-        let policy = NetworkPolicy {
-            rules: vec![rule],
-            ..NetworkPolicy::default()
-        };
+        let policy = NetworkHostPolicy::new(vec![rule], vec![]).unwrap();
         for name in ["localhost", "example.com", "a.b.example.com"] {
             assert!(policy.allows_lookup(name));
             for transport in [Transport::Tcp, Transport::Udp] {

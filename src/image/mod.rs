@@ -2,6 +2,8 @@ mod error;
 use crate::diagnostic::ensure;
 pub(crate) use error::{ImageError, ImageResult};
 mod archive;
+#[cfg(unix)]
+pub(crate) mod build;
 pub(crate) mod compression;
 mod headers;
 mod sha256;

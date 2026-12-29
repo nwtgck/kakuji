@@ -1,83 +1,22 @@
-use crate::image::{ImageError, ImageResult};
+//! The launcher selects a store operation, not a general-purpose directory.
+//! A named lookup lends no network access to the archive reader or guest.
 mod catalog;
 mod challenge;
 mod client;
 mod reference;
+mod selection;
+mod store;
 mod transfer;
-pub(crate) use catalog::LocalImage;
-pub(crate) use transfer::Selection;
 
-use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::fs::File;
 
-use crate::image::sha256::Sha256;
-use anyhow::Context as _;
-
+pub(crate) use catalog::{ImageRemovalTarget, LocalImage, list, remove};
 pub(crate) use reference::ImageReference;
+pub(crate) use selection::{base, pull, resolve};
+pub(crate) use transfer::{ImageSelector, MAX_OPEN_ARCHIVES, SaveOutput, load, publish, save};
 
-pub(crate) struct ImageStore {
-    directory: PathBuf,
-}
-
-impl ImageStore {
-    pub(crate) fn build_base(&self, name: &ImageReference) -> ImageResult<super::BuildImage> {
-        let (source, manifest, prepared) = {
-            // Snapshot both descriptors under the normal tag publication lock.
-            let _lock = self.lock()?;
-            let (source, manifest) = transfer::open_archive(&self.archive(name))?;
-            (source, manifest, fs::File::open(self.path(name))?)
-        };
-        super::BuildImage::from_base(source, manifest, prepared)
-    }
-
-    pub(crate) fn open() -> ImageResult<Self> {
-        Ok(Self {
-            directory: crate::host::data_dir::persistent()
-                .map_err(ImageError::Host)?
-                .join("images"),
-        })
-    }
-
-    pub(crate) fn path(&self, reference: &ImageReference) -> PathBuf {
-        let key = Sha256::hex(reference.to_string().as_bytes());
-        self.directory.join(format!("{key}.kakuji"))
-    }
-
-    pub(crate) fn pull(
-        &self,
-        executable: &Path,
-        reference: &ImageReference,
-        progress: &mut dyn Write,
-    ) -> ImageResult<String> {
-        self.pull_from(
-            executable,
-            reference,
-            &client::Registry::new(reference)?,
-            progress,
-        )
-    }
-
-    fn pull_from(
-        &self,
-        executable: &Path,
-        reference: &ImageReference,
-        registry: &client::Registry,
-        progress: &mut dyn Write,
-    ) -> ImageResult<String> {
-        fs::create_dir_all(&self.directory)
-            .with_context(|| format!("Creating {}", self.directory.display()))
-            .map_err(ImageError::Anyhow)?;
-        let mut staged = crate::host::staged::StagedFile::new_in(&self.directory)
-            .context("Creating a temporary image archive")
-            .map_err(ImageError::Anyhow)?;
-        let _ = writeln!(progress, "Pulling {reference}");
-        let digest = registry.download(reference, staged.file(), progress)?;
-        // Prepare once on pull so later runs can read file ranges directly.
-        let _ = writeln!(progress, "Preparing image {reference}");
-        self.install(executable, reference, staged)?;
-        Ok(digest)
-    }
+struct ImageStore {
+    root: File,
 }
 
 #[cfg(test)]
@@ -86,9 +25,13 @@ mod tests {
     mod local;
 
     use crate::diagnostic::ensure;
-    use std::io::Seek as _;
+    use anyhow::Context as _;
+    use std::fs;
+    use std::io::{Seek as _, Write as _};
+    use std::path::PathBuf;
     use std::process::{Command, Stdio};
 
+    use super::selection::{AuthorizedDownload, pull_from};
     use super::*;
 
     #[test]
@@ -102,19 +45,23 @@ mod tests {
         let reference = "alpine:3".parse::<ImageReference>()?;
         let data = tempfile::tempdir()?;
         let directory = data.path().join("kakuji/images");
-        let store = ImageStore {
-            directory: directory.clone(),
-        };
-        // An explicit pull must replace a stale image without trying to load it.
         fs::create_dir_all(&directory)?;
-        fs::write(store.path(&reference), b"KAKUJI\0\x01")?;
+        let store = ImageStore::at(&directory)?.context("Missing test store")?;
+        // An explicit pull must replace a stale image without trying to load it.
+        fs::write(directory.join(reference.cache_name()), b"KAKUJI\0\x01")?;
         let mut progress = Vec::new();
-        let digest = store.pull_from(&executable, &reference, &registry, &mut progress)?;
+        let (digest, _) = pull_from(
+            &AuthorizedDownload::for_test(reference.clone()),
+            &store,
+            &executable,
+            &registry,
+            &mut progress,
+        )?;
         let progress = String::from_utf8(progress)?;
         assert!(progress.starts_with("Pulling docker.io/library/alpine:3\n"));
         assert!(progress.contains("Downloading layer 1/"));
         assert!(progress.ends_with("Preparing image docker.io/library/alpine:3\n"));
-        assert!(store.archive(&reference).is_file());
+        assert!(store.archive(&reference)?.is_some());
 
         let run = |arguments: &[&str], input: Stdio| {
             let mut command = Command::new(&executable);
@@ -122,9 +69,10 @@ mod tests {
             command.args(arguments).stdin(input).output()
         };
         let pinned = format!("alpine@{digest}");
-        store.pull_from(
+        pull_from(
+            &AuthorizedDownload::for_test(pinned.parse()?),
+            &store,
             &executable,
-            &pinned.parse()?,
             &registry,
             &mut std::io::sink(),
         )?;
@@ -162,7 +110,7 @@ mod tests {
         )?;
         let listed = String::from_utf8(loaded.stdout)?;
         assert!(loaded.status.success() && !listed.contains(&digest) && listed.contains("<none>"));
-        let stored = fs::read(store.path(&reference))?;
+        let stored = fs::read(directory.join(reference.cache_name()))?;
         let output = run(
             &["prepare", "--image", "alpine:3", "--pull=never"],
             Stdio::null(),
@@ -209,7 +157,7 @@ mod tests {
         assert_eq!(output.stdout, b"exported\n");
 
         let stale = "alpine:stale".parse::<ImageReference>()?;
-        fs::write(store.path(&stale), b"KAKUJI\0\x01")?;
+        fs::write(directory.join(stale.cache_name()), b"KAKUJI\0\x01")?;
         let output = run(
             &[
                 "prepare",
@@ -229,7 +177,7 @@ mod tests {
             fs::read(&exported)? == stored,
             "Failed export replaced the output file"
         );
-        fs::remove_file(store.path(&stale))?;
+        fs::remove_file(directory.join(stale.cache_name()))?;
 
         let output = run(
             &[
@@ -275,7 +223,7 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(output.stdout, b"shared\n");
-        assert!(store.archive(&reference).is_file());
+        assert!(store.archive(&reference)?.is_some());
 
         let output = run(
             &["run", "--image", "--pull=never", "alpine:absent"],
@@ -340,15 +288,21 @@ mod tests {
         // A second registry can publish the same repository and tag. It must
         // have its own store entry, shared across both CLI surfaces.
         let other = "mirror.example:5000/library/alpine:3";
-        let mirror = other.parse()?;
+        let mirror = other.parse::<ImageReference>()?;
         let output = run(&["run", "--image", "--pull=never", other], Stdio::null())?;
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr).contains("Image is not stored locally"));
         let mut progress = Vec::new();
-        store.pull_from(&executable, &mirror, &registry, &mut progress)?;
+        pull_from(
+            &AuthorizedDownload::for_test(mirror.clone()),
+            &store,
+            &executable,
+            &registry,
+            &mut progress,
+        )?;
         assert!(String::from_utf8(progress)?.starts_with(&format!("Pulling {other}\n")));
-        assert!(store.archive(&mirror).is_file());
-        fs::remove_file(store.path(&reference))?;
+        assert!(store.archive(&mirror)?.is_some());
+        fs::remove_file(directory.join(reference.cache_name()))?;
         for command in [
             ["cont", "run", "--pull=never", other, "echo", "mirror"],
             ["run", "--image", "--pull=never", other, "echo", "mirror"],
@@ -367,7 +321,7 @@ mod tests {
         )?;
         assert!(output.status.success());
         ensure!(
-            output.stdout == fs::read(store.path(&mirror))?,
+            output.stdout == fs::read(directory.join(mirror.cache_name()))?,
             "Exported the wrong registry image"
         );
         Ok(())

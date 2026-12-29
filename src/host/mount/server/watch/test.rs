@@ -4,11 +4,11 @@ use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::Path;
 
 fn sources(path: &Path) -> crate::host::HostResult<Sources> {
-    Sources::prepare(vec![Binding {
-        source: path.to_path_buf(),
-        destination: b"/app".to_vec(),
-        writable: false,
-    }])
+    prepare(SharesHostPolicy::new(vec![ShareRouteHostPolicy::new(
+        path,
+        Path::new("/app"),
+        ShareModeHostPolicy::ReadOnly,
+    )?])?)
 }
 
 fn node(path: &Path) -> io::Result<u64> {

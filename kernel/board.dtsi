@@ -36,6 +36,14 @@
         interrupts = <0 20 4>;
         dma-coherent;
     };
+    // Only GUI guests have a playback device. The launcher enables this node.
+    virtio@a005000 {
+        compatible = "virtio,mmio";
+        reg = <0 0xa005000 0 0x1000>;
+        interrupts = <0 21 4>;
+        dma-coherent;
+        status = "disabled";
+    };
     chosen {
         linux,initrd-start = <0 0x46000000>;
         linux,initrd-end = <0 0x46abcdef>;

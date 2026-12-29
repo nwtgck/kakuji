@@ -1,0 +1,32 @@
+Host access for kakuji run (linux)
+
+Kakuji
+  Locate Kakuji data under an absolute XDG_DATA_HOME or .local/share under HOME or the user's home directory.
+  Look up docker.io/library/alpine:3 in the local image store.
+  If needed, lock the store and rebuild the cache from its local archive.
+  Clear an interrupted first publication marker only if the archive and cache are both absent under lock.
+  Fetch docker.io/library/alpine:3 from https://registry-1.docker.io only if missing locally.
+  A fetch may use host DNS, an anonymous token service, HTTPS redirects and a proxy (ALL_PROXY, all_proxy, HTTPS_PROXY, https_proxy, HTTP_PROXY, http_proxy, NO_PROXY, no_proxy).
+  On a fetch, stage the archive and prepared image and publish them under the store lock.
+
+Host access from the guest
+  Share "./project" → "/src" (read only).
+  Allow outbound TCP to *.example.test:443 (one subdomain level, excluding the apex).
+  Resolve permitted names on the host. Names may resolve to local addresses.
+
+Host endpoints for guest access
+  Reserve stdin and stdout for control without a listener.
+  Controllers can run commands and use the guest's shares and network access.
+  Use control stream 0 for the main command's input and output.
+
+Runtime
+  With KAKUJI_USE_CURL=1, use the host curl from PATH. It can inherit PATH, CURL_CA_BUNDLE, SSL_CERT_FILE, SSL_CERT_DIR, HTTPS_PROXY, https_proxy, ALL_PROXY, all_proxy, NO_PROXY, no_proxy.
+  Start Kakuji workers with private channels only for a download or a local cache rebuild. Read and normalize RUST_BACKTRACE and RUST_LIB_BACKTRACE if set.
+  Prepare images using a worker and temporary files when needed.
+  Use private temporary storage for image data.
+  Use a temporary sparse ext4 disk (64 GiB) for guest changes.
+  If stderr and stdout share a destination, discard stderr (including events sent there) via /dev/null to protect stdout.
+  Use /dev/null for the worker's unused guest input.
+  Start Kakuji workers with private channels. Read and normalize RUST_BACKTRACE and RUST_LIB_BACKTRACE if set.
+  Read host RAM and cgroup limits to size guest memory.
+  Use the default guest RAM limit. Use host clocks and randomness.

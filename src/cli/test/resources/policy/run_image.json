@@ -1,0 +1,313 @@
+{
+  "schema": 1,
+  "platform": "linux",
+  "command": "run",
+  "entries": [
+    {
+      "subject": "kakuji",
+      "operation": "data_directory.locate",
+      "target": {
+        "base_if_absolute": "XDG_DATA_HOME",
+        "fallback": "user_home",
+        "home": "HOME",
+        "home_suffix": ".local/share",
+        "suffix": "kakuji"
+      },
+      "reason": "data directory",
+      "condition": "always",
+      "lifetime": "command"
+    },
+    {
+      "subject": "kakuji",
+      "operation": "store.lookup",
+      "target": {
+        "reference": "docker.io/library/alpine:3"
+      },
+      "reason": "--pull",
+      "condition": "always",
+      "lifetime": "command"
+    },
+    {
+      "subject": "kakuji",
+      "operation": "store.rebuild_cache",
+      "target": {
+        "reference": "docker.io/library/alpine:3"
+      },
+      "reason": "--pull",
+      "condition": "local_archive_needs_preparation",
+      "lifetime": "prepare"
+    },
+    {
+      "subject": "kakuji",
+      "operation": "store.recover",
+      "target": {
+        "reference": "docker.io/library/alpine:3"
+      },
+      "reason": "--pull",
+      "condition": "interrupted_first_publication",
+      "lifetime": "lookup"
+    },
+    {
+      "subject": "kakuji",
+      "operation": "registry.pull",
+      "target": {
+        "reference": "docker.io/library/alpine:3",
+        "registry": "registry-1.docker.io",
+        "repository": "library/alpine",
+        "tag": "3"
+      },
+      "reason": "--pull",
+      "condition": "image_missing",
+      "lifetime": "fetch"
+    },
+    {
+      "subject": "kakuji",
+      "operation": "registry.delivery",
+      "target": {
+        "dns": "host",
+        "protocol": "https",
+        "proxy": "host_settings",
+        "proxy_environment": [
+          "ALL_PROXY",
+          "all_proxy",
+          "HTTPS_PROXY",
+          "https_proxy",
+          "HTTP_PROXY",
+          "http_proxy",
+          "NO_PROXY",
+          "no_proxy"
+        ],
+        "redirects": "registry_or_token_service",
+        "token": "anonymous_repository_pull",
+        "transport_environment": "KAKUJI_USE_CURL"
+      },
+      "reason": "--pull",
+      "condition": "image_missing",
+      "lifetime": "fetch"
+    },
+    {
+      "subject": "runtime",
+      "operation": "registry.curl",
+      "target": {
+        "environment": [
+          "PATH",
+          "CURL_CA_BUNDLE",
+          "SSL_CERT_FILE",
+          "SSL_CERT_DIR",
+          "HTTPS_PROXY",
+          "https_proxy",
+          "ALL_PROXY",
+          "all_proxy",
+          "NO_PROXY",
+          "no_proxy"
+        ],
+        "fetch_condition": "image_missing",
+        "program": "curl",
+        "search": "PATH",
+        "selection": "KAKUJI_USE_CURL=1"
+      },
+      "reason": "KAKUJI_USE_CURL",
+      "condition": "fetch_uses_host_curl",
+      "lifetime": "fetch"
+    },
+    {
+      "subject": "kakuji",
+      "operation": "store.publish",
+      "target": {
+        "reference": "docker.io/library/alpine:3"
+      },
+      "reason": "--pull",
+      "condition": "image_missing",
+      "lifetime": "publish"
+    },
+    {
+      "subject": "runtime",
+      "operation": "worker",
+      "target": {
+        "diagnostics_from": [
+          "RUST_BACKTRACE",
+          "RUST_LIB_BACKTRACE"
+        ],
+        "ipc": "private",
+        "program": "current_executable",
+        "role": "image_prepare"
+      },
+      "reason": "worker isolation",
+      "condition": "fetch_or_cache_rebuild",
+      "lifetime": "image_prepare"
+    },
+    {
+      "subject": "runtime",
+      "operation": "image.prepare",
+      "target": {
+        "scratch": true,
+        "worker": true
+      },
+      "reason": "--pull",
+      "condition": "fetch_or_cache_rebuild",
+      "lifetime": "prepare"
+    },
+    {
+      "subject": "runtime",
+      "operation": "image.spool",
+      "target": {
+        "storage": "temporary"
+      },
+      "reason": "guest image",
+      "condition": "always",
+      "lifetime": "run"
+    },
+    {
+      "subject": "runtime",
+      "operation": "disk.temporary",
+      "target": {
+        "bytes": 68719476736,
+        "filesystem": "ext4",
+        "sparse": true,
+        "storage": "temporary"
+      },
+      "reason": "default guest disk",
+      "condition": "always",
+      "lifetime": "run"
+    },
+    {
+      "subject": "guest",
+      "operation": "share",
+      "target": {
+        "access": "read",
+        "guest_path": "/src",
+        "host_path": "./project"
+      },
+      "reason": "--mount",
+      "condition": "always",
+      "lifetime": "run"
+    },
+    {
+      "subject": "guest",
+      "operation": "network.outbound",
+      "target": {
+        "default": "deny",
+        "destination": {
+          "domain": "example.test",
+          "kind": "name",
+          "scope": "child"
+        },
+        "port": 443,
+        "protocols": [
+          "tcp"
+        ]
+      },
+      "reason": "--allow-tcp",
+      "condition": "always",
+      "lifetime": "run"
+    },
+    {
+      "subject": "guest",
+      "operation": "network.resolve",
+      "target": {
+        "may_resolve_locally": true,
+        "resolver": "host"
+      },
+      "reason": "authorized names",
+      "condition": "matching_destination",
+      "lifetime": "run"
+    },
+    {
+      "subject": "runtime",
+      "operation": "stderr.redirect",
+      "target": {
+        "access": "write",
+        "path": "/dev/null"
+      },
+      "reason": "--control",
+      "condition": "stderr_shares_stdout_destination",
+      "lifetime": "run"
+    },
+    {
+      "subject": "client",
+      "operation": "control.stdio",
+      "target": {
+        "protocol": "direct",
+        "transport": "stdio"
+      },
+      "reason": "--control",
+      "condition": "always",
+      "lifetime": "run"
+    },
+    {
+      "subject": "client",
+      "operation": "control.guest",
+      "target": {
+        "access": "existing_guest"
+      },
+      "reason": "--control",
+      "condition": "always",
+      "lifetime": "run"
+    },
+    {
+      "subject": "client",
+      "operation": "control.command",
+      "target": {
+        "stream": 0,
+        "terminal": false
+      },
+      "reason": "--control",
+      "condition": "always",
+      "lifetime": "command"
+    },
+    {
+      "subject": "runtime",
+      "operation": "stdin.closed",
+      "target": {
+        "path": "/dev/null"
+      },
+      "reason": "--control",
+      "condition": "always",
+      "lifetime": "run"
+    },
+    {
+      "subject": "runtime",
+      "operation": "worker",
+      "target": {
+        "diagnostics_from": [
+          "RUST_BACKTRACE",
+          "RUST_LIB_BACKTRACE"
+        ],
+        "ipc": "private",
+        "program": "current_executable",
+        "role": "run"
+      },
+      "reason": "worker isolation",
+      "condition": "always",
+      "lifetime": "run"
+    },
+    {
+      "subject": "runtime",
+      "operation": "memory.detect",
+      "target": {
+        "cgroup_root": "/sys/fs/cgroup",
+        "files": [
+          "/proc/meminfo",
+          "/proc/self/cgroup"
+        ],
+        "limit": "memory.max"
+      },
+      "reason": "default memory limit",
+      "condition": "always",
+      "lifetime": "setup"
+    },
+    {
+      "subject": "runtime",
+      "operation": "memory",
+      "target": {
+        "automatic": true,
+        "host_clocks": true,
+        "host_randomness": true,
+        "limit_bytes": null
+      },
+      "reason": "default memory limit",
+      "condition": "always",
+      "lifetime": "run"
+    }
+  ]
+}

@@ -9,8 +9,9 @@ use hypervisor::{
 };
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd as _, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::sync::Arc;
 use vm_memory::GuestAddress;
 
@@ -58,9 +59,9 @@ fn interrupts(vm: Arc<KvmVm>, mut channel: File) -> HostResult<()> {
             Err(err) => return Err(HostError::Io(err)),
         }
         let levels = u32::from_le_bytes(data);
-        // Only the five virtio devices at SPI 16..20 are connected.
+        // Only the six virtio devices at SPI 16..21 are connected.
         ensure!(
-            levels & !(0b11111 << 16) == 0,
+            levels & !(0b111111 << 16) == 0,
             "Invalid KVM interrupt source"
         );
         let mut changed = levels ^ active;
@@ -77,8 +78,23 @@ fn interrupts(vm: Arc<KvmVm>, mut channel: File) -> HostResult<()> {
     }
 }
 
-pub(super) fn run(memory: u64) -> HostResult<u8> {
-    let kvm = Kvm::new().map_err(hypervisor("Opening /dev/kvm"))?;
+// crosvm accepts a path, not an owned descriptor. Use only the pinned
+// object, even if the host's /dev/kvm entry changes after selection.
+fn open_device(device: super::Device) -> HostResult<Kvm> {
+    let path = format!("/proc/self/fd/{}", device.0.as_raw_fd());
+    let kvm = Kvm::new_with_path(Path::new(&path)).map_err(hypervisor("Opening /dev/kvm"))?;
+    let opened = File::from(base::clone_descriptor(&kvm).map_err(hypervisor("Checking /dev/kvm"))?);
+    let selected = rustix::fs::fstat(&device.0)?;
+    let actual = rustix::fs::fstat(&opened)?;
+    ensure!(
+        (selected.st_dev, selected.st_ino) == (actual.st_dev, actual.st_ino),
+        "The selected /dev/kvm changed"
+    );
+    Ok(kvm)
+}
+
+pub(super) fn run(memory: u64, device: super::Device) -> HostResult<()> {
+    let kvm = open_device(device)?;
     let start = GuestAddress(crate::machine::KVM_RAM);
     let size = memory.next_multiple_of(base::pagesize() as u64);
     // crosvm's Display already includes the full chain down to the OS error.
@@ -147,5 +163,5 @@ pub(super) fn run(memory: u64) -> HostResult<u8> {
     let mut packet = [0; MMIO_SIZE];
     packet[0] = reason;
     mmio.write_all(&packet)?;
-    Ok(0)
+    Ok(())
 }

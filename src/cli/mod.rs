@@ -7,31 +7,27 @@ mod container;
 mod control;
 #[cfg(unix)]
 mod exec;
-#[cfg(unix)]
-mod mount;
-#[cfg(unix)]
-mod named_image;
 mod output;
+mod policy;
 #[cfg(unix)]
+pub(crate) use policy::ExecutionPermit;
+#[cfg_attr(windows, path = "prepare/windows.rs")]
 mod prepare;
 #[cfg(unix)]
 mod pull;
-mod resources;
-#[cfg(unix)]
+#[cfg_attr(windows, path = "run/windows.rs")]
 mod run;
+mod shared;
 #[cfg(test)]
 mod test;
 
 use clap::{ArgAction, Args, Parser, Subcommand};
+use std::process::ExitCode;
 
-#[cfg(windows)]
-mod windows;
+use self::prepare::PrepareArgs;
+use self::run::RunArgs;
 #[cfg(unix)]
-use self::prepare::{PrepareArgs, prepare};
-#[cfg(unix)]
-use self::run::{RunArgs, WorkerArgs, run};
-#[cfg(windows)]
-use windows::{PrepareArgs, RunArgs, prepare, run};
+use self::run::WorkerArgs;
 
 use crate::artifacts::VERSION;
 
@@ -53,8 +49,11 @@ struct Cli {
 
 #[derive(Args)]
 struct GlobalArgs {
-    #[arg(long, action = ArgAction::Version, help = "Print version")]
-    version: Option<bool>,
+    #[arg(long = "version", action = ArgAction::Version, help = "Print version")]
+    print_version: Option<bool>,
+    /// Show what the command may access on the host, then exit. Use --show-policy=json for JSON. Both formats may change incompatibly in minor releases.
+    #[arg(long = "show-policy", num_args = 0..=1, require_equals = true, value_name = "FORMAT", default_missing_value = "text", hide_possible_values = true)]
+    host_policy_format: Option<policy::HostPolicyFormat>,
 }
 
 #[derive(Subcommand)]
@@ -64,61 +63,69 @@ enum Command {
         windows,
         doc = "Run a local image with separate stdin, stdout and stderr."
     )]
+    #[command(name = "run")]
     Run(RunArgs),
     #[cfg(unix)]
     /// Run another command inside a running guest.
+    #[command(name = "exec")]
     Exec(exec::ExecArgs),
     #[cfg(unix)]
     /// Inspect the protocol for controlling a running guest.
+    #[command(name = "control")]
     Control(control::ControlArgs),
     #[cfg(unix)]
     /// Download and prepare a named image without starting a guest.
+    #[command(name = "pull")]
     Pull(pull::PullArgs),
     #[cfg(unix)]
     /// Manage and run container images.
-    #[command(visible_alias = "cont")]
+    #[command(name = "container", visible_alias = "cont")]
     Container(container::ContainerArgs),
     #[cfg_attr(
         unix,
         doc = "Write a prepared Kakuji image from a local Docker tar or a named image."
     )]
     #[cfg_attr(windows, doc = "Write a prepared Kakuji image from a Docker tar.")]
+    #[command(name = "prepare")]
     Prepare(PrepareArgs),
     #[cfg(unix)]
+    #[command(flatten)]
+    Worker(WorkerCommand),
+}
+
+// Internal entry points receive resources selected by a public command.
+#[cfg(unix)]
+#[derive(Subcommand)]
+enum WorkerCommand {
     #[command(name = crate::host::process::RUN_WORKER_COMMAND, hide = true)]
     RunWorker(WorkerArgs),
-    #[cfg(unix)]
     #[command(name = crate::host::process::PREPARE_WORKER_COMMAND, hide = true)]
     PrepareWorker(prepare::WorkerArgs),
     #[cfg(host_kvm)]
     #[command(name = "__kvm-cpu", hide = true)]
     KvmCpu {
-        #[arg(long, value_parser = resources::parse_memory)]
-        memory: u64,
+        #[arg(long = "memory", value_name = "MEMORY", value_parser = shared::resources::parse_memory)]
+        guest_memory_bytes: u64,
     },
 }
 
-pub(crate) fn run_cli() -> CliResult<u8> {
-    let Cli {
-        global_args: _global_args,
-        command,
-    } = Cli::parse();
+pub(crate) fn run_cli() -> CliResult<ExitCode> {
+    policy::launch()
+}
+
+fn dispatch(command: Command, launcher: policy::CommandLauncher) -> policy::CommandOutcome {
     match command {
-        Command::Run(args) => run(args),
+        Command::Run(args) => launcher.dispatch(args),
         #[cfg(unix)]
-        Command::Exec(args) => exec::exec(args),
+        Command::Exec(args) => launcher.dispatch(args),
         #[cfg(unix)]
-        Command::Control(args) => control::dispatch(args),
+        Command::Control(args) => control::dispatch(args, launcher),
         #[cfg(unix)]
-        Command::Pull(args) => pull::pull(args),
+        Command::Pull(args) => launcher.dispatch(args),
         #[cfg(unix)]
-        Command::Container(args) => container::dispatch(args),
-        Command::Prepare(args) => prepare(args),
+        Command::Container(args) => container::dispatch(args, launcher),
+        Command::Prepare(args) => launcher.dispatch(args),
         #[cfg(unix)]
-        Command::RunWorker(args) => run::worker(args),
-        #[cfg(unix)]
-        Command::PrepareWorker(args) => prepare::worker(args),
-        #[cfg(host_kvm)]
-        Command::KvmCpu { memory } => Ok(crate::host::process::kvm::run(memory)?),
+        Command::Worker(command) => launcher.worker(command),
     }
 }

@@ -38,7 +38,7 @@ impl Operation {
             Self::Rotate => [n[0].rotate_right(2), 0, 0, 0],
             Self::Schedule0 => {
                 let middle = [d[2], d[3], n[0], n[1]];
-                std::array::from_fn(|i| d[i] ^ middle[i] ^ m[i])
+                core::array::from_fn(|i| d[i] ^ middle[i] ^ m[i])
             }
             Self::Schedule1 => {
                 let first = (d[0] ^ n[1]).rotate_left(1);

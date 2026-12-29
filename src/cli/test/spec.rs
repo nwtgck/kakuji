@@ -1,6 +1,6 @@
 use clap::Parser as _;
 
-use super::super::{Cli, Command, control};
+use super::super::{Cli, Command, control, policy::CliCommand};
 
 fn spec(topic: &[&str]) -> anyhow::Result<String> {
     let cli = Cli::try_parse_from(
@@ -11,7 +11,8 @@ fn spec(topic: &[&str]) -> anyhow::Result<String> {
     let Command::Control(args) = cli.command else {
         panic!("Expected control spec");
     };
-    Ok(control::render(args)?)
+    let control::Command::Spec(spec) = args.command;
+    Ok(spec.build_host_policy_and_input()?.input)
 }
 
 #[test]

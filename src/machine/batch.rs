@@ -138,7 +138,7 @@ pub(super) struct Code {
 impl Code {
     pub(super) fn new() -> Self {
         Self {
-            lines: std::iter::repeat_with(Line::empty).take(SLOTS).collect(),
+            lines: core::iter::repeat_with(Line::empty).take(SLOTS).collect(),
             path_versions: [u64::MAX; translated::PATH_COUNT],
             user_evictions: 0,
             sampled_at: 0,

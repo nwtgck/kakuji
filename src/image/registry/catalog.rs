@@ -1,14 +1,19 @@
 //! Enumerate the store from its own archives. Never use a path supplied by
 //! archive metadata to decide which local files to remove.
+use rustix::fs::{self, AtFlags, FileType};
+use rustix::io::Errno;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::fs::File;
+use std::str::FromStr;
+
+use super::store::{self, directory, regular};
 
 use super::reference::digest_hex;
 use super::transfer::open_archive;
-use super::{ImageReference, ImageStore, Selection};
+use super::{ImageReference, ImageSelector, ImageStore};
 use crate::diagnostic::{bail, ensure};
-use crate::image::ImageResult;
+use crate::host::policy::images::{ImageCatalogReadHostPolicy, ImageRemovalHostPolicy};
+use crate::image::{ImageError, ImageResult};
 
 pub(crate) struct LocalImage {
     pub(crate) repository: String,
@@ -29,7 +34,7 @@ struct Catalog {
     entries: Vec<Entry>,
     // A prepared-only store has irreversible filename hashes and no config
     // IDs. An exact user-supplied name can still identify one of those files.
-    legacy: BTreeSet<PathBuf>,
+    legacy: BTreeSet<String>,
 }
 
 fn hex(value: &str) -> bool {
@@ -40,34 +45,98 @@ fn hex(value: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn hashed_file(path: &Path, extension: &str) -> bool {
-    path.extension().is_some_and(|s| s == extension)
-        && path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| s.len() == 64 && hex(s))
+fn hash(name: &str) -> bool {
+    name.len() == 64 && hex(name)
 }
 
-pub(super) fn archive_paths(repository: &Path) -> ImageResult<Vec<PathBuf>> {
-    let mut paths = Vec::new();
-    for item in fs::read_dir(repository)? {
+fn hashed_file(name: &str, suffix: &str) -> bool {
+    name.strip_suffix(suffix).is_some_and(hash)
+}
+
+// Only use directory entries as single components under pinned directories.
+fn kind(dir: &File, name: &str) -> ImageResult<FileType> {
+    let stat = fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    Ok(FileType::from_raw_mode(stat.st_mode))
+}
+
+pub(super) fn archives(repository: &File) -> ImageResult<Vec<String>> {
+    let mut names = Vec::new();
+    for item in fs::Dir::read_from(repository)? {
         let item = item?;
-        let path = item.path();
-        if item.file_type()?.is_file() && hashed_file(&path, "tar") {
-            paths.push(path);
+        if let Ok(name) = item.file_name().to_str()
+            && hashed_file(name, ".tar")
+            && kind(repository, name)? == FileType::RegularFile
+        {
+            names.push(name.to_owned());
         }
     }
-    Ok(paths)
+    Ok(names)
+}
+
+// An unqualified hex name may denote either a repository or a unique
+// image ID prefix. Keep its spelling, but validate it before opening storage.
+#[derive(Clone)]
+pub(crate) struct ImageRemovalTarget {
+    request: String,
+    image: ImageReference,
+}
+
+impl FromStr for ImageRemovalTarget {
+    type Err = ImageError;
+
+    fn from_str(request: &str) -> ImageResult<Self> {
+        Ok(Self {
+            request: request.into(),
+            image: request.parse()?,
+        })
+    }
+}
+
+impl ImageRemovalTarget {
+    pub(crate) fn request(&self) -> &str {
+        &self.request
+    }
+
+    pub(crate) fn id_prefix(&self) -> Option<&str> {
+        let prefix = self
+            .request
+            .strip_prefix("sha256:")
+            .unwrap_or(&self.request);
+        hex(prefix).then_some(prefix)
+    }
+}
+
+pub(crate) fn list(
+    _host_policy: ImageCatalogReadHostPolicy,
+    filter: Option<&ImageSelector>,
+) -> ImageResult<(Vec<LocalImage>, usize)> {
+    match ImageStore::existing()? {
+        Some(store) => store.list(filter),
+        None => Ok((vec![], 0)),
+    }
+}
+
+pub(crate) fn remove(host_policy: ImageRemovalHostPolicy) -> ImageResult<Vec<String>> {
+    let Some(store) = ImageStore::existing()? else {
+        bail!("No local images")
+    };
+    store.remove(host_policy.images, host_policy.all_references)
 }
 
 impl ImageStore {
-    fn read_entry(&self, path: &Path) -> ImageResult<Entry> {
-        let (mut image, manifest) = open_archive(path)?;
+    fn read_entry(dir: &File, repo: &str, leaf: &str) -> ImageResult<Entry> {
+        let Some(file) = regular(dir, leaf)? else {
+            bail!("Missing image archive {leaf}")
+        };
+        let size = file.metadata()?.len();
+        let valid =
+            |image: &ImageReference| image.archive_name() == leaf && image.repository_id() == repo;
+        let (mut image, manifest) = open_archive(file)?;
         let created = image.created(&manifest)?;
         // Both pull and load normalize member names. Reading the config above
         // verified the hash against the original configuration bytes.
         let Some(id) = manifest.config.strip_prefix("blobs/sha256/") else {
-            bail!("Missing config digest in {}", path.display());
+            bail!("Missing config digest in {leaf}");
         };
         let (name, digest) = if let Some(origin) = manifest.kakuji_pull {
             let name = origin.reference.parse::<ImageReference>()?;
@@ -82,28 +151,24 @@ impl ImageStore {
             let mut matched = None;
             for tag in manifest.repo_tags.into_iter().flatten() {
                 let name = tag.parse::<ImageReference>()?;
-                if self.archive(&name) == path {
+                if valid(&name) {
                     matched = Some(name);
                     break;
                 }
             }
             let Some(name) = matched else {
-                bail!("No matching image tag in {}", path.display());
+                bail!("No matching image tag in {leaf}");
             };
             (name, None)
         };
-        ensure!(
-            self.archive(&name) == path,
-            "Mismatched image reference in {}",
-            path.display()
-        );
+        ensure!(valid(&name), "Mismatched image reference in {leaf}");
         let metadata = LocalImage {
             repository: name.familiar_name(),
             tag: name.tag().map(|_| name.selector.clone()),
             digest,
             id: id.to_owned(),
             created,
-            size: path.metadata()?.len(),
+            size,
         };
         Ok(Entry { name, metadata })
     }
@@ -112,44 +177,41 @@ impl ImageStore {
     // of hashed paths written by the store, skipping staging directories.
     fn catalog(&self) -> ImageResult<Catalog> {
         let mut catalog = Catalog::default();
-        for entry in fs::read_dir(&self.directory)? {
+        for entry in fs::Dir::read_from(&self.root)? {
             let entry = entry?;
-            let path = entry.path();
-            let kind = entry.file_type()?;
-            if kind.is_file() && hashed_file(&path, "kakuji") {
-                catalog.legacy.insert(path);
+            let Ok(name) = entry.file_name().to_str() else {
+                continue;
+            };
+            if hashed_file(name, ".kakuji") && kind(&self.root, name)? == FileType::RegularFile {
+                catalog.legacy.insert(name.to_owned());
             }
-            if !kind.is_dir()
-                || !entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|s| s.len() == 64 && hex(s))
-            {
+            if !hash(name) || kind(&self.root, name)? != FileType::Directory {
                 continue;
             }
-            for archive in archive_paths(&entry.path())? {
-                catalog.entries.push(self.read_entry(&archive)?);
+            let Some(repo) = directory(&self.root, name)? else {
+                bail!("Missing image repository {name}")
+            };
+            for archive in archives(&repo)? {
+                catalog
+                    .entries
+                    .push(Self::read_entry(&repo, name, &archive)?);
             }
         }
         for item in &catalog.entries {
-            catalog.legacy.remove(&self.path(&item.name));
+            catalog.legacy.remove(&item.name.cache_name());
         }
         Ok(catalog)
     }
 
-    pub(crate) fn list(&self, filter: Option<&Selection>) -> ImageResult<(Vec<LocalImage>, usize)> {
-        if !self.directory.try_exists()? {
-            return Ok((vec![], 0));
-        }
-        let lock = fs::File::open(&self.directory)?;
-        lock.lock_shared()?;
+    fn list(&self, filter: Option<&ImageSelector>) -> ImageResult<(Vec<LocalImage>, usize)> {
+        let _lock = self.lock(false)?;
         let catalog = self.catalog()?;
         let mut rows = Vec::new();
         for item in catalog.entries {
             let include = match filter {
                 None => true,
-                Some(Selection::Tag(name)) => name == &item.name,
-                Some(Selection::Repository(name)) => {
+                Some(ImageSelector::Tag(name)) => name == &item.name,
+                Some(ImageSelector::Repository(name)) => {
                     name.repository == item.name.repository && name.registry == item.name.registry
                 }
             };
@@ -167,22 +229,22 @@ impl ImageStore {
         Ok((rows, catalog.legacy.len()))
     }
 
-    pub(crate) fn remove(&self, requests: &[String], force: bool) -> ImageResult<Vec<String>> {
-        ensure!(self.directory.try_exists()?, "No local images");
-        let _lock = self.lock()?;
+    fn remove(&self, requests: Vec<ImageRemovalTarget>, force: bool) -> ImageResult<Vec<String>> {
+        let _lock = self.lock(true)?;
         let catalog = self.catalog()?;
         let mut selected = BTreeMap::new();
         // Resolve every argument before changing the store. In particular,
         // removing one reference must not make an ambiguous ID unambiguous.
-        for request in requests {
-            let name = request.parse::<ImageReference>()?;
-            let path = self.path(&name);
-            let exact = catalog.entries.iter().find(|entry| entry.name == name);
-            let prefix = request.strip_prefix("sha256:").unwrap_or(request);
+        for selection in requests {
+            let name = &selection.image;
+            let request = selection.request();
+            let path = name.cache_name();
+            let exact = catalog.entries.iter().find(|entry| &entry.name == name);
+            let prefix = selection.id_prefix();
             let ids: Vec<_> = catalog
                 .entries
                 .iter()
-                .filter(|e| hex(prefix) && e.metadata.id.starts_with(prefix))
+                .filter(|e| prefix.is_some_and(|p| e.metadata.id.starts_with(p)))
                 .collect();
             if let Some(first) = ids.first() {
                 ensure!(
@@ -202,42 +264,39 @@ impl ImageStore {
                     );
                 }
             } else if let Some(entry) = exact {
-                selected.insert(name.to_string(), (name, Some(&entry.metadata.id)));
+                selected.insert(
+                    name.to_string(),
+                    (selection.image, Some(&entry.metadata.id)),
+                );
             } else {
                 ensure!(
-                    catalog.legacy.contains(&path) && !self.archive(&name).try_exists()?,
+                    catalog.legacy.contains(&path) && self.archive(name)?.is_none(),
                     "No such image: {request}"
                 );
-                selected.insert(name.to_string(), (name, None));
+                selected.insert(name.to_string(), (selection.image, None));
             }
         }
         let mut messages = vec![];
         let mut removed_ids = BTreeSet::new();
         let mut directories = BTreeSet::new();
         for (name, id) in selected.values() {
-            let cache = self.path(name);
-            if cache.try_exists()? {
-                fs::remove_file(&cache)?;
-            }
+            store::remove(&self.root, &name.cache_name())?;
             if let Some(id) = id {
-                let archive = self.archive(name);
-                fs::remove_file(&archive)?;
-                if let Some(directory) = archive.parent() {
-                    directories.insert(directory.to_owned());
-                }
+                let repo = name.repository_id();
+                let Some(dir) = directory(&self.root, &repo)? else {
+                    bail!("Missing image repository {repo}")
+                };
+                fs::unlinkat(&dir, name.archive_name(), AtFlags::empty())?;
+                directories.insert(repo);
                 removed_ids.insert(id);
             }
-            let marker = cache.with_extension("updating");
-            if marker.try_exists()? {
-                fs::remove_file(marker)?;
-            }
+            store::remove(&self.root, &name.marker_name())?;
             messages.push(format!("Untagged: {}", name.familiar()));
         }
         for directory in directories {
-            match fs::remove_dir(directory) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
-                Err(e) => return Err(e.into()),
+            match fs::unlinkat(&self.root, directory, AtFlags::REMOVEDIR) {
+                Ok(()) | Err(Errno::NOTEMPTY) => {}
+                Err(e) => return Err(ImageError::Os(e)),
             }
         }
         for id in removed_ids {
@@ -261,18 +320,22 @@ mod tests {
     fn legacy_images_can_only_be_removed_by_the_correct_name() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let store = ImageStore {
-            directory: dir.path().to_owned(),
+            root: File::open(dir.path())?,
         };
-        let first = store.path(&"demo:1".parse()?);
-        let second = store.path(&"demo:2".parse()?);
-        fs::write(&first, b"KAKUJI\0\x01")?;
-        fs::write(&second, b"KAKUJI\0\x01")?;
+        let first = dir
+            .path()
+            .join("demo:1".parse::<ImageReference>()?.cache_name());
+        let second = dir
+            .path()
+            .join("demo:2".parse::<ImageReference>()?.cache_name());
+        std::fs::write(&first, b"KAKUJI\0\x01")?;
+        std::fs::write(&second, b"KAKUJI\0\x01")?;
         let (images, unknown) = store.list(None)?;
         assert!(images.is_empty());
         assert_eq!(unknown, 2);
-        assert!(store.remove(&["demo".to_string()], true).is_err());
+        assert!(store.remove(vec!["demo".parse()?], true).is_err());
         assert_eq!(
-            store.remove(&["demo:1".to_owned()], false)?,
+            store.remove(vec!["demo:1".parse()?], false)?,
             ["Untagged: demo:1"]
         );
         assert!(!first.exists() && second.is_file());

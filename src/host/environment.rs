@@ -1,5 +1,8 @@
 use crate::diagnostic::ensure;
-use crate::host::HostResult;
+use crate::host::{
+    HostResult,
+    policy::{EnvironmentHostPolicy, EnvironmentReadHostPolicy},
+};
 use std::env;
 use std::ffi::{OsStr, OsString};
 #[cfg(unix)]
@@ -12,8 +15,29 @@ use std::process::Command;
 const WORKER_MODE: &str = "KAKUJI_INTERNAL_WORKER";
 #[cfg(unix)]
 const PARENT_PID: &str = "KAKUJI_PARENT_PID";
+#[cfg(unix)]
+pub(crate) const WORKER_DIAGNOSTICS: [&str; 2] = ["RUST_BACKTRACE", "RUST_LIB_BACKTRACE"];
+#[cfg(unix)]
+pub(crate) const CURL_SWITCH: &str = "KAKUJI_USE_CURL";
+#[cfg(unix)]
+pub(crate) const CURL_ENV: [&str; 10] = [
+    "PATH",
+    "CURL_CA_BUNDLE",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+];
 #[cfg(not(any(target_os = "macos", windows)))]
-const XDG_DATA_HOME: &str = "XDG_DATA_HOME";
+pub(crate) const XDG_DATA_HOME: &str = "XDG_DATA_HOME";
+
+pub(crate) fn arguments() -> env::ArgsOs {
+    env::args_os()
+}
 
 // Only explicitly requested entries cross the launcher/worker socket. Never
 // put guest variables in the worker's own environment or argument list.
@@ -22,36 +46,85 @@ pub(crate) struct GuestEnv(Vec<u8>);
 
 const MAX_ENV_BYTES: usize = 2 * 1024 * 1024;
 
-impl GuestEnv {
-    pub(crate) fn arguments(mut self, entries: Vec<OsString>) -> HostResult<Self> {
-        for entry in entries {
-            self.push(&entry, false)?;
+impl EnvironmentHostPolicy {
+    pub(crate) fn new(entries: Vec<OsString>) -> HostResult<Self> {
+        let mut remaining = MAX_ENV_BYTES;
+        for entry in &entries {
+            validate(entry)?;
+            // Each entry takes at least its own bytes plus a terminator.
+            // The lengths of inherited values are known only at execution.
+            ensure!(entry.len() < remaining, "Guest environment is too large");
+            remaining -= entry.len() + 1;
         }
-        Ok(self)
+        Ok(Self(entries))
+    }
+
+    pub(crate) fn inherited(&self) -> impl Iterator<Item = EnvironmentReadHostPolicy<'_>> {
+        self.0
+            .iter()
+            .map(OsString::as_os_str)
+            .filter_map(EnvironmentReadHostPolicy::from_entry)
+    }
+}
+
+pub(crate) fn resolve(
+    host_policy: EnvironmentHostPolicy,
+    mut env: GuestEnv,
+) -> HostResult<GuestEnv> {
+    for entry in host_policy.0 {
+        env.push(&entry, false)?;
+    }
+    Ok(env)
+}
+
+impl<'a> EnvironmentReadHostPolicy<'a> {
+    fn from_entry(entry: &'a OsStr) -> Option<Self> {
+        (!entry.as_encoded_bytes().contains(&b'=')).then_some(Self(entry))
+    }
+
+    pub(crate) fn name(&self) -> &'a OsStr {
+        self.0
+    }
+}
+
+fn read(host_policy: EnvironmentReadHostPolicy<'_>) -> Option<OsString> {
+    env::var_os(host_policy.name())
+}
+
+fn validate(entry: &OsStr) -> HostResult<()> {
+    let bytes = entry.as_encoded_bytes();
+    ensure!(
+        !bytes.is_empty() && bytes[0] != b'=',
+        "Empty environment variable name"
+    );
+    ensure!(!bytes.contains(&0), "NUL in environment entry");
+    Ok(())
+}
+
+impl GuestEnv {
+    #[cfg(test)]
+    pub(crate) fn arguments(self, entries: Vec<OsString>) -> HostResult<Self> {
+        resolve(EnvironmentHostPolicy::new(entries)?, self)
     }
 
     #[cfg(unix)]
     pub(crate) fn file_entry(&mut self, entry: &str) -> HostResult<()> {
+        validate(OsStr::new(entry))?;
         self.push(OsStr::new(entry), true)
     }
 
     fn push(&mut self, entry: &OsStr, from_file: bool) -> HostResult<()> {
         let bytes = entry.as_encoded_bytes();
-        ensure!(
-            !bytes.is_empty() && bytes[0] != b'=',
-            "Empty environment variable name"
-        );
-        ensure!(!bytes.contains(&0), "NUL in environment entry");
-        let value = if bytes.contains(&b'=') {
-            None
-        } else {
-            match env::var_os(entry) {
+        let value = if let Some(host_policy) = EnvironmentReadHostPolicy::from_entry(entry) {
+            match read(host_policy) {
                 Some(value) => Some(value),
                 // Docker skips unresolved names in a file. A bare CLI name
                 // instead removes the corresponding image variable.
                 None if from_file => return Ok(()),
                 None => None,
             }
+        } else {
+            None
         };
         let size = bytes.len() + 1 + value.as_ref().map_or(0, |v| v.len() + 1);
         ensure!(
@@ -103,7 +176,7 @@ pub(super) fn home_directory() -> Option<PathBuf> {
 
 #[cfg(unix)]
 pub(crate) fn use_curl() -> bool {
-    env::var_os("KAKUJI_USE_CURL").as_deref() == Some(OsStr::new("1"))
+    env::var_os(CURL_SWITCH).as_deref() == Some(OsStr::new("1"))
 }
 
 #[cfg(unix)]
@@ -111,18 +184,7 @@ pub(super) fn for_curl(command: &mut Command) {
     // Only inherit settings used to find curl, the host's trust store and
     // HTTPS proxy. In particular, never inherit TLS session key logging.
     command.env_clear();
-    for name in [
-        "PATH",
-        "CURL_CA_BUNDLE",
-        "SSL_CERT_FILE",
-        "SSL_CERT_DIR",
-        "HTTPS_PROXY",
-        "https_proxy",
-        "ALL_PROXY",
-        "all_proxy",
-        "NO_PROXY",
-        "no_proxy",
-    ] {
+    for name in CURL_ENV {
         if let Some(value) = env::var_os(name) {
             command.env(name, value);
         }
@@ -152,7 +214,7 @@ pub(super) fn set_worker_mode(command: &mut Command, tty: bool) {
     command.env(WORKER_MODE, if tty { "2" } else { "1" });
     // These switches are for the worker. Never copy host environment
     // values into the guest.
-    for name in ["RUST_BACKTRACE", "RUST_LIB_BACKTRACE"] {
+    for name in WORKER_DIAGNOSTICS {
         if let Some(value) = env::var_os(name) {
             let level = match value.to_str() {
                 Some("0") => "0",
@@ -197,4 +259,40 @@ pub(crate) fn registry_test_paths() -> anyhow::Result<(PathBuf, PathBuf)> {
 #[cfg(all(test, not(any(target_os = "macos", windows))))]
 pub(crate) fn set_test_data_home(command: &mut Command, directory: &std::path::Path) {
     command.env(XDG_DATA_HOME, directory).env_remove("HOME");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_bare_names_request_host_environment_access() -> anyhow::Result<()> {
+        let entries = EnvironmentHostPolicy::new(vec![
+            "A=literal".into(),
+            "B".into(),
+            "C=".into(),
+            "B=overridden".into(),
+            "D=a=b".into(),
+            "E".into(),
+        ])?;
+        // B still requires a host lookup even though a later assignment wins.
+        assert_eq!(
+            entries
+                .inherited()
+                .map(|grant| grant.name())
+                .collect::<Vec<_>>(),
+            [OsStr::new("B"), OsStr::new("E")]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_environment_is_rejected_before_execution_without_echoing_values() {
+        for entry in ["", "=private", "NAME=private\0tail"] {
+            let Err(error) = EnvironmentHostPolicy::new(vec![entry.into()]) else {
+                panic!("invalid environment accepted");
+            };
+            assert!(!error.to_string().contains("private"));
+        }
+    }
 }

@@ -1,5 +1,9 @@
 use super::*;
 
+fn open(path: &Path, size: Option<u64>, fs: Option<DiskFs>) -> io::Result<(File, DiskFs)> {
+    super::open(&Destination::bind(path.to_owned())?, size, fs)
+}
+
 #[test]
 fn default_capacity_is_sparse_and_does_not_expose_probe_data() -> io::Result<()> {
     for fs in [DiskFs::Ext4, DiskFs::Btrfs] {
@@ -146,12 +150,35 @@ fn publishing_a_new_disk_never_overwrites_another_file() -> io::Result<()> {
     let path = dir.path().join("destination");
     std::fs::write(&path, b"existing")?;
     assert_eq!(
-        create_persistent(&path, 64 << 20, DiskFs::Ext4)
+        create_persistent(&Destination::bind(path.clone())?, 64 << 20, DiskFs::Ext4)
             .unwrap_err()
             .kind(),
         io::ErrorKind::AlreadyExists
     );
     assert_eq!(std::fs::read(&path)?, b"existing");
     assert_eq!(dir.path().read_dir()?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn existing_and_new_disks_are_bound_to_the_same_directory() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let selected = dir.path().join("selected");
+    let moved = dir.path().join("moved");
+    std::fs::create_dir(&selected)?;
+    let path = Destination::bind(selected.join("changes"))?;
+    std::fs::rename(&selected, &moved)?;
+    std::fs::create_dir(&selected)?;
+    std::fs::write(selected.join("changes"), b"unrelated")?;
+    let (file, fs) = super::open(&path, Some(64 << 20), Some(DiskFs::Ext4))?;
+    assert_eq!(fs, DiskFs::Ext4);
+    let same = moved.join("changes");
+    assert_eq!(file.metadata()?.ino(), same.metadata()?.ino());
+    drop(file);
+    assert_eq!(
+        super::open(&path, None, None)?.0.metadata()?.ino(),
+        same.metadata()?.ino()
+    );
+    assert_eq!(std::fs::read(selected.join("changes"))?, b"unrelated");
     Ok(())
 }

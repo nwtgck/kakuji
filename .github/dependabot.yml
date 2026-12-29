@@ -1,0 +1,70 @@
+version: 2
+
+# Use the default branch (develop). The five-day cooldown applies only to
+# version updates. Review submodule revisions and their local patches manually.
+updates:
+  - package-ecosystem: cargo
+    directories:
+      - /
+      - /guest/init
+      - /tools/check-licenses
+      - /tools/kernel-build
+      - /tools/release-integrity
+    schedule:
+      interval: cron
+      cronjob: "0 6 * * *"
+      timezone: Asia/Tokyo
+    cooldown:
+      default-days: 5
+    rebase-strategy: disabled
+    versioning-strategy: increase-if-necessary
+    assignees:
+      - nwtgck
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      # Update the same crate across compatible Cargo.lock files in one PR.
+      shared-crates:
+        patterns:
+          - "*"
+        group-by: dependency-name
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: cron
+      cronjob: "0 6 * * *"
+      timezone: Asia/Tokyo
+    cooldown:
+      default-days: 5
+    rebase-strategy: disabled
+    assignees:
+      - nwtgck
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore(ci)"
+    groups:
+      actions-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+
+  # Review each viewer update with its license and source link in assets/gui/NOTICE.
+  - package-ecosystem: npm
+    directory: /assets/gui
+    schedule:
+      interval: cron
+      cronjob: "0 6 * * *"
+      timezone: Asia/Tokyo
+    cooldown:
+      default-days: 5
+    rebase-strategy: disabled
+    assignees:
+      - nwtgck
+    open-pull-requests-limit: 2
+    commit-message:
+      prefix: "chore(deps)"
+      prefix-development: "chore(deps-dev)"

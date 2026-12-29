@@ -1,6 +1,6 @@
 Run Linux environments from container images
 
-Usage: kakuji <COMMAND>
+Usage: kakuji [OPTIONS] <COMMAND>
 
 Commands:
   run        Run a command from a local file or a named image
@@ -11,5 +11,6 @@ Commands:
   prepare    Write a prepared Kakuji image from a local Docker tar or a named image
 
 Options:
-      --version  Print version
-  -h, --help     Print help
+      --version                 Print version
+      --show-policy[=<FORMAT>]  Show what the command may access on the host, then exit. Use --show-policy=json for JSON. Both formats may change incompatibly in minor releases
+  -h, --help                    Print help

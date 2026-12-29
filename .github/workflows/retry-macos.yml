@@ -1,0 +1,43 @@
+name: Retry unavailable macOS runners
+
+on:
+  workflow_run:
+    workflows: [Build]
+    types: [completed]
+  # Poll only as a fallback for missed completion events.
+  # TODO: Remove this schedule and its polling code once we verify on GitHub
+  # that consecutive GITHUB_TOKEN reruns reliably trigger workflow_run on completion.
+  schedule:
+    - cron: '17,47 * * * *'
+
+permissions: {}
+
+jobs:
+  retry:
+    if: >-
+      github.repository == 'nwtgck/kakuji' &&
+      (github.event_name == 'schedule' ||
+       (github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.conclusion == 'failure'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    concurrency:
+      group: kakuji-retry-macos
+      queue: max
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+    steps:
+      # Both events run at the default branch SHA. Never run code from
+      # the failed build, restore its caches or unpack its artifacts here.
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /scripts/retry_macos.py
+      - name: Retry only unassigned macOS jobs on current branch tips
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -B scripts/retry_macos.py --apply

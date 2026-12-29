@@ -27,6 +27,60 @@ pub(super) fn archive() -> anyhow::Result<Vec<u8>> {
 }
 
 #[test]
+fn local_image_must_be_a_file_before_creating_outputs() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    for args in [
+        &[
+            "run",
+            "--no-tty",
+            "--disk",
+            "64M",
+            "--disk-file",
+            "data.img",
+            "--event-log",
+            "events",
+            "--profile",
+            "profile",
+            ".",
+            "true",
+        ][..],
+        &["prepare", "-o", "output", "."],
+        &["prepare", "/dev/null"],
+    ] {
+        let result = Command::new(KAKUJI_BIN)
+            .current_dir(dir.path())
+            .args(args)
+            .output()?;
+        assert_eq!(result.status.code(), Some(125));
+        assert!(result.stdout.is_empty());
+        let message = String::from_utf8(result.stderr)?;
+        assert!(message.contains("regular local image file"), "{message}");
+        assert_eq!(fs::read_dir(dir.path())?.count(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn prepare_reports_the_chosen_output_path() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("image"), archive()?)?;
+    fs::create_dir(dir.path().join("results"))?;
+    for output in ["results/", "results/.", "results", "missing/out"] {
+        let result = Command::new(KAKUJI_BIN)
+            .current_dir(dir.path())
+            .args(["prepare", "-o", output, "image"])
+            .output()?;
+        assert_eq!(result.status.code(), Some(125));
+        assert!(result.stdout.is_empty());
+        let message = String::from_utf8(result.stderr)?;
+        assert!(message.contains(output), "{message}");
+    }
+    assert!(dir.path().join("results").is_dir());
+    assert_eq!(fs::read_dir(dir.path())?.count(), 2);
+    Ok(())
+}
+
+#[test]
 fn in_place_never_creates_or_replaces_an_image() -> anyhow::Result<()> {
     use std::io::Write;
     let dir = tempfile::tempdir()?;
@@ -268,10 +322,16 @@ fn rejected_layers_never_report_guest_activity() -> anyhow::Result<()> {
             ));
         }
         for line in fs::read_to_string(events)?.lines() {
-            assert_eq!(
-                serde_json::from_str::<Value>(line)?["event"],
-                "host.sandbox"
-            );
+            let record = serde_json::from_str::<Value>(line)?;
+            // Software boot can overlap validation. Host setup records are
+            // allowed before the archive fails, guest activity never is.
+            #[cfg(host_hvf)]
+            if record["event"] == "host.cpu" {
+                assert!(!profile);
+                assert_eq!(record["cpu"], "software");
+                continue;
+            }
+            assert_eq!(record["event"], "host.sandbox");
         }
         if profile {
             let rows = fs::read_to_string(timings)?

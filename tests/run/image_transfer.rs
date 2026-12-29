@@ -4,13 +4,21 @@ use serde_json::{Value, json};
 use std::fs::{self, File};
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::MetadataExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn cli(home: &Path) -> Command {
     let mut cmd = Command::new(KAKUJI_BIN);
     cmd.env("HOME", home).env("XDG_DATA_HOME", home);
     cmd
+}
+
+fn image_store(home: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/kakuji/images")
+    } else {
+        home.join("kakuji/images")
+    }
 }
 
 fn success(output: Output) -> anyhow::Result<Vec<u8>> {
@@ -194,6 +202,95 @@ fn transfer_restores_arm64_tags_and_keeps_the_original_config() -> anyhow::Resul
 }
 
 #[test]
+fn save_reports_the_missing_image_without_creating_the_store() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let store = image_store(home);
+    for empty_store in [false, true] {
+        if empty_store {
+            fs::create_dir_all(&store)?;
+        }
+        for (name, expected) in [
+            ("demo", "docker.io/library/demo"),
+            ("demo:1", "docker.io/library/demo:1"),
+        ] {
+            // The first missing input must win even when the next sorts first.
+            let output = cli(home).args(["cont", "save", name, "a:2"]).output()?;
+            assert_eq!(output.status.code(), Some(125), "{output:?}");
+            assert!(output.stdout.is_empty());
+            let message = String::from_utf8(output.stderr)?;
+            assert!(
+                message.contains(&format!(
+                    "No local archive for {expected}. Pull or load it first"
+                )),
+                "{message}"
+            );
+            if !empty_store {
+                assert!(fs::read_dir(home)?.next().is_none());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn large_transfers_work_with_a_small_descriptor_limit() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let input = home.join("images.tar");
+    // Lower only the child process's limit. Other tests run concurrently.
+    let limited = || {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", r#"ulimit -n 32 && exec "$@""#, "sh", KAKUJI_BIN])
+            .env("HOME", home)
+            .env("XDG_DATA_HOME", home)
+            .env("TMPDIR", home);
+        cmd
+    };
+
+    // One file with many names, plus enough distinct archives to reach
+    // the 64-image limit. A tag and a prepared image each have a file.
+    let aliases: Vec<_> = (0..193).map(|i| format!("alias:t{i:03}")).collect();
+    let tags: Vec<_> = aliases.iter().map(String::as_str).collect();
+    let distinct: Vec<_> = (0..63).map(|i| format!("demo:t{i:02}")).collect();
+    let names: Vec<_> = distinct.iter().map(|s| [s.as_str()]).collect();
+    let mut entries = vec![("arm64", tags.as_slice(), "same")];
+    entries.extend(names.iter().map(|name| ("arm64", name.as_slice(), name[0])));
+    fs::write(&input, archive(&entries)?)?;
+    let loaded = success(
+        limited()
+            .args(["cont", "load", "-qi"])
+            .arg(input)
+            .output()?,
+    )?;
+    assert_eq!(String::from_utf8(loaded)?.lines().count(), 256);
+
+    // All aliases fit in one descriptor, so no temporary tar is needed.
+    let absent = home.join("absent");
+    let aliases = success(
+        limited()
+            .env("TMPDIR", &absent)
+            .args(["cont", "save", "alias"])
+            .output()?,
+    )?;
+    assert_eq!(manifest(&aliases)?[0]["RepoTags"], json!(tags));
+
+    let all = success(limited().args(["cont", "save", "alias", "demo"]).output()?)?;
+    assert_eq!(manifest(&all)?.as_array().context("manifest")?.len(), 64);
+    // -o should use its existing private destination, even for large sets.
+    let saved = home.join("saved.tar");
+    success(
+        limited()
+            .env("TMPDIR", &absent)
+            .args(["cont", "save", "alias", "demo", "-o"])
+            .arg(&saved)
+            .output()?,
+    )?;
+    assert_eq!(fs::read(saved)?, all);
+    Ok(())
+}
+
+#[test]
 fn failed_transfers_preserve_existing_tags_and_output() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let home = dir.path();
@@ -217,13 +314,24 @@ fn failed_transfers_preserve_existing_tags_and_output() -> anyhow::Result<()> {
             ("arm64", &["app:old"], "duplicate"),
         ])?,
         archive(&[
-            ("arm64", &["app:old"], "first"),
+            ("arm64", &["app:old", "app:alias"], "first"),
             ("arm64", &["../escape:1"], "unsafe"),
         ])?,
     ] {
         fs::write(&input, invalid)?;
         assert!(!load()?.status.success());
-        assert_eq!(success(save()?)?, first);
+        assert_eq!(
+            success(cli(home).args(["cont", "save", "app"]).output()?)?,
+            first
+        );
+        for entry in fs::read_dir(image_store(home))? {
+            assert!(
+                !entry?
+                    .file_name()
+                    .as_encoded_bytes()
+                    .starts_with(b".kakuji-")
+            );
+        }
     }
     fs::write(&existing, b"keep")?;
     let result = cli(home)
@@ -256,13 +364,8 @@ fn old_cache_rebuilds_offline_while_corruption_is_reported() -> anyhow::Result<(
             .output()
     };
     let expected = success(prepare()?)?;
-    let root = if cfg!(target_os = "macos") {
-        home.join("Library/Application Support")
-    } else {
-        home.to_owned()
-    };
     let mut images = Vec::new();
-    for entry in fs::read_dir(root.join("kakuji/images"))? {
+    for entry in fs::read_dir(image_store(home))? {
         let path = entry?.path();
         if path.extension().is_some_and(|ext| ext == "kakuji") {
             images.push(path);
@@ -391,12 +494,7 @@ fn rmi_checks_archive_paths_before_removing_any_tag() -> anyhow::Result<()> {
     let tar = home.join("input.tar");
     fs::write(&tar, archive(&[("arm64", &["demo:one"], "v1")])?)?;
     success(cli(home).args(["cont", "load", "-i"]).arg(&tar).output()?)?;
-    let root = if cfg!(target_os = "macos") {
-        home.join("Library/Application Support")
-    } else {
-        home.to_owned()
-    };
-    let images = root.join("kakuji/images");
+    let images = image_store(home);
     let mut repo = None;
     for entry in fs::read_dir(images)? {
         let path = entry?.path();

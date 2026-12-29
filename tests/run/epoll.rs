@@ -94,7 +94,7 @@ for mode in (0, ET):
         assert a.poll(0) == ([] if mode else [(r,I)])
         assert b.poll(0) == []
         os.write(w, b'b')
-        # Linux 7.3 tracks EPOLLET on the pipe's own poll registration.
+        # Linux pipe_poll() tracks EPOLLET on the pipe's own registration.
         # An edge-triggered outer epoll alone does not enable per-write
         # wakeups while a level-triggered pipe still has unread bytes.
         assert b.poll(0) == (outer if mode else [])

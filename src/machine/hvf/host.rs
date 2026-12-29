@@ -1,7 +1,7 @@
 //! Exactly one thread owns the vCPU. It also performs all device DMA, only
 //! between calls to run(). The helper thread can only interrupt the vCPU.
 use super::wake::{IO_INTERVAL, Wake};
-use super::{Psci, Transfer, Trap, debug_lock_resume_pc, idle_wait, psci, trap};
+use super::{Psci, SetupError, Transfer, Trap, debug_lock_resume_pc, idle_wait, psci, trap};
 use crate::machine::aarch64::{Diagnostics, ENTRY, Interpreter, RAM};
 use crate::machine::console::Console;
 use crate::machine::{LINUX_IMAGE, MachineError, Stop, boot, console, ram::Ram, shares};
@@ -22,15 +22,27 @@ pub(in crate::machine) struct Cpu {
     timer_masked: bool,
 }
 
-fn setup(context: &'static str) -> impl FnOnce(HypervisorError) -> MachineError {
-    move |error| MachineError::Hvf(format!("{context}: {error}"))
+fn classify(error: HypervisorError, message: String) -> SetupError {
+    use HypervisorError::{
+        BadArgument, Busy, Denied, Error, Fault, IllegalState, NoDevice, NoResources, Unknown,
+        Unsupported,
+    };
+    let cause = MachineError::Hvf(message);
+    match error {
+        Denied | Unsupported | NoDevice | Busy | NoResources => SetupError::Unavailable(cause),
+        BadArgument | Error | Fault | IllegalState | Unknown(_) => SetupError::Failed(cause),
+    }
+}
+
+fn setup(context: &'static str) -> impl FnOnce(HypervisorError) -> SetupError {
+    move |error| classify(error, format!("{context}: {error}"))
 }
 
 fn runtime(context: &'static str) -> impl FnOnce(HypervisorError) -> Stop {
     move |error| Stop::Hvf(io::Error::other(format!("{context}: {error}")))
 }
 
-fn vm_config(memory: u64) -> Result<VirtualMachineConfig, MachineError> {
+fn vm_config(memory: u64) -> Result<VirtualMachineConfig, SetupError> {
     let mut config = VirtualMachineConfig::new();
     let bits = (RAM + memory - 1).ilog2() + 1;
     if bits
@@ -41,9 +53,9 @@ fn vm_config(memory: u64) -> Result<VirtualMachineConfig, MachineError> {
         let max = VirtualMachineConfig::get_max_ipa_size()
             .map_err(setup("Reading the maximum guest address width"))?;
         if bits > max {
-            return Err(MachineError::Hvf(format!(
+            return Err(SetupError::Unavailable(MachineError::Hvf(format!(
                 "The requested RAM needs {bits} guest physical address bits, but this Mac supports {max}"
-            )));
+            ))));
         }
         config
             .set_ipa_size(max)
@@ -56,7 +68,7 @@ pub(in crate::machine) fn create(
     memory: u64,
     initrd: &[u8],
     build: impl FnOnce(boot::Board) -> Result<Vec<u8>, MachineError>,
-) -> Result<(Interpreter, Cpu), MachineError> {
+) -> Result<(Interpreter, Cpu), SetupError> {
     let config = vm_config(memory)?;
     let mut gic = GicConfig::new();
     gic.set_distributor_base(boot::HVF_GICD)
@@ -69,7 +81,7 @@ pub(in crate::machine) fn create(
             let executable = crate::host::process::current_executable().ok();
             message.push_str(&super::signing_hint(executable.as_deref()));
         }
-        MachineError::Hvf(message)
+        classify(error, message)
     })?;
 
     // Applevisor creates the VM, then its GIC. Query the installed layout
@@ -81,9 +93,10 @@ pub(in crate::machine) fn create(
     let dtb = build(boot::Board::Hvf {
         distributor_size: distributor as u64,
         redistributor_size: redistributors as u64,
-    })?;
+    })
+    .map_err(SetupError::Failed)?;
 
-    // The timer PPIs and the five virtio SPIs must agree with board.dtsi.
+    // The timer PPIs and the six virtio SPIs must agree with board.dtsi.
     let (base, count) =
         GicConfig::get_spi_interrupt_range().map_err(setup("Reading the GIC SPI range"))?;
     let virtual_timer = GicConfig::get_intid(GicIntId::EL1_VIRTUAL_TIMER)
@@ -93,11 +106,11 @@ pub(in crate::machine) fn create(
     if virtual_timer != VIRTUAL_TIMER
         || physical_timer != 30
         || base > 48
-        || base.saturating_add(count) <= 52
+        || base.saturating_add(count) <= 53
     {
-        return Err(MachineError::Hvf(
+        return Err(SetupError::Unavailable(MachineError::Hvf(
             "Incompatible GIC interrupt numbers".into(),
-        ));
+        )));
     }
 
     let vcpu = vm.vcpu_create().map_err(setup("Creating the vCPU"))?;
@@ -108,9 +121,9 @@ pub(in crate::machine) fn create(
         .map_err(setup("Reading the boot CPU redistributor address"))?
         != boot::HVF_GICR
     {
-        return Err(MachineError::Hvf(
+        return Err(SetupError::Unavailable(MachineError::Hvf(
             "Unexpected GIC redistributor address".into(),
-        ));
+        )));
     }
     // Linux arm64 boot protocol. Start at EL1h with DAIF masked.
     for (reg, value) in [
@@ -125,8 +138,16 @@ pub(in crate::machine) fn create(
             .map_err(setup("Setting a Linux boot register"))?;
     }
     let bytes = Ram::hvf(vm.clone(), memory as usize);
-    let machine = Interpreter::with_memory(LINUX_IMAGE, &dtb, initrd, bytes)
-        .map_err(|e| MachineError::InitialRam(e.to_string()))?;
+    // Loading the boot data creates the first sparse mappings. Only a
+    // framework refusal here can make HVF unavailable. Range violations
+    // and faults while executing the guest must always remain terminal.
+    let machine = Interpreter::with_memory(LINUX_IMAGE, &dtb, initrd, bytes).map_err(|e| {
+        if let Stop::HvfMapping(mapping) = &e {
+            classify(mapping.error, e.to_string())
+        } else {
+            SetupError::Failed(MachineError::InitialRam(e.to_string()))
+        }
+    })?;
     Ok((
         machine,
         Cpu {
@@ -399,6 +420,7 @@ impl Interpreter {
                 }
             };
             if let Some(timeout) = timeout {
+                let timeout = self.playback_timeout(timeout);
                 let console = self.console.as_mut().expect("attached at boot");
                 diagnostics.before_poll(console);
                 if !timeout.is_zero() {
@@ -420,6 +442,7 @@ impl Interpreter {
                 wake.rearm(resume, || console.network_can_receive(RAM, &mut self.bytes))?;
                 diagnostics.after_poll(console, !timeout.is_zero());
                 self.gic.set_line(console::IRQ, console.irq());
+                self.poll_playback()?;
                 diagnostics.service_control();
                 serviced = Instant::now();
             }

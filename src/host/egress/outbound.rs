@@ -1,12 +1,13 @@
-//! The launcher checks every dynamic request against the original CLI rules.
+//! The launcher checks every dynamic request against the guest's network grant.
 //! No guest routing table, DNS result or hint about a previous check is trusted.
 use super::denial::Denial;
 use super::relay::{self, Pending};
-use crate::network::{Destination, NetworkPolicy, Transport, is_reserved};
+use crate::host::policy::NetworkHostPolicy;
+use crate::network::{Destination, Transport};
 use rustix::event::PollFd;
 use std::collections::BTreeMap;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, ToSocketAddrs};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -17,7 +18,7 @@ mod test;
 mod udp;
 
 pub(super) struct Gateway {
-    policy: NetworkPolicy,
+    host_policy: NetworkHostPolicy,
     names: BTreeMap<String, Ipv4Addr>,
     aliases: BTreeMap<Ipv4Addr, String>,
     udp: udp::Peers,
@@ -25,9 +26,9 @@ pub(super) struct Gateway {
 }
 
 impl Gateway {
-    pub(super) fn new(policy: NetworkPolicy) -> Self {
+    pub(super) fn new(host_policy: NetworkHostPolicy) -> Self {
         Self {
-            policy,
+            host_policy,
             names: BTreeMap::new(),
             aliases: BTreeMap::new(),
             udp: udp::Peers::default(),
@@ -40,7 +41,7 @@ impl Gateway {
             Some(name) => Destination::Name(name, peer.port()),
             None => Destination::Ip(peer),
         };
-        if self.policy.allows(transport, destination) {
+        if self.host_policy.allows(transport, destination) {
             return Some(destination);
         }
         if let Some(channel) = self.denials.as_ref().and_then(super::Denials::active) {
@@ -147,17 +148,7 @@ fn addresses(name: &str, port: u16) -> io::Result<impl Iterator<Item = SocketAdd
     let addresses = (query.as_str(), port)
         .to_socket_addrs()
         .map_err(|_| io::ErrorKind::HostUnreachable)?;
-    Ok(
-        addresses.filter(|address| match address.ip().to_canonical() {
-            IpAddr::V4(address) => {
-                !is_reserved(address)
-                    && !address.is_unspecified()
-                    && !address.is_broadcast()
-                    && !address.is_multicast()
-            }
-            IpAddr::V6(address) => !address.is_unspecified() && !address.is_multicast(),
-        }),
-    )
+    Ok(addresses.filter(|address| NetworkHostPolicy::allows_resolved(address.ip())))
 }
 
 fn dial(addresses: impl Iterator<Item = SocketAddr>) -> io::Result<TcpStream> {

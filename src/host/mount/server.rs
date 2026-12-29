@@ -1,8 +1,13 @@
 use crate::diagnostic::ensure;
+#[cfg(test)]
+use crate::host::policy::mount::ShareRouteHostPolicy;
+use crate::host::policy::mount::{SharedPathHostPolicy, SharesHostPolicy};
 use crate::host::{HostError, HostResult};
 use std::collections::BTreeMap;
 use std::os::fd::AsFd as _;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 
 use rustix::fs::{self, AtFlags, Dir, Mode, OFlags};
 use rustix::io::Errno;
@@ -18,8 +23,6 @@ use macos_watch as watch;
 #[cfg(target_os = "linux")]
 mod watch;
 
-const MAX_MOUNTS: usize = 64;
-
 // A writable open pins one descriptor in each process. Budget for both
 // before handing descriptors across the socket, leaving room for the rest
 // of the guest (including its network relay) under a low RLIMIT_NOFILE.
@@ -31,63 +34,65 @@ fn handle_limit(nofile: Option<u64>) -> usize {
 struct Source {
     root: File,
     directory: bool,
-    writable: bool,
-    target: Vec<u8>,
+    host_policy: ShareModeHostPolicy,
+    guest: PathBuf,
 }
 
 #[derive(Default)]
 pub(crate) struct Sources(Vec<Source>);
 
-impl Sources {
-    pub(crate) fn prepare(bindings: Vec<Binding>) -> HostResult<Self> {
-        ensure!(bindings.len() <= MAX_MOUNTS, "Too many mounts");
-        let mut sources = Self::default();
-        for binding in bindings {
-            fn covers(parent: &[u8], child: &[u8]) -> bool {
-                child
-                    .strip_prefix(parent)
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
-            }
-            let dest = binding.destination;
-            ensure!(
-                !sources
-                    .0
-                    .iter()
-                    .any(|other| covers(&other.target, &dest) || covers(&dest, &other.target)),
-                "Guest mount paths must not overlap"
-            );
-            let source = &binding.source;
-            let meta = source.metadata().map_err(|e| {
-                HostError::Io(e).context(format!("Reading mount source {}", source.display()))
-            })?;
-            ensure!(
-                meta.is_file() || meta.is_dir(),
-                "Expected a regular file or directory as mount source"
-            );
-            let mut flags = OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY;
-            flags |= if meta.is_dir() {
-                OFlags::DIRECTORY | OFlags::RDONLY
-            } else if binding.writable {
-                OFlags::RDWR
-            } else {
-                OFlags::RDONLY
-            };
-            // The caller chooses this source. All subsequent guest lookups
-            // start at this pinned descriptor, never the caller's path.
-            let root = File::from(fs::open(source, flags, Mode::empty()).map_err(|e| {
-                HostError::Os(e).context(format!("Opening mount source {}", source.display()))
-            })?);
-            let opened = root.metadata()?;
-            ensure!(opened.is_dir() || opened.is_file(), "Invalid mount source");
-            sources.0.push(Source {
-                root,
-                directory: opened.is_dir(),
-                target: dest,
-                writable: binding.writable,
-            });
-        }
-        Ok(sources)
+fn open_root(host_policy: SharedPathHostPolicy) -> HostResult<(File, ShareModeHostPolicy)> {
+    let source = host_policy.host();
+    let meta = source.metadata().map_err(|e| {
+        HostError::Io(e).context(format!("Reading mount source {}", source.display()))
+    })?;
+    ensure!(
+        meta.is_file() || meta.is_dir(),
+        "Expected a regular file or directory as mount source"
+    );
+    let mut flags = OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY;
+    flags |= if meta.is_dir() {
+        OFlags::DIRECTORY | OFlags::RDONLY
+    } else if host_policy.mode().allows_write() {
+        OFlags::RDWR
+    } else {
+        OFlags::RDONLY
+    };
+    // The pinned descriptor and its mode replace the original host path.
+    // Every subsequent guest lookup starts from this descriptor.
+    let root = fs::open(source, flags, Mode::empty()).map_err(|e| {
+        HostError::Os(e).context(format!("Opening mount source {}", source.display()))
+    })?;
+    Ok((File::from(root), host_policy.mode()))
+}
+
+pub(crate) fn prepare(host_policy: SharesHostPolicy) -> HostResult<Sources> {
+    let entries = host_policy.into_entries();
+    let mut sources = Sources(Vec::with_capacity(entries.len()));
+    for entry in entries {
+        let (source, guest) = entry.into_parts();
+        let (root, host_policy) = open_root(source)?;
+        let opened = root.metadata()?;
+        ensure!(opened.is_dir() || opened.is_file(), "Invalid mount source");
+        sources.0.push(Source {
+            root,
+            directory: opened.is_dir(),
+            host_policy,
+            guest,
+        });
     }
+    Ok(sources)
+}
+
+impl Source {
+    fn worker_target(&self) -> &[u8] {
+        // The worker mounts relative to the guest root. ShareRouteHostPolicy
+        // supplies a normalized absolute path, with exactly one leading slash.
+        &self.guest.as_os_str().as_bytes()[1..]
+    }
+}
+
+impl Sources {
     pub(crate) fn enabled(&self) -> bool {
         !self.0.is_empty()
     }
@@ -101,39 +106,34 @@ impl Sources {
         let soft = getrlimit(Resource::Nofile).current?;
         Some(soft.saturating_sub((handle_limit(Some(soft)) + self.0.len()) as u64))
     }
+
+    fn worker_table(&self, limit: usize) -> HostResult<Vec<u8>> {
+        let destinations = self
+            .0
+            .iter()
+            .map(|s| {
+                Ok((
+                    s.worker_target(),
+                    s.host_policy.allows_write(),
+                    s.directory,
+                    fs::fstat(&s.root)?.st_ino as u64,
+                ))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        Ok(serde_json::to_vec(&(limit, destinations))?)
+    }
 }
 
 pub(in crate::host) fn serve(mut socket: UnixStream, sources: Sources) -> HostResult<()> {
-    let destinations = sources
-        .0
-        .iter()
-        .map(|s| {
-            Ok((
-                &s.target,
-                s.writable,
-                s.directory,
-                fs::fstat(&s.root)?.st_ino as u64,
-            ))
-        })
-        .collect::<io::Result<Vec<_>>>()?;
     use rustix::process::{Resource, getrlimit};
     let limit = handle_limit(getrlimit(Resource::Nofile).current);
-    let data = serde_json::to_vec(&(limit, destinations))?;
+    let data = sources.worker_table(limit)?;
     // Send the table from the serving thread. A long table can exceed the
     // socket buffer before the worker is ready to read it.
     std::thread::Builder::new()
         .name("kakuji-mounts".into())
         .spawn(move || {
-            let mut server = Server {
-                sources,
-                owners: owner::Owners::default(),
-                limit,
-                next: 1,
-                open: BTreeMap::new(),
-                directories: BTreeMap::new(),
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
-                watches: watch::Watches::default(),
-            };
+            let mut server = Server::new(sources, limit);
             if send(&mut socket, &data).is_ok() {
                 let _ = server.run(&mut socket);
             }
@@ -192,6 +192,19 @@ struct Server {
 }
 
 impl Server {
+    fn new(sources: Sources, limit: usize) -> Self {
+        Self {
+            sources,
+            owners: owner::Owners::default(),
+            limit,
+            next: 1,
+            open: BTreeMap::new(),
+            directories: BTreeMap::new(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            watches: watch::Watches::default(),
+        }
+    }
+
     fn run(&mut self, socket: &mut UnixStream) -> io::Result<()> {
         loop {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -245,7 +258,7 @@ impl Server {
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             return Err(Errno::OPNOTSUPP.into());
         }
-        if !source.writable
+        if !source.host_policy.allows_write()
             && !matches!(
                 op,
                 LOOKUP | OPEN_DIR | READ_DIR | CLOSE_DIR | STAT_DIR | OPEN | STATFS
@@ -253,7 +266,7 @@ impl Server {
         {
             return Err(Errno::ROFS.into());
         }
-        if op == OPEN_DIR || (source.writable && matches!(op, OPEN | CREATE)) {
+        if op == OPEN_DIR || (source.host_policy.allows_write() && matches!(op, OPEN | CREATE)) {
             let used = self.open.len() + self.directories.len();
             #[cfg(target_os = "macos")]
             let used = used + self.watches.descriptors();
@@ -316,7 +329,7 @@ impl Server {
             OPEN | CREATE => {
                 let owner: GuestOwner = extra.try_into().map_err(|_| Errno::INVAL)?;
                 let write = param & WRITE != 0;
-                if write && !source.writable {
+                if write && !source.host_policy.allows_write() {
                     return Err(Errno::ROFS.into());
                 }
                 let (file, st) = source.open(
@@ -334,7 +347,7 @@ impl Server {
                     owner
                 };
                 let mut id = 0;
-                if source.writable {
+                if source.host_policy.allows_write() {
                     id = self.next;
                     self.next = id.checked_add(1).ok_or(Errno::MFILE)?;
                     self.open.insert(id, (index, file.try_clone()?));
@@ -665,6 +678,81 @@ impl Listing {
 }
 
 #[test]
+fn two_shares_of_one_file_open_with_independent_permissions() -> anyhow::Result<()> {
+    use std::path::Path;
+    let root = tempfile::tempdir()?;
+    let file = root.path().join("input");
+    std::fs::write(&file, b"file")?;
+    let sources = prepare(SharesHostPolicy::new(vec![
+        ShareRouteHostPolicy::new(
+            &file,
+            Path::new("//ro///input/"),
+            ShareModeHostPolicy::ReadOnly,
+        )?,
+        ShareRouteHostPolicy::new(
+            &file,
+            Path::new("/rw/input"),
+            ShareModeHostPolicy::ReadWrite,
+        )?,
+    ])?)?;
+    let [ro, rw] = sources.0.as_slice() else {
+        panic!("expected separate descriptors for each binding");
+    };
+    assert_eq!(ro.worker_target(), b"ro/input");
+    assert_eq!(rw.worker_target(), b"rw/input");
+    assert!(!ro.host_policy.allows_write());
+    assert!(rw.host_policy.allows_write());
+    assert_eq!(fs::fcntl_getfl(&ro.root)? & OFlags::ACCMODE, OFlags::RDONLY);
+    assert_eq!(fs::fcntl_getfl(&rw.root)? & OFlags::ACCMODE, OFlags::RDWR);
+    let mounts = decode_mounts(&sources.worker_table(8)?)?;
+    assert_eq!(mounts.len(), 2);
+    assert_eq!(mounts[0].target, b"ro/input");
+    assert_eq!(mounts[0].host_policy, ShareModeHostPolicy::ReadOnly);
+    assert_eq!(mounts[1].target, b"rw/input");
+    assert_eq!(mounts[1].host_policy, ShareModeHostPolicy::ReadWrite);
+    assert_eq!(mounts[0].root_inode, mounts[1].root_inode);
+    Ok(())
+}
+
+#[test]
+fn directory_mutations_follow_the_requested_route() -> anyhow::Result<()> {
+    use std::path::Path;
+    let root = tempfile::tempdir()?;
+    let host_policy = SharesHostPolicy::new(vec![
+        ShareRouteHostPolicy::new(root.path(), Path::new("/ro"), ShareModeHostPolicy::ReadOnly)?,
+        ShareRouteHostPolicy::new(
+            root.path(),
+            Path::new("/rw"),
+            ShareModeHostPolicy::ReadWrite,
+        )?,
+    ])?;
+    let mut server = Server::new(prepare(host_policy)?, 4);
+    let flags = WRITE | (0o600 << 16);
+    let rejected = server
+        .dispatch(0, CREATE, flags, b"file", &ROOT_OWNER)
+        .unwrap_err();
+    assert_eq!(errno(rejected), EROFS);
+    assert!(!root.path().join("file").exists());
+
+    let (_, file) = server.dispatch(1, CREATE, flags, b"file", &ROOT_OWNER)?;
+    file.unwrap().write_all(b"data")?;
+    let (_, file) = server.dispatch(0, OPEN, READ, b"file", &ROOT_OWNER)?;
+    let mut data = [0; 4];
+    file.unwrap().read_exact(&mut data)?;
+    assert_eq!(&data, b"data");
+    for (op, param) in [(OPEN, WRITE), (REMOVE, 0)] {
+        let rejected = server
+            .dispatch(0, op, param, b"file", &ROOT_OWNER)
+            .unwrap_err();
+        assert_eq!(errno(rejected), EROFS);
+    }
+    assert_eq!(std::fs::read(root.path().join("file"))?, b"data");
+    server.dispatch(1, REMOVE, 0, b"file", &ROOT_OWNER)?;
+    assert!(!root.path().join("file").exists());
+    Ok(())
+}
+
+#[test]
 fn handle_budget_reserves_descriptors_and_reuses_released_slots() -> anyhow::Result<()> {
     assert_eq!(handle_limit(Some(256)), 192);
     assert_eq!(handle_limit(Some(4096)), 3072);
@@ -673,22 +761,13 @@ fn handle_budget_reserves_descriptors_and_reuses_released_slots() -> anyhow::Res
 
     let root = tempfile::tempdir()?;
     std::fs::write(root.path().join("input"), b"file")?;
-    let sources = Sources::prepare(vec![Binding {
-        source: root.path().into(),
-        destination: b"/project".to_vec(),
-        writable: true,
-    }])?;
+    let sources = prepare(SharesHostPolicy::new(vec![ShareRouteHostPolicy::new(
+        root.path(),
+        std::path::Path::new("/project"),
+        ShareModeHostPolicy::ReadWrite,
+    )?])?)?;
     let inode = fs::fstat(&sources.0[0].root)?.st_ino as u64 & INODE_MASK;
-    let mut server = Server {
-        sources,
-        owners: owner::Owners::default(),
-        limit: 1,
-        next: 1,
-        open: BTreeMap::new(),
-        directories: BTreeMap::new(),
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        watches: watch::Watches::default(),
-    };
+    let mut server = Server::new(sources, 1);
     let (handle, _) = server.dispatch(0, OPEN, READ, b"input", &ROOT_OWNER)?;
     let error = server.dispatch(0, OPEN_DIR, inode, b"", &[]).unwrap_err();
     assert_eq!(errno(error), 24);

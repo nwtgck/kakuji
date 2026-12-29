@@ -5,8 +5,8 @@ pub(super) use estimate::unsigned_estimate;
 mod precision;
 #[path = "float/rounding.rs"]
 mod rounding;
+use core::cmp::Ordering;
 use rounding::Arithmetic;
-use std::cmp::Ordering;
 
 use super::aarch64::condition_holds;
 use super::{Registers, Stop};
@@ -1255,7 +1255,7 @@ fn residual_sign(product: Term, addend: Term, rounded: Term) -> Ordering {
             ..rounded
         },
     ];
-    terms.sort_unstable_by_key(|term| std::cmp::Reverse(term.top()));
+    terms.sort_unstable_by_key(|term| core::cmp::Reverse(term.top()));
     let [first, second, third] = terms;
     // Two smaller terms cannot reach the largest term when their top bits are two places lower.
     if second.significand == 0 || first.top() >= second.top().saturating_add(2) {
@@ -1357,7 +1357,7 @@ fn nearest_add(size: Size, left: u64, right: u64, subtract: bool) -> (u64, u32) 
         b = -b;
     }
     if a.abs() < b.abs() {
-        std::mem::swap(&mut a, &mut b);
+        core::mem::swap(&mut a, &mut b);
     }
     let sum = a + b;
     let (result, rounded) = match size {

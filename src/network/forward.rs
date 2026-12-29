@@ -16,10 +16,30 @@ pub(crate) enum Direction {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Forward {
-    pub(crate) direction: Direction,
-    pub(crate) transport: Transport,
-    pub(crate) host: SocketAddr,
-    pub(crate) guest: u16,
+    direction: Direction,
+    transport: Transport,
+    host: SocketAddr,
+    guest: u16,
+}
+
+// Both parsers check the ports and the direction-specific host address.
+// Keep those checks intact when a route is selected for host access.
+impl Forward {
+    pub(crate) fn direction(self) -> Direction {
+        self.direction
+    }
+
+    pub(crate) fn transport(self) -> Transport {
+        self.transport
+    }
+
+    pub(crate) fn host(self) -> SocketAddr {
+        self.host
+    }
+
+    pub(crate) fn guest(self) -> u16 {
+        self.guest
+    }
 }
 
 const BAD_FORWARD: &str =

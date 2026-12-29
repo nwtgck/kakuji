@@ -10,7 +10,7 @@
 > [!NOTE]
 > Most of this codebase was written by AI, with less human review than usual but enough for the author to feel comfortable with its security and privacy.
 
-Linux in an unprivileged process. Full root privileges inside, ordinary user privileges outside. Boots to a shell in under a second, powered by a Linux kernel translated into safe Rust.
+Linux in an unprivileged process. Full root privileges inside, ordinary user privileges outside. Boots to a shell in under a second. Translating Linux into safe Rust makes hardware virtualization optional.
 
 ```bash
 kakuji run ./app.tar                 # Run a Docker image archive entirely offline
@@ -653,31 +653,33 @@ kakuji cont run -it python:3.14-slim bash
 
 ## GUI
 
-Run a graphical Linux application with [wland](https://github.com/pithings/wland) and open the URL printed by Kakuji in your browser.
+Run a Wayland app directly from a standard `linux/arm64` image. This example uses a Debian image with `firefox-esr` installed.
 
 ```bash
-kakuji run --gui 8080 --image ghcr.io/pithings/wland:0.1.0-261124-100fbf2 -- l3afpad
+kakuji run --gui 8080 ./firefox.tar -- firefox-esr
 ```
 
-The viewer listens on `127.0.0.1` by default. [Run the GUI from a local archive](docs/usage.md#browser-gui).
+Open the printed URL in your [browser](docs/usage.md#browser-gui). To use a [VNC client](docs/usage.md#vnc) instead, replace `--gui 8080` with `--vnc 5900`. In either mode, Kakuji listens on `127.0.0.1` by default.
 
 ## Observability
 
 Diagnose a program without mixing diagnostics into its output.
 
-- [`--event-log events.jsonl`](docs/usage.md#guest-event-log) records denied connections and Linux worker protections. The software CPU also reports unsupported syscalls and socket operations and selected CPU exceptions.
+- [`--event-log events.jsonl`](docs/usage.md#guest-event-log) records denied connections, the selected CPU backend on Apple silicon and worker protections on Linux. The software CPU also reports unsupported syscalls and socket operations and selected CPU exceptions.
 - [`--profile profile.jsonl`](docs/usage.md#guest-profiling) shows time spent in setup, Linux, userspace and idle waits.
 - [Control events](src/cli/test/resources/spec/events/overview.txt) let a client subscribe while a guest is running.
 
 ## How it works
 
-Kakuji [translates Linux to safe Rust](tools/kernel-build/) at build time. By default, a [software CPU](src/machine/) executes ARM64 instructions without generating machine code at runtime. To run on hardware, use [`--host-kvm`](docs/usage.md#kvm) on Linux ARM64 or [`--host-hvf`](docs/usage.md#apple-hypervisor) on Apple silicon with macOS 15 or later. Linux itself handles system calls, scheduling, virtual memory, filesystems and networking.
+Kakuji bundles an ARM64 Linux kernel and [translates it to safe Rust](tools/kernel-build/) at build time. Its [software CPU](src/machine/) uses that translation without generating machine code at runtime. With hardware virtualization, the host CPU runs the ARM64 kernel directly. In both cases, Linux handles system calls, scheduling, virtual memory, filesystems and networking.
+
+On Apple silicon with macOS 15 or later, `kakuji run` uses [Apple Hypervisor](docs/usage.md#apple-hypervisor) when available. Use `--no-host-hvf` to keep using the software CPU. On Linux ARM64, hardware acceleration requires [`--host-kvm`](docs/usage.md#kvm).
 
 Kakuji allocates memory on demand and can return free pages to the host while the guest runs. Each guest has one virtual CPU. Some ARM64 instructions and devices are still unsupported.
 
 ## Development
 
-[Build from source](docs/development.md#build) · [Run tests](docs/development.md#tests) · [CLI guide](docs/usage.md)
+[Build from source](docs/development.md#build) · [Run tests](docs/development.md#tests) · [CLI guide](docs/usage.md) · [Changelog](CHANGELOG.md)
 
 ## Licenses
 
@@ -686,4 +688,4 @@ Kakuji's source code and prebuilt binaries are both available for free under ope
 - **Source code** — Kakuji's original code uses the [MIT License](LICENSE).
 - **Prebuilt binaries** — Each executable includes Linux and is distributed as a whole under [GPLv2 only](https://opensource.org/license/gpl-2-0).
 
-For the corresponding source, download `kakuji-source-with-linux.tar.gz` from the same release or Actions run. GitHub's automatic source downloads omit the Linux, Graviola and crosvm submodules. [License details](docs/distribution/licenses.md)
+For the corresponding source, download `kakuji-source-with-linux.tar.gz` from the same release or Actions run. GitHub's automatic source downloads omit the Linux, Graviola and crosvm submodules. [Verify a download](docs/distribution/attestation.md) · [License details](docs/distribution/licenses.md)

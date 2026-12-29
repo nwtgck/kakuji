@@ -4,7 +4,10 @@ mod boot;
 mod console;
 #[cfg(unix)]
 mod shares;
+#[cfg(unix)]
+mod sound;
 
+use crate::guest::GuestExitCode;
 use crate::host::memory::GUEST_MEMORY_RANGE;
 #[cfg(unix)]
 use crate::host::process::{OutputMode, WorkerFiles};
@@ -63,7 +66,7 @@ pub(crate) enum MachineError {
 pub(crate) fn run_image(
     mut files: WorkerFiles,
     command: Option<Vec<OsString>>,
-) -> Result<u8, MachineError> {
+) -> Result<GuestExitCode, MachineError> {
     #[cfg(windows)]
     let mut diagnostics = aarch64::Diagnostics::local(files.event_log.take(), files.profile.take());
     #[cfg(unix)]
@@ -75,7 +78,7 @@ pub(crate) fn run_image(
         files.network_events.take(),
     );
     let result = launch_image(files, command, &mut diagnostics);
-    diagnostics.finish(result.as_ref().ok().copied());
+    diagnostics.finish(result.as_ref().ok().map(|code| code.0));
     result
 }
 
@@ -104,11 +107,32 @@ enum BootCpu {
     Hvf(aarch64::hvf::Cpu),
 }
 
+// The HVF constructor owns all provisional VM handles. On failure they
+// have been dropped before we can construct a software CPU. Neither
+// constructor starts the guest or consumes the image a second time.
+#[cfg(all(unix, any(host_hvf, test), not(kakuji_probe)))]
+fn select_hvf<T>(
+    preference: Option<crate::host::policy::HvfHostPolicy>,
+    hardware: impl FnOnce() -> Result<T, aarch64::hvf::SetupError>,
+    software: impl FnOnce() -> Result<T, MachineError>,
+) -> Result<T, MachineError> {
+    use crate::host::policy::HvfHostPolicy;
+    use aarch64::hvf::SetupError;
+    let Some(preference) = preference else {
+        return software();
+    };
+    match hardware() {
+        Ok(cpu) => Ok(cpu),
+        Err(SetupError::Unavailable(_)) if preference == HvfHostPolicy::IfAvailable => software(),
+        Err(SetupError::Unavailable(error) | SetupError::Failed(error)) => Err(error),
+    }
+}
+
 fn launch_image(
     files: WorkerFiles,
     command: Option<Vec<OsString>>,
     diagnostics: &mut aarch64::Diagnostics,
-) -> Result<u8, MachineError> {
+) -> Result<GuestExitCode, MachineError> {
     let memory = files.memory;
     if !GUEST_MEMORY_RANGE.contains(&memory) {
         return Err(MachineError::Memory);
@@ -170,7 +194,9 @@ fn launch_image(
         let (port_stream, mappings) = files.ports.unzip();
         let mut targets = Vec::new();
         for mount in &files.mounts {
-            targets.push(4 | u8::from(mount.writable) | (u8::from(mount.directory) << 1));
+            targets.push(
+                4 | u8::from(mount.host_policy.allows_write()) | (u8::from(mount.directory) << 1),
+            );
             targets.extend_from_slice(&mount.target);
             targets.push(0);
         }
@@ -199,9 +225,27 @@ fn launch_image(
         };
         (console, streams, services, input)
     };
-    let launch = crate::guest::launch(argv, env, working_dir, user, files.env, streams);
+    let launch = crate::guest::launch(
+        argv,
+        env,
+        working_dir,
+        user,
+        files.env,
+        streams,
+        services.gui,
+    );
+    #[cfg(unix)]
+    let playback = files.playback.is_some();
+    #[cfg(windows)]
+    let playback = false;
     let initrd = boot::initramfs(&launch, &files.disks, services)?;
-    let build = |kind| boot::board(kind, memory, initrd.len(), files.minimal_devices);
+    let build = |kind| {
+        let mut board = boot::board(kind, memory, initrd.len(), files.minimal_devices)?;
+        if playback {
+            boot::enable_playback(&mut board)?;
+        }
+        Ok::<_, MachineError>(board)
+    };
     let direct = || {
         let board = build(if files.guest_kvm {
             boot::Board::El2
@@ -228,12 +272,14 @@ fn launch_image(
         }
     };
     #[cfg(host_hvf)]
-    let (mut machine, cpu) = if files.host_hvf {
-        let (machine, cpu) = aarch64::hvf::create(memory, &initrd, build)?;
-        (machine, BootCpu::Hvf(cpu))
-    } else {
-        direct()?
-    };
+    let (mut machine, cpu) = select_hvf(
+        files.host_hvf,
+        || {
+            aarch64::hvf::create(memory, &initrd, build)
+                .map(|(machine, cpu)| (machine, BootCpu::Hvf(cpu)))
+        },
+        direct,
+    )?;
     #[cfg(not(any(host_kvm, host_hvf)))]
     let (mut machine, cpu) = direct()?;
     drop((launch, initrd));
@@ -253,6 +299,10 @@ fn launch_image(
         BootDisk::Pending(stream) => machine.pending = Some((stream, files.validation)),
     }
     #[cfg(unix)]
+    if let Some(output) = files.playback {
+        machine.sound = Some(Box::new(sound::Playback::new(output)));
+    }
+    #[cfg(unix)]
     if !files.mounts.is_empty() || input.is_some() {
         machine.shares = Some(Box::new(shares::Device::new(files.mounts, input)));
     }
@@ -263,6 +313,11 @@ fn launch_image(
     if diagnostics.profiling() || !matches!(cpu, BootCpu::Software) {
         machine.attach_pending()?;
     }
+    #[cfg(host_hvf)]
+    diagnostics.selected_cpu(match cpu {
+        BootCpu::Software => "software",
+        BootCpu::Hvf(_) => "hvf",
+    });
     let result = match cpu {
         BootCpu::Software => machine.boot(console, diagnostics),
         #[cfg(host_kvm)]
@@ -276,8 +331,10 @@ fn launch_image(
     let status = match result {
         #[cfg(unix)]
         Err(Stop::Loading(error)) => return Err(*error),
-        Ok(code) => Ok(code),
-        Err(Stop::Serial(error)) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(141),
+        Ok(code) => Ok(GuestExitCode(code)),
+        Err(Stop::Serial(error)) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+            Ok(GuestExitCode::BROKEN_PIPE)
+        }
         Err(error) => Err(machine.failure(error)),
     };
     // Drain observations only for validated guests. Servicing the channel

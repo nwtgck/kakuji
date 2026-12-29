@@ -89,7 +89,7 @@ impl Conversion {
             Kind::Widen => (32, 64),
             Kind::Narrow | Kind::NarrowOdd => (64, 32),
         };
-        let count = 128 / std::cmp::max(src, dst);
+        let count = 128 / core::cmp::max(src, dst);
         let mut result = [0; 2];
         let start_in = if upper && src < dst { count } else { 0 };
         let start_out = if upper && src > dst {

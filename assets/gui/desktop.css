@@ -45,7 +45,13 @@ button {
   font: inherit;
 }
 
-button:hover, button.focused { background: #364351; }
+button:enabled:hover, button.focused { background: #364351; }
+
+#sound svg { display: block; width: 1.2rem; height: 1.2rem; }
+#sound:disabled { opacity: 0.5; }
+#sound[aria-pressed="true"] .muted,
+#sound[aria-pressed="false"] .playing { display: none; }
+#sound-status { color: #ebc187; font-size: 0.85rem; }
 
 #status {
   flex: none;
@@ -55,9 +61,25 @@ button:hover, button.focused { background: #364351; }
 
 #status[data-state="open"] { color: #a2c9a9; }
 
+#viewport {
+  contain: size;
+  overflow: auto;
+  display: grid;
+  place-items: safe center;
+}
+
 #desktop {
   position: relative;
   min-width: 0;
   min-height: 0;
   overflow: hidden;
+}
+
+.resize-preview {
+  position: absolute;
+  pointer-events: none;
+  z-index: 2147483646;
+  border: 2px solid #63adfa;
+  box-shadow: 0 0 0 1px #152839, inset 0 0 0 1px #152839;
+  background: #63adfa10;
 }

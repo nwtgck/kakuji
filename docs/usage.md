@@ -6,9 +6,21 @@
 - [Commands and terminals](#commands-and-terminals), [environment variables](#guest-environment-variables), [memory and CPUs](#memory-and-cpus), [temporary disks](#temporary-disk) and [keeping changes](#keep-changes-between-runs)
 - [Host files](#share-host-files), [outbound access](#outbound-network-access) and [port forwarding](#port-forwarding)
 - [Guest mounts and FUSE](#mount-a-directory-inside-the-guest), [disk images](#mount-a-disk-image), [namespaces and cgroups](#use-namespaces-and-cgroups) and [TUN/TAP](#create-a-virtual-network-interface-inside-a-guest)
-- [Control and exec](#run-another-command-in-a-guest), [stdio](#control-a-guest-over-standard-input-and-output) and [the browser GUI](#browser-gui)
+- [Control and exec](#run-another-command-in-a-guest) and [stdio](#control-a-guest-over-standard-input-and-output)
+- [Browser GUI](#browser-gui), [VNC](#vnc) and [display size and density](#display-size-and-density)
 - [Event log](#guest-event-log) and [profiling](#guest-profiling)
-- [CLI help](#cli-help)
+- [Host access preview](#preview-host-access) and [CLI help](#cli-help)
+
+## Preview host access
+
+Put `--show-policy` before the command to see what Kakuji and the guest may access on the host. The preview exits before it opens the image, connects to a registry, or starts the guest.
+
+```bash
+kakuji --show-policy run --image alpine:3
+kakuji --show-policy=json run --mount ./project=/src ./app.tar
+```
+
+Both output formats can change in minor releases. See [Host resource policy](host-resource-policy.md) for examples and the meaning of each entry.
 
 ## Windows
 
@@ -26,7 +38,7 @@ Use `-o` with a new filename to avoid shell conversion of binary output. Docker 
 
 - The guest has 1 GiB of RAM by default. The temporary disk defaults to 256 MiB and may occupy its full size on the host. Change these limits with `--memory` and `--disk`. For small, temporary writes, [`--disk-fs tmpfs`](#temporary-disk) uses guest RAM.
 - Standard input, output and error are separate byte streams. Terminal emulation and job control are unavailable. Use pipes or files for binary data.
-- Windows supports local [`run`](../src/cli/test/resources/windows/help_kakuji_run.txt) and [`prepare`](../src/cli/test/resources/windows/help_kakuji_prepare.txt). Named images, container commands, persistent writes, host mounts, external networking, Control and the browser GUI are unavailable. The CLI rejects unsupported options.
+- Windows supports local [`run`](../src/cli/test/resources/windows/help_kakuji_run.txt) and [`prepare`](../src/cli/test/resources/windows/help_kakuji_prepare.txt). Named images, container commands, persistent writes, host mounts, external networking, Control, the browser GUI and VNC are unavailable. The CLI rejects unsupported options.
 
 ## Local images
 
@@ -277,7 +289,7 @@ This version skips creating `/dev/tty1` through `/dev/tty63` and the two virtual
 
 ### KVM
 
-By default, Kakuji uses its software CPU and never opens the host's `/dev/kvm`. On Linux ARM64, use `--host-kvm` to run on the host's KVM device. This can speed up CPU-intensive work, but startup can be slower, especially inside a virtual machine. If Kakuji cannot initialize KVM, it reports the reason and exits before starting the guest. It never retries the command on another CPU.
+On Linux, Kakuji uses its software CPU by default and never opens the host's `/dev/kvm` unless you request it. On Linux ARM64, use `--host-kvm` to run on the host's KVM device. This can speed up CPU-intensive work, but startup can be slower, especially inside a virtual machine. If Kakuji cannot initialize KVM, it reports the reason and exits before starting the guest. It never retries the command on another CPU.
 
 Use `--kvm` to give the guest its own KVM device. Kakuji runs the outer guest on the software CPU with ARM virtualization extensions. The guest kernel creates `/dev/kvm` and manages any virtual machines inside it. This works without access to the host's `/dev/kvm`. For an inner Linux VM, use one ARM64 CPU and a GICv2 interrupt controller.
 
@@ -290,15 +302,19 @@ kakuji run --host-kvm ./app.tar -- uname -a
 
 ### Apple Hypervisor
 
-On Apple silicon with macOS 15 or later, use `--host-hvf` to run the guest on a hardware virtual CPU through Apple's Hypervisor framework.
+On Apple silicon with macOS 15 or later, `kakuji run` automatically uses Apple's Hypervisor framework (HVF) when available. If HVF is unavailable or macOS denies access, Kakuji falls back to the software CPU. Other startup errors still stop the command. Once the guest starts, Kakuji never retries the command on another CPU.
 
 ```bash
-kakuji run --host-hvf ./app.tar -- uname -m
+kakuji run ./app.tar -- uname -m                # Choose automatically
+kakuji run --host-hvf ./app.tar -- uname -m     # Require HVF or fail before boot
+kakuji run --no-host-hvf ./app.tar -- uname -m  # Skip HVF
 ```
 
-The guest uses the same Linux kernel and Kakuji devices as the software CPU. External network access still requires [explicit permission](#outbound-network-access). Kakuji allocates RAM on demand and releases whole regions that Linux reports as free. Specify `--memory` in multiples of 16 KiB with this backend.
+With HVF, the host CPU runs the bundled ARM64 Linux kernel directly. The guest uses the same Kakuji devices and external network access still requires [explicit permission](#outbound-network-access). Kakuji allocates RAM on demand and releases whole regions that Linux reports as free.
 
-If the Mac or the enclosing sandbox prevents VM creation, the command fails without retrying on another CPU. Omit `--host-hvf` to use the software CPU. The flag conflicts with `--kvm`, `--host-kvm` and `--profile`. For a local build, [sign the executable](development.md#build-on-apple-silicon) before using this flag.
+If you set `--memory`, choose a multiple of 16 KiB to use HVF. Other valid sizes, `--kvm` and `--profile` select the software CPU. Explicit `--host-hvf` rejects these combinations and conflicts with `--host-kvm` and `--no-host-hvf`. For a local build, [sign the executable](development.md#build-on-apple-silicon) to enable HVF.
+
+Use the [event log](#guest-event-log) to see which CPU ran the guest. Use `--no-host-hvf` for software CPU diagnostics such as unsupported syscalls. `kakuji container run` and `kakuji container build` continue to use the software CPU.
 
 ## Temporary disk
 
@@ -630,13 +646,23 @@ You can also [browse the protocol by topic](../src/cli/test/resources/spec/) or 
 
 ## Browser GUI
 
-Export the wland desktop image and open the URL printed by Kakuji.
+On Linux and macOS, `--gui` provides a Wayland display and a virtual sound card. Use a standard `linux/arm64` image with the app installed. The image does not need a desktop environment or `wlandr`. X11-only apps are unsupported.
+
+For example, start Firefox from a Debian image with `firefox-esr` installed. Open the printed URL in your host browser.
 
 ```bash
-docker pull --platform linux/arm64 ghcr.io/pithings/wland:0.1.0-261124-100fbf2
-docker save --platform linux/arm64 -o wland.tar ghcr.io/pithings/wland:0.1.0-261124-100fbf2
-kakuji run --gui 8080 ./wland.tar -- l3afpad
+kakuji run --gui 8080 ./firefox.tar -- firefox-esr
 ```
+
+`--gui` does not grant [outbound network access](#outbound-network-access). To visit a specific site, allow its HTTPS endpoint. Use `--gui 0` to let the host pick a free port.
+
+```bash
+kakuji run --gui 0 --allow-net example.com:443 ./firefox.tar -- firefox-esr https://example.com
+```
+
+- **Reconnect.** Closing the viewer tab leaves the app running. Open the URL again or click **Reconnect** after a disconnect. Opening the viewer in another tab transfers control to that tab.
+- **Sound.** Click the speaker icon (**Enable sound**) to hear guest audio. Click it again (**Mute sound**) to mute it. Sound starts muted on each connection.
+- **Text input.** You can use your host's input method (IME) in supported apps. The guest needs fonts for the characters you type, such as `fonts-noto-cjk` on Debian for Japanese.
 
 A bare port binds to `127.0.0.1`. An explicit address such as
 `--gui 0.0.0.0:8080` or `--gui '[::1]:8080'` selects a host interface.
@@ -644,6 +670,54 @@ Anyone who can reach the HTTP listener can view and control the guest.
 Kakuji serves the embedded viewer over plain HTTP without authentication. The [asset notice](../assets/gui/NOTICE) identifies the embedded npm package, its licenses and the corresponding sources.
 
 The viewer supports copying and pasting plain text between the browser and the guest. Copying in the guest can replace the browser's clipboard. On browsers that enforce the `clipboard-read` permissions policy, focusing the viewer alone does not share your clipboard with the guest.
+
+For a wland image that serves its own viewer on port 8080, run `kakuji run --port 59080=8080 ./wland.tar -- l3afpad` and open `http://127.0.0.1:59080/`.
+
+## VNC
+
+On Linux and macOS, use `--vnc` instead of `--gui` to open a Wayland app in a VNC client. Kakuji provides the VNC server, so the guest image only needs the app and its dependencies.
+
+```bash
+kakuji run --vnc 5900 ./firefox.tar -- firefox-esr
+```
+
+Connect to `127.0.0.1` on TCP port `5900`. Use `--vnc 0` to let the host pick a free port and print the address. You can also specify an IP address and port, such as `--vnc '[::1]:5900'`. This does not grant the guest [outbound network access](#outbound-network-access).
+
+**Keep the listener on loopback.** By default, anyone who can connect can view and control the guest. To require a password, use `--vnc-password-file`. Classic VNC authentication does not encrypt the session.
+
+```bash
+kakuji run --vnc 5900 --vnc-password-file ./vnc-password ./firefox.tar -- firefox-esr
+```
+
+Use a plain text file with one password of 1 to 8 bytes. Kakuji reads it once on the host before starting the guest. Spaces count. The password cannot contain NUL, CR or LF, but the file may end with a single LF or CRLF. For a local demo in Bash or Zsh, try `--vnc-password-file <(echo 'demo')`.
+
+Disconnecting leaves the app running. A new viewer takes over only after completing the VNC handshake, including password authentication if enabled. The default desktop is 1280×720.
+
+Click a window to bring it to the front. If your VNC client forwards the shortcuts, use `Alt+Tab` to cycle through windows and `Alt+Shift+Tab` to go back. Minimizing a window moves it behind the others.
+
+VNC supports a mouse and a US keyboard layout. For host IME input, sound or clipboard sharing, use the [browser GUI](#browser-gui).
+
+## Display size and density
+
+For sharper text and icons on a HiDPI display, try `--display-density 2`. This asks apps to draw with twice as many pixels in each direction while keeping the same workspace. For more room to fit windows, increase `--display-size`.
+
+```bash
+kakuji run --vnc 5900 --display-density 2 ./firefox.tar -- firefox-esr
+```
+
+Both options work with `--gui` and `--vnc`. The following VNC examples all send the same number of pixels.
+
+| VNC options | Workspace seen by apps | Image sent to the viewer |
+| --- | --- | --- |
+| `--display-size 2560x1440` | 2560×1440 | 2560×1440 |
+| `--display-density 2` | 1280×720 | 2560×1440 |
+| `--display-size 2560x1440 --display-density 1.25` | 2048×1152 | 2560×1440 |
+
+The browser GUI follows the browser window size and pixel density by default. Setting only the density keeps the workspace responsive to window resizing. Setting `--display-size WIDTHxHEIGHT` fixes the workspace, with a default density of 1.
+
+`--display-density` accepts values from 1 to 4, including 1.25 and 1.5, rounded to the nearest 1/120. This range applies only to explicit settings. With a fixed size, Kakuji divides each dimension by the density and rounds to the nearest whole unit, with a minimum of 1. VNC sends the exact pixel dimensions you requested. The browser receives each window separately, so its pixel count can vary with rounding and how the app handles the requested density.
+
+`--display-size` allows up to 8192 pixels per side and 14,745,600 pixels in total. High densities use more memory and bandwidth. Apps that round the density to a whole number may hit rendering or buffer limits sooner.
 
 ## Guest event log
 
@@ -658,13 +732,14 @@ For live diagnostics, use `kakuji run --event-log /dev/stderr ./app.tar bash`. K
 Each record includes the elapsed time in microseconds (`elapsed_us`) and one of these events.
 
 - On Linux hosts, `host.sandbox` is the first record. It identifies the CPU backend (`cpu` is `software` or `kvm`) and reports `landlock` and `seccomp` as `applied` or `unavailable` for the worker before it loads the image. When KVM is active, `kvm` reports the same protections for the virtual CPU process. Only the local event log receives this record.
+- On Apple silicon, `host.cpu` identifies the CPU backend selected for the guest (`cpu` is `hvf` or `software`). Only the local event log receives this record.
 - `syscall.unsupported` records an `ENOSYS` result with the AArch64 syscall number and its name when known. Programs sometimes probe a feature and successfully fall back.
 - `socket.unsupported_family` records the requested address family, socket type and protocol when `socket` returns `EAFNOSUPPORT`.
 - `socket.unsupported_option` records the operation, level and option number when `getsockopt` or `setsockopt` returns `ENOPROTOOPT`. The option value stays private.
 - `cpu.exception` records an undefined instruction, breakpoint or alignment fault. Linux decides how to handle the exception. The program may continue running.
 - `network.denied` records a DNS lookup, TCP connection or UDP datagram rejected by an outbound permission rule. With outbound access disabled, requests stay inside the guest and produce no such event. Failures after authorization also produce no such event.
 
-The guest process and thread IDs (`pid` and `tid`) are available for syscall, socket and CPU events. Both are `null` for network denials and the host sandbox record.
+The guest process and thread IDs (`pid` and `tid`) are available for syscall and socket events and `cpu.exception`. Both are `null` for network denials, `host.sandbox` and `host.cpu`.
 
 The log can contain guest addresses, hostnames and IP addresses. Kakuji omits command text, environment variables and packet contents. Repeated events produce separate lines. A write failure stops logging and produces a warning while the guest continues.
 

@@ -149,6 +149,8 @@ pub(super) struct Interpreter {
     #[cfg(all(unix, not(kakuji_probe)))]
     pub(super) shares: Option<Box<super::shares::Device>>,
     #[cfg(all(unix, not(kakuji_probe)))]
+    pub(super) sound: Option<Box<super::sound::Playback>>,
+    #[cfg(all(unix, not(kakuji_probe)))]
     pub(super) pending: Option<(crate::image::Stream, Option<std::fs::File>)>,
     disk: Option<super::block::Block>,
     pub(super) writable_disk: Option<super::block::Block>,
@@ -217,6 +219,8 @@ impl Interpreter {
             uart: [0; 64],
             #[cfg(all(unix, not(kakuji_probe)))]
             shares: None,
+            #[cfg(all(unix, not(kakuji_probe)))]
+            sound: None,
             #[cfg(all(unix, not(kakuji_probe)))]
             pending: None,
             disk: None,
@@ -556,7 +560,7 @@ impl Interpreter {
             // Boot may overlap archive extraction. No virtio device can
             // exchange data with the host before all layers are validated.
             #[cfg(unix)]
-            if self.pending.is_some() && matches!(pa, 0x0a00_0000..=0x0a00_4fff) {
+            if self.pending.is_some() && matches!(pa, 0x0a00_0000..=0x0a00_5fff) {
                 self.attach_pending()
                     .map_err(|e| Stop::Loading(Box::new(e)))?;
             }
@@ -574,6 +578,15 @@ impl Interpreter {
                 if let Some(shares) = &mut self.shares {
                     let result = shares.access(pa, count, write, RAM, &mut self.bytes);
                     self.gic.set_line(super::shares::IRQ, shares.irq());
+                    return result;
+                }
+                Ok(super::virtio::empty_slot(pa))
+            }
+            0x0a00_5000..=0x0a00_5fff => {
+                #[cfg(all(unix, not(kakuji_probe)))]
+                if let Some(sound) = &mut self.sound {
+                    let result = sound.access(pa, count, write, RAM, &mut self.bytes);
+                    self.gic.set_line(super::sound::IRQ, sound.irq());
                     return result;
                 }
                 Ok(super::virtio::empty_slot(pa))
@@ -1105,6 +1118,8 @@ impl Interpreter {
                 .wake_at
                 .take()
                 .map(|end| idle_timeout(end.saturating_sub(self.counter().saturating_mul(16))));
+            #[cfg(unix)]
+            let deadline = deadline.map(|timeout| self.playback_timeout(timeout));
             // The console cannot have any queues before its first MMIO.
             // Do not poll host input or wait for I/O while validation runs.
             #[cfg(unix)]
@@ -1146,11 +1161,29 @@ impl Interpreter {
             }
             self.gic.set_line(super::console::IRQ, console.irq());
             #[cfg(unix)]
+            self.poll_playback()?;
+            #[cfg(unix)]
             if diagnostics.service_control() && diagnostics.enabled() != OBSERVE {
                 return Ok(None);
             }
         }
     }
+
+    #[cfg(unix)]
+    fn playback_timeout(&self, limit: std::time::Duration) -> std::time::Duration {
+        self.sound.as_ref().map_or(limit, |s| s.timeout(limit))
+    }
+
+    #[cfg(unix)]
+    fn poll_playback(&mut self) -> Result<(), Stop> {
+        if let Some(sound) = &mut self.sound
+            && sound.poll(RAM, &mut self.bytes)?
+        {
+            self.gic.set_line(super::sound::IRQ, sound.irq());
+        }
+        Ok(())
+    }
+
     pub(super) fn failure(&self, error: Stop) -> super::MachineError {
         let log = String::from_utf8_lossy(&self.boot_log);
         let tail = log.lines().rev().take(4).collect::<Vec<_>>();

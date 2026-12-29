@@ -1,7 +1,7 @@
 //! Keep the host's rounding mode unchanged. For directed rounding, the
 //! nearest result and the sign of its exact residual select adjacent values.
 use super::{INEXACT, INPUT_DENORMAL, OVERFLOW, Rounding, Size, Term, UNDERFLOW, residual_sign};
-use std::cmp::Ordering;
+use core::cmp::Ordering;
 
 const RMODE: u32 = 3 << 22;
 const FZ: u32 = 1 << 24;

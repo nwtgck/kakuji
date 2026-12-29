@@ -316,9 +316,9 @@ def sync(start, size, flags, expected=0):
     c.set_errno(0)
     result = libc.msync(start, size, flags)
     if expected:
-        assert result == -1 and c.get_errno() == expected, (flags, result, c.get_errno())
+        assert result == -1 and c.get_errno() == expected, (size, flags, result, c.get_errno())
     else:
-        assert result == 0, (flags, result, c.get_errno())
+        assert result == 0, (size, flags, result, c.get_errno())
 
 path = '/tmp/sync'
 fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
@@ -331,11 +331,14 @@ with mmap.mmap(fd, 4 * page, offset=page, trackfd=False) as m:
     p = address(m)
     sync(p, 0, SYNC)
     sync(p + 1, 0, SYNC, errno.EINVAL)
+    sync(p, 0, ASYNC | SYNC, errno.EINVAL)
     sync(p, 1, ASYNC | SYNC, errno.EINVAL)
     sync(p, 1, 8, errno.EINVAL)
-    sync(p, c.c_size_t(-page).value, SYNC, errno.ENOMEM)
-    # Linux rounds SIZE_MAX to zero before checking start + length.
-    sync(p, c.c_size_t(-1).value, SYNC)
+    max_aligned = c.c_size_t(-page).value
+    sync(p, max_aligned, SYNC, errno.ENOMEM)
+    # Linux rejects nonzero lengths that wrap to zero during page rounding.
+    sync(p, max_aligned + 1, SYNC, errno.ENOMEM)
+    sync(p, c.c_size_t(-1).value, SYNC, errno.ENOMEM)
     assert libc.mprotect(p + page, page, mmap.PROT_READ) == 0
     for flags in (0, ASYNC, SYNC, INVALIDATE, ASYNC | INVALIDATE, SYNC | INVALIDATE):
         sync(p, 3 * page + 1, flags)

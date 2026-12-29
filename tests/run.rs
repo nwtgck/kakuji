@@ -41,6 +41,10 @@ mod guest_runc;
 mod guest_systemd;
 #[path = "run/guest_tracing.rs"]
 mod guest_tracing;
+#[path = "run/gui.rs"]
+mod gui;
+#[path = "run/host_access.rs"]
+mod host_access;
 #[path = "run/image_filesystems.rs"]
 mod image_filesystems;
 #[path = "run/image_transfer.rs"]
@@ -93,6 +97,8 @@ mod tun;
 mod udp;
 #[path = "run/vectored_io.rs"]
 mod vectored_io;
+#[path = "run/vnc.rs"]
+mod vnc;
 
 const KAKUJI_BIN: &str = env!("CARGO_BIN_EXE_kakuji");
 

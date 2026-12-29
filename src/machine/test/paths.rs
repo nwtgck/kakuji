@@ -1,3 +1,4 @@
+use super::super::{PTE_AF, Registers};
 use super::*;
 
 // Map each specialized page at an unrelated virtual address. A PC-relative

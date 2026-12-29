@@ -676,7 +676,7 @@ for line in sys.stdin:
 "#;
     let mut main = Guest(
         runner()
-            .args(["--control", "stdio:"])
+            .args(["--no-host-hvf", "--control", "stdio:"])
             .arg(images::registry::python()?)
             .args(["--", "python3", "-Su", "-c", script])
             .stdin(Stdio::from(OwnedFd::from(guest.try_clone()?)))

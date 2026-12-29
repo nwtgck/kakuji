@@ -5,6 +5,14 @@ use std::process::Command;
 
 use anyhow::Context as _;
 
+pub(crate) fn extract_guest_relay(repo: &Path, output: &Path) -> BuildResult<()> {
+    checked(
+        Command::new("node")
+            .arg(repo.join("assets/gui/relay.mjs"))
+            .arg(output),
+    )
+}
+
 pub(crate) fn compile_guest_init(repo: &Path, output: &Path) -> BuildResult<()> {
     // PID 1 ships inside every host executable and runs before the image
     // supplies a userspace. Use the same self-contained musl target on all hosts.

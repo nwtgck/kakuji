@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Build the virtual board, translate the linked kernel, and package /init.
+//! Build the virtual board, translate the linked kernel, and package the guest programs.
 mod command;
 #[path = "../../../src/diagnostic/error.rs"]
 mod diagnostic;
@@ -129,6 +129,8 @@ fn main() -> BuildResult<()> {
         .tempdir_in(parent)?;
     let artifacts = scratch.path().join("artifacts");
     fs::create_dir(&artifacts)?;
+    // Validate the pinned GUI package before spending time on a kernel build.
+    command::extract_guest_relay(&repo, &artifacts.join("wlandr"))?;
     fs::create_dir_all(&work)?;
     let work = work.canonicalize()?;
     let source = command::linux_source(&repo, &work)?;
@@ -152,7 +154,7 @@ fn main() -> BuildResult<()> {
         fs::rename(scratch.path().join(name), artifacts.join(name))?;
     }
     command::compile_guest_init(&repo, &artifacts.join("guest-init"))?;
-    fs::write(artifacts.join("format"), "linux-aarch64-machine-v39\n")?;
+    fs::write(artifacts.join("format"), "linux-aarch64-machine-v41\n")?;
     fs::rename(&artifacts, &output)?;
     println!("{}", output.display());
     Ok(())

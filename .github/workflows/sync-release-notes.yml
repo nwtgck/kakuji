@@ -1,0 +1,119 @@
+name: Sync release notes
+
+on:
+  workflow_call:
+  push:
+    branches: [develop]
+    paths:
+      - CHANGELOG.md
+      - scripts/changelog_format.py
+      - scripts/plan_release_notes.py
+      - .github/workflows/sync-release-notes.yml
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Preview release body changes without applying them
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify-lockfile:
+    uses: ./.github/workflows/verify-lockfile.yml
+
+  sync:
+    needs: verify-lockfile
+    # A reusable workflow sees the caller's tag push. Manual runs stay on develop.
+    if: >-
+      github.repository == 'nwtgck/kakuji' && !github.event.deleted &&
+      (github.ref == 'refs/heads/develop' ||
+       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    # Share the publication queue. A delayed run always reads current develop.
+    concurrency:
+      group: kakuji-release-notes
+      queue: max
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: refs/heads/develop
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /CHANGELOG.md
+            /scripts/
+      - name: Read published releases and record the changelog revision
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          mkdir notes
+          git rev-parse HEAD:CHANGELOG.md > notes/changelog-blob
+          cp CHANGELOG.md notes/
+          gh api --paginate --slurp 'repos/{owner}/{repo}/releases?per_page=100' |
+            jq '[.[][] | select(.draft == false and .prerelease == false) |
+                 {id, tag_name, draft, prerelease, body}]' > notes/releases.json
+      - name: Fetch the release-note renderer image
+        run: docker pull ubuntu:24.04
+      - name: '[OFFLINE] Plan changes to published release bodies'
+        shell: bash
+        run: |
+          docker run --rm -i --pull=never --network none --read-only \
+            --cap-drop=ALL --security-opt=no-new-privileges:true --user "$(id -u):$(id -g)" \
+            -v /usr:/usr:ro -v "$PWD/scripts:/scripts:ro" -v "$PWD/notes:/input:ro" \
+            -e GITHUB_REPOSITORY ubuntu:24.04 bash -eu -s > notes/updates.json <<'OFFLINE'
+
+              python3 -B /scripts/plan_release_notes.py --repository "$GITHUB_REPOSITORY" \
+                --changelog /input/CHANGELOG.md sync --releases /input/releases.json
+
+          OFFLINE
+      - name: Validate all destinations against the published snapshot
+        shell: bash
+        run: |
+          # Require one plan. jq -e alone accepts a stream if its last result is true.
+          jq -se --slurpfile published notes/releases.json '
+            if length == 1 then .[0] else error("Expected a single release plan") end |
+            type == "array" and (length == (map(.id) | unique | length)) and
+            all(.[]; . as $update |
+              (.id | type == "number" and . > 0 and . == floor) and
+              (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")) and
+              (.body | type == "string" and utf8bytelength <= 125000) and
+              any($published[0][]; .id == $update.id and .tag_name == $update.tag_name and
+                .draft == false and .prerelease == false and (.body // "") != $update.body))
+          ' notes/updates.json
+          jq -r '"Changed releases: \(length)", .[].tag_name' notes/updates.json
+      - name: Save the inputs and proposed changes
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: release-note-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: notes/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Update changed bodies only
+        if: github.event_name == 'push' || !inputs.dry-run
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # Recheck both the source and each affected release before editing.
+          jq -r '.[].id' notes/updates.json > ids
+          while read -r id; do
+            blob=$(gh api 'repos/{owner}/{repo}/contents/CHANGELOG.md?ref=develop' --jq .sha)
+            if [[ "$blob" != "$(cat notes/changelog-blob)" ]]; then
+              echo 'CHANGELOG.md has changed since planning. Re-run the sync.' >&2
+              exit 1
+            fi
+            endpoint="repos/{owner}/{repo}/releases/$id"
+            gh api "$endpoint" |
+              jq -e --slurpfile published notes/releases.json --argjson id "$id" '
+                {id, tag_name, draft, prerelease, body} == ($published[0][] | select(.id == $id))'
+            jq --argjson id "$id" '.[] | select(.id == $id) | {body}' notes/updates.json |
+              gh api --method PATCH "$endpoint" --input - --silent
+          done < ids

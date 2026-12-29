@@ -51,7 +51,7 @@ assert os.isatty(slave)
 os.write(master, b'hello\n')
 assert os.read(slave, 6) == b'hello\n'
 "#;
-    for (options, el2) in [(&[][..], "0"), (&["--kvm"][..], "1")] {
+    for (options, el2) in [(&["--no-host-hvf"][..], "0"), (&["--kvm"][..], "1")] {
         let output = runner()
             .args(["--minimal-devices", "--disk-fs", "tmpfs"])
             .args(options)

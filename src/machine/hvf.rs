@@ -5,6 +5,15 @@
 mod host;
 #[cfg(host_hvf)]
 pub(in crate::machine) use host::{Cpu, create};
+
+// Only VM setup can report an unavailable backend. Once the VM is
+// running every error is final, even if the host revokes a resource.
+#[cfg(unix)]
+#[derive(Debug)]
+pub(in crate::machine) enum SetupError {
+    Unavailable(crate::machine::MachineError),
+    Failed(crate::machine::MachineError),
+}
 #[cfg(test)]
 #[path = "hvf/test.rs"]
 mod test;
@@ -109,7 +118,7 @@ impl Transfer {
         if esr & (ISV | INVALID) != ISV
             || bytes > 4
             || !address.is_multiple_of(bytes as u64)
-            || !matches!(address, 0x0900_0000..=0x0900_0fff | 0x0a00_0000..=0x0a00_4fff)
+            || !matches!(address, 0x0900_0000..=0x0900_0fff | 0x0a00_0000..=0x0a00_5fff)
         {
             return None;
         }

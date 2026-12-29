@@ -3,12 +3,12 @@ use std::fs as host;
 use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::Path;
 
-fn source(path: &Path, writable: bool) -> crate::host::HostResult<Sources> {
-    Sources::prepare(vec![Binding {
-        source: path.into(),
-        destination: b"/work".to_vec(),
-        writable,
-    }])
+fn source(path: &Path, mode: ShareModeHostPolicy) -> crate::host::HostResult<Sources> {
+    prepare(SharesHostPolicy::new(vec![ShareRouteHostPolicy::new(
+        path,
+        Path::new("/work"),
+        mode,
+    )?])?)
 }
 
 fn node(path: &Path) -> io::Result<u64> {
@@ -32,7 +32,7 @@ fn add(
 fn failed_registration_releases_descriptors() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
-    let sources = source(root, false)?;
+    let sources = source(root, ShareModeHostPolicy::ReadOnly)?;
     let mut watches = Watches::default();
     watches.budget(256, 0);
     let link = root.join("link");
@@ -90,7 +90,7 @@ mod flags {
         let tmp = tempfile::tempdir()?;
         let path = tmp.path().join("page");
         host::write(&path, "one")?;
-        let s = source(tmp.path(), false)?;
+        let s = source(tmp.path(), ShareModeHostPolicy::ReadOnly)?;
         let mut w = Watches::default();
         // Exactly enough room for the directory and one regular file.
         w.budget(8, 0);
@@ -164,7 +164,7 @@ mod flags {
         let file = root.join("entry");
         host::write(&file, b"old")?;
         let dir = node(&root)?;
-        let s = source(&root, false)?;
+        let s = source(&root, ShareModeHostPolicy::ReadOnly)?;
         let mut w = Watches::default();
         w.budget(8, 0);
         let _signal = add(&mut w, &s, dir, 1, b"")?;
@@ -195,7 +195,7 @@ mod flags {
         let path = root.join("before");
         host::write(&path, "initial")?;
         host::write(root.join("other"), "initial")?;
-        let s = source(root, true)?;
+        let s = source(root, ShareModeHostPolicy::ReadWrite)?;
         let mut w = Watches::default();
         w.budget(100, 0);
         let (dir, file, other) = (node(root)?, node(&path)?, node(&root.join("other"))?);
@@ -236,7 +236,7 @@ mod flags {
         let parent = root.join("parent");
         let dir = parent.join("child");
         host::create_dir_all(&dir)?;
-        let s = source(&root, false)?;
+        let s = source(&root, ShareModeHostPolicy::ReadOnly)?;
         let mut w = Watches::default();
         w.budget(100, 0);
         let target = node(&dir)?;
@@ -267,7 +267,7 @@ mod flags {
         host::write(dir.join("nested/deep"), b"")?;
         symlink(root.join("outside"), dir.join("link"))?;
         host::write(root.join("ordinary"), b"")?;
-        let s = source(root, false)?;
+        let s = source(root, ShareModeHostPolicy::ReadOnly)?;
         let mut w = Watches::default();
         // Two separate vnodes plus the queue and wakeup socket.
         w.budget(8, 0);
@@ -303,7 +303,7 @@ mod flags {
     fn multi_batch_delivery_and_overflow_preserve_final_removals() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path();
-        let s = source(root, false)?;
+        let s = source(root, ShareModeHostPolicy::ReadOnly)?;
         let mut w = Watches::default();
         w.budget(100, 0);
         let dir = node(root)?;

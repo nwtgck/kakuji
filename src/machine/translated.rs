@@ -1,10 +1,19 @@
 //! This index uses guest physical image offsets. Alternative instructions
 //! installed by Linux and pages reused after free_initmem must never run
 //! stale code, even if their virtual address is unchanged.
-use super::super::LINUX_IMAGE;
+// Keep the generated code's unqualified names local to CPU execution. The
+// source checks in test::translation also cover explicit paths and imports.
+#![no_implicit_prelude]
+
+use super::super::{LINUX_IMAGE, decode::*};
 #[cfg(not(kakuji_probe))]
-use super::compact::Cursor;
-use super::*;
+use super::{
+    Access, PAGE_MASK, RAM, batch,
+    compact::{self, Cursor},
+    condition_holds,
+};
+use super::{ENTRY, Interpreter, Stop};
+use ::core::prelude::rust_2024::*;
 
 include!(crate::artifacts::artifact_path!("kernel.rs"));
 
@@ -223,6 +232,7 @@ pub(super) fn site(word: u32, pa: u64) -> Site {
 #[cfg(all(test, not(kakuji_probe), not(no_page_cache)))]
 mod test {
     use super::super::test::{mapped_cpu, set_leaf};
+    use super::super::{PTE_AF, TCR_HA};
     use super::*;
 
     #[test]
