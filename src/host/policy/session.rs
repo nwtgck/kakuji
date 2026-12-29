@@ -2,6 +2,7 @@
 //! The caller chooses the host paths and sessions. A guest supplies neither.
 use super::{FileReadHostPolicy, StdioHostPolicy};
 use crate::control::DirectEndpoint;
+use crate::host::sessions::ContainerName;
 use std::path::Path;
 
 /// Create and lock the private directory for this user and data store.
@@ -19,7 +20,7 @@ impl SessionDirectoryHostPolicy {
 /// sockets, then remove them on exit. An unnamed registration is optional.
 pub(crate) struct SessionRegistrationHostPolicy {
     pub directory: SessionDirectoryHostPolicy,
-    pub name: Option<String>,
+    pub name: Option<ContainerName>,
 }
 
 /// List live records without connecting to any of their sockets.

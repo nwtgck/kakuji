@@ -19,12 +19,13 @@ mod runtime;
 pub(super) mod session;
 mod storage;
 #[cfg(unix)]
-pub(super) mod streams;
+mod streams;
 #[cfg(windows)]
 mod windows;
 
 use super::CliResult;
-pub(super) use launch::{CommandLauncher, CommandOutcome, ExecutionPermit, launch};
+pub(crate) use launch::ExecutionPermit;
+pub(super) use launch::{CommandLauncher, CommandOutcome, launch};
 pub(super) use operations::{AccessEntry, HostOperation};
 pub(super) use report::{HostPolicyReport, display, path};
 use std::io;
@@ -76,13 +77,4 @@ pub(super) struct CommandRequest<C: CliCommand> {
 pub(super) trait DescribeHostPolicy {
     fn describe_host_policy(&self, report: &mut HostPolicyReport<impl io::Write>)
     -> io::Result<()>;
-}
-
-// Execution-only inputs. No report receives this argument.
-pub(super) struct RunInput {
-    pub command: Vec<std::ffi::OsString>,
-    pub minimal_devices: bool,
-    pub guest_kvm: bool,
-    #[cfg(unix)]
-    pub display: crate::host::gui::display::DisplayOptions,
 }

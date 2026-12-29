@@ -7,33 +7,27 @@ mod container;
 mod control;
 #[cfg(unix)]
 mod exec;
-#[cfg(unix)]
-mod mount;
-#[cfg(unix)]
-mod named_image;
 mod output;
 mod policy;
 #[cfg(unix)]
+pub(crate) use policy::ExecutionPermit;
+#[cfg_attr(windows, path = "prepare/windows.rs")]
 mod prepare;
 #[cfg(unix)]
 mod pull;
-mod resources;
-#[cfg(unix)]
+#[cfg_attr(windows, path = "run/windows.rs")]
 mod run;
+mod shared;
 #[cfg(test)]
 mod test;
 
 use clap::{ArgAction, Args, Parser, Subcommand};
 use std::process::ExitCode;
 
-#[cfg(windows)]
-mod windows;
-#[cfg(unix)]
 use self::prepare::PrepareArgs;
+use self::run::RunArgs;
 #[cfg(unix)]
-use self::run::{RunArgs, WorkerArgs};
-#[cfg(windows)]
-use windows::{PrepareArgs, RunArgs};
+use self::run::WorkerArgs;
 
 use crate::artifacts::VERSION;
 
@@ -110,7 +104,7 @@ enum WorkerCommand {
     #[cfg(host_kvm)]
     #[command(name = "__kvm-cpu", hide = true)]
     KvmCpu {
-        #[arg(long = "memory", value_name = "MEMORY", value_parser = resources::parse_memory)]
+        #[arg(long = "memory", value_name = "MEMORY", value_parser = shared::resources::parse_memory)]
         guest_memory_bytes: u64,
     },
 }

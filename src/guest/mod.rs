@@ -8,6 +8,22 @@ pub(crate) mod streams;
 #[cfg(test)]
 mod test;
 use std::ffi::OsString;
+
+/// Status reported for a guest command. A closed output pipe is reported
+/// as SIGPIPE even when no final status arrived from the guest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GuestExitCode(pub(crate) u8);
+
+impl GuestExitCode {
+    pub(crate) const BROKEN_PIPE: Self = Self(128 + 13);
+}
+
+impl From<GuestExitCode> for std::process::ExitCode {
+    fn from(code: GuestExitCode) -> Self {
+        Self::from(code.0)
+    }
+}
+
 pub(crate) struct EnvironmentConfig {
     configured: Vec<String>,
     overrides: crate::host::environment::GuestEnv,

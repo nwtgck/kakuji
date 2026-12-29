@@ -265,7 +265,7 @@ impl HostCalls<'_> {
             &["metadata", "symlink_metadata", "canonicalize"],
             &["connect", "connect_timeout", "bind", "to_socket_addrs"],
             &["stdin", "reserve_stdin", "check_stdout", "is_terminal"],
-            &["isatty", "stdio_shares_terminal", "tty"],
+            &["isatty", "stdio_shares_terminal", "tty", "use_tty"],
             &["spawn", "current_exe", "current_executable", "current_dir"],
             &["var", "var_os", "vars", "vars_os"],
         ];
@@ -322,10 +322,10 @@ impl<'ast> Visit<'ast> for HostCalls<'_> {
     }
 
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
-        // HostPolicyReport::connect describes an endpoint. StdioHostPolicy::stdin is a bool.
+        // HostPolicyReport::connect describes an endpoint.
         let description =
             call.method == "connect" && self.receiver(&call.receiver, "HostPolicyReport");
-        if !description && call.method != "stdin" {
+        if !description {
             self.call(&call.method);
         }
         visit::visit_expr_method_call(self, call);
@@ -405,7 +405,7 @@ fn detects_eager_access_but_allows_reporting_and_execution() -> syn::Result<()> 
         Layer::Cli,
         r#"
         fn choose(launcher: policy::CommandLauncher) {
-            launcher.dispatch(Args::new(File::open(path), streams.tty()));
+            launcher.dispatch(Args::new(File::open(path), streams.tty(), terminal::use_tty(&streams)));
         }
         fn select() { path.exists(); fs::write(path, data); }
         impl DescribeHostPolicy for DemoHostPolicy {
@@ -416,7 +416,7 @@ fn detects_eager_access_but_allows_reporting_and_execution() -> syn::Result<()> 
         fn worker(launcher: CommandLauncher) { launcher.worker(prepare(File::open(path))); }
         fn write(plan: &impl DescribeHostPolicy) { writeln!(out, "metadata()"); path.is_file(); }
     "#,
-        "open tty exists write metadata stdin is_terminal connect open is_file",
+        "open tty use_tty exists write metadata stdin is_terminal connect open is_file",
     )?;
     expect(
         Layer::Cli,

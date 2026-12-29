@@ -132,7 +132,7 @@ The CLI [combines these permissions](../src/cli/policy/commands.rs) when a
 command needs several resources.
 
 To review a command, start with its implementation of
-[`CliCommand`](../src/cli/policy/mod.rs). In [`run`](../src/cli/run.rs) look at
+[`CliCommand`](../src/cli/policy/mod.rs). In [`run`](../src/cli/run/mod.rs) look at
 two functions.
 
 1. `build_host_policy_and_input` turns arguments into a `RunHostPolicy` and

@@ -1,3 +1,4 @@
+pub(crate) mod prepare;
 use crate::diagnostic::Required as _;
 use crate::diagnostic::ensure;
 use crate::host::{HostError, HostResult};
@@ -332,12 +333,35 @@ fn private_pipe_writer(fd: std::os::fd::BorrowedFd<'_>) -> Option<OwnedFd> {
     (original.st_dev == reopened.st_dev && original.st_ino == reopened.st_ino).then_some(writer)
 }
 
+/// Status of the host worker, including failures before the guest starts
+/// and termination by a host signal. Only worker_status constructs it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WorkerExitCode(u8);
+
+impl WorkerExitCode {
+    pub(crate) fn is_success(self) -> bool {
+        self.0 == 0
+    }
+}
+
+impl std::fmt::Display for WorkerExitCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl From<WorkerExitCode> for std::process::ExitCode {
+    fn from(code: WorkerExitCode) -> Self {
+        Self::from(code.0)
+    }
+}
+
 pub(crate) fn run_worker(
     executable: &Path,
     image: RunImage,
     argv: &[OsString],
     options: RunOptions,
-) -> HostResult<u8> {
+) -> HostResult<WorkerExitCode> {
     launch_worker(executable, image, argv, options, None)
 }
 
@@ -349,7 +373,7 @@ pub(crate) fn build_layer(
     image: File,
     command: &[OsString],
     layer: File,
-) -> HostResult<u8> {
+) -> HostResult<WorkerExitCode> {
     let BuildStepHostPolicy::Isolated {
         disk_bytes,
         disk_fs,
@@ -391,7 +415,7 @@ fn launch_worker(
     argv: &[OsString],
     options: RunOptions,
     layer: Option<File>,
-) -> HostResult<u8> {
+) -> HostResult<WorkerExitCode> {
     let RunOptions {
         idle,
         control: external,
@@ -697,7 +721,7 @@ fn launch_worker(
     };
     match status {
         Ok(code) => {
-            server.finish(code).map_err(HostError::Control)?;
+            server.finish(code.0).map_err(HostError::Control)?;
             Ok(code)
         }
         Err(error) => {
@@ -908,7 +932,7 @@ pub(crate) fn prepare_worker(
     executable: &Path,
     source: PrepareSource,
     output: PrepareOutput,
-) -> HostResult<u8> {
+) -> HostResult<WorkerExitCode> {
     let output = match output {
         PrepareOutput::Stream(file) => PrepareOutput::Stream(file),
         PrepareOutput::Path(host_policy) => {
@@ -965,7 +989,7 @@ pub(crate) fn prepare_worker(
     };
     drop(image);
     let code = worker_status(&mut child)?;
-    if code == 0
+    if code.is_success()
         && let Some((target, path)) = staged
     {
         target
@@ -999,23 +1023,23 @@ pub(crate) fn stage_archive(
     drop(input);
     let code = worker_status(&mut worker)?;
     ensure!(
-        code == 0,
+        code.is_success(),
         "Reading the image archive failed with status {code}"
     );
     output.rewind()?;
     Ok(output)
 }
 
-fn worker_status(child: &mut RunProcess) -> HostResult<u8> {
+fn worker_status(child: &mut RunProcess) -> HostResult<WorkerExitCode> {
     let status = child
         .wait()
         .map_err(|e| HostError::Io(e).context("Waiting for the Kakuji worker"))?;
     let code = status
         .code()
         .or_else(|| status.signal().map(|signal| 128 + signal));
-    Ok(u8::try_from(
+    Ok(WorkerExitCode(u8::try_from(
         code.or_invariant("Missing worker exit status")?,
-    )?)
+    )?))
 }
 
 pub(super) fn send_files(
@@ -1193,7 +1217,7 @@ fn announce_worker_ready() -> HostResult<()> {
     Ok(())
 }
 
-pub(crate) fn receive_prepare_files<const N: usize>(role: PrepareRole) -> HostResult<[File; N]> {
+fn receive_prepare_files<const N: usize>(role: PrepareRole) -> HostResult<[File; N]> {
     ensure!(
         environment::worker_mode() == Some(false),
         "Prepare an image with kakuji prepare"

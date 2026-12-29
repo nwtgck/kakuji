@@ -157,7 +157,7 @@ pub(super) fn spawn(executable: &Path, memory: u64) -> HostResult<(RunProcess, D
     }
 }
 
-pub(crate) fn run(memory: u64) -> HostResult<u8> {
+pub(crate) fn run(memory: u64) -> HostResult<()> {
     ensure!(environment::is_vcpu(), "Use kakuji run");
     let [device] = receive_files(b'K')?;
     runner::run(memory, Device::check(device)?)

@@ -3,6 +3,8 @@
 mod artifacts;
 mod cli;
 #[cfg(unix)]
+pub(crate) use cli::ExecutionPermit;
+#[cfg(unix)]
 mod control;
 mod diagnostic;
 #[cfg(unix)]

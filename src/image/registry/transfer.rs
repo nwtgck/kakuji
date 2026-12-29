@@ -108,7 +108,10 @@ fn prepare<'a>(
         PrepareOutput::Stream(cache.file.try_clone()?),
     )
     .map_err(ImageError::Host)?;
-    ensure!(status == 0, "Image preparation failed with status {status}");
+    ensure!(
+        status.is_success(),
+        "Image preparation failed with status {status}"
+    );
     cache.finish()
 }
 

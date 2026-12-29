@@ -116,10 +116,11 @@ pub(crate) fn resolve(
 pub(crate) fn base(
     host_policy: NamedImageHostPolicy,
     executable: &Path,
+    progress: &mut dyn Write,
 ) -> ImageResult<BuildImage> {
     let AcquiredImage {
         store, image: name, ..
-    } = acquire(host_policy, executable, &mut io::stderr())?;
+    } = acquire(host_policy, executable, progress)?;
     // A publisher may have replaced the tag since lookup. Pin both
     // files from one committed version, then release the store lock.
     let (archive, prepared) = {

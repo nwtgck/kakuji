@@ -12,7 +12,7 @@ use std::process::ExitCode;
 // The dispatcher cannot return a result directly or mint an execution
 // permit. Every public command must first build its policy and input.
 pub(in crate::cli) struct CommandLauncher(Option<HostPolicyFormat>);
-pub(in crate::cli) struct ExecutionPermit(());
+pub(crate) struct ExecutionPermit(());
 pub(in crate::cli) struct CommandOutcome(CliResult<ExitCode>);
 
 impl CommandLauncher {
@@ -56,10 +56,12 @@ impl CommandLauncher {
             WorkerCommand::PrepareWorker(args) => prepare::worker(args),
             #[cfg(host_kvm)]
             WorkerCommand::KvmCpu { guest_memory_bytes } => {
-                crate::host::process::kvm::run(guest_memory_bytes).map_err(CliError::Host)
+                crate::host::process::kvm::run(guest_memory_bytes)
+                    .map(|()| ExitCode::SUCCESS)
+                    .map_err(CliError::Host)
             }
         };
-        CommandOutcome(status.map(ExitCode::from))
+        CommandOutcome(status)
     }
 
     #[cfg(unix)]

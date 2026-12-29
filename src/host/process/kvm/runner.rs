@@ -93,7 +93,7 @@ fn open_device(device: super::Device) -> HostResult<Kvm> {
     Ok(kvm)
 }
 
-pub(super) fn run(memory: u64, device: super::Device) -> HostResult<u8> {
+pub(super) fn run(memory: u64, device: super::Device) -> HostResult<()> {
     let kvm = open_device(device)?;
     let start = GuestAddress(crate::machine::KVM_RAM);
     let size = memory.next_multiple_of(base::pagesize() as u64);
@@ -163,5 +163,5 @@ pub(super) fn run(memory: u64, device: super::Device) -> HostResult<u8> {
     let mut packet = [0; MMIO_SIZE];
     packet[0] = reason;
     mmio.write_all(&packet)?;
-    Ok(0)
+    Ok(())
 }

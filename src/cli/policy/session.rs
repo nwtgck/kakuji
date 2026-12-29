@@ -7,6 +7,7 @@ use crate::host::policy::session::{
     SessionListingHostPolicy, SessionRegistrationHostPolicy, SessionStopHostPolicy,
     SessionTerminalHostPolicy,
 };
+use crate::host::sessions::ContainerName;
 use serde_json::json;
 use std::io::{self, Write};
 
@@ -33,7 +34,7 @@ impl DescribeHostPolicy for SessionDirectoryHostPolicy {
 }
 
 impl SessionRegistrationHostPolicy {
-    pub(in crate::cli) fn new(name: Option<String>) -> Self {
+    pub(in crate::cli) fn new(name: Option<ContainerName>) -> Self {
         Self {
             directory: SessionDirectoryHostPolicy,
             name,
@@ -45,7 +46,7 @@ impl DescribeHostPolicy for SessionRegistrationHostPolicy {
     fn describe_host_policy(&self, report: &mut HostPolicyReport<impl Write>) -> io::Result<()> {
         let Self { directory, name } = self;
         directory.describe_host_policy(report)?;
-        let name = name.as_deref();
+        let name = name.as_ref().map(ContainerName::as_str);
         let (permissions, via) = super::endpoints::socket_permissions();
         let access = HostOperation::SESSION_REGISTER.at(
             json!({
@@ -263,8 +264,8 @@ impl DescribeHostPolicy for SessionTerminalHostPolicy {
         let Self { session, streams } = self;
         session.describe_host_policy(report)?;
         streams.describe_host_policy(report)?;
-        if !streams.stdin() {
-            crate::cli::container::closed_input(report)?;
+        if !streams.stdin {
+            report.closed_input()?;
         }
         Ok(())
     }

@@ -11,6 +11,16 @@ use super::archive::MAX_ARCHIVE_BYTES;
 #[cfg(test)]
 mod test;
 
+#[cfg(windows)]
+pub(crate) fn unpack_if_needed(file: File) -> io::Result<File> {
+    if !compressed(&file)? {
+        return Ok(file);
+    }
+    let archive = tempfile::tempfile()?;
+    unpack(file, archive.try_clone()?)?;
+    Ok(archive)
+}
+
 const BUFFER: usize = 128 << 10;
 const MAX_WINDOW_LOG: u32 = 27; // 128 MiB, independent of the file size.
 

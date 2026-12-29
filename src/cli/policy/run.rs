@@ -129,7 +129,7 @@ impl DescribeHostPolicy for ContainerRunHostPolicy {
         environment.describe(report)?;
         streams.describe_launch(report)?;
         if streams.use_null_stdin() {
-            crate::cli::container::closed_input(report)?;
+            report.closed_input()?;
         }
         shares(report, shares_host_policy, true)?;
         report.network(network, true)?;

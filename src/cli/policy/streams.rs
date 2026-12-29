@@ -1,25 +1,7 @@
-use crate::cli::CliResult;
-use crate::cli::policy::{DescribeHostPolicy, HostOperation, HostPolicyReport};
-use crate::diagnostic::ensure;
+use super::{DescribeHostPolicy, HostOperation, HostPolicyReport, commands::ControlSpecHostPolicy};
 use crate::host::policy::{StdioHostPolicy, TerminalHostPolicy};
-use crate::host::process;
 use serde_json::json;
-use std::io::{self, IsTerminal as _, Write};
-
-// The caller must not probe or change a terminal while explaining a command.
-pub(in crate::cli) fn tty(host_policy: &StdioHostPolicy) -> CliResult<bool> {
-    match host_policy.terminal {
-        TerminalHostPolicy::DetectShared => Ok(process::stdio_shares_terminal()),
-        TerminalHostPolicy::Separate => Ok(false),
-        TerminalHostPolicy::Pty { require_tty_input } => {
-            ensure!(
-                !require_tty_input || io::stdin().is_terminal(),
-                "The input device is not a TTY"
-            );
-            Ok(true)
-        }
-    }
-}
+use std::io::{self, Write};
 
 impl StdioHostPolicy {
     pub(in crate::cli) fn auto(tty: bool, no_tty: bool) -> Self {
@@ -48,10 +30,6 @@ impl StdioHostPolicy {
             },
             stdin: interactive,
         }
-    }
-
-    pub(in crate::cli) fn stdin(&self) -> bool {
-        self.stdin
     }
 
     pub(in crate::cli) fn use_null_stdin(&self) -> bool {
@@ -141,6 +119,17 @@ impl DescribeHostPolicy for StdioHostPolicy {
 }
 
 impl<W: Write> HostPolicyReport<W> {
+    pub(super) fn closed_input(&mut self) -> io::Result<()> {
+        self.add(
+            HostOperation::STDIN_CLOSED.at(
+                json!({"path":"/dev/null","access":"read"}),
+                "noninteractive input",
+                "command",
+            ),
+            format_args!("Use /dev/null for the command's input."),
+        )
+    }
+
     // See cli::output::reserve_stdout. Preview must not inspect the descriptors.
     pub(in crate::cli) fn exclusive_stdout(
         &mut self,
@@ -153,6 +142,21 @@ impl<W: Write> HostPolicyReport<W> {
                 .when("stderr_shares_stdout_destination"),
             format_args!(
                 "If stderr and stdout share a destination, discard stderr (including events sent there) via /dev/null to protect stdout."
+            ),
+        )
+    }
+}
+
+impl DescribeHostPolicy for ControlSpecHostPolicy {
+    fn describe_host_policy(&self, report: &mut HostPolicyReport<impl Write>) -> io::Result<()> {
+        report.add(
+            HostOperation::STDOUT_WRITE.at(
+                json!({"content": "control_spec"}),
+                "control spec",
+                "command",
+            ),
+            format_args!(
+                "Print the built-in control specification to stdout without connecting to a guest."
             ),
         )
     }

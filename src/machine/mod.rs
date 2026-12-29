@@ -7,6 +7,7 @@ mod shares;
 #[cfg(unix)]
 mod sound;
 
+use crate::guest::GuestExitCode;
 use crate::host::memory::GUEST_MEMORY_RANGE;
 #[cfg(unix)]
 use crate::host::process::{OutputMode, WorkerFiles};
@@ -65,7 +66,7 @@ pub(crate) enum MachineError {
 pub(crate) fn run_image(
     mut files: WorkerFiles,
     command: Option<Vec<OsString>>,
-) -> Result<u8, MachineError> {
+) -> Result<GuestExitCode, MachineError> {
     #[cfg(windows)]
     let mut diagnostics = aarch64::Diagnostics::local(files.event_log.take(), files.profile.take());
     #[cfg(unix)]
@@ -77,7 +78,7 @@ pub(crate) fn run_image(
         files.network_events.take(),
     );
     let result = launch_image(files, command, &mut diagnostics);
-    diagnostics.finish(result.as_ref().ok().copied());
+    diagnostics.finish(result.as_ref().ok().map(|code| code.0));
     result
 }
 
@@ -110,7 +111,7 @@ fn launch_image(
     files: WorkerFiles,
     command: Option<Vec<OsString>>,
     diagnostics: &mut aarch64::Diagnostics,
-) -> Result<u8, MachineError> {
+) -> Result<GuestExitCode, MachineError> {
     let memory = files.memory;
     if !GUEST_MEMORY_RANGE.contains(&memory) {
         return Err(MachineError::Memory);
@@ -302,8 +303,10 @@ fn launch_image(
     let status = match result {
         #[cfg(unix)]
         Err(Stop::Loading(error)) => return Err(*error),
-        Ok(code) => Ok(code),
-        Err(Stop::Serial(error)) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(141),
+        Ok(code) => Ok(GuestExitCode(code)),
+        Err(Stop::Serial(error)) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+            Ok(GuestExitCode::BROKEN_PIPE)
+        }
         Err(error) => Err(machine.failure(error)),
     };
     // Drain observations only for validated guests. Servicing the channel
