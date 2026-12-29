@@ -6,5 +6,6 @@ Cargo.lock @nwtgck
 /assets/gui/package-lock.json @nwtgck
 /assets/gui/NOTICE @nwtgck
 /.github/workflows/ @nwtgck
+/scripts/retry_macos.py @nwtgck
 /.github/dependabot.yml @nwtgck
 /.github/CODEOWNERS @nwtgck
