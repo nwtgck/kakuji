@@ -9,13 +9,13 @@ use super::resources::parse_memory;
 use super::resources::{CpuArgs, parse_disk};
 use super::{CliError, CliResult};
 use crate::control::Endpoint;
-use crate::host::gui::GuiAddress;
+use crate::host::gui::{self, GuiAddress};
 use crate::host::volume::UpperFs;
 use crate::host::{
     environment, mount,
     policy::{
-        AccelerationHostPolicy, EnvironmentHostPolicy, GuiListenerHostPolicy, NetworkHostPolicy,
-        StdioHostPolicy, storage::StorageHostPolicy,
+        AccelerationHostPolicy, EnvironmentHostPolicy, FileReadHostPolicy, GuiListenerHostPolicy,
+        NetworkHostPolicy, StdioHostPolicy, storage::StorageHostPolicy,
     },
     process,
 };
@@ -150,13 +150,22 @@ pub(super) struct RunArgs {
     /// Serve the guest GUI over HTTP. Anyone who can connect can control it.
     #[arg(long = "gui", value_name = "PORT_OR_ADDRESS")]
     gui_bind_address: Option<GuiAddress>,
-    /// Serve the guest GUI over VNC without authentication or encryption. Cannot be combined with --gui.
+    /// Serve the guest GUI over VNC. No encryption. Authentication is off by default. Conflicts with --gui.
     #[arg(
         long = "vnc",
         value_name = "PORT_OR_ADDRESS",
         conflicts_with = "gui_bind_address"
     )]
     vnc_bind_address: Option<GuiAddress>,
+    /// Read one plaintext password (1-8 bytes) at startup. Requires --vnc.
+    /// Supports Bash and Zsh process substitution, e.g. <(echo 'demo').
+    #[arg(
+        long = "vnc-password-file",
+        value_name = "PATH",
+        requires = "vnc_bind_address",
+        conflicts_with = "gui_bind_address"
+    )]
+    vnc_password_file_path: Option<PathBuf>,
     /// Write guest events as JSON Lines to a new file or /dev/stderr.
     #[arg(long = "event-log", value_name = "PATH")]
     event_log_path: Option<PathBuf>,
@@ -224,6 +233,7 @@ impl CliCommand for RunArgs {
             start_idle,
             gui_bind_address,
             vnc_bind_address,
+            vnc_password_file_path,
             event_log_path,
             profile_path,
             network_args,
@@ -247,7 +257,10 @@ impl CliCommand for RunArgs {
         let network_host_policy = network_args.host_policy()?;
         let gui_host_policy = gui_bind_address
             .map(|address| GuiListenerHostPolicy::Http(address.bind_address()))
-            .or(vnc_bind_address.map(|address| GuiListenerHostPolicy::Vnc(address.bind_address())));
+            .or(vnc_bind_address.map(|address| GuiListenerHostPolicy::Vnc {
+                address: address.bind_address(),
+                password_file: vnc_password_file_path.map(FileReadHostPolicy::new),
+            }));
         let shares_host_policy = mount_args.host_policy()?;
         let environment_host_policy = EnvironmentHostPolicy::new(guest_env_specs)?;
         cpu_args.mode().validate(cpu_args.guest_memory_bytes)?;
@@ -301,6 +314,9 @@ impl CliCommand for RunArgs {
             Some(endpoint) => Some(crate::control::Config::Socket(endpoint)),
             None => None,
         };
+        // Consume a password pipe before any helpers or registry requests.
+        // Opening the listener still waits until the input image is validated.
+        let gui = host_policy.gui.map(gui::prepare).transpose()?;
         let storage = process::prepare_storage(host_policy.storage)?;
         let env = environment::resolve(host_policy.environment, environment::GuestEnv::default())?;
         let executable = process::current_executable()?;
@@ -343,7 +359,7 @@ impl CliCommand for RunArgs {
                 cpu,
                 minimal_devices: input.minimal_devices,
                 storage,
-                gui_host_policy: host_policy.gui,
+                gui,
                 network_host_policy: host_policy.network,
             },
         )
@@ -407,6 +423,8 @@ mod tests {
             "stdio:",
             "--vnc",
             "5900",
+            "--vnc-password-file",
+            "guest-only",
         ])?
         .build_host_policy_and_input()?;
         assert!(matches!(
@@ -437,7 +455,11 @@ mod tests {
         for value in ["0", "5900", "192.0.2.7:5901", "[::1]:5900"] {
             let vnc = parse(&["--vnc", value, "app.tar"])?.build_host_policy_and_input()?;
             let http = parse(&["--gui", value, "app.tar"])?.build_host_policy_and_input()?;
-            let Some(GuiListenerHostPolicy::Vnc(vnc)) = vnc.host_policy.gui else {
+            let Some(GuiListenerHostPolicy::Vnc {
+                address: vnc,
+                password_file: None,
+            }) = vnc.host_policy.gui
+            else {
                 panic!("Expected a VNC endpoint");
             };
             let Some(GuiListenerHostPolicy::Http(http)) = http.host_policy.gui else {
@@ -448,6 +470,40 @@ mod tests {
         for value in ["65536", "localhost:5900", "vnc://127.0.0.1:5900"] {
             assert!(parse(&["--vnc", value, "app.tar"]).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn vnc_password_file_requires_vnc_and_only_grants_a_path() -> anyhow::Result<()> {
+        for (suffix, expected) in [
+            (&["app.tar"][..], ErrorKind::MissingRequiredArgument),
+            (&["--gui", "0", "app.tar"], ErrorKind::ArgumentConflict),
+        ] {
+            let args = [&["--vnc-password-file", "missing"][..], suffix].concat();
+            let Err(error) = parse(&args) else {
+                panic!("Accepted a VNC password without --vnc");
+            };
+            assert_eq!(error.kind(), expected);
+        }
+        let run = parse(&[
+            "--vnc-password-file",
+            "/dev/fd/63",
+            "--vnc",
+            "0",
+            "app.tar",
+            "--",
+            "editor",
+        ])?
+        .build_host_policy_and_input()?;
+        let Some(GuiListenerHostPolicy::Vnc {
+            password_file: Some(file),
+            ..
+        }) = run.host_policy.gui
+        else {
+            panic!("Missing password read grant");
+        };
+        assert_eq!(file.path(), std::path::Path::new("/dev/fd/63"));
+        assert_eq!(run.input.command, [OsString::from("editor")]);
         Ok(())
     }
 

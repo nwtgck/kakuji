@@ -632,10 +632,40 @@ fn vnc_exposes_only_the_requested_display_listener() -> anyhow::Result<()> {
         assert_eq!(outbound["target"]["protocols"], json!([]));
         let text = preview("--show-policy", &args)?;
         assert!(text.contains(&format!("Serve VNC on {bind}/tcp")));
+        assert_eq!(entries(&report, "vnc.password.read").count(), 0);
         assert_eq!(text.contains("OS-assigned port"), automatic);
         assert!(text.contains("without authentication or encryption"));
         assert!(text.contains("No audio or clipboard sharing."));
     }
+    Ok(())
+}
+
+#[test]
+fn vnc_password_preview_reports_a_launcher_read_without_opening_the_file() -> anyhow::Result<()> {
+    let args = [
+        "run",
+        "--vnc",
+        "0",
+        "--vnc-password-file",
+        "./missing",
+        "app.tar",
+    ];
+    let report = json_report(&args)?;
+    let mut grants = entries(&report, "vnc.password.read");
+    let grant = grants.next().unwrap();
+    assert!(grants.next().is_none());
+    assert_eq!(grant["subject"], "kakuji");
+    assert_eq!(grant["lifetime"], "setup");
+    assert_eq!(grant["reason"], "--vnc-password-file");
+    assert_eq!(grant["target"], json!({"path":"./missing"}));
+    let listener = entries(&report, "gui.listen").next().unwrap();
+    assert_eq!(listener["subject"], "client");
+    assert_eq!(listener["target"]["authentication"], "vnc");
+    assert_eq!(listener["target"]["encryption"], "none");
+    let text = preview("--show-policy", &args)?;
+    assert!(text.contains("./missing"));
+    assert!(text.contains("VNC password authentication"));
+    assert!(!text.contains("without authentication"));
     Ok(())
 }
 

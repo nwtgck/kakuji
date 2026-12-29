@@ -31,13 +31,13 @@ pub(crate) struct StreamModes {
     pub(crate) readable_input: bool,
     pub(crate) output: [OutputMode; 2],
 }
-use crate::host::policy::{FileReplaceHostPolicy, GuiListenerHostPolicy, NetworkHostPolicy};
+use crate::host::policy::{FileReplaceHostPolicy, NetworkHostPolicy};
 
 use super::disk::DiskFs;
 use super::egress;
 use super::environment;
 use super::files;
-use super::gui::GuiListener;
+use super::gui::{GuiListener, PreparedGui};
 use super::policy::images::BuildStepHostPolicy;
 use super::policy::storage::{DiskHostPolicy, StorageHostPolicy};
 use super::terminal::Terminal;
@@ -172,7 +172,7 @@ pub(crate) struct RunOptions {
     pub(crate) cpu: Cpu,
     pub(crate) minimal_devices: bool,
     pub(crate) storage: ValidatedStorage,
-    pub(crate) gui_host_policy: Option<GuiListenerHostPolicy>,
+    pub(crate) gui: Option<PreparedGui>,
     pub(crate) network_host_policy: NetworkHostPolicy,
 }
 
@@ -373,7 +373,7 @@ pub(crate) fn build_layer(
         cpu: Cpu::software(memory),
         minimal_devices: false,
         storage: prepare_storage(storage_host_policy)?,
-        gui_host_policy: None,
+        gui: None,
         network_host_policy: NetworkHostPolicy::OFFLINE,
     };
     launch_worker(
@@ -402,7 +402,7 @@ fn launch_worker(
         cpu,
         minimal_devices,
         storage,
-        gui_host_policy,
+        gui,
         network_host_policy,
     } = options;
     ensure!(!idle || external.is_some(), "Idle guests require control");
@@ -411,7 +411,7 @@ fn launch_worker(
         "A guest command requires an image"
     );
     let storage = storage.bind(image)?;
-    let gui = gui_host_policy.map(GuiListener::bind).transpose()?;
+    let gui = gui.map(GuiListener::bind).transpose()?;
     let mut external = external
         .map(|config| config.bind(idle))
         .transpose()

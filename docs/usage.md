@@ -678,9 +678,15 @@ kakuji run --vnc 5900 ./firefox.tar -- firefox-esr
 
 Connect to `127.0.0.1` on TCP port `5900`. Use `--vnc 0` to let the host pick a free port and print the address. You can also specify an IP address and port, such as `--vnc '[::1]:5900'`. This does not grant the guest [outbound network access](#outbound-network-access).
 
-**Keep the listener on loopback.** Kakuji's VNC server does not authenticate clients or encrypt traffic. Anyone who can connect can view and control the guest.
+**Keep the listener on loopback.** By default, anyone who can connect can view and control the guest. To require a password, use `--vnc-password-file`. Classic VNC authentication does not encrypt the session.
 
-Disconnecting leaves the app running. A new viewer takes over the session when it connects. The desktop is fixed at 1280×720.
+```bash
+kakuji run --vnc 5900 --vnc-password-file ./vnc-password ./firefox.tar -- firefox-esr
+```
+
+Use a plain text file with one password of 1 to 8 bytes. Kakuji reads it once on the host before starting the guest. Spaces count. The password cannot contain NUL, CR or LF, but the file may end with a single LF or CRLF. For a local demo in Bash or Zsh, try `--vnc-password-file <(echo 'demo')`.
+
+Disconnecting leaves the app running. A new viewer takes over only after completing the VNC handshake, including password authentication if enabled. The desktop is fixed at 1280×720.
 
 Click a window to bring it to the front. If your VNC client forwards the shortcuts, use `Alt+Tab` to cycle through windows and `Alt+Shift+Tab` to go back. Minimizing a window moves it behind the others.
 

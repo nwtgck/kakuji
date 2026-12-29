@@ -11,6 +11,7 @@
 - Omit `Result` if no failure reaches the caller. Otherwise use a narrow error type like `PageError` and prefer an exhaustive `match` so new variants require a decision. Tests may return `anyhow::Result`.
 - Scrutinize `?` like a panic. Use it only if every failure, including any future variant, should end the enclosing operation here. A guest errno must not abort the guest.
 - For diagnostics only, use `#[error(transparent)] Anyhow(anyhow::Error)` without `#[from]`. Convert explicitly with `.map_err(MyError::Anyhow)?`.
+- Use `crate::secret::Secret<T>` for passwords, tokens and other secrets. It redacts `Debug` output. Call `expose_secret()` or `expose_secret_mut()` only where the value is needed.
 - Use imports that keep the role clear at the call site. Qualify generic operations with the owning module, e.g. `files::open`. Avoid glob imports and aliases that hide a policy type.
 
 ## Host policy

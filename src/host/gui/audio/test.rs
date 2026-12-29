@@ -10,8 +10,9 @@ const TIMEOUT: Duration = Duration::from_secs(3);
 
 #[test]
 fn only_the_active_display_can_request_playback() -> anyhow::Result<()> {
-    let (listener, worker) =
-        GuiListener::bind(GuiListenerHostPolicy::Http("127.0.0.1:0".parse()?))?;
+    let (listener, worker) = GuiListener::bind(super::super::prepare(
+        GuiListenerHostPolicy::Http("127.0.0.1:0".parse()?),
+    )?)?;
     let mut guest = worker.display;
     let address = listener.tcp.local_addr()?;
     let source = worker.playback.unwrap();

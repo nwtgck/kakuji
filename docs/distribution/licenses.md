@@ -12,6 +12,10 @@ When updating the [locked package](../../assets/gui/package-lock.json), review i
 
 The WebSocket opening handshake uses RustCrypto's `sha1` under its MIT option.
 
+## VNC
+
+VNC password authentication on Linux and macOS uses `des`, `cipher`, `inout` and `zeroize` under their MIT options and `subtle` under BSD-3-Clause. The ZIPs include their license files in `LICENSES/crates/`.
+
 ## Apple Hypervisor
 
 The macOS ARM64 build uses [`applevisor` and `applevisor-sys`](https://github.com/Impalabs/applevisor) under their MIT option. The source archive includes both crates. The ZIP includes their license files in `LICENSES/crates/`. macOS supplies Hypervisor.framework.

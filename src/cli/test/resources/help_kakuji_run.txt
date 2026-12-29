@@ -44,7 +44,9 @@ Options:
       --gui <PORT_OR_ADDRESS>
           Serve the guest GUI over HTTP. Anyone who can connect can control it
       --vnc <PORT_OR_ADDRESS>
-          Serve the guest GUI over VNC without authentication or encryption. Cannot be combined with --gui
+          Serve the guest GUI over VNC. No encryption. Authentication is off by default. Conflicts with --gui
+      --vnc-password-file <PATH>
+          Read one plaintext password (1-8 bytes) at startup. Requires --vnc. Supports Bash and Zsh process substitution, e.g. <(echo 'demo')
       --event-log <PATH>
           Write guest events as JSON Lines to a new file or /dev/stderr
       --profile <PATH>

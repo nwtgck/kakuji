@@ -36,10 +36,12 @@ pub(crate) enum AccelerationHostPolicy {
 /// Permit a single display listener on this host address. Only HTTP
 /// permits the viewer to exchange clipboard text and receive guest audio.
 #[cfg(unix)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GuiListenerHostPolicy {
     Http(SocketAddr),
-    Vnc(SocketAddr),
+    Vnc {
+        address: SocketAddr,
+        password_file: Option<FileReadHostPolicy>,
+    },
 }
 
 /// Read one caller-selected file. Only shared paths and directory

@@ -13,6 +13,8 @@ mod image;
 mod machine;
 #[cfg(unix)]
 mod network;
+#[cfg(any(unix, test))]
+mod secret;
 
 #[doc(hidden)]
 pub use cli::CliFailure;

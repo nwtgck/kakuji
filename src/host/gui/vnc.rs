@@ -5,22 +5,27 @@ mod updates;
 use std::io::{self, Read};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
+use zeroize::Zeroizing;
 
 use super::bridge::{GuiChannel, PACKET_CAPACITY};
-use super::rfb::{MAX_RFB_INPUT, RfbClient, RfbEvent};
+use super::rfb::{MAX_RFB_INPUT, RfbClient, RfbEvent, VncPassword};
 use super::scene::{MAX_COMMAND_BATCH, Scene};
 use super::session::{DisplayEvent, DisplaySession};
 use super::{REQUEST_TIMEOUT, VNC_HEIGHT, VNC_WIDTH, retry, write_pending};
+use crate::secret::Secret;
 use updates::Updates;
+
+const PASSWORD_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(super) fn run(
     listener: TcpListener,
     mut channel: GuiChannel,
     stop: &AtomicBool,
+    password: Option<&VncPassword>,
 ) -> io::Result<()> {
     let mut display = DisplaySession::default();
     let mut handshake = None;
@@ -31,17 +36,17 @@ pub(super) fn run(
         // A probe or an incomplete handshake must not take over the display.
         // Keep at most one incoming candidate alongside the current viewer.
         if let Some(stream) = crate::host::tcp::accept(&listener)? {
-            handshake = Some((Peer::new(stream), Instant::now() + REQUEST_TIMEOUT));
+            handshake = Some(PendingViewer::new(stream, password));
         }
-        if let Some((mut peer, deadline)) = handshake.take()
-            && Instant::now() < deadline
+        if let Some(mut pending) = handshake.take()
+            && Instant::now() < pending.deadline
         {
-            match peer.handshake() {
+            match pending.handshake() {
                 Ok(true) => {
                     display.attach();
-                    viewer = Some(Viewer::new(peer));
+                    viewer = Some(Viewer::new(pending.peer));
                 }
-                Ok(false) => handshake = Some((peer, deadline)),
+                Ok(false) => handshake = Some(pending),
                 Err(_) => {}
             }
         }
@@ -106,8 +111,8 @@ pub(super) fn run(
             PollFd::new(&listener, PollFlags::empty()),
         ];
         let mut n = 2;
-        if let Some((peer, _)) = &handshake {
-            fds[n] = peer.poll_fd(true);
+        if let Some(pending) = &handshake {
+            fds[n] = pending.peer.poll_fd(!pending.peer.protocol.rejected());
             n += 1;
         }
         if let Some(active) = &viewer
@@ -129,18 +134,18 @@ pub(super) fn run(
     Ok(())
 }
 
-struct Peer {
+struct Peer<'password> {
     stream: TcpStream,
-    protocol: RfbClient,
+    protocol: RfbClient<'password>,
     input: Vec<u8>,
     output: Vec<u8>,
     sent: usize,
 }
 
-impl Peer {
-    fn new(stream: TcpStream) -> Self {
+impl<'password> Peer<'password> {
+    fn new(stream: TcpStream, password: Option<&'password VncPassword>) -> Self {
         let mut output = Vec::new();
-        let protocol = RfbClient::new(&mut output);
+        let protocol = RfbClient::new(&mut output, password);
         Self {
             stream,
             protocol,
@@ -165,23 +170,8 @@ impl Peer {
         write_pending(&mut self.stream, &mut self.output, &mut self.sent)
     }
 
-    fn handshake(&mut self) -> io::Result<bool> {
-        let ready = self.receive(|event| match event {
-            RfbEvent::Ready => Ok(true),
-            RfbEvent::Request { .. } | RfbEvent::Keys(_) | RfbEvent::Pointer { .. } => {
-                Err(io::ErrorKind::InvalidData.into())
-            }
-        })?;
-        self.flush()?;
-        Ok(ready)
-    }
-
-    // Consume all complete messages from a bounded read. Keep bytes after
-    // ClientInit for the viewer in case the first request was pipelined.
-    fn receive(
-        &mut self,
-        mut process: impl FnMut(RfbEvent) -> io::Result<bool>,
-    ) -> io::Result<bool> {
+    // Consume all complete messages from a bounded read.
+    fn receive(&mut self, mut process: impl FnMut(RfbEvent) -> io::Result<()>) -> io::Result<()> {
         let mut buf = [0; 1024];
         let limit = buf.len().min(MAX_RFB_INPUT - self.input.len());
         if limit == 0 {
@@ -194,7 +184,6 @@ impl Peer {
             Err(e) => return Err(e),
         }
         let mut offset = 0;
-        let mut ready = false;
         while offset < self.input.len() {
             let (n, event) = self
                 .protocol
@@ -203,26 +192,92 @@ impl Peer {
                 break;
             }
             offset += n;
-            if let Some(event) = event
-                && process(event)?
-            {
-                ready = true;
-                break;
+            if let Some(event) = event {
+                process(event)?;
             }
         }
         self.input.drain(..offset);
-        Ok(ready)
+        Ok(())
     }
 }
 
-struct Viewer {
-    peer: Peer,
+// Longest possible client handshake: version, security choice, VNC response,
+// ClientInit. Keep the response out of the viewer's reusable input buffer.
+const MAX_HANDSHAKE: usize = 12 + 1 + 16 + 1;
+
+struct PendingViewer<'password> {
+    peer: Peer<'password>,
+    deadline: Instant,
+    handshake_bytes: Secret<Zeroizing<[u8; MAX_HANDSHAKE]>>,
+    received: usize,
+    consumed: usize,
+}
+
+impl<'password> PendingViewer<'password> {
+    fn new(stream: TcpStream, password: Option<&'password VncPassword>) -> Self {
+        // Allow time to enter a password, without extending the deadline on
+        // every partial read or delaying input from the current viewer.
+        let timeout = match password {
+            Some(_) => PASSWORD_TIMEOUT,
+            None => REQUEST_TIMEOUT,
+        };
+        Self {
+            peer: Peer::new(stream, password),
+            deadline: Instant::now() + timeout,
+            handshake_bytes: Secret::new(Zeroizing::new([0; MAX_HANDSHAKE])),
+            received: 0,
+            consumed: 0,
+        }
+    }
+
+    fn handshake(&mut self) -> io::Result<bool> {
+        let peer = &mut self.peer;
+        if !peer.protocol.rejected() {
+            let buf = self.handshake_bytes.expose_secret_mut();
+            match peer.stream.read(&mut buf[self.received..]) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => self.received += n,
+                Err(e) if retry(&e) => {}
+                Err(e) => return Err(e),
+            }
+            while self.consumed < self.received {
+                let (n, event) = peer
+                    .protocol
+                    .consume(&buf[self.consumed..self.received], &mut peer.output)?;
+                if n == 0 {
+                    break;
+                }
+                self.consumed += n;
+                match event {
+                    Some(RfbEvent::Ready) => {
+                        // The first request may have arrived with ClientInit.
+                        peer.input
+                            .extend_from_slice(&buf[self.consumed..self.received]);
+                        peer.flush()?;
+                        return Ok(true);
+                    }
+                    Some(_) => return Err(io::ErrorKind::InvalidData.into()),
+                    None => {}
+                }
+            }
+        }
+        peer.flush()?;
+        // Deliver SecurityResult even if the socket accepts a partial write.
+        if peer.protocol.rejected() && peer.output.is_empty() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(false)
+    }
+}
+
+struct Viewer<'password> {
+    peer: Peer<'password>,
     scene: Scene,
     updates: Updates,
 }
 
-impl Viewer {
-    fn new(peer: Peer) -> Self {
+impl<'password> Viewer<'password> {
+    fn new(peer: Peer<'password>) -> Self {
         Self {
             peer,
             scene: Scene::new(VNC_WIDTH, VNC_HEIGHT),
@@ -256,9 +311,8 @@ impl Viewer {
             if commands.len() > MAX_COMMAND_BATCH {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            Ok(false)
-        })?;
-        Ok(())
+            Ok(())
+        })
     }
 
     fn update(&mut self) -> io::Result<()> {

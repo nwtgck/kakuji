@@ -1,4 +1,6 @@
-use super::{MAX_RFB_INPUT, PixelFormat, Rect, RfbClient, RfbEvent, VNC_HEIGHT, VNC_WIDTH};
+use super::{
+    MAX_RFB_INPUT, PixelFormat, Rect, RfbClient, RfbEvent, VNC_HEIGHT, VNC_WIDTH, VncPassword,
+};
 use std::io;
 
 const BANNER: &[u8] = b"RFB 003.008\n";
@@ -15,9 +17,9 @@ const SERVER_INIT: &[u8] = &[
     b'j', b'i',
 ];
 
-fn connected() -> RfbClient {
+fn connected() -> RfbClient<'static> {
     let mut out = vec![];
-    let mut client = RfbClient::new(&mut out);
+    let mut client = RfbClient::new(&mut out, None);
     assert_eq!(client.consume(BANNER, &mut out).unwrap(), (12, None));
     assert_eq!(client.consume(&[1], &mut out).unwrap(), (1, None));
     assert_eq!(
@@ -44,7 +46,7 @@ fn none_security_uses_the_negotiated_version() {
         (b"RFB 003.008\n", true, true),
     ] {
         let mut out = vec![];
-        let mut client = RfbClient::new(&mut out);
+        let mut client = RfbClient::new(&mut out, None);
         assert_eq!(out, BANNER);
         out.clear();
         for prefix in 0..12 {
@@ -77,17 +79,69 @@ fn none_security_uses_the_negotiated_version() {
 }
 
 #[test]
+fn password_mode_requires_vnc_authentication_in_every_version() {
+    let password = VncPassword::new(b"test").unwrap();
+    for version in [b"RFB 003.003\n", b"RFB 003.007\n", b"RFB 003.008\n"] {
+        let mut out = vec![];
+        let mut client = RfbClient::new(&mut out, Some(&password));
+        out.clear();
+        assert_eq!(client.consume(version, &mut out).unwrap(), (12, None));
+        if version == b"RFB 003.003\n" {
+            assert_eq!(out.len(), 4 + 16);
+            assert_eq!(&out[..4], &2_u32.to_be_bytes());
+        } else {
+            assert_eq!(out, [1, 2]);
+            out.clear();
+            assert_eq!(client.consume(&[2], &mut out).unwrap(), (1, None));
+            assert_eq!(out.len(), 16);
+        }
+        out.clear();
+        for prefix in 0..16 {
+            assert_eq!(
+                client.consume(&[0; 16][..prefix], &mut out).unwrap(),
+                (0, None)
+            );
+            assert!(out.is_empty());
+        }
+        // A response followed immediately by ClientInit cannot open a
+        // session after authentication failed.
+        assert_eq!(client.consume(&[0; 17], &mut out).unwrap(), (16, None));
+        assert!(client.rejected());
+        assert_eq!(client.consume(&[0], &mut out).unwrap(), (0, None));
+        assert_eq!(&out[..4], &1_u32.to_be_bytes());
+        if version == b"RFB 003.008\n" {
+            assert_eq!(&out[4..8], &21_u32.to_be_bytes());
+            assert_eq!(&out[8..], b"Authentication failed");
+        } else {
+            assert_eq!(out.len(), 4);
+        }
+    }
+}
+
+#[test]
+fn password_mode_never_offers_none() {
+    let password = VncPassword::new(b"test").unwrap();
+    for version in [b"RFB 003.007\n", b"RFB 003.008\n"] {
+        let mut out = vec![];
+        let mut client = RfbClient::new(&mut out, Some(&password));
+        client.consume(version, &mut out).unwrap();
+        assert_eq!(&out[12..], &[1, 2]);
+        assert!(client.consume(&[1], &mut out).is_err());
+    }
+}
+
+#[test]
 fn rejects_bad_envelopes_and_unoffered_security() {
     for bytes in [b"RFB 003.0A8\n", b"bad 003.008\n", b"RFB 003.008\r"] {
         let mut out = vec![];
-        let mut client = RfbClient::new(&mut out);
+        let mut client = RfbClient::new(&mut out, None);
         assert_eq!(
             client.consume(bytes, &mut out).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
     }
     let mut out = vec![];
-    let mut client = RfbClient::new(&mut out);
+    let mut client = RfbClient::new(&mut out, None);
     client.consume(BANNER, &mut out).unwrap();
     assert!(client.consume(&[2], &mut out).is_err());
     let mut client = connected();
@@ -115,7 +169,7 @@ fn every_fragment_size_including_pipelined_handshake() {
     .concat();
     for chunk in 1..=bytes.len() {
         let mut out = vec![];
-        let mut client = RfbClient::new(&mut out);
+        let mut client = RfbClient::new(&mut out, None);
         let mut buffered = vec![];
         let mut events = vec![];
         for piece in bytes.chunks(chunk) {

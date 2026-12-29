@@ -2,6 +2,7 @@ use crate::host::{HostError, HostResult, policy::GuiListenerHostPolicy};
 mod audio;
 pub(crate) mod bridge;
 mod http;
+mod password_file;
 mod rfb;
 mod scene;
 mod session;
@@ -25,6 +26,7 @@ use rustix::io::Errno;
 
 use self::bridge::{GuiChannel, MAX_PAYLOAD, PACKET_CAPACITY};
 use self::http::{MAX_HEADER, Response, Route, ViewerTag, WebSocketRoute, header_end, route};
+use self::rfb::VncPassword;
 use self::session::{DisplayEvent, DisplaySession};
 use self::websocket::{ClientAction, ClientDecoder, RecordEncoder};
 
@@ -58,7 +60,28 @@ impl FromStr for GuiAddress {
 
 enum Transport {
     Http(UnixDatagram),
-    Vnc,
+    Vnc(Option<VncPassword>),
+}
+
+// The launcher consumes the read grant once, before starting any helpers.
+// Only the listener grant is needed later. Neither the password nor its path
+// is part of GuiWorker or the guest display protocol.
+pub(crate) struct PreparedGui {
+    gui_host_policy: GuiListenerHostPolicy,
+    password: Option<VncPassword>,
+}
+
+pub(crate) fn prepare(mut gui_host_policy: GuiListenerHostPolicy) -> HostResult<PreparedGui> {
+    let password = match &mut gui_host_policy {
+        GuiListenerHostPolicy::Http(_) => None,
+        GuiListenerHostPolicy::Vnc { password_file, .. } => {
+            password_file.take().map(password_file::read).transpose()?
+        }
+    };
+    Ok(PreparedGui {
+        gui_host_policy,
+        password,
+    })
 }
 
 pub(super) struct GuiListener {
@@ -73,10 +96,14 @@ pub(super) struct GuiWorker {
 }
 
 impl GuiListener {
-    pub(super) fn bind(gui_host_policy: GuiListenerHostPolicy) -> HostResult<(Self, GuiWorker)> {
+    pub(super) fn bind(gui: PreparedGui) -> HostResult<(Self, GuiWorker)> {
+        let PreparedGui {
+            gui_host_policy,
+            password,
+        } = gui;
         let (name, address) = match gui_host_policy {
             GuiListenerHostPolicy::Http(address) => ("GUI", address),
-            GuiListenerHostPolicy::Vnc(address) => ("VNC", address),
+            GuiListenerHostPolicy::Vnc { address, .. } => ("VNC", address),
         };
         let tcp = TcpListener::bind(address).map_err(|e| {
             HostError::Io(e).context(format!("Opening {name} listener on {address}"))
@@ -93,7 +120,7 @@ impl GuiListener {
                 audio.set_nonblocking(true)?;
                 (Transport::Http(audio), Some(source))
             }
-            GuiListenerHostPolicy::Vnc(_) => (Transport::Vnc, None),
+            GuiListenerHostPolicy::Vnc { .. } => (Transport::Vnc(password), None),
         };
         Ok((
             Self {
@@ -120,7 +147,7 @@ impl GuiListener {
         }
         let announcement = match self.transport {
             Transport::Http(_) => format!("GUI at http://{url_address}/"),
-            Transport::Vnc => format!("VNC at {url_address}"),
+            Transport::Vnc(_) => format!("VNC at {url_address}"),
         };
         let stopped = Arc::new(AtomicBool::new(false));
         let stop = stopped.clone();
@@ -138,7 +165,9 @@ impl GuiListener {
                         display: DisplaySession::default(),
                     }
                     .run(&stop),
-                    Transport::Vnc => vnc::run(self.tcp, self.channel, &stop),
+                    Transport::Vnc(password) => {
+                        vnc::run(self.tcp, self.channel, &stop, password.as_ref())
+                    }
                 };
                 if let Err(error) = result
                     && !matches!(
@@ -607,8 +636,9 @@ mod tests {
 
     #[test]
     fn listener_serves_ui_and_relays_the_same_origin_viewer() -> anyhow::Result<()> {
-        let (listener, worker) =
-            GuiListener::bind(GuiListenerHostPolicy::Http("127.0.0.1:0".parse()?))?;
+        let (listener, worker) = GuiListener::bind(prepare(GuiListenerHostPolicy::Http(
+            "127.0.0.1:0".parse()?,
+        ))?)?;
         let mut guest = worker.display;
         let address = listener.tcp.local_addr()?;
         assert!(address.ip().is_loopback());
@@ -729,8 +759,9 @@ mod tests {
 
     #[test]
     fn simultaneous_upgrades_leave_the_last_accepted_viewer_in_control() -> anyhow::Result<()> {
-        let (listener, _worker) =
-            GuiListener::bind(GuiListenerHostPolicy::Http("127.0.0.1:0".parse()?))?;
+        let (listener, _worker) = GuiListener::bind(prepare(GuiListenerHostPolicy::Http(
+            "127.0.0.1:0".parse()?,
+        ))?)?;
         let channel = listener.channel;
         let address = listener.tcp.local_addr()?;
         let mut server = Server {
@@ -773,8 +804,9 @@ mod tests {
 
     #[test]
     fn slow_viewer_stops_guest_reads_until_output_drains() -> anyhow::Result<()> {
-        let (listener, worker) =
-            GuiListener::bind(GuiListenerHostPolicy::Http("127.0.0.1:0".parse()?))?;
+        let (listener, worker) = GuiListener::bind(prepare(GuiListenerHostPolicy::Http(
+            "127.0.0.1:0".parse()?,
+        ))?)?;
         let mut guest = worker.display;
         let mut channel = listener.channel;
         let address = listener.tcp.local_addr()?;

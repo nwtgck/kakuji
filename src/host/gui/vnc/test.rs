@@ -1,6 +1,6 @@
 use super::super::bridge::{GuiChannel, PACKET_CAPACITY, Packet};
 use super::super::scene::Rect;
-use super::super::{GuiListener, VNC_HEIGHT, VNC_WIDTH};
+use super::super::{GuiListener, PreparedGui, VNC_HEIGHT, VNC_WIDTH, VncPassword};
 use super::updates::Updates;
 use super::{Peer, Viewer};
 use crate::host::policy::GuiListenerHostPolicy;
@@ -64,7 +64,11 @@ fn expect(guest: &mut GuiChannel, expected: Packet<'_>) -> anyhow::Result<()> {
 
 #[test]
 fn takeover_waits_for_client_init_and_resets_the_display_without_audio() -> anyhow::Result<()> {
-    let (listener, worker) = GuiListener::bind(GuiListenerHostPolicy::Vnc("127.0.0.1:0".parse()?))?;
+    let (listener, worker) =
+        GuiListener::bind(super::super::prepare(GuiListenerHostPolicy::Vnc {
+            address: "127.0.0.1:0".parse()?,
+            password_file: None,
+        })?)?;
     let address = listener.tcp.local_addr()?;
     assert!(address.ip().is_loopback());
     assert!(worker.playback.is_none());
@@ -98,14 +102,98 @@ fn takeover_waits_for_client_init_and_resets_the_display_without_audio() -> anyh
     Ok(())
 }
 
-fn viewer() -> anyhow::Result<(Viewer, TcpStream)> {
+fn viewer() -> anyhow::Result<(Viewer<'static>, TcpStream)> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let client = TcpStream::connect(listener.local_addr()?)?;
     let server = listener.accept()?.0;
     server.set_nonblocking(true)?;
-    let mut peer = Peer::new(server);
+    let mut peer = Peer::new(server, None);
     peer.output.clear();
     Ok((Viewer::new(peer), client))
+}
+
+fn challenge(address: SocketAddr, version: &[u8; 12]) -> anyhow::Result<(TcpStream, [u8; 16])> {
+    let mut stream = connect(address)?;
+    stream.write_all(version)?;
+    if version == b"RFB 003.003\n" {
+        let mut security = [0; 4];
+        stream.read_exact(&mut security)?;
+        assert_eq!(security, 2_u32.to_be_bytes());
+    } else {
+        let mut security = [0; 2];
+        stream.read_exact(&mut security)?;
+        assert_eq!(security, [1, 2]);
+        stream.write_all(&[2])?;
+    }
+    let mut nonce = [0; 16];
+    stream.read_exact(&mut nonce)?;
+    Ok((stream, nonce))
+}
+
+#[test]
+fn only_an_authenticated_and_initialized_viewer_can_take_over() -> anyhow::Result<()> {
+    use des::cipher::{BlockEncrypt, KeyInit};
+
+    let (listener, worker) = GuiListener::bind(PreparedGui {
+        gui_host_policy: GuiListenerHostPolicy::Vnc {
+            address: "127.0.0.1:0".parse()?,
+            password_file: None,
+        },
+        password: Some(VncPassword::new(b"test")?),
+    })?;
+    let address = listener.tcp.local_addr()?;
+    let mut guest = worker.display;
+    let _server = listener.serve()?;
+    // VNC key bytes for the public "test" fixture.
+    let cipher = des::Des::new(&[0x2e, 0xa6, 0xce, 0x2e, 0, 0, 0, 0].into());
+    let mut active: Option<TcpStream> = None;
+    for (session, version) in [
+        (1, b"RFB 003.003\n"),
+        (2, b"RFB 003.007\n"),
+        (3, b"RFB 003.008\n"),
+    ] {
+        let (mut next, mut response) = challenge(address, version)?;
+        for block in response.as_chunks_mut::<8>().0 {
+            cipher.encrypt_block(block.into());
+        }
+        next.write_all(&response)?;
+        let mut result = [0; 4];
+        next.read_exact(&mut result)?;
+        assert_eq!(result, [0; 4]);
+        if let Some(first) = &mut active {
+            first.write_all(REQUEST)?;
+            pixel(first)?;
+        }
+        next.write_all(&[&[1], REQUEST].concat())?;
+        let mut init = [0; 30];
+        next.read_exact(&mut init)?;
+        assert_eq!(&init[24..], b"Kakuji");
+        pixel(&mut next)?;
+        if active.is_some() {
+            expect(&mut guest, Packet::Close(session - 1))?;
+        }
+        expect(&mut guest, Packet::Open(session))?;
+
+        let (mut pending, previous) = challenge(address, b"RFB 003.008\n")?;
+        pending.write_all(&[0; 7])?;
+        next.write_all(REQUEST)?;
+        pixel(&mut next)?;
+        drop(pending);
+        let (mut denied, fresh) = challenge(address, b"RFB 003.008\n")?;
+        assert_ne!(previous, fresh);
+        denied.write_all(&[0; 17])?;
+        let mut failure = [0; 29];
+        denied.read_exact(&mut failure)?;
+        assert_eq!(&failure[..4], &1_u32.to_be_bytes());
+        assert_eq!(&failure[8..], b"Authentication failed");
+        assert_eq!(denied.read(&mut [0])?, 0);
+        next.write_all(REQUEST)?;
+        pixel(&mut next)?;
+        active = Some(next);
+    }
+    drop(active);
+    expect(&mut guest, Packet::Close(3))?;
+    Ok(())
 }
 
 #[test]

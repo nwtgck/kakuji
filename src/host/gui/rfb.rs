@@ -1,6 +1,7 @@
 //! RFB 3.3 / 3.7 / 3.8, RFC 6143. One state machine per TCP client.
-//! This transport offers None only. The listener owns the binding policy.
+//! The listener chooses either None or VNC Authentication for all viewers.
 //! No access to host input devices or the host clipboard is needed here.
+mod auth;
 mod keyboard;
 mod pixels;
 
@@ -8,6 +9,8 @@ use std::io;
 
 use super::scene::Rect;
 use super::{VNC_HEIGHT, VNC_WIDTH};
+use auth::VncChallenge;
+pub(super) use auth::VncPassword;
 use keyboard::{KeyEvents, Keyboard};
 use pixels::PixelFormat;
 
@@ -32,34 +35,103 @@ pub(super) enum RfbEvent {
     },
 }
 
-#[derive(Clone, Copy)]
-enum Phase {
-    Version,
-    Security { result: bool },
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum RfbVersion {
+    V3_3,
+    V3_7,
+    V3_8,
+}
+
+impl RfbVersion {
+    fn parse(version: &[u8; 12]) -> io::Result<Self> {
+        match version {
+            b"RFB 003.007\n" => Ok(Self::V3_7),
+            b"RFB 003.008\n" => Ok(Self::V3_8),
+            // Section 7.1.1 assigns unknown minor versions the 3.3 handshake.
+            _ if version.starts_with(b"RFB 003.")
+                && version[8..11].iter().all(u8::is_ascii_digit)
+                && version[11] == b'\n' =>
+            {
+                Ok(Self::V3_3)
+            }
+            _ => Err(invalid("Invalid RFB version")),
+        }
+    }
+}
+
+fn security_type(password: Option<&VncPassword>) -> u8 {
+    match password {
+        None => 1,    // None
+        Some(_) => 2, // VNC Authentication
+    }
+}
+
+enum Phase<'password> {
+    Version(Option<&'password VncPassword>),
+    Security {
+        version: RfbVersion,
+        password: Option<&'password VncPassword>,
+    },
+    Authentication {
+        version: RfbVersion,
+        password: &'password VncPassword,
+        challenge: VncChallenge,
+    },
+    Rejected,
     ClientInit,
     Message,
-    Encodings { left: usize, cursor: bool },
+    Encodings {
+        left: usize,
+        cursor: bool,
+    },
     DiscardText(usize),
 }
 
-pub(super) struct RfbClient {
-    phase: Phase,
+impl<'password> Phase<'password> {
+    fn authenticate(
+        version: RfbVersion,
+        password: Option<&'password VncPassword>,
+        out: &mut Vec<u8>,
+    ) -> io::Result<Self> {
+        match password {
+            Some(password) => Ok(Self::Authentication {
+                version,
+                password,
+                challenge: VncChallenge::send(out)?,
+            }),
+            None => {
+                // With None the SecurityResult word exists only in 3.8.
+                if version == RfbVersion::V3_8 {
+                    out.extend_from_slice(&0_u32.to_be_bytes());
+                }
+                Ok(Self::ClientInit)
+            }
+        }
+    }
+}
+
+pub(super) struct RfbClient<'password> {
+    phase: Phase<'password>,
     format: PixelFormat,
     keyboard: Keyboard,
     buttons: u8,
     cursor_pending: bool,
 }
 
-impl RfbClient {
-    pub(super) fn new(out: &mut Vec<u8>) -> Self {
+impl<'password> RfbClient<'password> {
+    pub(super) fn new(out: &mut Vec<u8>, password: Option<&'password VncPassword>) -> Self {
         out.extend_from_slice(b"RFB 003.008\n");
         Self {
-            phase: Phase::Version,
+            phase: Phase::Version(password),
             format: PixelFormat::DEFAULT,
             keyboard: Keyboard::default(),
             buttons: 0,
             cursor_pending: false,
         }
+    }
+
+    pub(super) fn rejected(&self) -> bool {
+        matches!(self.phase, Phase::Rejected)
     }
 
     // Return the consumed prefix, leaving any incomplete fixed-size field for
@@ -74,40 +146,54 @@ impl RfbClient {
             return Ok((0, None));
         };
         let consumed = match self.phase {
-            Phase::Version => {
+            Phase::Version(password) => {
                 let Some(version) = bytes.first_chunk::<12>() else {
                     return Ok((0, None));
                 };
+                let version = RfbVersion::parse(version)?;
+                let security = security_type(password);
                 self.phase = match version {
-                    b"RFB 003.007\n" | b"RFB 003.008\n" => {
-                        out.extend_from_slice(&[1, 1]); // one security type, None
-                        Phase::Security {
-                            result: version == b"RFB 003.008\n",
-                        }
+                    RfbVersion::V3_7 | RfbVersion::V3_8 => {
+                        out.extend_from_slice(&[1, security]);
+                        Phase::Security { version, password }
                     }
-                    // Section 7.1.1 assigns unknown minor versions the 3.3 handshake.
-                    _ if version.starts_with(b"RFB 003.")
-                        && version[8..11].iter().all(u8::is_ascii_digit)
-                        && version[11] == b'\n' =>
-                    {
-                        out.extend_from_slice(&1_u32.to_be_bytes());
-                        Phase::ClientInit
+                    RfbVersion::V3_3 => {
+                        out.extend_from_slice(&u32::from(security).to_be_bytes());
+                        Phase::authenticate(version, password, out)?
                     }
-                    _ => return Err(invalid("Invalid RFB version")),
                 };
                 12
             }
-            Phase::Security { result } => {
-                if first != 1 {
+            Phase::Security { version, password } => {
+                if first != security_type(password) {
                     return Err(invalid("Unsupported RFB security type"));
                 }
-                // With None the SecurityResult word exists only in 3.8.
-                if result {
-                    out.extend_from_slice(&0_u32.to_be_bytes());
-                }
-                self.phase = Phase::ClientInit;
+                self.phase = Phase::authenticate(version, password, out)?;
                 1
             }
+            Phase::Authentication {
+                version,
+                password,
+                ref challenge,
+            } => {
+                let Some(response) = bytes.first_chunk::<16>() else {
+                    return Ok((0, None));
+                };
+                if challenge.verify(password, response) {
+                    out.extend_from_slice(&0_u32.to_be_bytes());
+                    self.phase = Phase::ClientInit;
+                } else {
+                    out.extend_from_slice(&1_u32.to_be_bytes());
+                    if version == RfbVersion::V3_8 {
+                        let reason = b"Authentication failed";
+                        out.extend_from_slice(&(reason.len() as u32).to_be_bytes());
+                        out.extend_from_slice(reason);
+                    }
+                    self.phase = Phase::Rejected;
+                }
+                16
+            }
+            Phase::Rejected => return Ok((0, None)),
             Phase::ClientInit => {
                 // The shared flag cannot displace a viewer. Ownership is decided
                 // by the session, independently of any client-provided flag.
