@@ -110,9 +110,10 @@ It checks the names and digests against the resulting bundle.
 
 On tag pushes, the publication job downloads the eight release assets by
 ID, checks them against the signed list, and verifies the tag still points
-to the build commit. The release links to the attestation above the
-[GitHub-generated notes](https://cli.github.com/manual/gh_release_create).
-Exact `vX.Y.Z` tags publish immediately and suffixed tags create drafts.
+to the build commit. Exact `vX.Y.Z` tags publish immediately with
+[release notes](../../scripts/README.md#publish-and-correct-notes) from
+`CHANGELOG.md` and a Build Attestation link. Suffixed tags create drafts
+with just the link. Later corrections to the notes preserve that link.
 Earlier job results may be reused within a run when the commit and inputs
 match. If required artifacts expire, run the full build again. Review any
 existing draft or partial upload before retrying publication.

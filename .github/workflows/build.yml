@@ -127,6 +127,8 @@ jobs:
             -e CARGO_TARGET_DIR=/scratch/license-target -e CARGO_BUILD_BUILD_DIR=/scratch/license-build \
             ubuntu:24.04 bash -euo pipefail -s <<'OFFLINE'
 
+              python3 -B -m unittest discover -s scripts/tests
+
               # Always require a clean review before publishing any artifacts.
               cargo test --manifest-path tools/check-licenses/Cargo.toml --frozen
               cargo run --manifest-path tools/check-licenses/Cargo.toml --frozen -- --strict
@@ -1042,9 +1044,57 @@ jobs:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [integrity, attest]
     runs-on: ubuntu-24.04
+    outputs:
+      sync-history: ${{ steps.publish.outputs.sync-history }}
     permissions:
       contents: write
+    # Serialize publication with corrections to the text of older releases.
+    concurrency:
+      group: kakuji-release-notes
+      queue: max
     steps:
+      - name: Check out the tagged release notes and renderer
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          path: tagged
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /CHANGELOG.md
+            /scripts/
+      - name: Fetch the current changelog when available
+        if: github.repository == 'nwtgck/kakuji'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # The first release can be tagged before develop has a CHANGELOG.md.
+          blob=$(gh api 'repos/{owner}/{repo}/contents?ref=develop' --jq '.[] | select(.name == "CHANGELOG.md") | .sha')
+          if [[ -n "$blob" ]]; then
+            [[ "$blob" =~ ^[0-9a-f]{40}$ ]]
+            gh api -H 'Accept: application/vnd.github.raw+json' "repos/{owner}/{repo}/git/blobs/$blob" > canonical.md
+          fi
+      - name: Fetch the release-note renderer image
+        run: docker pull ubuntu:24.04
+      - name: '[OFFLINE] Render release notes at the tagged commit'
+        shell: bash
+        env:
+          ATTESTATION_URL: ${{ needs.attest.outputs.url }}
+        run: |
+          docker run --rm -i --pull=never --network none --read-only \
+            --cap-drop=ALL --security-opt=no-new-privileges:true --user "$(id -u):$(id -g)" \
+            -v /usr:/usr:ro -v "$PWD:/input:ro" -w /input \
+            -e GITHUB_REPOSITORY -e GITHUB_REF_NAME -e ATTESTATION_URL \
+            ubuntu:24.04 bash -eu -s > release-notes.md <<'OFFLINE'
+
+              args=()
+              if [[ -f canonical.md ]]; then args+=(--canonical canonical.md); fi
+              python3 -B tagged/scripts/plan_release_notes.py --repository "$GITHUB_REPOSITORY" \
+                --changelog tagged/CHANGELOG.md publish --tag "$GITHUB_REF_NAME" \
+                --attestation-url "$ATTESTATION_URL" "${args[@]}"
+
+          OFFLINE
       - uses: actions/download-artifact@v8.0.2
         with:
           artifact-ids: ${{ needs.integrity.outputs.asset-ids || 'missing-id' }}
@@ -1070,6 +1120,7 @@ jobs:
           cd dist
           sha256sum --strict --check ../assets.sha256
       - name: Publish exact version tags and keep suffixed tags as drafts
+        id: publish
         working-directory: dist
         shell: bash
         env:
@@ -1098,5 +1149,18 @@ jobs:
             echo "The release tag no longer points to the signed commit." >&2
             exit 1
           fi
-          gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes \
-            --notes "[Build Attestation]($ATTESTATION_URL)" "${options[@]}" "${assets[@]}"
+          [[ $(tail -n 1 ../release-notes.md) =~ ^\[attestation(-[1-9][0-9]*)?\]:\ "$ATTESTATION_URL"$ ]]
+          gh release create "$TAG" --verify-tag --title "$TAG" --notes-file ../release-notes.md \
+            "${options[@]}" "${assets[@]}"
+          # A draft or the first tag before develop has a changelog has no history to sync.
+          if [[ ${#options[@]} == 0 && -f ../canonical.md ]]; then
+            echo 'sync-history=true' >> "$GITHUB_OUTPUT"
+          fi
+
+  sync-history:
+    name: Reconcile published notes with develop
+    needs: release
+    if: needs.release.outputs.sync-history == 'true'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/sync-release-notes.yml
