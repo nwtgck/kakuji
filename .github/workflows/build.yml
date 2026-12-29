@@ -13,15 +13,19 @@ env:
   RUSTUP_TOOLCHAIN: '1.100.1'
 
 jobs:
+  verify-lockfile:
+    uses: ./.github/workflows/verify-lockfile.yml
+
   guest:
     name: Build the Linux ARM64 guest
+    needs: verify-lockfile
     runs-on: ubuntu-24.04-arm
     outputs:
       toolchain: ${{ steps.tools.outputs.toolchain }}
       inventory: ${{ steps.inventory.outputs.sha256 }}
       metadata-id: ${{ steps.metadata.outputs.artifact-id }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - name: Fetch Rust dependencies and identify the pinned Linux revision
@@ -32,7 +36,7 @@ jobs:
       - name: Cache the Linux Git pack
         id: linux-cache
         if: github.event_name == 'push' && github.ref_type == 'branch'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache@v6.1.0
         with:
           path: ${{ runner.temp }}/linux.pack
           key: linux-pack-v1-${{ steps.linux.outputs.revision }}
@@ -66,7 +70,7 @@ jobs:
           fi
       # Match MINGW_W64_VERSION in LLVM-MinGW's build-mingw-w64.sh.
       - name: Fetch the Windows runtime sources and redistribution notices
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           repository: mingw-w64/mingw-w64
           ref: 6bbf64ca2c67b4571e8bd46024f6cdfe2f9c4875
@@ -84,7 +88,7 @@ jobs:
       # Always let Cargo and npm populate a fresh source tree from the lockfiles.
       - name: Cache dependency downloads
         if: github.event_name == 'push' && github.ref_type == 'branch'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache@v6.1.0
         with:
           path: |
             ${{ runner.temp }}/kakuji/cargo/registry/cache
@@ -209,7 +213,7 @@ jobs:
               tar -C "$notices" -czf /scratch/licenses.tar.gz LICENSE LICENSES REVISIONS
 
           OFFLINE
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/upload-artifact@v7.0.2
         with:
           path: ${{ runner.temp }}/kakuji/licenses.tar.gz
           archive: false
@@ -224,7 +228,8 @@ jobs:
           # translator compile shared Rust modules outside their own crates.
           {
             echo "$GITHUB_REF"
-            git ls-tree HEAD -- .cargo .github/workflows/build.yml kernel guest tools/kernel-build \
+            git ls-tree HEAD -- .cargo .github/workflows/build.yml .github/workflows/actions.lock \
+              kernel guest tools/kernel-build \
               src/machine src/diagnostic src/control/bridge src/framed.rs src/guest \
               src/host/egress src/host/gui/bridge.rs src/host/tcp.rs
             # The container uses the runner's /usr and Rust toolchain.
@@ -234,7 +239,7 @@ jobs:
       - name: Cache the Linux ARM64 guest and smoke image
         if: github.event_name == 'push' && github.ref_type == 'branch'
         id: guest-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache@v6.1.0
         with:
           path: ${{ runner.temp }}/kakuji/guest
           key: guest-linux-arm64-v2-${{ steps.guest-inputs.outputs.digest }}
@@ -264,7 +269,7 @@ jobs:
       # Allow partial matches only here. ccache checks each compilation again.
       - name: Cache Linux object files
         if: steps.ccache.outcome == 'success'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache@v6.1.0
         with:
           path: ${{ runner.temp }}/kakuji/ccache
           key: ccache-v1-${{ steps.ccache.outputs.scope }}-${{ steps.ccache.outputs.kernel }}
@@ -372,7 +377,7 @@ jobs:
           OFFLINE
           sha256sum "$RUNNER_TEMP/kakuji/metadata/guest.sha256" | awk '{print "sha256=" $1}' >> "$GITHUB_OUTPUT"
       - id: source
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           path: ${{ runner.temp }}/kakuji/kakuji-source-with-linux.tar.gz
           archive: false
@@ -388,13 +393,13 @@ jobs:
           bash tools/release-integrity/report.sh "$dir/kakuji-source-with-linux.tar.gz" \
             "$dir/metadata/REVISIONS" > "$dir/metadata/source.json"
       - id: metadata
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: release-metadata
           path: ${{ runner.temp }}/kakuji/metadata/
           if-no-files-found: error
           retention-days: 7
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: guest
           path: ${{ runner.temp }}/kakuji/guest/
@@ -440,12 +445,12 @@ jobs:
       EXECUTABLE: ${{ matrix.windows && 'kakuji.exe' || 'kakuji' }}
       GUIDE_URL: https://github.com/${{ github.repository }}/blob/${{ github.sha }}/docs/distribution/attestation.md
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - name: Fetch Rust dependencies without the Linux source tree
         run: git submodule update --init --depth 1 -- third-party/graviola third-party/crosvm
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: guest
           path: target/kakuji-artifacts
@@ -458,14 +463,14 @@ jobs:
           bash tools/release-integrity/guest.sh target/kakuji-artifacts > guest.sha256
           actual=$(shasum -a 256 guest.sha256 | cut -d' ' -f1)
           test "$actual" = "$GUEST_SHA256"
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: licenses.tar.gz
           skip-decompress: true
           digest-mismatch: error
       - name: Cache dependency downloads
         if: github.event_name == 'push' && github.ref_type == 'branch'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache@v6.1.0
         with:
           path: |
             ${{ runner.temp }}/kakuji/cargo/registry/cache
@@ -502,13 +507,14 @@ jobs:
             echo "$GITHUB_REF"
             echo "$ImageVersion"
             rustc -vV
-            git ls-tree HEAD -- .cargo .github/workflows/build.yml Cargo.toml Cargo.lock third-party
+            git ls-tree HEAD -- .cargo .github/workflows/build.yml .github/workflows/actions.lock \
+              Cargo.toml Cargo.lock third-party
           } | shasum -a 256 | awk '{print "digest=" $1}' >> "$GITHUB_OUTPUT"
       # Cache only compiled dependencies. Rebuild Kakuji and its build script
       # every time to embed the guest and GUI from this run.
       - name: Cache compiled Rust dependencies
         if: github.event_name == 'push' && github.ref_type == 'branch'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache@v6.1.0
         with:
           path: |
             ${{ runner.temp }}/kakuji/cache/release/build/*
@@ -674,7 +680,7 @@ jobs:
           OFFLINE
       # Upload the actual ZIP before smoke tests, without a second archive.
       - id: zip
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           path: ${{ runner.temp }}/package/${{ matrix.asset }}.zip
           archive: false
@@ -787,7 +793,7 @@ jobs:
         run: |
           bash tools/release-integrity/report.sh "$RUNNER_TEMP/package/$ASSET.zip" \
             "unpacked/$ASSET/REVISIONS" "$BINARY" > result.json
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: platform-${{ matrix.asset }}
           path: result.json
@@ -813,12 +819,12 @@ jobs:
       ASSET: ${{ matrix.asset }}
       ARCH: ${{ matrix.arch }}
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: ${{ matrix.asset }}.zip
           skip-decompress: true
           digest-mismatch: error
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: guest
           path: guest
@@ -888,16 +894,16 @@ jobs:
       subjects-id: ${{ steps.subjects.outputs.artifact-id }}
       subjects-sha256: ${{ steps.collect.outputs.sha256 }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/download-artifact@v8.0.2
         with:
           # An empty filter would download every artifact. Require an ID.
           artifact-ids: ${{ needs.guest.outputs.metadata-id || 'missing-id' }}
           path: metadata
           digest-mismatch: error
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/download-artifact@v8.0.2
         with:
           pattern: platform-*
           path: platforms
@@ -930,21 +936,21 @@ jobs:
           echo "ids=$ids" >> "$GITHUB_OUTPUT"
           sha256sum "$out/subjects.sha256" | awk '{print "sha256=" $1}' >> "$GITHUB_OUTPUT"
       - id: sums
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           path: ${{ runner.temp }}/collector/out/SHA256SUMS
           archive: false
           if-no-files-found: error
           retention-days: 7
       - id: manifest
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           path: ${{ runner.temp }}/collector/out/kakuji-release-integrity.yaml
           archive: false
           if-no-files-found: error
           retention-days: 7
       - id: subjects
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           path: ${{ runner.temp }}/collector/out/subjects.sha256
           archive: false
@@ -984,7 +990,7 @@ jobs:
       url: ${{ steps.sign.outputs.attestation-url }}
       subjects-sha256: ${{ needs.integrity.outputs.subjects-sha256 }}
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/download-artifact@v8.0.2
         with:
           artifact-ids: ${{ needs.integrity.outputs.subjects-id || 'missing-id' }}
           skip-decompress: true
@@ -1009,7 +1015,7 @@ jobs:
           } > expected
           LC_ALL=C awk 'length($1) == 64 && /^[0-9a-f]+  [a-zA-Z0-9_.\/-]+$/ {print $2; next} {exit 1}' subjects.sha256 | diff -u expected -
       - id: sign
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        uses: actions/attest@v4.2.2
         with:
           subject-checksums: subjects.sha256
           create-storage-record: false
@@ -1024,7 +1030,7 @@ jobs:
             "$BUNDLE" | LC_ALL=C sort > signed
           LC_ALL=C sort subjects.sha256 | diff -u signed -
           cp "$BUNDLE" attestation.bundle.json
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: attestation-${{ github.run_attempt }}
           path: attestation.bundle.json
@@ -1039,14 +1045,14 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/download-artifact@v8.0.2
         with:
           artifact-ids: ${{ needs.integrity.outputs.asset-ids || 'missing-id' }}
           path: dist
           merge-multiple: true
           skip-decompress: true
           digest-mismatch: error
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/download-artifact@v8.0.2
         with:
           artifact-ids: ${{ needs.integrity.outputs.subjects-id || 'missing-id' }}
           skip-decompress: true

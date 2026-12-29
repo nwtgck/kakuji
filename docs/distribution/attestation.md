@@ -103,7 +103,7 @@ the verified uploads. Manual runs, pushes by Dependabot and pushes to
 `develop` triggers a build that signs the merged result.
 
 On other branch and `v*` tag pushes, an isolated job uses
-[actions/attest](https://github.com/actions/attest/tree/v4.2.2) to attest
+[actions/attest](https://github.com/actions/attest) to attest
 13 subjects together. These are the five ZIPs, five executable files, source
 archive, `SHA256SUMS` and manifest. Only this job has signing permissions.
 It checks the names and digests against the resulting bundle.
@@ -116,3 +116,14 @@ Exact `vX.Y.Z` tags publish immediately and suffixed tags create drafts.
 Earlier job results may be reused within a run when the commit and inputs
 match. If required artifacts expire, run the full build again. Review any
 existing draft or partial upload before retrying publication.
+
+## Updating GitHub Actions
+
+The [lockfile](../../.github/workflows/actions.lock) pins the action versions
+in each workflow to specific commits. The [verification workflow](../../.github/workflows/verify-lockfile.yml)
+checks those pins against upstream on pull requests and before each build.
+
+Dependabot updates the workflow and lockfile together. After changing action
+references manually, run [`gh actions-lock`](https://github.com/github/gh-actions-lock)
+from the repository root, then `gh actions-lock --verify`. Review the changed
+commits and repository IDs and commit the lockfile with the workflows.
