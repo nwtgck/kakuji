@@ -663,13 +663,13 @@ kakuji run --gui 0 --allow-net example.com:443 ./firefox.tar -- firefox-esr http
 - **Reconnect.** Closing the viewer tab leaves the app running. Open the URL again or click **Reconnect** after a disconnect. Opening the viewer in another tab transfers control to that tab.
 - **Sound.** Click the speaker icon (**Enable sound**) to hear guest audio. Click it again (**Mute sound**) to mute it. Sound starts muted on each connection.
 - **Text input.** You can use your host's input method (IME) in supported apps. The guest needs fonts for the characters you type, such as `fonts-noto-cjk` on Debian for Japanese.
+- **Clipboard.** Transfer up to 4 MiB of plain text at a time. Copy with Ctrl+C or Ctrl+Insert and cut with Ctrl+X (⌘C or ⌘X on macOS). The browser must allow clipboard writes. To paste into the guest, use your browser's paste shortcut. The viewer skips pastes that contain no text or exceed the size limit.
+  If a copy is still in progress, wait for it to finish and paste again. If the transfer failed or was interrupted, the viewer skips the next paste so you can check your clipboard. To paste from the guest's own clipboard, use the app's **Edit → Paste** menu.
 
 A bare port binds to `127.0.0.1`. An explicit address such as
 `--gui 0.0.0.0:8080` or `--gui '[::1]:8080'` selects a host interface.
 Anyone who can reach the HTTP listener can view and control the guest.
-Kakuji serves the embedded viewer over plain HTTP without authentication. The [asset notice](../assets/gui/NOTICE) identifies the embedded npm package, its licenses and the corresponding sources.
-
-The viewer supports copying and pasting plain text between the browser and the guest. Copying in the guest can replace the browser's clipboard. On browsers that enforce the `clipboard-read` permissions policy, focusing the viewer alone does not share your clipboard with the guest.
+Kakuji serves the embedded viewer over plain HTTP without authentication. Focusing the viewer alone does not share your clipboard with the guest.
 
 For a wland image that serves its own viewer on port 8080, run `kakuji run --port 59080=8080 ./wland.tar -- l3afpad` and open `http://127.0.0.1:59080/`.
 

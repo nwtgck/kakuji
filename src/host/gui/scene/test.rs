@@ -175,12 +175,94 @@ fn popup_uses_premultiplied_color_and_uncovering_it_restores_parent() {
     assert_eq!(&events[2].1[2..], &[273, 0]);
     replies.clear();
     scene.pointer(0, 0, 1, &mut replies);
-    assert!(calls(&replies).contains(&(22, vec![1, 7])));
+    scene.pointer(0, 0, 0, &mut replies);
+    let events = calls(&replies);
+    assert!(!events.iter().any(|(op, _)| *op == 22));
+    assert!(events.contains(&(6, vec![1, 21, 0, 0])));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|(op, _)| *op == 11)
+            .map(|(_, args)| (args[2], args[3]))
+            .collect::<Vec<_>>(),
+        [(272, 1), (272, 0)]
+    );
     scene
         .feed(&event(3, &[1, 7, u32::MAX]), &mut replies)
         .unwrap();
     assert_eq!(scene.take_damage(), Some(area));
     assert_eq!(scene.framebuffer(), WHITE.repeat(12));
+}
+
+#[test]
+fn a_click_on_a_popup_child_keeps_the_popup_regardless_of_stacking() {
+    for z in [-1i32, 1] {
+        let mut scene = desktop(4, 3);
+        let mut out = Vec::new();
+        let mut record = window(1, 4, 3, WHITE);
+        let mut popup = placement(1, 7, 4, 21, 0, 0);
+        popup[1 + 6 * 4] = 0x10; // explicit grab
+        record.extend(popup);
+        record.extend(buffer(1, 7, 3, 3, BLACK));
+        record.extend(event(8, &[1, 7, 0, 0])); // popup has an empty input region
+        let mut child = placement(1, 8, 2, 7, 0, 0);
+        child[1 + 7 * 4..1 + 8 * 4].copy_from_slice(&21u32.to_le_bytes()); // root
+        child[1 + 11 * 4..1 + 12 * 4].copy_from_slice(&z.to_le_bytes());
+        record.extend(child);
+        record.extend(buffer(1, 8, 3, 3, WHITE));
+        scene.feed(&record, &mut out).unwrap();
+        out.clear();
+        scene.pointer(1, 1, 1, &mut out);
+        scene.pointer(1, 1, 0, &mut out);
+        let events = calls(&out);
+        assert_eq!(
+            events.iter().map(|(op, _)| *op).collect::<Vec<_>>(),
+            [6, 11, 11]
+        );
+        assert_eq!(events[0].1, [1, 8, 256, 256]);
+        assert_eq!(&events[1].1[2..], &[272, 1]);
+        assert_eq!(&events[2].1[2..], &[272, 0]);
+    }
+}
+
+#[test]
+fn only_a_grab_consumes_the_click_on_a_different_client() {
+    for grabbed in [false, true] {
+        let mut scene = desktop(10, 4);
+        let mut out = Vec::new();
+        let mut record = window(1, 10, 4, WHITE);
+        record.extend(window(2, 6, 4, BLACK));
+        let mut popup = placement(2, 7, 4, 21, 0, 0);
+        if grabbed {
+            popup[1 + 6 * 4] = 0x10;
+        }
+        record.extend(popup);
+        record.extend(buffer(2, 7, 2, 2, WHITE));
+        scene.feed(&record, &mut out).unwrap();
+        scene.pointer(1, 1, 0, &mut out);
+        out.clear();
+        scene.pointer(1, 1, 1, &mut out);
+        assert_eq!(calls(&out)[0], (22, vec![2, 7]));
+        if grabbed {
+            // The popup may be gone before the viewer lifts either button.
+            scene.feed(&event(3, &[2, 7, u32::MAX]), &mut out).unwrap();
+            scene.pointer(1, 1, 5, &mut out);
+            scene.wheel(0, 1, &mut out);
+            scene.pointer(1, 1, 4, &mut out);
+            scene.pointer(1, 1, 0, &mut out);
+            assert_eq!(calls(&out), [(22, vec![2, 7])]);
+            scene.pointer(1, 1, 1, &mut out);
+        }
+        scene.pointer(1, 1, 0, &mut out);
+        let events = calls(&out);
+        assert_eq!(
+            events.iter().map(|(op, _)| *op).collect::<Vec<_>>(),
+            [22, 14, 13, 11, 11]
+        );
+        assert_eq!(events[2].1, [1, 21]);
+        assert_eq!(&events[3].1[2..], &[272, 1]);
+        assert_eq!(&events[4].1[2..], &[272, 0]);
+    }
 }
 
 #[test]
@@ -203,14 +285,16 @@ fn identical_surface_ids_on_two_connections_have_independent_focus_and_backing()
     let events = calls(&replies);
     assert_eq!(
         events.iter().map(|p| p.0).collect::<Vec<_>>(),
-        [15, 6, 15, 14, 13, 11, 15, 12, 12]
+        [15, 6, 15, 14, 13, 15, 11, 15, 15, 12, 12]
     );
     assert_eq!(&events[2].1[2..], &[42, 0]);
     assert_eq!(events[3].1, [2]);
     assert_eq!(events[4].1, [1, 21]);
+    assert_eq!(&events[5].1[2..], &[42, 1]);
     assert_eq!(events[6].1[0], 1);
-    assert_eq!(&events[7].1[2..], &[0, (-2560i32) as u32, (-120i32) as u32]);
-    assert_eq!(&events[8].1[2..], &[1, 2560, 120]);
+    assert_eq!(&events[7].1[2..], &[42, 0]);
+    assert_eq!(&events[9].1[2..], &[0, (-2560i32) as u32, (-120i32) as u32]);
+    assert_eq!(&events[10].1[2..], &[1, 2560, 120]);
     assert_eq!(scene.framebuffer(), WHITE.repeat(40));
 
     // Never deliver a stray release into the newly exposed window.
@@ -222,6 +306,45 @@ fn identical_surface_ids_on_two_connections_have_independent_focus_and_backing()
         [(13, vec![2, 21]), (6, vec![2, 21, 3 * 256, 256])]
     );
     assert_eq!(&scene.framebuffer()[32..36], &BLACK);
+}
+
+#[test]
+fn moving_a_child_under_a_stationary_pointer_updates_local_position_once() {
+    let mut scene = desktop(8, 6);
+    let mut out = Vec::new();
+    scene.feed(&window(1, 8, 6, WHITE), &mut out).unwrap();
+    let mut child = placement(1, 22, 2, 21, 0, 0);
+    child.extend(buffer(1, 22, 4, 4, BLACK));
+    scene.feed(&child, &mut out).unwrap();
+    out.clear();
+    scene.pointer(3, 2, 0, &mut out);
+    assert_eq!(calls(&out), [(6, vec![1, 22, 768, 512])]);
+
+    out.clear();
+    let moved = placement(1, 22, 2, 21, 2, 1);
+    scene.feed(&moved, &mut out).unwrap();
+    scene.feed(&moved, &mut out).unwrap();
+    scene.pointer(3, 2, 1, &mut out);
+    let events = calls(&out);
+    assert_eq!(events.iter().map(|e| e.0).collect::<Vec<_>>(), [8, 11]);
+    assert_eq!(&events[0].1[2..8], &[256, 256, 0, 0, 0, 0]);
+    assert_eq!(&events[1].1[2..], &[272, 1]);
+
+    // The pressed child keeps the grab even when its new input bounds no
+    // longer contain the pointer. The release must precede the target change.
+    out.clear();
+    scene
+        .feed(&placement(1, 22, 2, 21, 4, 1), &mut out)
+        .unwrap();
+    scene.pointer(3, 2, 0, &mut out);
+    let events = calls(&out);
+    assert_eq!(
+        events.iter().map(|e| e.0).collect::<Vec<_>>(),
+        [8, 11, 7, 6]
+    );
+    assert_eq!(&events[0].1[2..8], &[(-256i32) as u32, 256, 0, 0, 0, 0]);
+    assert_eq!(&events[1].1[2..], &[272, 0]);
+    assert_eq!(events[3].1, [1, 21, 768, 512]);
 }
 
 #[test]
@@ -407,7 +530,10 @@ fn a_minimized_window_is_lowered_and_restored_once_per_request() {
         let mut minimized = placement(conn, 21, 1, 0, 0, 0);
         minimized[1 + 6 * 4] = 4; // toplevel_state
         scene.feed(&minimized, &mut out).unwrap();
-        assert!(calls(&out).contains(&(21, vec![conn, 21, 0])));
+        assert_eq!(
+            calls(&out),
+            [(14, vec![conn]), (21, vec![conn, 21, 0]), (13, vec![1, 21]),]
+        );
         assert_eq!(scene.framebuffer(), WHITE);
         out.clear();
         scene.feed(&event(8, &[1, 21, 1, 0]), &mut out).unwrap();
@@ -415,6 +541,7 @@ fn a_minimized_window_is_lowered_and_restored_once_per_request() {
         scene
             .feed(&placement(conn, 21, 1, 0, 0, 0), &mut out)
             .unwrap();
+        assert!(out.is_empty());
         assert_eq!(scene.framebuffer(), WHITE);
     }
 }
@@ -453,9 +580,17 @@ fn holding_shift_while_switching_and_typing_keeps_the_uppercase_letter() {
             &mut out,
         )
         .unwrap();
+    out.clear();
     scene.key(42, true, &mut out);
     scene.pointer(1, 1, 1, &mut out);
     scene.pointer(1, 1, 0, &mut out);
+    let click = calls(&out);
+    assert_eq!(
+        click.iter().map(|e| e.0).collect::<Vec<_>>(),
+        [15, 6, 15, 14, 13, 15, 11, 11]
+    );
+    assert_eq!(click[5].1[0], 1);
+    assert_eq!(&click[5].1[2..], &[42, 1]);
     out.clear();
     scene.key(30, true, &mut out);
     scene.key(30, false, &mut out);
@@ -467,8 +602,45 @@ fn holding_shift_while_switching_and_typing_keeps_the_uppercase_letter() {
             .iter()
             .map(|(_, args)| (args[2], args[3]))
             .collect::<Vec<_>>(),
-        [(42, 1), (30, 1), (30, 0), (42, 0)]
+        [(30, 1), (30, 0), (42, 0)]
     );
+}
+
+#[test]
+fn held_control_after_a_client_disconnect_waits_for_actual_input() {
+    for type_letter in [false, true] {
+        let mut scene = desktop(1, 1);
+        let mut out = Vec::new();
+        scene
+            .feed(
+                &[window(1, 1, 1, WHITE), window(2, 1, 1, BLACK)].concat(),
+                &mut out,
+            )
+            .unwrap();
+        scene.key(29, true, &mut out);
+        out.clear();
+        scene.feed(&[4, 2, 0, 0, 0], &mut out).unwrap();
+        assert_eq!(calls(&out), [(13, vec![1, 21])]);
+        out.clear();
+        if type_letter {
+            scene.key(30, true, &mut out);
+            scene.key(30, false, &mut out);
+        }
+        scene.key(29, false, &mut out);
+        if type_letter {
+            let events = calls(&out);
+            assert!(events.iter().all(|(op, args)| *op == 15 && args[0] == 1));
+            assert_eq!(
+                events
+                    .iter()
+                    .map(|(_, args)| (args[2], args[3]))
+                    .collect::<Vec<_>>(),
+                [(29, 1), (30, 1), (30, 0), (29, 0)]
+            );
+        } else {
+            assert!(out.is_empty());
+        }
+    }
 }
 
 #[test]

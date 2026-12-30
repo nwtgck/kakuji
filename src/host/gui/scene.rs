@@ -48,11 +48,6 @@ struct Id {
     conn: u32,
     surface: u32,
 }
-impl Id {
-    fn sibling(self, surface: u32) -> Self {
-        Self { surface, ..self }
-    }
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Role {

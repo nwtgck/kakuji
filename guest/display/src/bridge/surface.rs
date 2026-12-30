@@ -1,5 +1,6 @@
 //! Placement and pixels describe the same committed surface. The retained
 //! frame lives with the window, not the viewer.
+use super::display_call::POPUP_GRABBED;
 use super::events::{Event, event};
 use super::{MAX_RECORD, region, words};
 use crate::shell::{CURSOR, DND_ICON, InputRegion, POPUP, SUB, TOP};
@@ -90,7 +91,11 @@ impl Placement {
             role,
             scale: window.scale.max(1),
             view: bounded(window.view),
-            state: window.state,
+            state: match role {
+                Role::Popup if window.popup_grabbed => POPUP_GRABBED,
+                Role::Toplevel => window.state,
+                _ => 0,
+            },
             root: child.number,
             parent,
             offset: (x.clamp(-limit, limit) as i32, y.clamp(-limit, limit) as i32),

@@ -8,7 +8,6 @@ source:
   repository: "https://github.com/nwtgck/kakuji"
   ref: "refs/heads/develop"
   commit: "<commit>"
-  wland_commit: "<wland-commit>"
   tree_fingerprint:
     algorithm: sha256
     scheme: kakuji-git-tree-sha256-v1

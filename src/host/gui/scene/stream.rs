@@ -1,4 +1,4 @@
-//! Compose a desktop from a length-prefixed wland stream. The HTTP relay
+//! Compose a desktop from length-prefixed display records. The HTTP relay
 //! can forward fragments directly through its WebSocket RecordEncoder.
 //! Only clients needing a local scene buffer complete records here.
 
@@ -6,7 +6,7 @@ use super::{MAX_COMMAND_BATCH, MAX_RECORD, MAX_RETAINED_BUFFER, Scene};
 use std::io;
 
 impl Scene {
-    // wland records cross serial packet boundaries. Keep only the incomplete
+    // Display records cross serial packet boundaries. Keep only the incomplete
     // record, checking its length before allocating any payload storage.
     pub(in crate::host::gui) fn feed_bytes(
         &mut self,

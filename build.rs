@@ -35,15 +35,6 @@ fn main() -> io::Result<()> {
         env::var_os("CARGO_MANIFEST_DIR")
             .ok_or_else(|| io::Error::other("Missing package directory"))?,
     );
-    if target_os != "windows" {
-        let gui_module = root.join("assets/gui/node_modules/wland/dist/client.mjs");
-        println!("cargo:rerun-if-changed={}", gui_module.display());
-        if !gui_module.is_file() {
-            return Err(io::Error::other(
-                "Missing wland GUI assets. Run npm ci --prefix assets/gui --ignore-scripts from the repository root.",
-            ));
-        }
-    }
     let artifact_dir = env::var_os(ARTIFACTS_DIR_ENV)
         .map(|value| root.join(value))
         .unwrap_or_else(|| root.join("target/kakuji-artifacts"));

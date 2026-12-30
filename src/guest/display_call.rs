@@ -7,6 +7,10 @@
 
 pub(crate) const CALL: u8 = 15;
 
+/// SURFACE placement state for an xdg_popup with an explicit grab.
+/// Separate from the state bits in a configure event.
+pub(crate) const POPUP_GRABBED: u32 = 0x10;
+
 #[repr(u16)]
 pub(crate) enum Call {
     Init = 1,

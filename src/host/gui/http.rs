@@ -51,25 +51,23 @@ impl Response {
             "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
              Connection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\
              Referrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\n\
-             Link: </licenses>; rel=\"license\", </wland-source>; rel=\"describedby\"\r\n",
+             Link: </licenses>; rel=\"license\"\r\n",
             body.len(),
         );
         if let Some(host) = document_host {
             // Restrict the viewer's resource loads and connections to its own
             // origin. List its WebSocket explicitly where CSP permits the host
-            // syntax. IPv6 literals rely on 'self'. Local data and blob URLs
-            // are allowed for images such as cursors.
+            // syntax. IPv6 literals rely on 'self'.
             header.push_str(
                 "Content-Security-Policy: default-src 'none'; \
-                 script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; \
-                 img-src 'self' data: blob:; connect-src 'self'",
+                 script-src 'self'; style-src 'self'; \
+                 img-src 'self'; connect-src 'self'",
             );
             if !host.starts_with('[') {
                 header.push_str(" ws://");
                 header.push_str(host);
             }
-            // wland can read the clipboard on focus if this origin already
-            // has permission. Keep explicit paste events working instead.
+            // Only accept clipboard input from explicit browser paste events.
             header.push_str(
                 "; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\
                  Permissions-Policy: camera=(), microphone=(), geolocation=(), clipboard-read=()\r\n",
@@ -326,50 +324,26 @@ fn index(display: DisplayOptions) -> Cow<'static, [u8]> {
     Cow::Owned(INDEX.replacen("<main", &attributes, 1).into_bytes())
 }
 
-// The server and its embedded UI ship together. This interface may change
-// incompatibly between Kakuji versions. The wland assets match the guest relay.
+// The viewer and server ship together. Their private interface can change
+// between releases. Serve only the files embedded here.
 fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
     const SCRIPT: &str = "text/javascript; charset=utf-8";
-    macro_rules! wland {
-        ($file:literal) => {
-            include_bytes!(concat!(
-                "../../../assets/gui/node_modules/wland/dist/",
-                $file
-            ))
-            .as_slice()
-        };
-    }
     Some(match path {
         "/desktop.css" => (
             "text/css; charset=utf-8",
-            include_bytes!("../../../assets/gui/desktop.css").as_slice(),
+            include_bytes!("../../../assets/gui/desktop.css"),
         ),
-        "/desktop.mjs" => (
-            SCRIPT,
-            include_bytes!("../../../assets/gui/desktop.mjs").as_slice(),
-        ),
-        "/audio.mjs" => (
-            SCRIPT,
-            include_bytes!("../../../assets/gui/audio.mjs").as_slice(),
-        ),
-        "/client.mjs" => (SCRIPT, wland!("client.mjs")),
-        "/clipboard.mjs" => (SCRIPT, wland!("clipboard.mjs")),
-        "/engine.mjs" => (SCRIPT, wland!("engine.mjs")),
-        "/input.mjs" => (SCRIPT, wland!("input.mjs")),
-        "/link-stream.mjs" => (SCRIPT, wland!("link-stream.mjs")),
-        "/link-ws.mjs" => (SCRIPT, wland!("link-ws.mjs")),
-        "/present.mjs" => (SCRIPT, wland!("present.mjs")),
-        "/remote-core.mjs" => (SCRIPT, wland!("remote-core.mjs")),
-        "/view.mjs" => (SCRIPT, wland!("view.mjs")),
-        "/wm.mjs" => (SCRIPT, wland!("wm.mjs")),
-        "/wland.wasm" => ("application/wasm", wland!("wland.wasm")),
+        "/desktop.mjs" => (SCRIPT, include_bytes!("../../../assets/gui/desktop.mjs")),
+        "/audio.mjs" => (SCRIPT, include_bytes!("../../../assets/gui/audio.mjs")),
+        "/protocol.mjs" => (SCRIPT, include_bytes!("../../../assets/gui/protocol.mjs")),
+        "/windows.mjs" => (SCRIPT, include_bytes!("../../../assets/gui/windows.mjs")),
+        "/pixels.mjs" => (SCRIPT, include_bytes!("../../../assets/gui/pixels.mjs")),
+        "/input.mjs" => (SCRIPT, include_bytes!("../../../assets/gui/input.mjs")),
+        "/clipboard.mjs" => (SCRIPT, include_bytes!("../../../assets/gui/clipboard.mjs")),
+        "/keys.mjs" => (SCRIPT, include_bytes!("../../../assets/gui/keys.mjs")),
         "/licenses" => (
             "text/plain; charset=utf-8",
-            include_bytes!("../../../assets/gui/node_modules/wland/LICENSE").as_slice(),
-        ),
-        "/wland-source" => (
-            "text/plain; charset=utf-8",
-            include_bytes!("../../../assets/gui/NOTICE").as_slice(),
+            include_bytes!("../../../LICENSE"),
         ),
         _ => return None,
     })
@@ -401,10 +375,37 @@ mod tests {
             include_bytes!("../../../assets/gui/index.html")
         );
         let fixed = DisplayOptions::new(Some("800x600".parse().unwrap()), None);
-        for path in ["/desktop.mjs", "/input.mjs", "/wland.wasm"] {
+        for path in [
+            "/desktop.mjs",
+            "/audio.mjs",
+            "/protocol.mjs",
+            "/windows.mjs",
+            "/pixels.mjs",
+            "/input.mjs",
+            "/clipboard.mjs",
+            "/keys.mjs",
+        ] {
             let script = request("GET", path, fixed);
             assert!(matches!(script.body, Cow::Borrowed(_)));
+            let headers = std::str::from_utf8(&script.header).unwrap();
+            assert!(headers.contains("Content-Type: text/javascript; charset=utf-8\r\n"));
+            assert!(!script.body.is_empty());
             assert_eq!(script.body, request("GET", path, default).body);
+        }
+    }
+
+    #[test]
+    fn viewer_links_its_own_license_and_limits_scripts_and_images_to_its_origin() {
+        let display = DisplayOptions::default();
+        let page = request("GET", "/", display);
+        let header = std::str::from_utf8(&page.header).unwrap();
+        assert!(header.contains("script-src 'self';"));
+        assert!(header.contains("img-src 'self';"));
+        assert!(header.contains("Link: </licenses>; rel=\"license\"\r\n"));
+        let license = request("GET", "/licenses", display);
+        assert_eq!(license.body.as_ref(), include_bytes!("../../../LICENSE"));
+        for path in ["/wland.wasm", "/wland-source", "/client.mjs"] {
+            assert!(super::asset(path).is_none());
         }
     }
 

@@ -1,9 +1,9 @@
-//! wland calls sent over the guest display link by any kind of viewer.
+//! Encode STREAM calls using the operations shared with the guest display server.
 
 #[path = "../../guest/display_call.rs"]
 mod display_call;
 
-pub(super) use display_call::{CALL, Call};
+pub(super) use display_call::{CALL, Call, POPUP_GRABBED};
 
 pub(super) fn call(out: &mut Vec<u8>, op: Call, words: &[u32]) {
     let bytes = words.len() as u32 * 4;

@@ -1,7 +1,7 @@
 use std::io;
 
 use super::{Area, DisplayMode, Id, MAX_WINDOWS, Rect, Role, Scene, Surface, invalid};
-use crate::host::gui::wland::{Call, call};
+use crate::host::gui::viewer_call::{Call, call};
 
 impl Area {
     pub(super) fn union(self, other: Self) -> Self {
@@ -164,6 +164,9 @@ impl Scene {
             let lower = minimized && !window.restoring;
             window.restoring = minimized;
             if lower {
+                // Minimizing dropped guest focus. Even if this is the last
+                // window, focus_top must send a fresh enter after restoring it.
+                self.unfocus_window(id, out);
                 call(out, Call::SetMinimized, &[id.conn, id.surface, 0]);
                 self.windows[..=i].rotate_right(1);
             }

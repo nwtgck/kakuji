@@ -51,14 +51,14 @@ Licenses and source
     Kakuji's original source code is available under the MIT License in
     LICENSE. The Linux kernel, overlay and patches are covered by GPLv2.
     Third-party components retain their own licenses. See LICENSES/ for
-    their notices and LICENSES/wland/NOTICE for the browser viewer sources.
+    their notices.
     LICENSES/wayland-protocols.txt contains the protocol authors' notices.
     The shared notices include LICENSES/windows/ for the LLVM and
     MinGW-w64 components used by the Windows builds.
 
     For the corresponding source, download kakuji-source-with-linux.tar.gz
     from the same release or Actions run. Both archives include REVISIONS
-    with the Kakuji, Linux, Graviola, crosvm, MinGW-w64 and wland commits.
+    with the Kakuji, Linux, Graviola, crosvm and MinGW-w64 commits.
     Build instructions are in docs/development.md in the source archive.
 
     https://github.com/nwtgck/kakuji/releases

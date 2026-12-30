@@ -8,12 +8,11 @@ Build the guest kernel on Linux ARM64. You need Git, tar, Rust and Cargo, Clang,
 
 Run the commands below from the repository root. Use a case-sensitive filesystem for the kernel build directory. The artifact output directory must not already exist.
 
-For a Git checkout, fetch the pinned Linux, Graviola and crosvm sources and the locked GUI assets. Fetching the viewer requires Node.js 18 or later and npm. Skip this step if you extracted `kakuji-source-with-linux.tar.gz` on a case-sensitive filesystem. The archive includes these sources and the vendored Rust dependencies.
+For a Git checkout, fetch the pinned Linux, Graviola and crosvm sources. Skip this step if you extracted `kakuji-source-with-linux.tar.gz` on a case-sensitive filesystem. The archive includes these sources and the vendored Rust dependencies.
 
 ```bash
 git submodule sync -- kernel/linux third-party/graviola third-party/crosvm
 git submodule update --init --depth 1 -- kernel/linux third-party/graviola third-party/crosvm
-npm ci --prefix assets/gui --ignore-scripts
 ```
 
 Install the Rust target for the guest's static `/init` and Wayland server, then build Kakuji.
@@ -30,7 +29,7 @@ kakuji --version
 
 The [build tool](../tools/kernel-build/) uses `git apply` to apply the [kernel patches](../kernel/patches/) to a private copy of the pinned [Linux kernel](../kernel/linux), then translates it to Safe Rust. This also works with the source archive outside a Git checkout. The guest artifacts can be reused across hosts. Cargo compiles the Linux worker for the target CPU when it builds the CLI.
 
-Linux and macOS executables embed the [Wayland server](../guest/display/) alongside the browser viewer. Kakuji copies the server into the initial RAM disk only for `--gui` or `--vnc`. The server includes its US keyboard layout. Building it requires no X11 tools or system Wayland libraries.
+Linux and macOS executables embed the [Wayland server](../guest/display/) alongside the [browser viewer](../assets/gui/). Cargo embeds the viewer files directly. Building Kakuji requires no Node.js, npm, X11 tools or system Wayland libraries. Kakuji copies the server and its built-in US keyboard layout into the initial RAM disk only for `--gui` or `--vnc`.
 
 Cargo reads dependency manifests when resolving the lockfile for all targets. On Unix it builds the [TLS provider](../third-party/rustls-graviola/KAKUJI.md). On Linux arm64 it also builds [KVM support from crosvm](../third-party/crosvm-kvm/KAKUJI.md). The patches apply to private copies in the build directory. Neither checkout needs its nested submodules.
 
@@ -92,11 +91,10 @@ This build supports tracepoints such as system calls and scheduler events. It le
 
 ### Use the guest artifacts on Linux x86-64
 
-Copy the artifact directory from a Linux ARM64 build of the same revision to `target/kakuji-artifacts` on the x86-64 host. In a Git checkout, fetch the Rust dependencies and GUI assets as shown below. Build the CLI with a C compiler and Linux headers for the host.
+Copy the artifact directory from a Linux ARM64 build of the same revision to `target/kakuji-artifacts` on the x86-64 host. In a Git checkout, fetch the Rust dependencies as shown below. Build the CLI with a C compiler and Linux headers for the host.
 
 ```bash
 git submodule update --init --depth 1 -- third-party/graviola third-party/crosvm
-npm ci --prefix assets/gui --ignore-scripts
 cargo build --release --locked
 ./target/x86_64-unknown-linux-gnu/release/kakuji --version
 ```
@@ -109,7 +107,6 @@ Generate the guest artifacts on Linux ARM64 first. Use that artifact directory o
 
 ```bash
 git submodule update --init --depth 1 -- third-party/graviola third-party/crosvm
-npm ci --prefix assets/gui --ignore-scripts
 export KAKUJI_ARTIFACTS_DIR="$PWD/target/kakuji-artifacts"
 cargo build --release --locked
 ./target/aarch64-apple-darwin/release/kakuji run ./app.tar -- python3 -c 'print(42)'
@@ -160,6 +157,12 @@ After [building the guest artifacts](#build), run the library tests without any 
 
 ```bash
 cargo test --release --lib
+```
+
+To test the [browser viewer](../assets/gui/) without a guest or browser, use the built-in Node.js test runner. No package installation is needed.
+
+```bash
+node --test scripts/tests/gui/*.test.mjs
 ```
 
 ### Set up the integration tests

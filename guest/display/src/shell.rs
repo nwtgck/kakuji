@@ -35,6 +35,7 @@ pub struct Window {
     pub role: Option<Id>,
     pub configured: bool,
     pub popup_size: (i32, i32),
+    pub popup_grabbed: bool,
     positioner: Option<Positioner>,
     pub input: Option<InputRegion>,
     pub scale: u32,

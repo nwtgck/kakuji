@@ -73,6 +73,10 @@ button:enabled:hover, button.focused { background: #364351; }
   min-width: 0;
   min-height: 0;
   overflow: hidden;
+  isolation: isolate;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .resize-preview {
@@ -82,4 +86,35 @@ button:enabled:hover, button.focused { background: #364351; }
   border: 2px solid #63adfa;
   box-shadow: 0 0 0 1px #152839, inset 0 0 0 1px #152839;
   background: #63adfa10;
+}
+
+#notice {
+  position: fixed;
+  bottom: 1.5rem;
+  justify-self: center;
+  max-width: 90vw;
+  padding: 0.5rem 1rem;
+  border-radius: 0.4rem;
+  color: #ffdc9d;
+  background: #17202c;
+  pointer-events: none;
+}
+
+.window,
+#desktop canvas {
+  position: absolute;
+  pointer-events: none;
+}
+
+#keyboard {
+  position: fixed;
+  inset: 0 auto auto 0;
+  width: 1px;
+  height: 1px;
+  resize: none;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  pointer-events: none;
+  font-size: 16px;
 }

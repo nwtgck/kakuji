@@ -30,7 +30,6 @@ source:
   repository: {}
   ref: {}
   commit: "{}"
-  wland_commit: "{}"
   tree_fingerprint:
     algorithm: sha256
     scheme: kakuji-git-tree-sha256-v1
@@ -45,7 +44,6 @@ source:
         quoted(&format!("https://github.com/{}", run.repo))?,
         quoted(&run.git_ref)?,
         run.commit,
-        guest.wland,
         guest.tree.sha256
     );
     for module in &guest.tree.submodules {

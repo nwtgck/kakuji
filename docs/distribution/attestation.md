@@ -89,8 +89,7 @@ concatenated in order. Local edits and untracked files have no effect.
 The source archive has its own digest. It packages the Linux source,
 selected portions of other submodules, MinGW-w64 sources, vendored Rust
 dependencies, GUI assets, notices and the generated kernel configuration.
-The workflow checks out wland separately. Its revision appears in
-`source.wland_commit` and in the archive's `REVISIONS` file.
+The source tree fingerprint covers the browser viewer in `assets/gui/`.
 See [distribution licenses](licenses.md).
 
 ## How the workflow signs a build

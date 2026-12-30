@@ -156,6 +156,31 @@ fn fractional_edges_meet_and_popup_removal_reveals_the_right_pixels() {
 }
 
 #[test]
+fn a_moving_child_does_not_contribute_to_physical_pointer_deltas() {
+    let mut scene = output((7, 5), (5, 3), 180);
+    let mut out = Vec::new();
+    scene.feed(&window(1, 5, 3, BLACK), &mut out).unwrap();
+    let mut child = placement(1, 22, 2, 21, 0, 0);
+    child.extend(buffer(1, 22, 3, 3, WHITE));
+    scene.feed(&child, &mut out).unwrap();
+    scene.pointer(3, 0, 0, &mut out);
+    out.clear();
+
+    // Rounding moves the child from pixels [0, 5) to [2, 6). Pixel 3
+    // now maps to 3/4 of one logical unit. Only the move to pixel 4
+    // contributes relative motion.
+    scene
+        .feed(&placement(1, 22, 2, 21, 1, 0), &mut out)
+        .unwrap();
+    scene.pointer(4, 0, 0, &mut out);
+    scene.pointer(4, 0, 0, &mut out);
+    let events = calls(&out);
+    assert_eq!(events.iter().map(|e| e.0).collect::<Vec<_>>(), [8, 8]);
+    assert_eq!(&events[0].1[2..8], &[192, 0, 0, 0, 0, 0]);
+    assert_eq!(&events[1].1[2..8], &[384, 0, 192, 0, 192, 0]);
+}
+
+#[test]
 fn fractional_layer_rounding_keeps_painted_corners_and_input_aligned() {
     // At 1.25x a surface at (25,25) starts at pixel (32,32).
     // Both (32,32) and (33,33) display the first logical cell.

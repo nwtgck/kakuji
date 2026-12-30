@@ -38,10 +38,8 @@ jobs:
         if: github.event_name == 'push' && github.ref_type == 'branch'
         uses: actions/cache/restore@v6.1.0
         with:
-          path: |
-            ${{ runner.temp }}/kakuji/cargo/registry/cache
-            ${{ runner.temp }}/kakuji/npm/_cacache
-          key: downloads-guest-v1-${{ hashFiles('Cargo.lock', 'guest/display/Cargo.lock', 'guest/init/Cargo.lock', 'tools/kernel-build/Cargo.lock', 'tools/release-integrity/Cargo.lock', 'assets/gui/package-lock.json') }}
+          path: ${{ runner.temp }}/kakuji/cargo/registry/cache
+          key: downloads-guest-v1-${{ hashFiles('Cargo.lock', 'guest/display/Cargo.lock', 'guest/init/Cargo.lock', 'tools/kernel-build/Cargo.lock', 'tools/release-integrity/Cargo.lock') }}
       - name: Fetch the test toolchain and dependencies
         run: |
           git submodule update --init --depth 1 -- third-party/graviola third-party/crosvm
@@ -52,7 +50,6 @@ jobs:
             cargo fetch --locked --manifest-path guest/display/Cargo.toml --target host-tuple
             cargo fetch --locked --manifest-path tools/kernel-build/Cargo.toml --target host-tuple
           fi
-          npm ci --prefix assets/gui --ignore-scripts --no-audit --no-fund --cache "$RUNNER_TEMP/kakuji/npm" --prefer-offline
           docker pull ubuntu:24.04
       # Follow the supported tags. Docker logs the resolved digest on each pull.
       - name: Prepare test images and the matching kernel module
@@ -79,7 +76,7 @@ jobs:
         run: |
           docker build --platform linux/arm64 -t kakuji-test-tools - < "$TOOLS_DOCKERFILE"
           docker save kakuji-test-tools > "$RUNNER_TEMP/images/debian-tools.tar"
-      # Cache dependencies only. Shard 0 also builds the display server tests.
+      # Cache dependencies only. Shard 0 also tests the viewer and display server.
       - name: Identify the test build environment
         id: rust
         if: github.event_name == 'push' && github.ref_type == 'branch'
@@ -110,6 +107,7 @@ jobs:
             --cap-drop=ALL --security-opt=no-new-privileges:true \
             --user "$(id -u):$(id -g)" --tmpfs /tmp:rw,nosuid,nodev \
             -v "$PWD:/work:ro" -w /work \
+            -v "$(node -p 'process.execPath'):/node:ro" \
             -v "$RUNNER_TEMP/kakuji:/scratch" -v "$RUNNER_TEMP/images:/images:ro" \
             -v "$(rustc --print sysroot):/rust:ro" \
             -v /usr:/usr:ro -v /etc/alternatives:/etc/alternatives:ro \
@@ -118,6 +116,12 @@ jobs:
             -e CARGO_HOME=/scratch/cargo -e CARGO_NET_OFFLINE=true \
             -e CARGO_TARGET_DIR=/scratch/target -e CARGO_BUILD_BUILD_DIR=/scratch/cache \
             ubuntu:24.04 bash -euo pipefail -s <<'OFFLINE'
+
+              # The viewer uses only built-in browser APIs. Node runs the
+              # JavaScript tests once, without a package install or transpiler.
+              if [[ "$SHARD" == 0 ]]; then
+                /node --test scripts/tests/gui/*.test.mjs
+              fi
 
               # List every test, including ignored ones. Only guest_tracing needs a different kernel.
               cargo test --release --frozen -- --list --format terse --skip guest_tracing:: \
