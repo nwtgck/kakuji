@@ -1,6 +1,6 @@
 use super::{Clipboard, Focus, MAX_BYTES, Selection, unpack};
 use crate::protocol::Handler;
-use crate::{Connection, Session};
+use crate::{DisplayConnectionId, Session};
 use rustix::io::{Errno, read};
 use rustix::pipe::{PipeFlags, pipe_with};
 use std::ffi::CString;
@@ -40,14 +40,17 @@ fn a_paste_at_the_limit_arrives_in_full_and_a_larger_one_invalidates_all_offers(
     let backend = Backend::<Session>::new().map_err(io::Error::other)?;
     let mut handle = backend.handle();
     let (server, _app) = UnixStream::pair()?;
-    let client = handle.insert_client(server, Arc::new(Connection(1)))?;
+    let client = handle.insert_client(server, Arc::new(DisplayConnectionId::from_raw(1)))?;
     let surface = handle
         .create_object::<Session>(client.clone(), &WL_SURFACE_INTERFACE, 4, Arc::new(Handler))
         .unwrap();
     let device = handle
         .create_object::<Session>(client, &WL_DATA_DEVICE_INTERFACE, 3, Arc::new(Handler))
         .unwrap();
-    let focus = Focus { surface, conn: 1 };
+    let focus = Focus {
+        surface,
+        conn: DisplayConnectionId::from_raw(1),
+    };
     let mut clipboard = Clipboard::default();
     clipboard.devices.push(device);
 

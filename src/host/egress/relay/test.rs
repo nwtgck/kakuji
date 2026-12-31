@@ -1,6 +1,7 @@
 use super::*;
-use handshake::{Flow, Redirect};
+use handshake::{Flow, NfQueuePacketId, Redirect};
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
@@ -96,21 +97,22 @@ impl Redirect for Queue {
     fn queue(&self) -> BorrowedFd<'_> {
         self.listener.as_fd()
     }
-    fn next(&self) -> io::Result<Option<(u32, Flow)>> {
+    fn next(&self) -> io::Result<Option<(NfQueuePacketId, Flow)>> {
         let source = self.source.get();
         let target = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 80);
         self.source.set(source + 1);
-        Ok(Some((source.into(), Flow { source, target })))
+        let token = NfQueuePacketId::from_raw(1000 + u32::from(source));
+        Ok(Some((token, Flow { source, target })))
     }
-    fn accept(&self, token: u32) -> io::Result<()> {
-        assert_eq!(token, 2);
+    fn accept(&self, token: NfQueuePacketId) -> io::Result<()> {
+        assert_eq!(token, NfQueuePacketId::from_raw(1002));
         Ok(())
     }
-    fn deny(&self, token: u32) -> io::Result<()> {
-        assert_eq!(token, 1);
+    fn deny(&self, token: NfQueuePacketId) -> io::Result<()> {
+        assert_eq!(token, NfQueuePacketId::from_raw(1001));
         Ok(())
     }
-    fn discard(&self, _: u32) -> io::Result<()> {
+    fn discard(&self, _: NfQueuePacketId) -> io::Result<()> {
         unreachable!()
     }
     fn original(&self, _: &TcpStream) -> Option<Flow> {
@@ -127,9 +129,12 @@ fn excess_dials_wait_in_linux_until_a_slot_is_free() -> io::Result<()> {
         source: Cell::new(1),
     });
     let mut handshake = Handshake::from(redirect);
-    let (local, _peer) = UnixStream::pair()?;
+    let (local, peer) = UnixStream::pair()?;
     local.set_nonblocking(true)?;
+    peer.set_nonblocking(true)?;
     let mut channel: Channel = std::fs::File::from(OwnedFd::from(local)).into();
+    let mut receiver: Channel = std::fs::File::from(OwnedFd::from(peer)).into();
+    let mut bytes = [0; CAPACITY];
     let mut streams = BTreeMap::new();
     let mut next = 1;
     let mut close = VecDeque::new();
@@ -139,6 +144,7 @@ fn excess_dials_wait_in_linux_until_a_slot_is_free() -> io::Result<()> {
         } else if iteration == 3 {
             assert!(handshake.answer(2, &Packet::Connected)?);
         }
+        let first_id = next;
         handshake.service(
             &mut channel,
             &mut streams,
@@ -147,6 +153,13 @@ fn excess_dials_wait_in_linux_until_a_slot_is_free() -> io::Result<()> {
             &mut close,
             &mut Acceptor::default(),
         )?;
+        let mut expected_ids = BTreeSet::from_iter(first_id..next);
+        while !expected_ids.is_empty() {
+            let frame = receiver.try_receive(&mut bytes)?.unwrap();
+            let (sent_id, packet) = channel::decode(frame)?;
+            assert!(expected_ids.remove(&sent_id));
+            assert!(matches!(packet, Packet::Connect(_)));
+        }
         assert_eq!(handshake.dial_slots(), 0);
         assert_eq!(handshake.len(), MAX_DIALS + usize::from(iteration == 3));
         assert_eq!(next as usize, 1 + MAX_DIALS + released);

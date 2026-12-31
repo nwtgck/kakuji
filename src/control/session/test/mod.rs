@@ -61,6 +61,69 @@ fn malformed_complete_frame_does_not_discard_the_next_request() -> anyhow::Resul
 }
 
 #[test]
+fn only_the_client_that_opened_a_file_can_use_its_handle() -> anyhow::Result<()> {
+    use wire::{HandleOp, Resource};
+
+    let mut owner = client()?;
+    let mut other = client()?;
+    let mut next = 41;
+    owner.resource(
+        7,
+        Resource::Open {
+            path: b"/tmp/file".to_vec(),
+            mode: 0o600,
+            flags: vec!["read".into()],
+        },
+        &mut next,
+    )?;
+    let Some(Command::Exec { stream, .. }) = owner.pending.pop_front() else {
+        panic!("Expected a file helper");
+    };
+    owner.event(
+        stream,
+        Event::Data {
+            stream,
+            stderr: false,
+            bytes: vec![0; 5], // Successful open, no payload.
+        },
+    )?;
+    let Some((
+        Message::Outcome {
+            id: 7,
+            value: Outcome::Opened(handle),
+        },
+        _,
+    )) = wire::decode(Format::Json, &owner.output[0].bytes)?
+    else {
+        panic!("Expected a file handle");
+    };
+    assert_eq!(handle.as_raw(), 41);
+    let close = Resource::Handle {
+        handle,
+        op: HandleOp::Close,
+    };
+    other.resource(8, close.clone(), &mut next)?;
+    assert!(other.pending.is_empty());
+    assert!(matches!(
+        wire::decode(Format::Json, &other.output[0].bytes)?,
+        Some((
+            Message::Error {
+                id: Some(8),
+                code: -32001,
+                ..
+            },
+            _
+        ))
+    ));
+    owner.resource(8, close, &mut next)?;
+    assert!(matches!(
+        owner.pending.back(),
+        Some(Command::Eof { stream: 41 })
+    ));
+    Ok(())
+}
+
+#[test]
 fn exhausted_stream_numbers_leave_inspection_available() -> anyhow::Result<()> {
     let mut c = client()?;
     c.next = wire::MAX_ID + 1;
@@ -137,23 +200,40 @@ fn pipelined_filter_changes_wait_for_their_own_confirmation() -> anyhow::Result<
     }
     let mut next = 1;
     c.process(&mut next)?;
-    c.generation = 4;
+    let initial = SubscriptionGeneration::from_raw(4);
+    c.generation = initial;
     assert_ne!(c.filter, 0);
     assert!(!c.input.is_empty());
-    c.filter_applied(3)?;
+    c.filter_applied(SubscriptionGeneration::from_raw(3))?;
     assert!(!c.writable());
-    c.filter_applied(4)?;
+    c.filter_applied(initial)?;
     assert_eq!(c.output.len(), 1);
     c.process(&mut next)?;
-    c.generation = 5;
+    c.generation = initial.next();
     assert_eq!(c.filter, 0);
     assert!(c.input.is_empty());
-    c.filter_applied(4)?;
+    c.filter_applied(initial)?;
     assert_eq!(c.output.len(), 1);
     // A later change on a second connection can be sent in the same filter.
-    c.filter_applied(6)?;
-    c.filter_applied(7)?;
+    c.filter_applied(SubscriptionGeneration::from_raw(6))?;
+    c.filter_applied(SubscriptionGeneration::from_raw(7))?;
     assert_eq!(c.output.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn dropped_event_counts_belong_to_their_subscription_generation() -> anyhow::Result<()> {
+    let mut c = client()?;
+    let old = SubscriptionGeneration::from_raw(7);
+    c.filter = 1;
+    c.generation = old.next();
+    c.missed(old, 31)?;
+    assert!(c.output.is_empty());
+    c.missed(c.generation, 42)?;
+    assert!(matches!(
+        wire::decode(Format::Json, &c.output[0].bytes)?,
+        Some((Message::Dropped { count: 42 }, _))
+    ));
     Ok(())
 }
 
@@ -362,7 +442,7 @@ fn subscription_timeout_removes_the_filter_and_discards_late_confirmations() -> 
     c.changed = false;
     c.expire_observations()?;
     assert!(!c.awaiting_observation() && c.changed && c.filter == 0);
-    c.filter_applied(2)?;
+    c.filter_applied(SubscriptionGeneration::from_raw(2))?;
     assert_eq!(c.output.len(), 1);
     let reply = c.output.pop_front().context("missing timeout")?;
     assert!(matches!(

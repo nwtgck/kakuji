@@ -2,7 +2,7 @@
 //! places windows, but Linux clients own their frame and content geometry.
 use crate::commit::Changes;
 use crate::shm::Frame;
-use crate::{Handle, Id, Result, Session, check, emit, missing};
+use crate::{DisplayConnectionId, Handle, Id, Result, Session, check, emit, missing};
 use std::collections::VecDeque;
 use wayland_backend::protocol::Argument::{Array, Int, Uint};
 
@@ -19,9 +19,8 @@ pub const DND_ICON: &str = "drag";
 // Ordered add/subtract requests. None is the initial infinite region.
 pub type InputRegion = Vec<(bool, i32, i32, i32, i32)>;
 
-#[derive(Default)]
 pub struct Window {
-    pub conn: u32,
+    pub conn: DisplayConnectionId,
     pub number: u32,
     pub kind: Option<&'static str>,
     pub extent: (i32, i32),
@@ -121,12 +120,49 @@ impl Positioner {
 }
 
 impl Window {
-    pub fn new(conn: u32, number: u32) -> Self {
+    pub fn new(conn: DisplayConnectionId, number: u32) -> Self {
         Self {
             conn,
             number,
+            kind: None,
+            extent: (0, 0),
+            geometry: (0, 0),
+            position: (0, 0),
+            parent: None,
+            title: Vec::new(),
+            app_id: Vec::new(),
+            frame: Frame::default(),
+            xdg: None,
+            role: None,
+            configured: false,
+            popup_size: (0, 0),
+            popup_grabbed: false,
+            positioner: None,
+            input: None,
             scale: 1,
-            ..Self::default()
+            view: (0, 0),
+            destination: (0, 0),
+            state: 0,
+            z: 0,
+            viewport: None,
+            fractional: None,
+            decoration: None,
+            pending: Changes::default(),
+            waiting: Vec::new(),
+            feedback: crate::presentation::Feedback::default(),
+            hidden: false,
+            activated: false,
+            cached: None,
+            sync: false,
+            pending_parent: false,
+            minimum: (0, 0),
+            maximum: (0, 0),
+            origin: (0, 0),
+            transform: 0,
+            source: None,
+            floating: (0, 0),
+            tiled: 0,
+            sent: VecDeque::new(),
         }
     }
 
@@ -448,7 +484,7 @@ impl Session {
 
     // Only the viewer chooses the active window. Mapping another surface
     // must not redirect keystrokes or claim focus for multiple clients.
-    pub fn focus(&mut self, h: &Handle, id: &Id, conn: u32) -> Result<()> {
+    pub fn focus(&mut self, h: &Handle, id: &Id, conn: DisplayConnectionId) -> Result<()> {
         let old = self.seat.active_surface().cloned();
         let w = self.window(id)?;
         if old.as_ref() == Some(id)
@@ -465,7 +501,7 @@ impl Session {
         self.configure(h, id, 0)
     }
 
-    pub fn keyboard_leave(&mut self, h: &Handle, conn: u32) -> Result<()> {
+    pub fn keyboard_leave(&mut self, h: &Handle, conn: DisplayConnectionId) -> Result<()> {
         let Some(id) = self.seat.active_surface().cloned() else {
             return Ok(());
         };

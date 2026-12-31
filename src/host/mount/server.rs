@@ -7,7 +7,6 @@ use std::collections::BTreeMap;
 use std::os::fd::AsFd as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
 
 use rustix::fs::{self, AtFlags, Dir, Mode, OFlags};
 use rustix::io::Errno;
@@ -23,6 +22,34 @@ use macos_watch as watch;
 #[cfg(target_os = "linux")]
 mod watch;
 
+fn watch_registration(param: u64, extra: &[u8]) -> io::Result<(u64, WatchToken)> {
+    let node = u64::from_le_bytes(extra.try_into().map_err(|_| Errno::INVAL)?);
+    Ok((node, WatchToken::from_raw(param)))
+}
+
+// struct kakuji_change in kernel/overlay/fs/fuse/kakuji_watch.c.
+const WATCH_RECORD_SIZE: usize = 280;
+
+fn watch_record(
+    node: u64,
+    token: WatchToken,
+    flags: u32,
+    cookie: u32,
+    name: &[u8],
+) -> [u8; WATCH_RECORD_SIZE] {
+    let mut record = [0; WATCH_RECORD_SIZE];
+    record[..8].copy_from_slice(&node.to_le_bytes());
+    record[8..16].copy_from_slice(&token.as_raw().to_le_bytes());
+    record[16..20].copy_from_slice(&flags.to_le_bytes());
+    record[20..24].copy_from_slice(&cookie.to_le_bytes());
+    record[24..24 + name.len()].copy_from_slice(name);
+    record
+}
+
+fn matches_watch(record: &[u8; WATCH_RECORD_SIZE], node: u64, token: WatchToken) -> bool {
+    record[..8] == node.to_le_bytes() && record[8..16] == token.as_raw().to_le_bytes()
+}
+
 // A writable open pins one descriptor in each process. Budget for both
 // before handing descriptors across the socket, leaving room for the rest
 // of the guest (including its network relay) under a low RLIMIT_NOFILE.
@@ -35,7 +62,7 @@ struct Source {
     root: File,
     directory: bool,
     host_policy: ShareModeHostPolicy,
-    guest: PathBuf,
+    guest: GuestMountTarget,
 }
 
 #[derive(Default)]
@@ -86,9 +113,9 @@ pub(crate) fn prepare(host_policy: SharesHostPolicy) -> HostResult<Sources> {
 
 impl Source {
     fn worker_target(&self) -> &[u8] {
-        // The worker mounts relative to the guest root. ShareRouteHostPolicy
+        // The worker mounts relative to the guest root. GuestMountTarget
         // supplies a normalized absolute path, with exactly one leading slash.
-        &self.guest.as_os_str().as_bytes()[1..]
+        &self.guest.as_path().as_os_str().as_bytes()[1..]
     }
 }
 
@@ -685,15 +712,13 @@ fn two_shares_of_one_file_open_with_independent_permissions() -> anyhow::Result<
     std::fs::write(&file, b"file")?;
     let sources = prepare(SharesHostPolicy::new(vec![
         ShareRouteHostPolicy::new(
-            &file,
-            Path::new("//ro///input/"),
-            ShareModeHostPolicy::ReadOnly,
-        )?,
+            SharedPathHostPolicy::new(&file, ShareModeHostPolicy::ReadOnly)?,
+            GuestMountTarget::new(Path::new("//ro///input/"))?,
+        ),
         ShareRouteHostPolicy::new(
-            &file,
-            Path::new("/rw/input"),
-            ShareModeHostPolicy::ReadWrite,
-        )?,
+            SharedPathHostPolicy::new(&file, ShareModeHostPolicy::ReadWrite)?,
+            GuestMountTarget::new(Path::new("/rw/input"))?,
+        ),
     ])?)?;
     let [ro, rw] = sources.0.as_slice() else {
         panic!("expected separate descriptors for each binding");
@@ -719,12 +744,14 @@ fn directory_mutations_follow_the_requested_route() -> anyhow::Result<()> {
     use std::path::Path;
     let root = tempfile::tempdir()?;
     let host_policy = SharesHostPolicy::new(vec![
-        ShareRouteHostPolicy::new(root.path(), Path::new("/ro"), ShareModeHostPolicy::ReadOnly)?,
         ShareRouteHostPolicy::new(
-            root.path(),
-            Path::new("/rw"),
-            ShareModeHostPolicy::ReadWrite,
-        )?,
+            SharedPathHostPolicy::new(root.path(), ShareModeHostPolicy::ReadOnly)?,
+            GuestMountTarget::new(Path::new("/ro"))?,
+        ),
+        ShareRouteHostPolicy::new(
+            SharedPathHostPolicy::new(root.path(), ShareModeHostPolicy::ReadWrite)?,
+            GuestMountTarget::new(Path::new("/rw"))?,
+        ),
     ])?;
     let mut server = Server::new(prepare(host_policy)?, 4);
     let flags = WRITE | (0o600 << 16);
@@ -762,10 +789,9 @@ fn handle_budget_reserves_descriptors_and_reuses_released_slots() -> anyhow::Res
     let root = tempfile::tempdir()?;
     std::fs::write(root.path().join("input"), b"file")?;
     let sources = prepare(SharesHostPolicy::new(vec![ShareRouteHostPolicy::new(
-        root.path(),
-        std::path::Path::new("/project"),
-        ShareModeHostPolicy::ReadWrite,
-    )?])?)?;
+        SharedPathHostPolicy::new(root.path(), ShareModeHostPolicy::ReadWrite)?,
+        GuestMountTarget::new(std::path::Path::new("/project"))?,
+    )])?)?;
     let inode = fs::fstat(&sources.0[0].root)?.st_ino as u64 & INODE_MASK;
     let mut server = Server::new(sources, 1);
     let (handle, _) = server.dispatch(0, OPEN, READ, b"input", &ROOT_OWNER)?;

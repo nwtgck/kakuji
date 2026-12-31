@@ -9,9 +9,9 @@ mod transfer;
 mod test;
 
 use super::{Focus, RequestArg, blob, word};
-use crate::bridge::Events;
+use crate::bridge::{ClipboardReadId, Events};
 use crate::protocol::Handler;
-use crate::{Handle, Id, Result, Session, connection, emit, missing};
+use crate::{DisplayConnectionId, Handle, Id, Result, Session, connection_id, emit, missing};
 pub(crate) use drag::DragRequest;
 pub(super) use primary::PrimarySelection;
 use rustix::event::{PollFd, Timespec};
@@ -112,7 +112,7 @@ fn unpack(mut packed: &[u8]) -> Option<Vec<Entry>> {
 
 enum Selection {
     Viewer(Vec<Entry>),
-    App { id: Id, conn: u32 },
+    App { id: Id, conn: DisplayConnectionId },
 }
 
 #[derive(Default)]
@@ -122,7 +122,7 @@ pub(super) struct Clipboard {
     sources: HashMap<Id, Vec<CString>>,
     offers: HashSet<Id>,
     selection: Option<Selection>,
-    cleared_by: Option<u32>,
+    cleared_by: Option<DisplayConnectionId>,
     publish: bool,
     transfers: Transfers,
 }
@@ -169,7 +169,7 @@ impl Clipboard {
                 } else if self.sources.contains_key(&source) && source.same_client_as(id) {
                     let owner = Selection::App {
                         id: source,
-                        conn: connection(h, id)?,
+                        conn: connection_id(h, id)?,
                     };
                     self.replace(h, Some(focus), Some(owner))?;
                 }
@@ -311,7 +311,7 @@ impl Clipboard {
         &mut self,
         h: &Handle,
         mime: &[u8],
-        read_id: u32,
+        read_id: ClipboardReadId,
         max: u32,
         events: &mut Events,
     ) {
@@ -362,8 +362,8 @@ impl Clipboard {
         self.drag.flush(events);
         if self.publish {
             let conn = match &self.selection {
-                Some(Selection::App { conn, .. }) => *conn,
-                _ => self.cleared_by.take().unwrap_or(0),
+                Some(Selection::App { conn, .. }) => Some(*conn),
+                Some(Selection::Viewer(_)) | None => self.cleared_by.take(),
             };
             let mut mimes = Vec::new();
             for mime in self.types() {

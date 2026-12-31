@@ -3,6 +3,7 @@
 
 use super::events::{self, Event};
 use super::words;
+use crate::DisplayConnectionId;
 use crate::shell::InputRegion;
 
 const MAX_BOXES: usize = 1024;
@@ -89,7 +90,12 @@ fn boxes(region: &InputRegion) -> Option<Vec<Area>> {
     Some(current)
 }
 
-pub(super) fn encode(out: &mut Vec<u8>, conn: u32, number: u32, input: Option<&InputRegion>) {
+pub(super) fn encode(
+    out: &mut Vec<u8>,
+    conn: DisplayConnectionId,
+    number: u32,
+    input: Option<&InputRegion>,
+) {
     // For an exceptionally fragmented region let the server do the hit test.
     // It retains the original operations even if the viewer cannot store them.
     let boxes = input.and_then(boxes);
@@ -98,7 +104,12 @@ pub(super) fn encode(out: &mut Vec<u8>, conn: u32, number: u32, input: Option<&I
     events::begin(out, Event::InputRegion, 16 + 16 * areas.len());
     words(
         out,
-        &[conn, number, u32::from(infinite), areas.len() as u32],
+        &[
+            conn.as_raw(),
+            number,
+            u32::from(infinite),
+            areas.len() as u32,
+        ],
     );
     for a in areas {
         words(

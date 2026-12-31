@@ -11,6 +11,7 @@ use std::io;
 use std::time::Instant;
 
 use super::display::DisplayMode;
+use super::viewer_call::DisplayConnectionId;
 use input::Seat;
 use layout::{Layer, Window};
 
@@ -43,9 +44,9 @@ struct Area {
 }
 
 // Wayland object IDs are only unique within a client connection.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Id {
-    conn: u32,
+    conn: DisplayConnectionId,
     surface: u32,
 }
 

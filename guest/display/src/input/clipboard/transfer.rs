@@ -2,7 +2,7 @@
 //! another client's rendering, or the viewer connection.
 
 use super::MAX_BYTES;
-use crate::bridge::Events;
+use crate::bridge::{ClipboardReadId, Events};
 use rustix::event::{PollFd, PollFlags, Timespec};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::io::{Errno, read, write};
@@ -54,7 +54,7 @@ impl Send {
 
 struct Receive {
     fd: OwnedFd,
-    id: u32,
+    id: ClipboardReadId,
     max: usize,
     data: Vec<u8>,
     result: Option<u32>,
@@ -110,7 +110,7 @@ impl Transfers {
         }
     }
 
-    pub(super) fn start(&mut self, id: u32, max: u32) -> Option<OwnedFd> {
+    pub(super) fn start(&mut self, id: ClipboardReadId, max: u32) -> Option<OwnedFd> {
         if self.receive.is_some() {
             return None;
         }
@@ -127,7 +127,7 @@ impl Transfers {
         Some(sender)
     }
 
-    pub(super) fn failed(events: &mut Events, id: u32) {
+    pub(super) fn failed(events: &mut Events, id: ClipboardReadId) {
         events.selection_data(id, FAILED, &[]);
     }
 
@@ -185,14 +185,14 @@ impl Transfers {
 
 #[cfg(test)]
 mod test {
-    use super::{FAILED, OK, TIMEOUT, TOO_LARGE, Transfers};
+    use super::{ClipboardReadId, FAILED, OK, TIMEOUT, TOO_LARGE, Transfers};
     use std::time::Instant;
 
     #[test]
     fn only_complete_copies_reach_the_viewer() {
         for status in [OK, TOO_LARGE, TIMEOUT, FAILED] {
             let mut transfers = Transfers::default();
-            let fd = transfers.start(1, 2).unwrap();
+            let fd = transfers.start(ClipboardReadId::from_raw(71), 2).unwrap();
             rustix::io::write(&fd, b"ok").unwrap();
             transfers.pump();
             assert!(transfers.receive.as_ref().unwrap().reply().is_none());

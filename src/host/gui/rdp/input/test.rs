@@ -98,6 +98,24 @@ fn both_paths_preserve_modifier_order_and_distinguish_extended_keys() {
 }
 
 #[test]
+fn extended_keypad_keys_and_function_keys_use_linux_codes() {
+    for (scan, extended, expected) in [
+        (0x1c, false, 28),
+        (0x1c, true, 96),
+        (0x35, false, 53),
+        (0x35, true, 98),
+        (0x64, false, 183),
+        (0x6e, false, 193),
+        (0x76, false, 194),
+    ] {
+        assert_eq!(
+            super::scan_code_to_evdev(scan, extended).unwrap().as_raw(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn pause_does_not_toggle_num_lock_or_control() {
     let mut out = Vec::new();
     Input::default()

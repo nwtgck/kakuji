@@ -5,10 +5,9 @@ use std::path::Path;
 
 fn sources(path: &Path) -> crate::host::HostResult<Sources> {
     prepare(SharesHostPolicy::new(vec![ShareRouteHostPolicy::new(
-        path,
-        Path::new("/app"),
-        ShareModeHostPolicy::ReadOnly,
-    )?])?)
+        SharedPathHostPolicy::new(path, ShareModeHostPolicy::ReadOnly)?,
+        GuestMountTarget::new(Path::new("/app"))?,
+    )])?)
 }
 
 fn node(path: &Path) -> io::Result<u64> {
@@ -26,9 +25,21 @@ fn pinning_an_inode_rejects_symlinks_and_stale_names() -> anyhow::Result<()> {
     let sources = sources(&root)?;
     let mut watches = Watches::default();
     let src = &sources.0[0];
-    assert!(watches.add(src, 0, node(&link)?, 1, b"link").is_err());
-    assert!(watches.add(src, 0, node(&root)?, 2, b"../outside").is_err());
-    assert!(watches.add(src, 0, node(&link)?, 3, b"").is_err());
+    assert!(
+        watches
+            .add(src, 0, node(&link)?, WatchToken::from_raw(1), b"link")
+            .is_err()
+    );
+    assert!(
+        watches
+            .add(src, 0, node(&root)?, WatchToken::from_raw(2), b"../outside")
+            .is_err()
+    );
+    assert!(
+        watches
+            .add(src, 0, node(&link)?, WatchToken::from_raw(3), b"")
+            .is_err()
+    );
     assert!(watches.queue.upgrade().is_none());
     Ok(())
 }
@@ -41,7 +52,13 @@ fn moved_directory_does_not_leak_later_host_names() -> anyhow::Result<()> {
     fs::create_dir_all(&child)?;
     let sources = sources(&root)?;
     let mut watches = Watches::default();
-    watches.add(&sources.0[0], 0, node(&child)?, 1, b"child")?;
+    watches.add(
+        &sources.0[0],
+        0,
+        node(&child)?,
+        WatchToken::from_raw(1),
+        b"child",
+    )?;
     let outside = tmp.path().join("outside");
     fs::rename(&child, &outside)?;
     symlink(&outside, &child)?;
@@ -59,12 +76,12 @@ fn removing_an_old_token_does_not_cancel_its_replacement() -> anyhow::Result<()>
     let id = node(root)?;
     let sources = sources(root)?;
     let mut watches = Watches::default();
-    watches.add(&sources.0[0], 0, id, 1, b"")?;
+    watches.add(&sources.0[0], 0, id, WatchToken::from_raw(1), b"")?;
     fs::write(root.join("old"), b"")?;
-    watches.remove(0, id, 1);
+    watches.remove(0, id, WatchToken::from_raw(1));
     assert!(watches.queue.upgrade().is_none());
-    watches.add(&sources.0[0], 0, id, 2, b"")?;
-    watches.remove(0, id, 1);
+    watches.add(&sources.0[0], 0, id, WatchToken::from_raw(2), b"")?;
+    watches.remove(0, id, WatchToken::from_raw(1));
     fs::write(root.join("new"), b"abc")?;
     watches.harvest(&sources, None);
     assert!(
@@ -79,7 +96,7 @@ fn removing_an_old_token_does_not_cancel_its_replacement() -> anyhow::Result<()>
             .iter()
             .all(|record| record[8..16] == 2u64.to_le_bytes())
     );
-    watches.remove(0, id, 2);
+    watches.remove(0, id, WatchToken::from_raw(2));
     assert!(watches.queue.upgrade().is_none() && watches.pending.is_empty());
     Ok(())
 }
@@ -92,7 +109,13 @@ fn moving_a_directory_back_does_not_expose_intermediate_names() -> anyhow::Resul
     fs::create_dir_all(&child)?;
     let sources = sources(&root)?;
     let mut watches = Watches::default();
-    watches.add(&sources.0[0], 0, node(&child)?, 1, b"child")?;
+    watches.add(
+        &sources.0[0],
+        0,
+        node(&child)?,
+        WatchToken::from_raw(1),
+        b"child",
+    )?;
     let outside = tmp.path().join("outside");
     fs::rename(&child, &outside)?;
     fs::write(outside.join("private"), b"")?;
@@ -109,8 +132,8 @@ fn a_full_queue_ends_the_watch_and_releases_the_descriptor() -> anyhow::Result<(
     let root = tmp.path();
     let sources = sources(root)?;
     let mut watches = Watches::default();
-    watches.add(&sources.0[0], 0, node(root)?, 1, b"")?;
-    watches.pending.resize(LIMIT * 2, [0; RECORD]);
+    watches.add(&sources.0[0], 0, node(root)?, WatchToken::from_raw(1), b"")?;
+    watches.pending.resize(LIMIT * 2, [0; WATCH_RECORD_SIZE]);
     fs::write(root.join("new"), b"abc")?;
     watches.harvest(&sources, None);
     assert!(watches.queue.upgrade().is_none());
@@ -134,22 +157,24 @@ fn path_storage_tracks_shared_descriptors_and_releases_on_close() -> anyhow::Res
     let mut watches = Watches::default();
     let id = node(&path)?;
     let other = id | 1 << 56;
-    watches.add(&src.0[0], 0, id, 1, b"dir/file")?;
+    watches.add(&src.0[0], 0, id, WatchToken::from_raw(1), b"dir/file")?;
     let first = watches.path_storage;
     assert!(first > 255);
-    watches.add(&src.0[0], 1, other, 2, b"dir/file")?;
+    watches.add(&src.0[0], 1, other, WatchToken::from_raw(2), b"dir/file")?;
     assert_eq!(watches.path_storage, first * 2);
     assert_eq!(watches.marks.len(), 1);
-    watches.remove(0, id, 1);
+    watches.remove(0, id, WatchToken::from_raw(1));
     assert_eq!(watches.path_storage, first);
     assert!(watches.by_node.contains_key(&other));
-    watches.remove(1, other, 2);
+    watches.remove(1, other, WatchToken::from_raw(2));
     assert_eq!(watches.path_storage, 0);
     assert!(watches.by_node.is_empty());
     assert!(watches.queue.upgrade().is_none());
 
     watches.path_storage = MAX_PATH_STORAGE;
-    let error = watches.add(&src.0[0], 0, id, 3, b"dir/file").unwrap_err();
+    let error = watches
+        .add(&src.0[0], 0, id, WatchToken::from_raw(3), b"dir/file")
+        .unwrap_err();
     assert_eq!(errno(error), Errno::NOSPC.raw_os_error());
     assert!(watches.by_node.is_empty());
     assert!(watches.queue.upgrade().is_none());
@@ -167,8 +192,14 @@ fn ancestor_move_out_and_back_retires_only_the_dependent_marks() -> anyhow::Resu
     let sources = sources(&root)?;
     let mut watches = Watches::default();
     let id = node(&other)?;
-    watches.add(&sources.0[0], 0, node(&child)?, 1, b"a/b/c")?;
-    watches.add(&sources.0[0], 0, id, 2, b"other")?;
+    watches.add(
+        &sources.0[0],
+        0,
+        node(&child)?,
+        WatchToken::from_raw(1),
+        b"a/b/c",
+    )?;
+    watches.add(&sources.0[0], 0, id, WatchToken::from_raw(2), b"other")?;
     let outside = tmp.path().join("outside");
     fs::rename(root.join("a"), &outside)?;
     fs::write(outside.join("b/c/private"), b"")?;
@@ -195,7 +226,7 @@ fn ancestor_move_out_and_back_retires_only_the_dependent_marks() -> anyhow::Resu
             .iter()
             .any(|record| &record[24..32] == b"visible\0")
     );
-    watches.remove(0, id, 2);
+    watches.remove(0, id, WatchToken::from_raw(2));
     assert!(watches.queue.upgrade().is_none());
     Ok(())
 }
@@ -213,9 +244,9 @@ fn shared_parent_registration_preserves_both_masks() -> anyhow::Result<()> {
         let child_id = node(&child)?;
         for parent in [parent_first, !parent_first] {
             if parent {
-                watches.add(&sources.0[0], 0, parent_id, 1, b"a")?;
+                watches.add(&sources.0[0], 0, parent_id, WatchToken::from_raw(1), b"a")?;
             } else {
-                watches.add(&sources.0[0], 0, child_id, 2, b"a/b")?;
+                watches.add(&sources.0[0], 0, child_id, WatchToken::from_raw(2), b"a/b")?;
             }
         }
         assert_eq!(watches.descriptors.len(), 2);
@@ -227,7 +258,7 @@ fn shared_parent_registration_preserves_both_masks() -> anyhow::Result<()> {
                 .iter()
                 .any(|r| &r[24..32] == b"visible\0" && r[8..16] == 1u64.to_le_bytes())
         );
-        watches.remove(0, parent_id, 1);
+        watches.remove(0, parent_id, WatchToken::from_raw(1));
         assert!(watches.pending.is_empty());
         let outside = tmp.path().join("outside");
         fs::rename(root.join("a"), &outside)?;
@@ -253,7 +284,13 @@ fn failed_nested_registration_releases_new_ancestors() -> anyhow::Result<()> {
     let mut watches = Watches::default();
     assert!(
         watches
-            .add(&sources.0[0], 0, node(root)?, 1, b"a/b/missing")
+            .add(
+                &sources.0[0],
+                0,
+                node(root)?,
+                WatchToken::from_raw(1),
+                b"a/b/missing"
+            )
             .is_err()
     );
     assert!(watches.queue.upgrade().is_none());
@@ -289,8 +326,8 @@ fn each_remaining_batch_gets_another_wakeup() -> anyhow::Result<()> {
         signal.read_exact(&mut word)?;
         assert_eq!(u64::from_ne_bytes(word), 1);
         let (bytes, _) = watches.dispatch(&sources, 0, WATCH_READ, 0, b"", &[])?;
-        assert_eq!(bytes.len(), count * RECORD);
-        for record in bytes.chunks_exact(RECORD) {
+        assert_eq!(bytes.len(), count * WATCH_RECORD_SIZE);
+        for record in bytes.chunks_exact(WATCH_RECORD_SIZE) {
             let name = std::ffi::CStr::from_bytes_until_nul(&record[24..])?;
             names.push(name.to_str()?.to_owned());
         }
@@ -332,7 +369,8 @@ fn closing_with_unread_notifications_does_not_disarm_the_next_watch() -> anyhow:
     second.read_exact(&mut word)?;
     assert_eq!(u64::from_ne_bytes(word), 1);
     let (bytes, _) = watches.dispatch(&sources, 0, WATCH_READ, 0, b"", &[])?;
-    assert_eq!(bytes.len(), RECORD);
+    assert_eq!(bytes.len(), WATCH_RECORD_SIZE);
+    assert_eq!(&bytes[..8], &id);
     assert_eq!(&bytes[8..16], &2u64.to_le_bytes());
     assert_eq!(&bytes[24..28], b"new\0");
     first

@@ -1,6 +1,7 @@
 use std::io;
 
 use super::{DisplayMode, MAX_COMMANDS, MAX_SURFACES, MAX_WINDOWS, Rect, Scene};
+use crate::host::gui::evdev::EvdevKeyCode;
 
 mod density;
 
@@ -299,10 +300,10 @@ fn identical_surface_ids_on_two_connections_have_independent_focus_and_backing()
         .unwrap();
     assert_eq!(&scene.framebuffer()[32..36], &BLACK);
     replies.clear();
-    scene.key(42, true, &mut replies);
+    scene.key(EvdevKeyCode::LEFT_SHIFT, true, &mut replies);
     scene.pointer(1, 1, 1, &mut replies);
-    scene.key(42, false, &mut replies);
-    scene.key(30, true, &mut replies);
+    scene.key(EvdevKeyCode::LEFT_SHIFT, false, &mut replies);
+    scene.key(EvdevKeyCode::A, true, &mut replies);
     scene.wheel(1, -1, &mut replies);
     let events = calls(&replies);
     assert_eq!(
@@ -394,11 +395,11 @@ fn new_viewer_waits_for_replay_and_inherits_no_pixels_or_input() {
     let mut scene = desktop(2, 1);
     let mut replies = Vec::new();
     scene.feed(&window(1, 2, 1, WHITE), &mut replies).unwrap();
-    scene.key(42, true, &mut replies);
+    scene.key(EvdevKeyCode::LEFT_SHIFT, true, &mut replies);
     drop(scene);
     let mut next = unscaled(2, 1);
     replies.clear();
-    next.key(42, false, &mut replies);
+    next.key(EvdevKeyCode::LEFT_SHIFT, false, &mut replies);
     next.pointer(1, 0, 0, &mut replies);
     assert!(replies.is_empty());
     assert_eq!(next.framebuffer(), BLACK.repeat(2));
@@ -485,9 +486,9 @@ fn repeated_alt_tab_raises_fully_covered_windows_and_shift_reverses() {
         )
         .unwrap();
     out.clear();
-    scene.key(56, true, &mut out);
-    scene.key(15, true, &mut out);
-    scene.key(15, false, &mut out);
+    scene.key(EvdevKeyCode::LEFT_ALT, true, &mut out);
+    scene.key(EvdevKeyCode::TAB, true, &mut out);
+    scene.key(EvdevKeyCode::TAB, false, &mut out);
     assert_eq!(scene.framebuffer(), BLACK);
     let events = calls(&out);
     assert_eq!(
@@ -497,16 +498,16 @@ fn repeated_alt_tab_raises_fully_covered_windows_and_shift_reverses() {
     assert_eq!(&events[1].1[2..], &[56, 0]);
     assert_eq!(events[3].1, [2, 21]);
     out.clear();
-    scene.key(15, true, &mut out);
-    scene.key(15, false, &mut out);
+    scene.key(EvdevKeyCode::TAB, true, &mut out);
+    scene.key(EvdevKeyCode::TAB, false, &mut out);
     assert_eq!(scene.framebuffer(), WHITE);
-    scene.key(42, true, &mut out);
-    scene.key(15, true, &mut out);
-    scene.key(15, false, &mut out);
+    scene.key(EvdevKeyCode::LEFT_SHIFT, true, &mut out);
+    scene.key(EvdevKeyCode::TAB, true, &mut out);
+    scene.key(EvdevKeyCode::TAB, false, &mut out);
     assert_eq!(scene.framebuffer(), BLACK);
     out.clear();
-    scene.key(42, false, &mut out);
-    scene.key(56, false, &mut out);
+    scene.key(EvdevKeyCode::LEFT_SHIFT, false, &mut out);
+    scene.key(EvdevKeyCode::LEFT_ALT, false, &mut out);
     assert!(out.is_empty());
 }
 
@@ -516,13 +517,17 @@ fn single_window_or_another_modifier_keeps_tab_in_the_application() {
     let mut out = Vec::new();
     for conn in [1, 2] {
         scene.feed(&window(conn, 1, 1, WHITE), &mut out).unwrap();
-        let modifiers: &[u32] = if conn == 1 { &[56] } else { &[29, 56] };
+        let modifiers: &[EvdevKeyCode] = if conn == 1 {
+            &[EvdevKeyCode::LEFT_ALT]
+        } else {
+            &[EvdevKeyCode::LEFT_CTRL, EvdevKeyCode::LEFT_ALT]
+        };
         for &code in modifiers {
             scene.key(code, true, &mut out);
         }
         out.clear();
-        scene.key(15, true, &mut out);
-        scene.key(15, false, &mut out);
+        scene.key(EvdevKeyCode::TAB, true, &mut out);
+        scene.key(EvdevKeyCode::TAB, false, &mut out);
         let events = calls(&out);
         assert_eq!(events.len(), 2);
         for (event, down) in events.iter().zip([1, 0]) {
@@ -579,10 +584,10 @@ fn a_destroyed_dialog_releases_control_before_the_parent_regains_focus() {
             &mut out,
         )
         .unwrap();
-    scene.key(29, true, &mut out);
+    scene.key(EvdevKeyCode::LEFT_CTRL, true, &mut out);
     out.clear();
     scene.feed(&event(3, &[1, 23, u32::MAX]), &mut out).unwrap();
-    scene.key(29, false, &mut out);
+    scene.key(EvdevKeyCode::LEFT_CTRL, false, &mut out);
     let events = calls(&out);
     assert_eq!(
         events.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
@@ -603,7 +608,7 @@ fn holding_shift_while_switching_and_typing_keeps_the_uppercase_letter() {
         )
         .unwrap();
     out.clear();
-    scene.key(42, true, &mut out);
+    scene.key(EvdevKeyCode::LEFT_SHIFT, true, &mut out);
     scene.pointer(1, 1, 1, &mut out);
     scene.pointer(1, 1, 0, &mut out);
     let click = calls(&out);
@@ -614,9 +619,9 @@ fn holding_shift_while_switching_and_typing_keeps_the_uppercase_letter() {
     assert_eq!(click[5].1[0], 1);
     assert_eq!(&click[5].1[2..], &[42, 1]);
     out.clear();
-    scene.key(30, true, &mut out);
-    scene.key(30, false, &mut out);
-    scene.key(42, false, &mut out);
+    scene.key(EvdevKeyCode::A, true, &mut out);
+    scene.key(EvdevKeyCode::A, false, &mut out);
+    scene.key(EvdevKeyCode::LEFT_SHIFT, false, &mut out);
     let events = calls(&out);
     assert!(events.iter().all(|(op, words)| *op == 15 && words[0] == 1));
     assert_eq!(
@@ -639,16 +644,16 @@ fn held_control_after_a_client_disconnect_waits_for_actual_input() {
                 &mut out,
             )
             .unwrap();
-        scene.key(29, true, &mut out);
+        scene.key(EvdevKeyCode::LEFT_CTRL, true, &mut out);
         out.clear();
         scene.feed(&[4, 2, 0, 0, 0], &mut out).unwrap();
         assert_eq!(calls(&out), [(13, vec![1, 21])]);
         out.clear();
         if type_letter {
-            scene.key(30, true, &mut out);
-            scene.key(30, false, &mut out);
+            scene.key(EvdevKeyCode::A, true, &mut out);
+            scene.key(EvdevKeyCode::A, false, &mut out);
         }
-        scene.key(29, false, &mut out);
+        scene.key(EvdevKeyCode::LEFT_CTRL, false, &mut out);
         if type_letter {
             let events = calls(&out);
             assert!(events.iter().all(|(op, args)| *op == 15 && args[0] == 1));

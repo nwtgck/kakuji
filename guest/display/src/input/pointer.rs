@@ -2,7 +2,7 @@ mod constraints;
 
 use super::{Focus, PointerMotion, RequestArg, Seat};
 use crate::bridge::Events;
-use crate::{Arg, Handle, Id, Result, emit};
+use crate::{Arg, DisplayConnectionId, Handle, Id, Result, emit};
 use std::collections::{BTreeMap, HashSet};
 use wayland_backend::protocol::Argument as A;
 
@@ -16,8 +16,9 @@ const LAST_CURSOR_SHAPE_V1: u32 = 34;
 fn committed_cursor_offset_applies_to_the_last_sent_hotspot() -> std::io::Result<()> {
     let mut seat = Seat::new()?;
     let mut events = Events::default();
+    let owner = DisplayConnectionId::from_raw(1);
     seat.pointer.cursor = Some((
-        1,
+        owner,
         Cursor::Surface {
             number: 9,
             hx: 4,
@@ -26,21 +27,21 @@ fn committed_cursor_offset_applies_to_the_last_sent_hotspot() -> std::io::Result
     ));
     seat.pointer.cursor_changed = true;
     seat.pointer.flush(&mut events);
-    seat.offset_cursor(2, 9, 2, 1);
-    seat.offset_cursor(1, 8, 2, 1);
+    seat.offset_cursor(DisplayConnectionId::from_raw(2), 9, 2, 1);
+    seat.offset_cursor(owner, 8, 2, 1);
     assert!(!seat.pointer.cursor_changed);
-    seat.offset_cursor(1, 9, 2, 1);
+    seat.offset_cursor(owner, 9, 2, 1);
     assert!(seat.pointer.cursor_changed);
     assert!(matches!(
         seat.pointer.cursor,
         Some((
-            1,
+            conn,
             Cursor::Surface {
                 number: 9,
                 hx: 2,
                 hy: 4
             }
-        ))
+        )) if conn == owner
     ));
     Ok(())
 }
@@ -61,7 +62,7 @@ pub(super) struct Pointer {
     position: (i32, i32),
     enter_serial: u32,
     presses: BTreeMap<u32, u32>,
-    cursor: Option<(u32, Cursor)>,
+    cursor: Option<(DisplayConnectionId, Cursor)>,
     cursor_changed: bool,
 }
 
@@ -70,7 +71,7 @@ impl Pointer {
         self.constraints.forget_viewer();
     }
 
-    pub(super) fn targets(&self, conn: u32) -> bool {
+    pub(super) fn targets(&self, conn: DisplayConnectionId) -> bool {
         self.focus.as_ref().is_some_and(|focus| focus.conn == conn)
     }
 
@@ -236,7 +237,7 @@ impl Seat {
             .cursor(id, serial, Cursor::Surface { number, hx, hy });
     }
 
-    pub fn offset_cursor(&mut self, conn: u32, number: u32, x: i32, y: i32) {
+    pub fn offset_cursor(&mut self, conn: DisplayConnectionId, number: u32, x: i32, y: i32) {
         if let Some((
             owner,
             Cursor::Surface {
@@ -288,7 +289,7 @@ impl Seat {
         &mut self,
         h: &Handle,
         surface: &Id,
-        conn: u32,
+        conn: DisplayConnectionId,
         x: i32,
         y: i32,
         motion: Option<PointerMotion>,

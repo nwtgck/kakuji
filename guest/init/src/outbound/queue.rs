@@ -1,7 +1,7 @@
 //! Linux holds a TCP SYN until the host approves the connection. A separate
 //! queue copies complete UDP datagrams, which need no handshake.
 use super::netlink::{Message, Netlink};
-use crate::relay::handshake::{Flow, Redirect};
+use crate::relay::handshake::{Flow, NfQueuePacketId, Redirect};
 use rustix::net::netlink::SocketAddrNetlink;
 use rustix::net::{RecvFlags, SendFlags, netlink, recv, sendto};
 use std::io;
@@ -40,7 +40,10 @@ impl PacketQueue {
         self.net.0.as_fd()
     }
 
-    pub(super) fn next<'a>(&self, bytes: &'a mut [u8]) -> io::Result<Option<(u32, &'a [u8])>> {
+    pub(super) fn next<'a>(
+        &self,
+        bytes: &'a mut [u8],
+    ) -> io::Result<Option<(NfQueuePacketId, &'a [u8])>> {
         let n = match recv(&self.net.0, &mut *bytes, RecvFlags::DONTWAIT) {
             Ok((n, _)) => n,
             Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => return Ok(None),
@@ -49,16 +52,16 @@ impl PacketQueue {
         Ok(parse(&bytes[..n]))
     }
 
-    pub(super) fn discard(&self, token: u32) -> io::Result<()> {
+    pub(super) fn discard(&self, token: NfQueuePacketId) -> io::Result<()> {
         self.verdict(token, 0) // NF_DROP
     }
 
-    fn verdict(&self, token: u32, action: u32) -> io::Result<()> {
+    fn verdict(&self, token: NfQueuePacketId, action: u32) -> io::Result<()> {
         let mut request = Message::default();
         request.push(VERDICT, 0, false, &self.header, |attrs| {
             let mut verdict = [0; 8];
             verdict[..4].copy_from_slice(&action.to_be_bytes());
-            verdict[4..].copy_from_slice(&token.to_be_bytes());
+            verdict[4..].copy_from_slice(&token.as_raw().to_be_bytes());
             attrs.attr(2, &verdict);
             if action == 4 {
                 attrs.attr(3, &DENIED.to_be_bytes());
@@ -95,7 +98,7 @@ impl Redirect for Queue {
     fn queue(&self) -> BorrowedFd<'_> {
         self.packets.socket()
     }
-    fn next(&self) -> io::Result<Option<(u32, Flow)>> {
+    fn next(&self) -> io::Result<Option<(NfQueuePacketId, Flow)>> {
         let mut bytes = [0; 1024];
         let Some((token, packet)) = self.packets.next(&mut bytes)? else {
             return Ok(None);
@@ -108,15 +111,15 @@ impl Redirect for Queue {
             }
         }
     }
-    fn accept(&self, token: u32) -> io::Result<()> {
+    fn accept(&self, token: NfQueuePacketId) -> io::Result<()> {
         self.packets.verdict(token, 1) // NF_ACCEPT
     }
-    fn deny(&self, token: u32) -> io::Result<()> {
+    fn deny(&self, token: NfQueuePacketId) -> io::Result<()> {
         // NF_REPEAT re-enters our filter chain. Its first rule sees DENIED
         // and has Linux send a TCP reset instead of opening a local connection.
         self.packets.verdict(token, 4)
     }
-    fn discard(&self, token: u32) -> io::Result<()> {
+    fn discard(&self, token: NfQueuePacketId) -> io::Result<()> {
         self.packets.discard(token)
     }
     fn original(&self, socket: &TcpStream) -> Option<Flow> {
@@ -132,7 +135,7 @@ impl Redirect for Queue {
     }
 }
 
-fn parse(bytes: &[u8]) -> Option<(u32, &[u8])> {
+fn parse(bytes: &[u8]) -> Option<(NfQueuePacketId, &[u8])> {
     let (header, mut tail) = bytes.split_first_chunk::<20>()?;
     if header[4..6] != QUEUE.to_ne_bytes() {
         return None;
@@ -143,7 +146,11 @@ fn parse(bytes: &[u8]) -> Option<(u32, &[u8])> {
         let len = usize::from(u16::from_ne_bytes([a, b]));
         let payload = fields.get(..len.checked_sub(4)?)?;
         match u16::from_ne_bytes([c, d]) {
-            1 => token = Some(u32::from_be_bytes(*payload.first_chunk()?)),
+            1 => {
+                token = Some(NfQueuePacketId::from_raw(u32::from_be_bytes(
+                    *payload.first_chunk()?,
+                )))
+            }
             10 => data = Some(payload),
             _ => {}
         }
@@ -183,9 +190,15 @@ fn final_payload_does_not_need_netlink_padding() {
         attrs.attr(1, &42u32.to_be_bytes());
         attrs.attr(10, b"abc");
     });
-    assert_eq!(parse(&message.0), Some((42, &b"abc"[..])));
+    assert_eq!(
+        parse(&message.0),
+        Some((NfQueuePacketId::from_raw(42), &b"abc"[..]))
+    );
     message.0.pop(); // Last attribute ends exactly at the last byte.
-    assert_eq!(parse(&message.0), Some((42, &b"abc"[..])));
+    assert_eq!(
+        parse(&message.0),
+        Some((NfQueuePacketId::from_raw(42), &b"abc"[..]))
+    );
     message.0.pop();
     assert!(parse(&message.0).is_none());
 }

@@ -1,7 +1,7 @@
 use super::Seat;
 use crate::bridge::{Call, Events};
 use crate::protocol::Handler;
-use crate::{Connection, Handle, Id, Session};
+use crate::{DisplayConnectionId, Handle, Id, Session};
 use std::io::{self, Read};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
@@ -24,7 +24,7 @@ impl Client {
     fn new(handle: &mut Handle, conn: u32) -> io::Result<Self> {
         let (server, stream) = UnixStream::pair()?;
         stream.set_nonblocking(true)?;
-        let id = handle.insert_client(server, Arc::new(Connection(conn)))?;
+        let id = handle.insert_client(server, Arc::new(DisplayConnectionId::from_raw(conn)))?;
         Ok(Self { stream, id })
     }
 
@@ -82,8 +82,15 @@ fn click_frame_precedes_key_and_handoff_releases_held_inputs() -> io::Result<()>
     let keyboard = app.object(&h, &WL_KEYBOARD_INTERFACE, 8);
     let objects = [&pointer, &keyboard];
     let mut seat = Seat::new()?;
-    seat.focus(&h, &top, 1)?;
-    seat.motion(&h, &child, 1, 512, -256, None)?;
+    seat.focus(&h, &top, DisplayConnectionId::from_raw(1))?;
+    seat.motion(
+        &h,
+        &child,
+        DisplayConnectionId::from_raw(1),
+        512,
+        -256,
+        None,
+    )?;
     seat.add_pointer(&h, pointer.clone())?;
     seat.add_keyboard(&h, keyboard.clone())?;
     let setup = app.events(&mut h, &objects)?;
@@ -143,7 +150,7 @@ fn wheel_uses_the_clients_version_and_wrong_connection_input_is_ignored() -> io:
     let mut events = Events::default();
     seat.add_pointer(&h, legacy.clone())?;
     seat.add_pointer(&h, current.clone())?;
-    seat.motion(&h, &top, 1, 0, 0, None)?;
+    seat.motion(&h, &top, DisplayConnectionId::from_raw(1), 0, 0, None)?;
     let devices = [&legacy, &current];
     app.events(&mut h, &devices)?;
     for conn in [2, 1] {
@@ -185,7 +192,11 @@ fn losing_the_selection_owner_clears_the_focused_clients_offer() -> io::Result<(
     let next = recipient.object(&h, &WL_DATA_DEVICE_INTERFACE, 3);
     let manager2 = recipient.object(&h, &WL_DATA_DEVICE_MANAGER_INTERFACE, 3);
     let mut seat = Seat::new()?;
-    seat.focus(&h, &owner.object(&h, &WL_SURFACE_INTERFACE, 4), 1)?;
+    seat.focus(
+        &h,
+        &owner.object(&h, &WL_SURFACE_INTERFACE, 4),
+        DisplayConnectionId::from_raw(1),
+    )?;
     seat.request(
         &h,
         &manager,
@@ -204,7 +215,11 @@ fn losing_the_selection_owner_clears_the_focused_clients_offer() -> io::Result<(
         "get_data_device",
         [A::NewId(next.clone())].into_iter(),
     )?;
-    seat.focus(&h, &recipient.object(&h, &WL_SURFACE_INTERFACE, 4), 2)?;
+    seat.focus(
+        &h,
+        &recipient.object(&h, &WL_SURFACE_INTERFACE, 4),
+        DisplayConnectionId::from_raw(2),
+    )?;
     seat.remove_source(&h, &source);
     let output = recipient.events(&mut h, &[&next])?;
     assert_eq!(
@@ -227,7 +242,7 @@ fn preedit_and_commit_use_the_focused_fields_serial_only() -> io::Result<()> {
     let manager = app.object(&h, &ZWP_TEXT_INPUT_MANAGER_V3_INTERFACE, 1);
     let field = app.object(&h, &ZWP_TEXT_INPUT_V3_INTERFACE, 1);
     let mut seat = Seat::new()?;
-    seat.focus(&h, &top, 1)?;
+    seat.focus(&h, &top, DisplayConnectionId::from_raw(1))?;
     seat.request(
         &h,
         &manager,
@@ -245,9 +260,9 @@ fn preedit_and_commit_use_the_focused_fields_serial_only() -> io::Result<()> {
     let mut text = words(&[1, 6]);
     text.extend("日本".as_bytes());
     seat.call(&h, 18, &text, &mut events)?;
-    seat.focus(&h, &second, 2)?;
+    seat.focus(&h, &second, DisplayConnectionId::from_raw(2))?;
     seat.call(&h, 18, &text, &mut events)?;
-    seat.focus(&h, &top, 1)?;
+    seat.focus(&h, &top, DisplayConnectionId::from_raw(1))?;
     seat.call(&h, 18, &text, &mut events)?;
     let output = app.events(&mut h, &[&field])?;
     assert_eq!(

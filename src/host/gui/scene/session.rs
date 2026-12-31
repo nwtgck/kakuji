@@ -5,7 +5,8 @@ use crate::host::gui::viewer_call::{Call, call};
 use std::io;
 
 use super::{
-    Area, Id, MAX_PIXELS_BYTES, MAX_RECORD, MAX_RETAINED_BUFFER, Placement, Role, Scene, invalid,
+    Area, DisplayConnectionId, Id, MAX_PIXELS_BYTES, MAX_RECORD, MAX_RETAINED_BUFFER, Placement,
+    Role, Scene, invalid,
 };
 
 const BUFFER: u8 = 2;
@@ -37,9 +38,12 @@ impl<'a> Reader<'a> {
     fn word(&mut self) -> io::Result<u32> {
         Ok(u32::from_le_bytes(self.fixed()?))
     }
+    fn connection(&mut self) -> io::Result<DisplayConnectionId> {
+        self.word().map(DisplayConnectionId::from_raw)
+    }
     fn id(&mut self) -> io::Result<Id> {
         Ok(Id {
-            conn: self.word()?,
+            conn: self.connection()?,
             surface: self.word()?,
         })
     }
@@ -147,10 +151,10 @@ impl Scene {
                     }
                 }
                 CONNECT => {
-                    reader.word()?;
+                    reader.connection()?;
                 }
                 DISCONNECT => {
-                    let conn = reader.word()?;
+                    let conn = reader.connection()?;
                     let ids = self
                         .surfaces
                         .keys()

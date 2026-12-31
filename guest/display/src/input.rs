@@ -10,8 +10,8 @@ mod touch;
 #[cfg(test)]
 mod test;
 
-use crate::bridge::{Call, Events};
-use crate::{Handle, Id, Result};
+use crate::bridge::{Call, ClipboardReadId, Events};
+use crate::{DisplayConnectionId, Handle, Id, Result};
 pub(crate) use clipboard::DragRequest;
 use clipboard::{Clipboard, PrimarySelection};
 use keyboard::Keyboard;
@@ -31,7 +31,7 @@ pub(crate) struct PointerMotion {
 
 struct Focus {
     surface: Id,
-    conn: u32,
+    conn: DisplayConnectionId,
 }
 
 pub struct Seat {
@@ -155,7 +155,7 @@ impl Seat {
             }
             ("wl_seat", "get_touch") => {
                 if let Some(Argument::NewId(device)) = args.next() {
-                    self.touch.bind(crate::connection(h, id)?, device);
+                    self.touch.bind(crate::connection_id(h, id)?, device);
                 }
             }
             ("zwp_relative_pointer_manager_v1", "get_relative_pointer") => {
@@ -251,7 +251,9 @@ impl Seat {
             return Ok(());
         };
         match op {
-            POINTER_BUTTON | POINTER_AXIS if self.pointer.targets(first) => {
+            POINTER_BUTTON | POINTER_AXIS
+                if self.pointer.targets(DisplayConnectionId::from_raw(first)) =>
+            {
                 if let (Some(ms), Some(code), Some(value)) =
                     (word(&mut data), word(&mut data), word(&mut data))
                 {
@@ -264,7 +266,7 @@ impl Seat {
                     }
                 }
             }
-            KEY if self.keyboard.targets(first) => {
+            KEY if self.keyboard.targets(DisplayConnectionId::from_raw(first)) => {
                 if let (Some(ms), Some(code), Some(state)) =
                     (word(&mut data), word(&mut data), word(&mut data))
                 {
@@ -273,7 +275,9 @@ impl Seat {
                 }
             }
             KEYBOARD_LOCKS => self.set_locks(h, first)?,
-            PREEDIT | COMMIT_STRING if self.keyboard.targets(first) => {
+            PREEDIT | COMMIT_STRING
+                if self.keyboard.targets(DisplayConnectionId::from_raw(first)) =>
+            {
                 if let Some(bytes) = blob(&mut data) {
                     if op == COMMIT_STRING {
                         self.text.commit(h, bytes)?;
@@ -288,7 +292,10 @@ impl Seat {
             READ_SELECTION => {
                 if let Some((mime, rest)) = data.split_at_checked(first as usize) {
                     let mut rest = rest;
-                    if let (Some(id), Some(max)) = (word(&mut rest), word(&mut rest)) {
+                    if let (Some(id), Some(max)) = (
+                        word(&mut rest).map(ClipboardReadId::from_raw),
+                        word(&mut rest),
+                    ) {
                         self.clipboard.read(h, mime, id, max, events);
                     }
                 }

@@ -51,7 +51,7 @@ mod hvf;
 #[cfg(host_kvm)]
 pub(crate) mod kvm;
 mod storage;
-use storage::OpenStorage;
+use storage::{OpenStorage, RootfsSpool};
 pub(crate) use storage::{RunImage, ValidatedStorage, prepare_storage};
 #[cfg(test)]
 mod test;
@@ -230,7 +230,7 @@ pub(crate) struct WorkerFiles {
 pub(super) struct Startup {
     pub(super) notice: UnixStream,
     loader: Option<Loader>,
-    staged_spool: Option<File>,
+    staged_spool: Option<RootfsSpool>,
 }
 
 struct Loader {
@@ -238,15 +238,9 @@ struct Loader {
     inflater: Option<RunProcess>,
 }
 
-// Only the launcher truncates its own anonymous file. The loader's
-// sequential writer sets the logical end. The inflater and the disk
-// use positional I/O, so neither can change this shared file position.
-fn discard_staging_tail(mut spool: File) -> io::Result<()> {
-    let end = spool.stream_position()?;
-    if end < spool.metadata()?.len() {
-        spool.set_len(end)?;
-    }
-    Ok(())
+enum SpoolSlot {
+    Rootfs(RootfsSpool),
+    Placeholder(File),
 }
 
 impl Startup {
@@ -258,7 +252,8 @@ impl Startup {
         drop(self.loader);
         let validated = count == 1 && byte[0] == b'K';
         if validated && let Some(spool) = self.staged_spool {
-            discard_staging_tail(spool)
+            spool
+                .discard_staging_tail()
                 .map_err(|e| HostError::Io(e).context("Releasing unused image staging space"))?;
         }
         Ok(validated)
@@ -481,10 +476,10 @@ fn launch_worker(
     } = storage.open(executable, layer.is_some())?;
     // Keep the worker's descriptor packet fixed-size. Raw disks use no
     // spool, and in-place mounts have no separate changes disk either.
-    let spool = if raw.is_some() {
-        File::open("/dev/null")?
+    let spool_slot = if raw.is_some() {
+        SpoolSlot::Placeholder(File::open("/dev/null")?)
     } else {
-        tempfile::tempfile().map_err(|e| HostError::Io(e).context("Creating rootfs spool"))?
+        SpoolSlot::Rootfs(RootfsSpool::new()?)
     };
     let memory = cpu.memory;
     #[cfg(host_kvm)]
@@ -559,13 +554,13 @@ fn launch_worker(
     #[cfg(host_kvm)]
     let overlap_boot = overlap_boot && bridge.is_none();
     let loader = if !idle
-        && raw.is_none()
+        && let SpoolSlot::Rootfs(spool) = &spool_slot
         && let Some(image) = &image
         && crate::image::can_overlap(image)
     {
         // If the host cannot start another worker, keep the original
         // descriptors. A successful transfer is the final fallible step.
-        start_loader(executable, image, &spool, overlap_boot)
+        start_loader(executable, image, spool, overlap_boot)
             .ok()
             .flatten()
     } else {
@@ -590,13 +585,17 @@ fn launch_worker(
         .or_else(|| null_input.as_ref().map(AsFd::as_fd))
         .unwrap_or_else(|| stdin.as_fd());
     let marker = if tty { b'T' } else { b'F' };
+    let spool_fd = match &spool_slot {
+        SpoolSlot::Rootfs(spool) => spool.as_fd(),
+        SpoolSlot::Placeholder(null) => null.as_fd(),
+    };
     send_files(
         &control,
         marker,
         &[
-            image.as_ref().unwrap_or(&spool).as_fd(),
-            spool.as_fd(),
-            writable_disk.as_ref().unwrap_or(&spool).as_fd(),
+            image.as_ref().map_or(spool_fd, AsFd::as_fd),
+            spool_fd,
+            writable_disk.as_ref().map_or(spool_fd, AsFd::as_fd),
             input,
         ],
     )?;
@@ -646,10 +645,13 @@ fn launch_worker(
     if network_host_policy.enabled() {
         egress::send_guest_ports(&mut control, &network_host_policy)?;
     }
-    let staged_spool = loader
-        .as_ref()
-        .is_some_and(|l| l.inflater.is_some())
-        .then_some(spool);
+    let staged_spool = match spool_slot {
+        SpoolSlot::Rootfs(spool) => loader
+            .as_ref()
+            .is_some_and(|l| l.inflater.is_some())
+            .then_some(spool),
+        SpoolSlot::Placeholder(_null) => None,
+    };
     let startup = if tty || loader.is_some() {
         let (notice, sender) = UnixStream::pair()?;
         #[cfg(target_os = "macos")]
@@ -862,7 +864,7 @@ fn spawn_prepare(
 fn start_inflater(
     executable: &Path,
     image: &File,
-    scratch: &File,
+    spool: &RootfsSpool,
 ) -> HostResult<(RunProcess, UnixStream)> {
     let (ask, reply) = UnixStream::pair()?;
     #[cfg(target_os = "macos")]
@@ -872,7 +874,7 @@ fn start_inflater(
     let child = spawn_prepare(
         executable,
         PrepareRole::Inflate,
-        &[image.as_fd(), scratch.as_fd(), reply.as_fd()],
+        &[image.as_fd(), spool.as_fd(), reply.as_fd()],
     )?;
     Ok((child, ask))
 }
@@ -880,7 +882,7 @@ fn start_inflater(
 fn start_loader(
     executable: &Path,
     image: &File,
-    spool: &File,
+    spool: &RootfsSpool,
     overlap_boot: bool,
 ) -> HostResult<Option<(File, Loader)>> {
     // Don't delay the Linux boot or the main extraction worker on a
@@ -1000,8 +1002,7 @@ pub(crate) fn prepare_worker(
                 &[image.as_fd(), file.as_fd()],
             );
         }
-        let spool =
-            tempfile::tempfile().map_err(|e| HostError::Io(e).context("Creating rootfs spool"))?;
+        let spool = RootfsSpool::new()?;
         spawn_prepare(
             executable,
             PrepareRole::Tar,

@@ -1,5 +1,6 @@
 //! The launcher checks the guest request against the policy. Only the worker
 //! knows the event log's clock and ordering. Keep it the sole file writer.
+use crate::control::observe::SubscriptionGeneration;
 use crate::guest::diagnostic::JsonLines;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -15,13 +16,16 @@ pub(crate) struct Denials {
 }
 
 impl Denials {
-    pub(super) fn active(&self) -> Option<(&UnixDatagram, u64)> {
+    pub(super) fn active(&self) -> Option<(&UnixDatagram, SubscriptionGeneration)> {
         let generation = self
             .subscription
             .as_ref()
             .and_then(Weak::upgrade)
-            .map_or(0, |epoch| epoch.load(Ordering::Acquire));
-        (self.log || generation != 0).then_some((&self.send, generation))
+            .map_or(SubscriptionGeneration::INACTIVE, |epoch| {
+                SubscriptionGeneration::from_raw(epoch.load(Ordering::Acquire))
+            });
+        (self.log || generation != SubscriptionGeneration::INACTIVE)
+            .then_some((&self.send, generation))
     }
 }
 
@@ -34,9 +38,9 @@ pub(super) enum Denial<'a> {
 }
 
 impl Denial<'_> {
-    pub(super) fn send(self, (channel, generation): (&UnixDatagram, u64)) {
+    pub(super) fn send(self, (channel, generation): (&UnixDatagram, SubscriptionGeneration)) {
         // Best effort: a slow observer must never stall the network relay.
-        if let Ok(bytes) = serde_json::to_vec(&(generation, self)) {
+        if let Ok(bytes) = serde_json::to_vec(&(generation.as_raw(), self)) {
             let _ = channel.send(&bytes);
         }
     }
@@ -73,7 +77,7 @@ pub(crate) fn record_denials(mut source: &File, log: &JsonLines) {
                     tid: None,
                     denial,
                 },
-                Some(generation),
+                Some(SubscriptionGeneration::from_raw(generation)),
             );
         }
     }

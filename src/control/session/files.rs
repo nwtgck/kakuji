@@ -2,7 +2,7 @@
 //! this client and can never address a launcher descriptor or another guest.
 use super::{Client, Command, ControlResult, Event, Message, bridge, wire};
 use crate::diagnostic::{Required as _, ensure};
-use wire::{FileAction, HandleOp, Outcome, Resource};
+use wire::{ControlFileHandle, FileAction, HandleOp, Outcome, Resource};
 
 pub(super) fn helper(action: &str, path: Vec<u8>) -> Vec<Vec<u8>> {
     vec![
@@ -111,7 +111,9 @@ impl Helper {
             Outcome::Status(errno)
         } else {
             match kind {
-                Pending::Open if count == 0 => Outcome::Opened(token),
+                Pending::Open if count == 0 => {
+                    Outcome::Opened(ControlFileHandle::from_worker_token(token))
+                }
                 Pending::Read(limit) if count <= limit as usize => Outcome::Read(data.to_vec()),
                 Pending::Write(limit) if count == 4 => {
                     let written = u32::from_le_bytes(
@@ -186,11 +188,11 @@ impl Client {
                 return Ok(());
             }
             Resource::ProcessInspect(pid) => (
-                helper("status", pid.to_string().into_bytes()),
+                helper("status", pid.as_raw().to_string().into_bytes()),
                 Pending::Status,
             ),
             Resource::Signal { pid, signal } => {
-                let mut argv = helper("signal", pid.to_string().into_bytes());
+                let mut argv = helper("signal", pid.as_raw().to_string().into_bytes());
                 argv.push(signal.to_string().into_bytes());
                 (argv, Pending::Signal)
             }
@@ -212,7 +214,15 @@ impl Client {
         Ok(())
     }
 
-    fn use_handle(&mut self, id: u64, stream: u64, op: HandleOp) -> ControlResult<()> {
+    fn use_handle(
+        &mut self,
+        id: u64,
+        handle: ControlFileHandle,
+        op: HandleOp,
+    ) -> ControlResult<()> {
+        // Tokens also identify non-file helpers. Resolve this handle only
+        // against this client's helpers before sending a worker command.
+        let stream = handle.as_raw();
         let Some(helper) = self.helpers.get_mut(&stream) else {
             return self.error(Some(id), -32001, "Unknown file handle");
         };

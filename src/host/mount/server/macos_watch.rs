@@ -30,7 +30,6 @@ const MOVE_SELF: u32 = 2048;
 const IGNORED: u32 = 32768;
 const IS_DIR: u32 = 1 << 30;
 const LOST: u32 = MOVE_SELF | DELETE_SELF | IGNORED;
-const RECORD: usize = 280;
 const BATCH: usize = 28;
 const MAX_MARKS: usize = 4096;
 // Includes names without their own vnode, hard links and ancestor references.
@@ -38,7 +37,7 @@ const MAX_ENTRIES: usize = 16384;
 const MAX_PENDING: usize = 8192;
 
 type Changes = BTreeMap<usize, u32>;
-type Records = VecDeque<[u8; RECORD]>;
+type Records = VecDeque<[u8; WATCH_RECORD_SIZE]>;
 
 #[derive(Default)]
 pub(super) struct Watches {
@@ -53,7 +52,7 @@ struct Active {
     changes: Changes,
     // Keep the worker's wakeup socket alive until Linux acknowledges the
     // last removal, even if we have already sent its final notification.
-    subscriptions: BTreeMap<u64, (u8, u64)>,
+    subscriptions: BTreeMap<u64, (u8, WatchToken)>,
     marks: BTreeMap<u64, Mark>,
     // Route only changed vnodes to the directories and files using them.
     watchers: BTreeMap<usize, BTreeMap<u64, bool>>,
@@ -151,7 +150,7 @@ impl Watches {
             return Ok((Vec::new(), None));
         }
         if op == WATCH_ADD {
-            let node = u64::from_le_bytes(extra.try_into().map_err(|_| Errno::INVAL)?);
+            let (node, token) = watch_registration(param, extra)?;
             if self.capacity == 0 {
                 return Err(Errno::NOSPC.into());
             }
@@ -159,13 +158,13 @@ impl Watches {
             if let Some(active) = &mut self.active {
                 active.registry.limit = self.capacity;
                 active.harvest(sources, None);
-                active.add(source, index, node, param, path)?;
+                active.add(source, index, node, token, path)?;
             } else {
                 let (sender, receiver) = UnixDatagram::pair()?;
                 sender.set_nonblocking(true)?;
                 receiver.set_nonblocking(true)?;
                 let mut active = Active::new(sender, self.capacity)?;
-                active.add(source, index, node, param, path)?;
+                active.add(source, index, node, token, path)?;
                 self.active = Some(Box::new(active));
                 return Ok((vec![1], Some(File::from(OwnedFd::from(receiver)))));
             }
@@ -185,13 +184,13 @@ impl Watches {
                 }
             }
             WATCH_DEL => {
-                let node = u64::from_le_bytes(extra.try_into().map_err(|_| Errno::INVAL)?);
-                if active.subscriptions.get(&node) == Some(&(index, param)) {
+                let (node, token) = watch_registration(param, extra)?;
+                if active.subscriptions.get(&node) == Some(&(index, token)) {
                     active.subscriptions.remove(&node);
                     active.remove(node);
-                    active.pending.retain(|r| {
-                        r[..8] != node.to_le_bytes() || r[8..16] != param.to_le_bytes()
-                    });
+                    active
+                        .pending
+                        .retain(|record| !matches_watch(record, node, token));
                 }
             }
             WATCH_BARRIER => {
@@ -241,7 +240,7 @@ impl Active {
         source: &Source,
         index: u8,
         node: u64,
-        token: u64,
+        token: WatchToken,
         path: &[u8],
     ) -> io::Result<()> {
         if self.subscriptions.len() >= MAX_MARKS

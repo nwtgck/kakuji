@@ -4,7 +4,7 @@
 use super::{Clipboard, new_offer, send_to_guest};
 use crate::bridge::Events;
 use crate::input::{RequestArg, Seat};
-use crate::{Handle, Id, Result, connection, emit};
+use crate::{DisplayConnectionId, Handle, Id, Result, connection_id, emit};
 use std::collections::HashMap;
 use std::ffi::CString;
 use wayland_backend::protocol::Argument as A;
@@ -39,7 +39,7 @@ struct Target {
 }
 
 struct Drag {
-    conn: u32,
+    conn: DisplayConnectionId,
     button: u32,
     origin: Id,
     number: u32,
@@ -55,7 +55,7 @@ pub(super) struct DragState {
     active: Option<Drag>,
     // A target can request bytes and finish after the physical drop.
     dropped: HashMap<Id, Id>,
-    ended: Option<(u32, u32)>,
+    ended: Option<(DisplayConnectionId, u32)>,
 }
 
 impl Seat {
@@ -89,7 +89,7 @@ impl Seat {
             }
             return Ok(false);
         };
-        let conn = connection(h, &origin)?;
+        let conn = connection_id(h, &origin)?;
         let drag = &mut self.clipboard.drag;
         let actions = drag.actions.get(&source).copied().unwrap_or(COPY);
         drag.flush(events);
@@ -111,7 +111,7 @@ impl Seat {
         self.clipboard.drag.active.as_ref().map(|d| d.button)
     }
 
-    pub fn drag_icon(&self, conn: u32, number: u32) -> bool {
+    pub fn drag_icon(&self, conn: DisplayConnectionId, number: u32) -> bool {
         self.clipboard
             .drag
             .active

@@ -7,6 +7,24 @@ pub(super) const EINVAL: i32 = 22;
 pub(super) const EIO: i32 = 5;
 pub(super) type Reply<T> = Result<T, i32>;
 
+mod handle_id {
+    #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+    #[repr(transparent)]
+    pub(crate) struct FuseHandleId(u64);
+
+    impl FuseHandleId {
+        pub(crate) const fn from_raw(value: u64) -> Self {
+            Self(value)
+        }
+
+        pub(crate) fn as_raw(self) -> u64 {
+            let Self(raw) = self;
+            raw
+        }
+    }
+}
+pub(super) use handle_id::FuseHandleId;
+
 pub(super) struct Input<'a>(pub &'a [u8]);
 impl<'a> Input<'a> {
     pub fn word(&self, offset: usize) -> Reply<u32> {
@@ -17,6 +35,10 @@ impl<'a> Input<'a> {
     pub fn long(&self, offset: usize) -> Reply<u64> {
         let data = self.0.get(offset..offset + 8).ok_or(EINVAL)?;
         Ok(u64::from_le_bytes(data.try_into().expect("64-bit field")))
+    }
+
+    pub(super) fn handle(&self, offset: usize) -> Reply<FuseHandleId> {
+        self.long(offset).map(FuseHandleId::from_raw)
     }
 
     pub fn name(&self, offset: usize) -> Reply<&'a [u8]> {
@@ -78,9 +100,9 @@ pub(super) fn attr(node: u64, meta: &Metadata, entry: bool) -> Vec<u8> {
     out
 }
 
-pub(super) fn opened(id: u64, file: bool) -> Vec<u8> {
+pub(super) fn opened(handle: FuseHandleId, file: bool) -> Vec<u8> {
     let mut out = vec![0; 16];
-    long(&mut out, 0, id);
+    long(&mut out, 0, handle.as_raw());
     // FOPEN_DIRECT_IO for regular files. Read the pinned descriptor even
     // when the host has edited the file since the guest opened it.
     word(&mut out, 8, u32::from(file));

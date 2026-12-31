@@ -28,6 +28,49 @@ pub(crate) enum HandleOp {
     Close,
 }
 
+/// A public fs.open result. Only the issuing connection can use it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ControlFileHandle(u64);
+
+impl ControlFileHandle {
+    pub(crate) const fn from_wire(handle: u64) -> Option<Self> {
+        if handle == 0 || handle > super::MAX_ID {
+            return None;
+        }
+        Some(Self(handle))
+    }
+
+    // The launcher allocates positive tokens and checks MAX_ID before
+    // starting a helper. Only a successful open publishes its token.
+    pub(in crate::control) fn from_worker_token(token: u64) -> Self {
+        debug_assert!(Self::from_wire(token).is_some());
+        Self(token)
+    }
+
+    pub(in crate::control) fn as_raw(self) -> u64 {
+        let Self(raw) = self;
+        raw
+    }
+}
+
+/// A valid Linux PID for a guest request. The guest checks whether it exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GuestPid(u32);
+
+impl GuestPid {
+    pub(super) const fn new(pid: u32) -> Option<Self> {
+        if pid == 0 || pid > i32::MAX as u32 {
+            return None;
+        }
+        Some(Self(pid))
+    }
+
+    pub(in crate::control) fn as_raw(self) -> u32 {
+        let Self(raw) = self;
+        raw
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Resource {
     Open {
@@ -36,15 +79,15 @@ pub(crate) enum Resource {
         mode: u16,
     },
     Handle {
-        handle: u64,
+        handle: ControlFileHandle,
         op: HandleOp,
     },
     Sync,
     ProcessList,
     Network(NetworkQuery),
-    ProcessInspect(u32),
+    ProcessInspect(GuestPid),
     Signal {
-        pid: u32,
+        pid: GuestPid,
         signal: u8,
     },
 }
@@ -62,7 +105,7 @@ pub(crate) const FLAGS: [&str; 7] = [
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Status(u8),
-    Opened(u64),
+    Opened(ControlFileHandle),
     Read(Vec<u8>),
     Written(u32),
     Position(u64),

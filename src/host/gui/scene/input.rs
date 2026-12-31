@@ -1,7 +1,8 @@
 //! Keyboard focus belongs to a top-level. Pointer focus can target an
 //! individual child and remains captured during a button drag.
-use super::{DisplayMode, Id, Layer, Role, Scene};
-use crate::host::gui::viewer_call::{Call, POPUP_GRABBED, call, commit};
+use super::{DisplayConnectionId, DisplayMode, Id, Layer, Role, Scene};
+use crate::host::gui::evdev::EvdevKeyCode;
+use crate::host::gui::viewer_call::{self, Call, POPUP_GRABBED, call, call_for_connection, commit};
 
 #[derive(Default)]
 pub(super) struct Seat {
@@ -55,21 +56,8 @@ impl Pointer {
 // Keep physical modifiers across a window switch without forwarding a
 // release into a different client's keyboard.
 struct HeldKey {
-    code: u32,
+    code: EvdevKeyCode,
     delivered: bool,
-}
-
-const TAB: u32 = 15;
-const LEFT_SHIFT: u32 = 42;
-const RIGHT_SHIFT: u32 = 54;
-const LEFT_ALT: u32 = 56;
-
-fn modifier(code: u32) -> bool {
-    // evdev Shift, Control, Alt and Meta (left and right).
-    matches!(
-        code,
-        LEFT_SHIFT | RIGHT_SHIFT | 29 | 97 | LEFT_ALT | 100 | 125 | 126
-    )
 }
 
 #[derive(Clone, Copy)]
@@ -102,10 +90,10 @@ impl Seat {
 
     // Restore held modifiers on the first click or keystroke that uses
     // them. A focus change alone (e.g. Alt+Tab) must not press keys.
-    fn restore_modifiers(&mut self, conn: u32, time: u32, out: &mut Vec<u8>) {
+    fn restore_modifiers(&mut self, conn: DisplayConnectionId, time: u32, out: &mut Vec<u8>) {
         for key in &mut self.keys {
-            if !key.delivered && modifier(key.code) {
-                call(out, Call::Key, &[conn, time, key.code, 1]);
+            if !key.delivered && key.code.is_modifier() {
+                viewer_call::key(out, conn, time, key.code, true);
                 key.delivered = true;
             }
         }
@@ -118,11 +106,11 @@ impl Scene {
             let time = self.time();
             for key in &mut self.seat.keys {
                 if key.delivered {
-                    call(out, Call::Key, &[old.conn, time, key.code, 0]);
+                    viewer_call::key(out, old.conn, time, key.code, false);
                     key.delivered = false;
                 }
             }
-            call(out, Call::KeyboardLeave, &[old.conn]);
+            call_for_connection(out, Call::KeyboardLeave, old.conn, &[]);
         }
     }
 
@@ -135,7 +123,7 @@ impl Scene {
     pub(super) fn leave_destroyed(&mut self, id: Id, out: &mut Vec<u8>) {
         if self.seat.hover == Some(id) {
             self.pointer_buttons(0, self.time(), out);
-            call(out, Call::PointerLeave, &[id.conn]);
+            call_for_connection(out, Call::PointerLeave, id.conn, &[]);
         }
         self.unfocus_window(id, out);
     }
@@ -148,7 +136,7 @@ impl Scene {
         self.leave_keyboard(out);
         self.seat.keyboard = target;
         if let Some(id) = target {
-            call(out, Call::KeyboardEnter, &[id.conn, id.surface]);
+            call_for_connection(out, Call::KeyboardEnter, id.conn, &[id.surface]);
         }
     }
 
@@ -161,8 +149,8 @@ impl Scene {
         let (mut alt, mut reverse) = (false, false);
         for key in &self.seat.keys {
             match key.code {
-                LEFT_ALT => alt = true,
-                LEFT_SHIFT | RIGHT_SHIFT => reverse = true,
+                EvdevKeyCode::LEFT_ALT => alt = true,
+                EvdevKeyCode::LEFT_SHIFT | EvdevKeyCode::RIGHT_SHIFT => reverse = true,
                 _ => return false,
             }
         }
@@ -181,8 +169,13 @@ impl Scene {
         true
     }
 
-    pub(in crate::host::gui) fn key(&mut self, code: u32, down: bool, commands: &mut Vec<u8>) {
-        if code == TAB && down && self.cycle_windows(commands) {
+    pub(in crate::host::gui) fn key(
+        &mut self,
+        code: EvdevKeyCode,
+        down: bool,
+        commands: &mut Vec<u8>,
+    ) {
+        if code == EvdevKeyCode::TAB && down && self.cycle_windows(commands) {
             return;
         }
         let time = self.time();
@@ -208,10 +201,10 @@ impl Scene {
         let Some(id) = self.seat.keyboard else {
             return;
         };
-        if down && !modifier(code) {
+        if down && !code.is_modifier() {
             self.seat.restore_modifiers(id.conn, time, commands);
         }
-        call(commands, Call::Key, &[id.conn, time, code, u32::from(down)]);
+        viewer_call::key(commands, id.conn, time, code, down);
     }
 
     pub(in crate::host::gui) fn commit_text(&self, ch: char, commands: &mut Vec<u8>) {
@@ -276,17 +269,18 @@ impl Scene {
         let next = target.map(|(layer, _)| layer.id);
         let changed = next != self.seat.hover;
         if changed && let Some(old) = self.seat.hover {
-            call(out, Call::PointerLeave, &[old.conn]);
+            call_for_connection(out, Call::PointerLeave, old.conn, &[]);
         }
         self.seat.hover = next;
         let Some((layer, (x, y))) = target else {
             return;
         };
         if changed {
-            call(
+            call_for_connection(
                 out,
                 Call::PointerEnter,
-                &[layer.id.conn, layer.id.surface, x as u32, y as u32],
+                layer.id.conn,
+                &[layer.id.surface, x as u32, y as u32],
             );
         }
         // Enter already establishes the new location. On the same surface,
@@ -300,11 +294,11 @@ impl Scene {
             let dy = (y - last_y) as u32;
             let elapsed = self.epoch.elapsed();
             let micros = (elapsed.as_micros() as f64).to_bits();
-            call(
+            call_for_connection(
                 out,
                 Call::PointerMotion,
+                layer.id.conn,
                 &[
-                    layer.id.conn,
                     elapsed.as_millis() as u32,
                     x as u32,
                     y as u32,
@@ -319,7 +313,7 @@ impl Scene {
         }
     }
 
-    fn dismiss_popups(&self, keep_conn: Option<u32>, out: &mut Vec<u8>) -> bool {
+    fn dismiss_popups(&self, keep_conn: Option<DisplayConnectionId>, out: &mut Vec<u8>) -> bool {
         // Even with xdg_popup.grab, the owner receives pointer events on
         // all its own surfaces and decides when to dismiss its popups.
         let mut grabbed = false;
@@ -329,7 +323,7 @@ impl Scene {
             }
             let placement = &self.surfaces[&layer.id].placement;
             if placement.role == Role::Popup {
-                call(out, Call::PopupDismiss, &[layer.id.conn, layer.id.surface]);
+                call_for_connection(out, Call::PopupDismiss, layer.id.conn, &[layer.id.surface]);
                 grabbed |= placement.state & POPUP_GRABBED != 0;
             }
         }
@@ -403,10 +397,11 @@ impl Scene {
         if let Some(id) = self.seat.hover {
             for (mask, code) in [(1, 272), (2, 274), (4, 273), (8, 275), (16, 276)] {
                 if (self.seat.buttons ^ buttons) & mask != 0 {
-                    call(
+                    call_for_connection(
                         commands,
                         Call::PointerButton,
-                        &[id.conn, time, code, u32::from(buttons & mask != 0)],
+                        id.conn,
+                        &[time, code, u32::from(buttons & mask != 0)],
                     );
                 }
             }
@@ -441,10 +436,11 @@ impl Scene {
         for (axis, delta) in [(0, vertical), (1, horizontal)] {
             if delta != 0 {
                 let distance = delta.saturating_mul(10 * 256) / 120;
-                call(
+                call_for_connection(
                     commands,
                     Call::PointerAxis,
-                    &[id.conn, self.time(), axis, distance as u32, delta as u32],
+                    id.conn,
+                    &[self.time(), axis, distance as u32, delta as u32],
                 );
             }
         }
@@ -506,10 +502,11 @@ impl Scene {
             if g.edges & 1 != 0 {
                 win.y = g.origin.1 + g.size.1 - h;
             }
-            call(
+            call_for_connection(
                 out,
                 Call::RequestResize,
-                &[g.id.conn, g.id.surface, w as u32, h as u32, 0],
+                g.id.conn,
+                &[g.id.surface, w as u32, h as u32, 0],
             );
         }
         win.place(self.mode, &self.surfaces[&g.id], out);

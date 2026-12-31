@@ -145,6 +145,7 @@ fn failed_upload_closes_and_unlinks_the_staging_file_without_renaming() -> anyho
     }
     let mut server = File::from(OwnedFd::from(server));
     let format = Format::Cbor;
+    let handle = wire::ControlFileHandle::from_wire(7).expect("valid file handle");
     server.write_all(&wire::encode(
         Format::Json,
         Message::Selected { id: 1, format },
@@ -152,7 +153,7 @@ fn failed_upload_closes_and_unlinks_the_staging_file_without_renaming() -> anyho
     for response in [
         Message::Outcome {
             id: 2,
-            value: Outcome::Opened(7),
+            value: Outcome::Opened(handle),
         },
         Message::Outcome {
             id: 2,
@@ -213,7 +214,7 @@ fn failed_upload_closes_and_unlinks_the_staging_file_without_renaming() -> anyho
             incoming.response(&server, format)?,
             Message::Resource {
                 id: 2,
-                op: Resource::Handle { handle: 7, op }
+                op: Resource::Handle { handle, op }
             }
         );
     }

@@ -1,8 +1,10 @@
 //! Serve Linux FUSE requests from the descriptors supplied by the launcher.
 //! A request error is an errno returned to the calling guest task.
-use super::wire::{self, EINVAL, EIO, Input, Reply};
+use super::wire::{self, EINVAL, EIO, FuseHandleId, Input, Reply};
 use super::{MAX_IO, RegularInput};
-use crate::host::mount::{Directory, Entry, GuestOwner, Metadata, Mount, Opened, ROOT_OWNER};
+use crate::host::mount::{
+    Directory, Entry, GuestOwner, Metadata, Mount, Opened, ROOT_OWNER, WatchToken,
+};
 use rustix::fs::{Timespec, UTIME_NOW};
 use std::collections::BTreeMap;
 use std::os::unix::fs::FileExt as _;
@@ -15,6 +17,8 @@ const WATCH_READ: u32 = 0x4b570003;
 const ROOT: u64 = 1;
 // Ordinary shares have bit 62 set. This node can never name an exported path.
 const STDIN: u64 = 2;
+// The synthetic root and redirected stdin do not need entries in the handle tables.
+const UNTRACKED_HANDLE: FuseHandleId = FuseHandleId::from_raw(0);
 const ENOENT: i32 = 2;
 const EBADF: i32 = 9;
 const EACCES: i32 = 13;
@@ -41,9 +45,9 @@ pub(super) struct Export {
     nodes: BTreeMap<u64, Node>,
     // GETATTR may omit the handle. Index by (node, handle) so finding
     // an open descriptor for a given node never scans other files.
-    handles: BTreeMap<(u64, u64), Handle>,
-    directories: BTreeMap<(u64, u64), Directory>,
-    next: u64,
+    handles: BTreeMap<(u64, FuseHandleId), Handle>,
+    directories: BTreeMap<(u64, FuseHandleId), Directory>,
+    next: FuseHandleId,
     watches: usize,
     pub(super) signal: Option<std::fs::File>,
 }
@@ -56,7 +60,7 @@ impl Export {
             nodes: BTreeMap::new(),
             handles: BTreeMap::new(),
             directories: BTreeMap::new(),
-            next: 1,
+            next: FuseHandleId::from_raw(1),
             watches: 0,
             signal: None,
         }
@@ -134,7 +138,7 @@ impl Export {
         }
     }
 
-    fn handle(&self, node: u64, id: u64) -> Reply<&Handle> {
+    fn handle(&self, node: u64, id: FuseHandleId) -> Reply<&Handle> {
         self.handles.get(&(node, id)).ok_or(EBADF)
     }
 
@@ -156,15 +160,17 @@ impl Export {
         let entry = self.entry(node)?;
         // Linux can send GETATTR without a handle even for fstat. A host
         // rename must not redirect the open inode to a replacement file.
+        let handle_range =
+            || (node, FuseHandleId::from_raw(0))..=(node, FuseHandleId::from_raw(u64::MAX));
         let pinned = file.or_else(|| {
             self.handles
-                .range((node, 0)..=(node, u64::MAX))
+                .range(handle_range())
                 .next()
                 .map(|(_, h)| &h.file)
         });
         let mut meta = match pinned {
             Some(file) => file.metadata()?,
-            None => match self.directories.range((node, 0)..=(node, u64::MAX)).next() {
+            None => match self.directories.range(handle_range()).next() {
                 Some((_, dir)) => dir.metadata()?,
                 None => entry.metadata()?,
             },
@@ -189,7 +195,7 @@ impl Export {
             return Err(1);
         } // Never change host ownership.
         let file = if valid & (1 << 6) != 0 {
-            Some(self.handle(node, input.long(8)?)?)
+            Some(self.handle(node, input.handle(8)?)?)
         } else {
             None
         };
@@ -232,7 +238,7 @@ impl Export {
         self.attributes(node, opened)
     }
 
-    fn reserve_handle(&mut self) -> Reply<u64> {
+    fn reserve_handle(&mut self) -> Reply<FuseHandleId> {
         // The launcher's budget covers all shares, including read-only
         // files held only by this worker.
         let limit = self.roots.first().ok_or(ESTALE)?.handle_limit;
@@ -240,7 +246,7 @@ impl Export {
             return Err(EMFILE);
         }
         let handle = self.next;
-        self.next = handle.checked_add(1).ok_or(EMFILE)?;
+        self.next = FuseHandleId::from_raw(handle.as_raw().checked_add(1).ok_or(EMFILE)?);
         Ok(handle)
     }
 
@@ -284,13 +290,19 @@ impl Export {
         Ok(data)
     }
 
-    fn directory_handle(&mut self, node: u64, handle: u64) -> Reply<&mut Directory> {
+    fn directory_handle(&mut self, node: u64, handle: FuseHandleId) -> Reply<&mut Directory> {
         self.directories.get_mut(&(node, handle)).ok_or(EBADF)
     }
 
-    fn directory(&mut self, node: u64, handle: u64, offset: u64, size: usize) -> Reply<Vec<u8>> {
+    fn directory(
+        &mut self,
+        node: u64,
+        handle: FuseHandleId,
+        offset: u64,
+        size: usize,
+    ) -> Reply<Vec<u8>> {
         let roots = node == ROOT;
-        if roots && handle != 0 {
+        if roots && handle != UNTRACKED_HANDLE {
             return Err(EBADF);
         }
         let mut out = Vec::new();
@@ -384,7 +396,9 @@ impl Export {
         match op {
             WATCH_ADD | WATCH_DEL => {
                 let add = op == WATCH_ADD;
-                if let Some(signal) = self.entry(node)?.watch(node, input.long(0)?, add)? {
+                let entry = self.entry(node)?;
+                let token = WatchToken::from_raw(input.long(0)?);
+                if let Some(signal) = entry.watch(node, token, add)? {
                     self.signal = Some(signal);
                 }
                 self.watches = if add {
@@ -424,7 +438,7 @@ impl Export {
             }
             GETATTR => {
                 let file = if input.word(0)? & 1 != 0 {
-                    Some(&self.handle(node, input.long(8)?)?.file)
+                    Some(&self.handle(node, input.handle(8)?)?.file)
                 } else {
                     None
                 };
@@ -441,10 +455,11 @@ impl Export {
                 if size > MAX_IO {
                     return Err(EINVAL);
                 }
+                let handle = input.handle(0)?;
                 if op == READDIR {
-                    return self.directory(node, input.long(0)?, offset, size);
+                    return self.directory(node, handle, offset, size);
                 }
-                let h = self.handle(node, input.long(0)?)?;
+                let h = self.handle(node, handle)?;
                 if op == READ {
                     if !h.read {
                         return Err(EBADF);
@@ -491,14 +506,14 @@ impl Export {
                 return Ok(out);
             }
             RELEASE => {
-                let id = input.long(0)?;
+                let id = input.handle(0)?;
                 self.handle(node, id)?;
                 self.handles.remove(&(node, id));
             }
-            FSYNC => self.handle(node, input.long(0)?)?.file.sync()?,
+            FSYNC => self.handle(node, input.handle(0)?)?.file.sync()?,
             OPENDIR => {
                 if node == ROOT {
-                    return Ok(wire::opened(0, false));
+                    return Ok(wire::opened(UNTRACKED_HANDLE, false));
                 }
                 let handle = self.reserve_handle()?;
                 let dir = self.entry(node)?.open_dir(node)?;
@@ -506,8 +521,8 @@ impl Export {
                 return Ok(wire::opened(handle, false));
             }
             FSYNCDIR | RELEASEDIR => {
-                let handle = input.long(0)?;
-                if node != ROOT || handle != 0 {
+                let handle = input.handle(0)?;
+                if node != ROOT || handle != UNTRACKED_HANDLE {
                     let dir = self.directory_handle(node, handle)?;
                     if op == FSYNCDIR {
                         dir.sync()?;
@@ -543,7 +558,7 @@ impl Export {
             SETATTR => (self.entry(node)?.clone(), ATTRIB | MODIFY | CLOSE_WRITE),
             WRITE => (self.entry(node)?.clone(), MODIFY),
             OPEN if input.word(0)? & 0x200 != 0 => (self.entry(node)?.clone(), MODIFY),
-            RELEASE if self.handle(node, input.long(0)?)?.write => {
+            RELEASE if self.handle(node, input.handle(0)?)?.write => {
                 (self.entry(node)?.clone(), CLOSE_WRITE)
             }
             _ => return Err(EINVAL),
@@ -643,11 +658,11 @@ impl RegularInput {
                 // Let PID 1 preserve O_WRONLY for Linux's read checks.
                 // Reject writes synchronously and never reopen for writing.
                 match flags & 3 {
-                    0 if self.readable => Ok(wire::opened(0, false)),
+                    0 if self.readable => Ok(wire::opened(UNTRACKED_HANDLE, false)),
                     0 => Err(EACCES),
                     1 if self.write_only_pending => {
                         self.write_only_pending = false;
-                        Ok(wire::opened(0, true))
+                        Ok(wire::opened(UNTRACKED_HANDLE, true))
                     }
                     _ => Err(EROFS),
                 }
@@ -699,3 +714,39 @@ const CREATE: u32 = 35;
 const DESTROY: u32 = 38;
 const BATCH_FORGET: u32 = 42;
 const RENAME2: u32 = 45;
+
+#[test]
+fn root_readdir_keeps_handle_zero_when_seeking() -> Reply<()> {
+    let mut export = Export::new(Vec::new(), None);
+    let opened = export.dispatch(OPENDIR, ROOT, Input(&[0; 8]), ROOT_OWNER)?;
+    assert_eq!(opened, [0; 16]);
+    let mut request = [0; 40];
+    wire::word(&mut request, 16, 32); // One directory entry at a time.
+    for (offset, name) in [(0, b".".as_slice()), (1, b".."), (0, b".")] {
+        wire::long(&mut request, 8, offset);
+        let entry = export.dispatch(READDIR, ROOT, Input(&request), ROOT_OWNER)?;
+        assert_eq!(Input(&entry).long(8)?, offset + 1);
+        let len = Input(&entry).word(16)? as usize;
+        assert_eq!(&entry[24..24 + len], name);
+    }
+    let other_node = (1 << 62) | 1;
+    for op in [FSYNCDIR, RELEASEDIR] {
+        assert!(
+            export
+                .dispatch(op, ROOT, Input(&request), ROOT_OWNER)?
+                .is_empty()
+        );
+        assert_eq!(
+            export.dispatch(op, other_node, Input(&request), ROOT_OWNER),
+            Err(EBADF)
+        );
+    }
+    wire::long(&mut request, 0, 1);
+    for op in [READDIR, FSYNCDIR, RELEASEDIR] {
+        assert_eq!(
+            export.dispatch(op, ROOT, Input(&request), ROOT_OWNER),
+            Err(EBADF)
+        );
+    }
+    Ok(())
+}

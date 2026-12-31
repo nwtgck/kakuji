@@ -1,6 +1,9 @@
 use crate::cli::{CliError, CliResult};
 use crate::diagnostic::{bail, ensure};
-use crate::host::policy::mount::{ShareModeHostPolicy, ShareRouteHostPolicy, SharesHostPolicy};
+use crate::host::mount::GuestMountTarget;
+use crate::host::policy::mount::{
+    ShareModeHostPolicy, ShareRouteHostPolicy, SharedPathHostPolicy, SharesHostPolicy,
+};
 use anyhow::Context as _;
 use clap::Args;
 use std::ffi::{OsStr, OsString};
@@ -49,18 +52,19 @@ fn parse_mount(value: OsString, mode: ShareModeHostPolicy) -> CliResult<ShareRou
             .strip_prefix(b"host:")
             .context("Use guest:/path=host:PATH for a reverse mount")
             .map_err(CliError::Anyhow)?;
-        binding(host, guest, mode)?;
+        SharedPathHostPolicy::new(mount_path(host), mode)?;
+        GuestMountTarget::new(mount_path(guest))?;
         bail!("Guest-to-host mounts are not supported");
     }
     ensure!(
         !right.starts_with(b"host:"),
         "The mount destination must be a guest path"
     );
-    binding(
-        left.strip_prefix(b"host:").unwrap_or(left),
-        right.strip_prefix(b"guest:").unwrap_or(right),
-        mode,
-    )
+    let source = left.strip_prefix(b"host:").unwrap_or(left);
+    let source_host_policy = SharedPathHostPolicy::new(mount_path(source), mode)?;
+    let destination = right.strip_prefix(b"guest:").unwrap_or(right);
+    let target = GuestMountTarget::new(mount_path(destination))?;
+    Ok(ShareRouteHostPolicy::new(source_host_policy, target))
 }
 
 // Docker-style bind mounts have different defaults and syntax from run.
@@ -84,19 +88,13 @@ pub(in crate::cli) fn volume(value: OsString) -> CliResult<ShareRouteHostPolicy>
         source.contains(&b'/') || matches!(source, b"." | b".."),
         "Named volumes are not supported. Use a host path such as ./data"
     );
-    binding(source, destination, mode)
+    let source_host_policy = SharedPathHostPolicy::new(mount_path(source), mode)?;
+    let target = GuestMountTarget::new(mount_path(destination))?;
+    Ok(ShareRouteHostPolicy::new(source_host_policy, target))
 }
 
-fn binding(
-    host: &[u8],
-    guest: &[u8],
-    mode: ShareModeHostPolicy,
-) -> CliResult<ShareRouteHostPolicy> {
-    Ok(ShareRouteHostPolicy::new(
-        Path::new(OsStr::from_bytes(host)),
-        Path::new(OsStr::from_bytes(guest)),
-        mode,
-    )?)
+fn mount_path(bytes: &[u8]) -> &Path {
+    Path::new(OsStr::from_bytes(bytes))
 }
 
 #[cfg(test)]
@@ -120,6 +118,35 @@ mod test {
     }
 
     #[test]
+    fn absolute_mount_paths_keep_their_roles_and_bytes() -> anyhow::Result<()> {
+        let mount = parse_mount(
+            OsStr::from_bytes(b"host:/source/\xff/../x=guest://dest///\xfe/").to_owned(),
+            ReadOnly,
+        )?;
+        let volume = volume(OsStr::from_bytes(b"/source/\xff/../x://dest///\xfe/:ro").to_owned())?;
+        assert_eq!(mount, volume);
+        assert_eq!(
+            mount.source().host().as_os_str().as_bytes(),
+            b"/source/\xff/../x"
+        );
+        assert_eq!(
+            mount.guest().as_path().as_os_str().as_bytes(),
+            b"/dest/\xfe"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_mount_sources_are_reported_before_invalid_destinations() {
+        for spec in ["=relative", "guest:relative=host:"] {
+            let error = parse_mount(spec.into(), ReadOnly).unwrap_err();
+            assert_eq!(error.to_string(), "Missing mount source");
+        }
+        let error = volume("/a\0:relative".into()).unwrap_err();
+        assert_eq!(error.to_string(), "NUL in mount source");
+    }
+
+    #[test]
     fn share_selection_keeps_each_route_and_its_own_access() -> anyhow::Result<()> {
         let args = MountArgs {
             read_only_mount_specs: vec!["./project=/src".into()],
@@ -130,12 +157,12 @@ mod test {
             panic!("expected three independent shares");
         };
         assert_eq!(src.source().host(), work.source().host());
-        assert_eq!(src.guest(), Path::new("/src"));
+        assert_eq!(src.guest().as_path(), Path::new("/src"));
         assert_eq!(src.source().mode(), ReadOnly);
-        assert_eq!(work.guest(), Path::new("/work"));
+        assert_eq!(work.guest().as_path(), Path::new("/work"));
         assert_eq!(work.source().mode(), ReadWrite);
         assert_eq!(out.source().host(), src.source().host().join("dist"));
-        assert_eq!(out.guest(), Path::new("/out"));
+        assert_eq!(out.guest().as_path(), Path::new("/out"));
         assert_eq!(out.source().mode(), ReadWrite);
         Ok(())
     }

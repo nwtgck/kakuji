@@ -11,6 +11,22 @@ pub(crate) const CALL: u8 = 15;
 /// Separate from the state bits in a configure event.
 pub(crate) const POPUP_GRABBED: u32 = 0x10;
 
+/// Identifies the Wayland connection that owns a STREAM surface. Client
+/// object IDs can be reused, so the guest assigns its own connection IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct DisplayConnectionId(u32);
+
+impl DisplayConnectionId {
+    pub(crate) fn from_raw(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    pub(super) fn as_raw(self) -> u32 {
+        let Self(raw) = self;
+        raw
+    }
+}
+
 #[repr(u16)]
 pub(crate) enum Call {
     Init = 1,

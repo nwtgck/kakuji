@@ -4,6 +4,7 @@
 use crate::host::HostResult;
 use crate::host::policy::mount::ShareModeHostPolicy;
 mod server;
+mod target;
 
 use super::channel::Control;
 use std::fs::File;
@@ -15,6 +16,7 @@ use rustix::fs::Timespec;
 
 pub(super) use server::serve;
 pub(crate) use server::{Sources, prepare};
+pub(crate) use target::GuestMountTarget;
 
 const INODE_MASK: u64 = (1 << 56) - 1;
 const MAX_PATH: usize = 4096;
@@ -164,11 +166,35 @@ impl Mount {
     }
 }
 
+mod watch_token {
+    /// Guest Linux issues a fresh token for each registration, even on the same node.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[repr(transparent)]
+    pub(crate) struct WatchToken(u64);
+
+    impl WatchToken {
+        pub(crate) fn from_raw(value: u64) -> Self {
+            Self(value)
+        }
+
+        pub(super) fn as_raw(self) -> u64 {
+            let Self(raw) = self;
+            raw
+        }
+    }
+}
+pub(crate) use watch_token::WatchToken;
+
 impl Entry {
-    pub(crate) fn watch(&self, node: u64, token: u64, add: bool) -> Result<Option<File>, i32> {
+    pub(crate) fn watch(
+        &self,
+        node: u64,
+        token: WatchToken,
+        add: bool,
+    ) -> Result<Option<File>, i32> {
         let response = self.request(
             if add { WATCH_ADD } else { WATCH_DEL },
-            token,
+            token.as_raw(),
             &node.to_le_bytes(),
         )?;
         match response.as_slice() {

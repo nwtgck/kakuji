@@ -2,7 +2,7 @@
 //! down to up, even when a point crosses a surface boundary.
 use super::Seat;
 use crate::bridge::Events;
-use crate::{Arg, Handle, Id, Result, Session, emit};
+use crate::{Arg, DisplayConnectionId, Handle, Id, Result, Session, emit};
 use std::collections::BTreeMap;
 use wayland_backend::protocol::Argument::{Fixed, Int, Object, Uint};
 
@@ -41,10 +41,10 @@ impl Client {
 }
 
 #[derive(Default)]
-pub(super) struct Touch(BTreeMap<u32, Client>);
+pub(super) struct Touch(BTreeMap<DisplayConnectionId, Client>);
 
 impl Touch {
-    pub(super) fn bind(&mut self, conn: u32, device: Id) {
+    pub(super) fn bind(&mut self, conn: DisplayConnectionId, device: Id) {
         self.0.entry(conn).or_default().devices.push(device);
     }
 
@@ -159,7 +159,7 @@ impl Seat {
     pub fn touch_motion(
         &mut self,
         h: &Handle,
-        conn: u32,
+        conn: DisplayConnectionId,
         ms: u32,
         point: i32,
         x: i32,
@@ -176,7 +176,13 @@ impl Seat {
         client.send(h, "motion", &[Uint(time), Int(point), Fixed(x), Fixed(y)])
     }
 
-    pub fn touch_up(&mut self, h: &Handle, conn: u32, ms: u32, point: i32) -> Result<()> {
+    pub fn touch_up(
+        &mut self,
+        h: &Handle,
+        conn: DisplayConnectionId,
+        ms: u32,
+        point: i32,
+    ) -> Result<()> {
         let serial = self.serial();
         let time = self.time(ms);
         let Some(client) = self.touch.0.get_mut(&conn) else {
@@ -190,7 +196,7 @@ impl Seat {
         Ok(())
     }
 
-    pub fn touch_frame(&mut self, h: &Handle, conn: u32) -> Result<()> {
+    pub fn touch_frame(&mut self, h: &Handle, conn: DisplayConnectionId) -> Result<()> {
         if let Some(client) = self.touch.0.get_mut(&conn)
             && std::mem::take(&mut client.pending)
         {
@@ -199,7 +205,7 @@ impl Seat {
         Ok(())
     }
 
-    pub fn touch_cancel(&mut self, h: &Handle, conn: u32) -> Result<()> {
+    pub fn touch_cancel(&mut self, h: &Handle, conn: DisplayConnectionId) -> Result<()> {
         if let Some(client) = self.touch.0.get_mut(&conn) {
             client.cancel(h)?;
         }

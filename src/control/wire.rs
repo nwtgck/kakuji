@@ -40,7 +40,7 @@ pub(crate) enum Fd {
 }
 
 mod resources;
-pub(crate) use resources::{FLAGS, FileAction, HandleOp, Outcome, Resource};
+pub(crate) use resources::{ControlFileHandle, FLAGS, FileAction, HandleOp, Outcome, Resource};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SocketAction {

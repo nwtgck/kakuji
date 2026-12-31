@@ -16,6 +16,7 @@ use super::Endpoint;
 use super::bridge::{self, Command, Event, Launcher, Notice, Worker};
 use super::endpoint::{AcceptError, Listener};
 use super::http;
+use super::observe::SubscriptionGeneration;
 use super::session::Client;
 
 // One CLI client per command, plus room to inspect the guest and reject
@@ -83,7 +84,7 @@ impl Config {
                 http,
                 clients,
                 next_token: 1,
-                generation: 0,
+                generation: SubscriptionGeneration::INACTIVE,
                 filter: None,
                 network: None,
                 cancel: VecDeque::new(),
@@ -140,7 +141,7 @@ struct Server {
     http: Option<http::Service>,
     clients: Vec<Client>,
     next_token: u64,
-    generation: u64,
+    generation: SubscriptionGeneration,
     filter: Option<u8>,
     network: Option<Arc<AtomicU64>>,
     cancel: VecDeque<u64>,
@@ -373,13 +374,13 @@ impl Server {
                 return false;
             }
             if std::mem::take(&mut client.changed) {
-                client.generation = self.generation + 1;
+                client.generation = self.generation.next();
                 changed = true;
             }
             true
         });
         if changed {
-            self.generation += 1;
+            self.generation = self.generation.next();
             self.filter = Some(
                 self.clients
                     .iter()
@@ -401,7 +402,12 @@ impl Server {
             if let Some(network) = &self.network {
                 let active =
                     super::observe::bit("network.denied").is_some_and(|bit| mask & bit != 0);
-                network.store(if active { self.generation } else { 0 }, Ordering::Release);
+                let generation = if active {
+                    self.generation
+                } else {
+                    SubscriptionGeneration::INACTIVE
+                };
+                network.store(generation.as_raw(), Ordering::Release);
             }
             self.filter = None;
         }

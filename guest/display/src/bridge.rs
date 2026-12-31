@@ -8,14 +8,16 @@
 #[path = "../../../src/guest/display_call.rs"]
 mod display_call;
 mod events;
+mod ids;
 mod region;
 mod requests;
 mod surface;
 
 use crate::{Handle, Result, Session};
-pub(crate) use display_call::Call;
+pub(crate) use display_call::{Call, DisplayConnectionId};
 pub(crate) use events::Events;
 use events::{Event, event};
+pub(crate) use ids::ClipboardReadId;
 pub(crate) use region::ConstraintArea;
 use rustix::event::PollFlags;
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,10 +43,10 @@ pub(crate) struct Viewer {
     replay: bool,
     events_due: bool,
     sending: Option<u32>,
-    connections: BTreeSet<u32>,
+    connections: BTreeSet<DisplayConnectionId>,
     last: BTreeMap<u32, Sent>,
     previous: u32,
-    hover: Option<(u32, u32)>,
+    hover: Option<(DisplayConnectionId, u32)>,
 }
 
 fn words(out: &mut Vec<u8>, fields: &[u32]) {
@@ -146,7 +148,12 @@ impl Viewer {
             {
                 return true;
             }
-            event(out, Event::Surface, &[sent.conn, number, DESTROYED], None);
+            event(
+                out,
+                Event::Surface,
+                &[sent.conn.as_raw(), number, DESTROYED],
+                None,
+            );
             false
         });
         self.connections.retain(|&conn| {
@@ -154,7 +161,7 @@ impl Viewer {
                 return true;
             }
             out.push(DISCONNECT);
-            words(out, &[conn]);
+            words(out, &[conn.as_raw()]);
             false
         });
     }
@@ -198,7 +205,7 @@ impl Viewer {
             let w = s.window(&id)?;
             if self.connections.insert(w.conn) {
                 self.wire.push(CONNECT);
-                words(&mut self.wire, &[w.conn]);
+                words(&mut self.wire, &[w.conn.as_raw()]);
             }
             let first = !self.last.contains_key(&number);
             let sent = self

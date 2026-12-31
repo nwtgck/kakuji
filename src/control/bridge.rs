@@ -1,5 +1,5 @@
 // Private launcher/worker messages. Only the launcher speaks the public protocol.
-use super::observe::Observer;
+use super::observe::{Observer, SubscriptionGeneration};
 use rustix::event::PollFd;
 use std::io;
 use std::rc::Rc;
@@ -127,19 +127,23 @@ impl Size {
 }
 
 pub(super) enum Notice {
-    FilterApplied(u64),
+    FilterApplied(SubscriptionGeneration),
     Record {
-        generation: u64,
+        generation: SubscriptionGeneration,
         record: serde_json::Value,
     },
     Dropped {
-        generation: u64,
+        generation: SubscriptionGeneration,
         count: u64,
     },
 }
 impl Launcher {
-    pub(super) fn filter(&mut self, generation: u64, mask: u8) -> io::Result<bool> {
-        self.0.send(9, generation, &[mask])
+    pub(super) fn filter(
+        &mut self,
+        generation: SubscriptionGeneration,
+        mask: u8,
+    ) -> io::Result<bool> {
+        self.0.send(9, generation.as_raw(), &[mask])
     }
 
     pub(super) fn poll_fd(&self) -> PollFd<'_> {
@@ -192,23 +196,24 @@ impl Launcher {
         }
     }
     pub(super) fn try_observation(&mut self) -> io::Result<Option<Notice>> {
-        let Some((tag, stream, payload)) = self.0.receive()? else {
+        let Some((tag, raw_generation, payload)) = self.0.receive()? else {
             return Ok(None);
         };
+        let generation = SubscriptionGeneration::from_raw(raw_generation);
         match tag {
             10 => {
                 return Ok(Some(Notice::Record {
-                    generation: stream,
+                    generation,
                     record: serde_json::from_slice(payload)?,
                 }));
             }
             11 => {
                 return Ok(Some(Notice::Dropped {
-                    generation: stream,
+                    generation,
                     count: u64::from_le_bytes(fixed(payload)?),
                 }));
             }
-            12 if payload.is_empty() => return Ok(Some(Notice::FilterApplied(stream))),
+            12 if payload.is_empty() => return Ok(Some(Notice::FilterApplied(generation))),
             _ => Err(invalid()),
         }
     }
@@ -291,10 +296,11 @@ impl EventChannel {
             let (9, [mask]) = (tag, payload) else {
                 return Err(invalid());
             };
-            self.observer.subscribe(generation, *mask);
+            self.observer
+                .subscribe(SubscriptionGeneration::from_raw(generation), *mask);
         }
         self.observer
-            .flush(|tag, generation, data| self.link.send(tag, generation, data))
+            .flush(|tag, generation, data| self.link.send(tag, generation.as_raw(), data))
     }
 }
 

@@ -169,7 +169,7 @@ mod test {
     }
     #[test]
     fn surface_size_uses_rotated_axes_before_applying_the_viewport() {
-        let mut window = crate::Window::new(1, 1);
+        let mut window = crate::Window::new(crate::DisplayConnectionId::from_raw(1), 1);
         window.frame = grid();
         assert_eq!(window.surface_size(), (3, 2));
         for transform in [1, 3, 5, 7] {

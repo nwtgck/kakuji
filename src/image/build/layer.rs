@@ -69,14 +69,14 @@ impl<'a> Layer<'a> {
             !self.image.exists(&target),
             "WORKDIR is not a directory: {path:?}"
         );
-        let (uid, gid) = self.image.workdir_owner()?;
+        let owner = self.image.workdir_owner()?;
         let mut parent = PathBuf::new();
         for part in target.iter() {
             parent.push(part);
             if !self.image.is_dir(&parent) {
                 let mut h = header(0o755, 0);
-                h.set_uid(uid.into());
-                h.set_gid(gid.into());
+                h.set_uid(owner.uid.as_raw().into());
+                h.set_gid(owner.gid.as_raw().into());
                 self.append(&parent, wire::DIR, h, io::empty())?;
             }
         }

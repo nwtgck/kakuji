@@ -12,7 +12,6 @@ const LIMIT: usize = 16 * 1024;
 // Deep trees also pin ancestors. Bound their cost independently so that
 // raising the direct watch count does not multiply worst-case storage.
 const MAX_PATH_STORAGE: usize = 32 << 20;
-const RECORD: usize = 280;
 const BATCH: usize = 28;
 
 // A directory can be watched directly and also guard multiple paths. Drop
@@ -32,7 +31,7 @@ struct Mark {
     _direct: Rc<Descriptor>,
     ancestors: Vec<Rc<Descriptor>>,
     node: u64,
-    token: u64,
+    token: WatchToken,
     index: u8,
     path: Vec<u8>,
     device: u64,
@@ -78,14 +77,8 @@ impl Mark {
         fs::fstat(file).is_ok_and(|st| st.st_dev == self.device && st.st_ino == self.inode)
     }
 
-    fn record(&self, flags: ReadFlags, cookie: u32, name: &[u8]) -> [u8; RECORD] {
-        let mut record = [0; RECORD];
-        record[..8].copy_from_slice(&self.node.to_le_bytes());
-        record[8..16].copy_from_slice(&self.token.to_le_bytes());
-        record[16..20].copy_from_slice(&flags.bits().to_le_bytes());
-        record[20..24].copy_from_slice(&cookie.to_le_bytes());
-        record[24..24 + name.len()].copy_from_slice(name);
-        record
+    fn record(&self, flags: ReadFlags, cookie: u32, name: &[u8]) -> [u8; WATCH_RECORD_SIZE] {
+        watch_record(self.node, self.token, flags.bits(), cookie, name)
     }
 }
 
@@ -101,7 +94,7 @@ pub(super) struct Watches {
     // descriptor by guest node instead of searching the remaining tree.
     by_node: BTreeMap<u64, i32>,
     path_storage: usize,
-    pending: VecDeque<[u8; RECORD]>,
+    pending: VecDeque<[u8; WATCH_RECORD_SIZE]>,
 }
 
 struct Mutation<'a> {
@@ -185,7 +178,7 @@ impl Watches {
                 self.notified = false;
                 self.harvest(sources, None);
                 let count = self.pending.len().min(BATCH);
-                let mut bytes = Vec::with_capacity(RECORD * count);
+                let mut bytes = Vec::with_capacity(WATCH_RECORD_SIZE * count);
                 for record in self.pending.drain(..count) {
                     bytes.extend_from_slice(&record);
                 }
@@ -208,7 +201,7 @@ impl Watches {
                 self.harvest(sources, Some(&mutation));
             }
             WATCH_ADD | WATCH_DEL => {
-                let node = u64::from_le_bytes(extra.try_into().map_err(|_| Errno::INVAL)?);
+                let (node, token) = watch_registration(param, extra)?;
                 if op == WATCH_ADD {
                     self.harvest(sources, None);
                     let transfer = if self.signal.is_none() {
@@ -218,13 +211,13 @@ impl Watches {
                     } else {
                         None
                     };
-                    self.add(&sources.0[index as usize], index, node, param, path)?;
+                    self.add(&sources.0[index as usize], index, node, token, path)?;
                     if let Some((worker, local)) = transfer {
                         self.signal = Some(local);
                         return Ok((vec![1], Some(worker)));
                     }
                 } else {
-                    self.remove(index, node, param);
+                    self.remove(index, node, token);
                     if self.by_node.is_empty() && self.pending.is_empty() {
                         *self = Self::default();
                     }
@@ -271,7 +264,7 @@ impl Watches {
         source: &Source,
         index: u8,
         node: u64,
-        token: u64,
+        token: WatchToken,
         path: &[u8],
     ) -> io::Result<()> {
         if self.by_node.len() >= LIMIT {
@@ -323,10 +316,9 @@ impl Watches {
         Ok(())
     }
 
-    fn remove(&mut self, index: u8, node: u64, token: u64) {
-        self.pending.retain(|record| {
-            record[..8] != node.to_le_bytes() || record[8..16] != token.to_le_bytes()
-        });
+    fn remove(&mut self, index: u8, node: u64, token: WatchToken) {
+        self.pending
+            .retain(|record| !matches_watch(record, node, token));
         let Some(&wd) = self.by_node.get(&node) else {
             return;
         };

@@ -53,11 +53,50 @@ impl FromStr for ImageSelector {
     }
 }
 
+// Only finished entries can be linked or published. Preserve the format
+// when adding a tag, and choose the destination name from that format.
+struct StagedArchive<'a> {
+    entry: StagedEntry<'a>,
+}
+
+struct StagedPreparedImage<'a> {
+    entry: StagedEntry<'a>,
+}
+
+impl StagedArchive<'_> {
+    fn link(&self) -> ImageResult<Self> {
+        Ok(Self {
+            entry: self.entry.link()?,
+        })
+    }
+
+    fn publish(self, repository: &File, name: &ImageReference) -> ImageResult<()> {
+        self.entry.publish(repository, &name.archive_name())
+    }
+}
+
+impl StagedPreparedImage<'_> {
+    fn link(&self) -> ImageResult<Self> {
+        Ok(Self {
+            entry: self.entry.link()?,
+        })
+    }
+
+    fn reader(&self) -> ImageResult<File> {
+        self.entry.reader()
+    }
+
+    fn publish(self, store: &ImageStore, name: &ImageReference) -> ImageResult<()> {
+        self.entry.publish(&store.root, &name.cache_name())?;
+        remove(&store.root, &name.marker_name())
+    }
+}
+
 // Prepare everything before replacing any stored image. All temporary files
 // live under the already-open store; tags share bytes through hard links.
 struct Pending<'a> {
-    tar: StagedEntry<'a>,
-    cache: StagedEntry<'a>,
+    tar: StagedArchive<'a>,
+    cache: StagedPreparedImage<'a>,
     name: ImageReference,
 }
 
@@ -68,8 +107,10 @@ impl<'a> Pending<'a> {
         tar: Staged<'a>,
         name: ImageReference,
     ) -> ImageResult<Self> {
-        let tar = tar.finish()?;
-        let cache = prepare(executable, store, tar.reader()?)?;
+        let tar = StagedArchive {
+            entry: tar.finish()?,
+        };
+        let cache = prepare(executable, store, tar.entry.reader()?)?;
         Ok(Self { tar, cache, name })
     }
 
@@ -82,7 +123,12 @@ impl<'a> Pending<'a> {
     }
 
     fn size(&self) -> ImageResult<u64> {
-        Ok(self.tar.size()? + self.cache.size()?)
+        Ok(self.tar.entry.size()? + self.cache.entry.size()?)
+    }
+
+    fn check(&self) -> ImageResult<()> {
+        self.tar.entry.check()?;
+        self.cache.entry.check()
     }
 
     fn publish(self, store: &ImageStore) -> ImageResult<()> {
@@ -90,9 +136,8 @@ impl<'a> Pending<'a> {
         // On interruption an update marker makes the next reader
         // regenerate the cache from the surviving archive.
         store.mark(&self.name)?;
-        self.tar.publish(&dir, &self.name.archive_name())?;
-        self.cache.publish(&store.root, &self.name.cache_name())?;
-        remove(&store.root, &self.name.marker_name())
+        self.tar.publish(&dir, &self.name)?;
+        self.cache.publish(store, &self.name)
     }
 }
 
@@ -100,7 +145,7 @@ fn prepare<'a>(
     executable: &Path,
     store: &'a ImageStore,
     source: File,
-) -> ImageResult<StagedEntry<'a>> {
+) -> ImageResult<StagedPreparedImage<'a>> {
     let cache = Staged::new(&store.root)?;
     let status = prepare_worker(
         executable,
@@ -112,7 +157,9 @@ fn prepare<'a>(
         status.is_success(),
         "Image preparation failed with status {status}"
     );
-    cache.finish()
+    Ok(StagedPreparedImage {
+        entry: cache.finish()?,
+    })
 }
 
 pub(super) fn open_archive(archive: File) -> ImageResult<(Image, Manifest)> {
@@ -321,8 +368,7 @@ impl ImageStore {
                 };
                 let staged = prepare(executable, self, source)?;
                 let file = staged.reader()?;
-                staged.publish(&self.root, &name.cache_name())?;
-                remove(&self.root, &name.marker_name())?;
+                staged.publish(self, name)?;
                 Ok(Some(file))
             }
         }
@@ -400,8 +446,7 @@ impl ImageStore {
         // Check the entire set before changing any published tag. Individual
         // entries are checked again immediately before rename.
         for staged in &pending {
-            staged.tar.check()?;
-            staged.cache.check()?;
+            staged.check()?;
         }
         for staged in pending {
             staged.publish(self)?;
@@ -524,6 +569,39 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn aliases_publish_the_archive_and_prepared_image_to_their_own_locations() -> anyhow::Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let store = ImageStore::at(root)?.context("missing store")?;
+        let mut tar = Staged::new(&store.root)?;
+        tar.file.write_all(b"archive")?;
+        let mut cache = Staged::new(&store.root)?;
+        cache.file.write_all(b"prepared image")?;
+        let original = "app:one".parse::<ImageReference>()?;
+        let alias = "other:two".parse::<ImageReference>()?;
+        let staged = Pending {
+            tar: StagedArchive {
+                entry: tar.finish()?,
+            },
+            cache: StagedPreparedImage {
+                entry: cache.finish()?,
+            },
+            name: original.clone(),
+        };
+        let linked = staged.alias(alias.clone())?;
+        staged.publish(&store)?;
+        linked.publish(&store)?;
+        for name in [original, alias] {
+            let archive = root.join(name.repository_id()).join(name.archive_name());
+            assert_eq!(fs::read(archive)?, b"archive");
+            assert_eq!(fs::read(root.join(name.cache_name()))?, b"prepared image");
+            assert!(!store.marker(&name)?);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn failed_alias_preparation_keeps_old_tags_and_cleans_private_links() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path();
@@ -542,8 +620,10 @@ mod tests {
             fs::write(&archive, b"old archive")?;
             fs::write(&cache, b"old cache")?;
             let image = Pending {
-                tar: Staged::new(&store.root)?.finish()?,
-                cache: staged,
+                tar: StagedArchive {
+                    entry: Staged::new(&store.root)?.finish()?,
+                },
+                cache: StagedPreparedImage { entry: staged },
                 name: "app:new".parse()?,
             };
             let _pending = image.alias(old)?;

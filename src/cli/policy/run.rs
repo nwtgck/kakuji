@@ -49,7 +49,7 @@ fn shares(
     // writable at two different guest paths in the same run.
     for binding in host_policy.entries() {
         let source = binding.source().host();
-        let target = binding.guest();
+        let target = binding.guest().as_path();
         let writable = binding.source().mode().allows_write();
         let reason = match (container, writable) {
             (true, _) => "--volume",

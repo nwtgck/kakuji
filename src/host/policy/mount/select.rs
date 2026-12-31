@@ -1,14 +1,16 @@
-use super::{ShareModeHostPolicy, ShareRouteHostPolicy, SharedPathHostPolicy, SharesHostPolicy};
+use super::{
+    GuestMountTarget, ShareModeHostPolicy, ShareRouteHostPolicy, SharedPathHostPolicy,
+    SharesHostPolicy,
+};
 use crate::diagnostic::ensure;
 use crate::host::HostResult;
-use std::ffi::OsString;
-use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
-use std::path::{Path, PathBuf};
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::Path;
 
 const MAX_MOUNTS: usize = 64;
 
 impl SharedPathHostPolicy {
-    fn new(host: &Path, mode: ShareModeHostPolicy) -> HostResult<Self> {
+    pub(crate) fn new(host: &Path, mode: ShareModeHostPolicy) -> HostResult<Self> {
         ensure!(!host.as_os_str().is_empty(), "Missing mount source");
         ensure!(
             !host.as_os_str().as_bytes().contains(&0),
@@ -32,47 +34,19 @@ impl SharedPathHostPolicy {
 }
 
 impl ShareRouteHostPolicy {
-    pub(crate) fn new(host: &Path, guest: &Path, mode: ShareModeHostPolicy) -> HostResult<Self> {
-        let source = SharedPathHostPolicy::new(host, mode)?;
-        let bytes = guest.as_os_str().as_bytes();
-        ensure!(
-            bytes.starts_with(b"/") && bytes.len() < 4096,
-            "Use an absolute guest mount path shorter than 4096 bytes"
-        );
-        // Inspect the original components before Path can elide a dot.
-        let mut target = Vec::with_capacity(bytes.len());
-        for name in bytes.split(|&b| b == b'/').filter(|p| !p.is_empty()) {
-            ensure!(
-                name.len() <= 255 && !name.contains(&0) && !matches!(name, b"." | b".."),
-                "Invalid guest mount path component"
-            );
-            target.push(b'/');
-            target.extend_from_slice(name);
-        }
-        ensure!(
-            !target.is_empty(),
-            "Mounting over the guest root is not supported"
-        );
-        let guest = PathBuf::from(OsString::from_vec(target));
-        ensure!(
-            !["/dev", "/proc", "/sys", "/init"]
-                .iter()
-                .any(|root| guest.starts_with(root))
-                && guest != Path::new("/tmp"),
-            "Cannot mount over a reserved guest path"
-        );
-        Ok(Self { source, guest })
+    pub(crate) fn new(source: SharedPathHostPolicy, guest: GuestMountTarget) -> Self {
+        Self { source, guest }
     }
 
     pub(crate) fn source(&self) -> &SharedPathHostPolicy {
         &self.source
     }
 
-    pub(crate) fn guest(&self) -> &Path {
+    pub(crate) fn guest(&self) -> &GuestMountTarget {
         &self.guest
     }
 
-    pub(in crate::host) fn into_parts(self) -> (SharedPathHostPolicy, PathBuf) {
+    pub(in crate::host) fn into_parts(self) -> (SharedPathHostPolicy, GuestMountTarget) {
         (self.source, self.guest)
     }
 }
@@ -82,9 +56,9 @@ impl SharesHostPolicy {
         ensure!(entries.len() <= MAX_MOUNTS, "Too many mounts");
         for (index, entry) in entries.iter().enumerate() {
             ensure!(
-                !entries[..index].iter().any(|other| {
-                    entry.guest.starts_with(&other.guest) || other.guest.starts_with(&entry.guest)
-                }),
+                !entries[..index]
+                    .iter()
+                    .any(|other| entry.guest.overlaps(&other.guest)),
                 "Guest mount paths must not overlap"
             );
         }
@@ -110,9 +84,12 @@ mod test {
     fn selection_preserves_host_bytes_and_normalizes_only_the_guest() -> anyhow::Result<()> {
         let host = OsStr::from_bytes(b"./missing/\xff/../source");
         let guest = OsStr::from_bytes(b"//tmp///\xfe/");
-        let entry = ShareRouteHostPolicy::new(Path::new(host), Path::new(guest), ReadOnly)?;
+        let entry = ShareRouteHostPolicy::new(
+            SharedPathHostPolicy::new(Path::new(host), ReadOnly)?,
+            GuestMountTarget::new(Path::new(guest))?,
+        );
         assert_eq!(entry.source().host().as_os_str(), host);
-        assert_eq!(entry.guest().as_os_str().as_bytes(), b"/tmp/\xfe");
+        assert_eq!(entry.guest().as_path().as_os_str().as_bytes(), b"/tmp/\xfe");
         assert_eq!(entry.source().mode(), ReadOnly);
         Ok(())
     }
@@ -120,9 +97,7 @@ mod test {
     #[test]
     fn direct_selection_checks_sources_and_guest_components() {
         for host in ["", "a\0b"] {
-            assert!(
-                ShareRouteHostPolicy::new(Path::new(host), Path::new("/ok"), ReadWrite).is_err()
-            );
+            assert!(SharedPathHostPolicy::new(Path::new(host), ReadWrite).is_err());
         }
         for guest in [
             "",
@@ -139,17 +114,17 @@ mod test {
             &format!("/{}", "x".repeat(256)),
             &"/x".repeat(2048),
         ] {
-            assert!(
-                ShareRouteHostPolicy::new(Path::new("."), Path::new(guest), ReadOnly).is_err(),
-                "{guest}"
-            );
+            assert!(GuestMountTarget::new(Path::new(guest)).is_err(), "{guest}");
         }
     }
 
     #[test]
     fn direct_selection_checks_the_entire_set_before_opening() -> anyhow::Result<()> {
-        let entry = |path: &str| {
-            ShareRouteHostPolicy::new(Path::new("./missing"), Path::new(path), ReadWrite)
+        let entry = |path: &str| -> HostResult<_> {
+            Ok(ShareRouteHostPolicy::new(
+                SharedPathHostPolicy::new(Path::new("./missing"), ReadWrite)?,
+                GuestMountTarget::new(Path::new(path))?,
+            ))
         };
         for (first, second) in [("/x", "//x/"), ("/x", "/x/f"), ("/x/f", "/x")] {
             assert!(SharesHostPolicy::new(vec![entry(first)?, entry(second)?]).is_err());

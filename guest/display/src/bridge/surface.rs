@@ -5,7 +5,7 @@ use super::events::{Event, event};
 use super::{MAX_RECORD, region, words};
 use crate::shell::{CURSOR, DND_ICON, InputRegion, POPUP, SUB, TOP};
 use crate::shm::Frame;
-use crate::{Id, Result, Session, Window, check, missing};
+use crate::{DisplayConnectionId, Id, Result, Session, Window, check, missing};
 use std::io;
 
 const SURFACE: u8 = 17;
@@ -110,7 +110,7 @@ impl Placement {
         words(
             out,
             &[
-                w.conn,
+                w.conn.as_raw(),
                 w.number,
                 self.role as u32,
                 self.scale,
@@ -133,7 +133,7 @@ impl Placement {
 
 pub(super) struct Sent {
     pub(super) id: Id,
-    pub(super) conn: u32,
+    pub(super) conn: DisplayConnectionId,
     place: Placement,
     title: Vec<u8>,
     app_id: Vec<u8>,
@@ -171,14 +171,13 @@ impl Sent {
         place: Placement,
         first: bool,
     ) -> Result<()> {
-        let key = [w.conn, w.number];
         if first || self.place != place {
             place.encode(out, w);
             if first || self.place.role != place.role {
                 event(
                     out,
                     Event::Surface,
-                    &[w.conn, w.number, place.role as u32],
+                    &[w.conn.as_raw(), w.number, place.role as u32],
                     None,
                 );
             }
@@ -207,19 +206,24 @@ impl Sent {
             (Event::AppId, &mut self.app_id, name(&w.app_id)),
         ] {
             if last.as_slice() != value {
-                event(out, op, &key, Some(value));
+                event(out, op, &[w.conn.as_raw(), w.number], Some(value));
                 last.clear();
                 last.extend_from_slice(value);
             }
         }
         if !w.frame.pending.empty() {
-            pixels(out, key, &mut w.frame)?;
+            pixels(out, w.conn, w.number, &mut w.frame)?;
         }
         Ok(())
     }
 }
 
-fn pixels(out: &mut Vec<u8>, key: [u32; 2], frame: &mut Frame) -> Result<()> {
+fn pixels(
+    out: &mut Vec<u8>,
+    conn: DisplayConnectionId,
+    number: u32,
+    frame: &mut Frame,
+) -> Result<()> {
     let mapped = frame.mapped_layout();
     let layout = mapped
         .or(frame.layout)
@@ -246,8 +250,8 @@ fn pixels(out: &mut Vec<u8>, key: [u32; 2], frame: &mut Frame) -> Result<()> {
     words(
         out,
         &[
-            key[0],
-            key[1],
+            conn.as_raw(),
+            number,
             layout.w as u32,
             layout.h as u32,
             rects.len() as u32,

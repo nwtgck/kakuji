@@ -2,6 +2,7 @@ use crate::host::{HostError, HostResult, policy::GuiListenerHostPolicy};
 mod audio;
 pub(crate) mod bridge;
 pub(crate) mod display;
+mod evdev;
 mod framebuffer;
 mod http;
 mod password_file;
@@ -32,7 +33,7 @@ use self::display::DisplayOptions;
 use self::http::{MAX_HEADER, Response, Route, ViewerTag, WebSocketRoute, header_end, route};
 use self::rfb::VncPassword;
 use self::session::{DisplayEvent, DisplaySession};
-use self::websocket::{ClientAction, ClientDecoder, RecordEncoder};
+use self::websocket::{BrowserOutput, ClientAction, ClientDecoder, RecordEncoder};
 
 const MAX_HTTP_CONNECTIONS: usize = 16;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -552,7 +553,7 @@ struct Viewer {
     stream: TcpStream,
     encoder: RecordEncoder,
     decoder: ClientDecoder,
-    to_browser: Vec<u8>,
+    to_browser: BrowserOutput,
     written: usize,
     responded: bool,
     closed: bool,
@@ -567,7 +568,7 @@ impl Viewer {
             stream,
             encoder: RecordEncoder::default(),
             decoder: ClientDecoder::default(),
-            to_browser: response,
+            to_browser: BrowserOutput::from_upgrade(response),
             written: 0,
             responded: false,
             closed: false,
@@ -626,7 +627,8 @@ impl Viewer {
         if !self.responded {
             return Ok(());
         }
-        write_pending(&mut self.stream, &mut self.to_browser, &mut self.written)
+        self.to_browser
+            .write_pending(&mut self.stream, &mut self.written)
     }
 }
 

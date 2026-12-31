@@ -5,10 +5,9 @@ use std::path::Path;
 
 fn source(path: &Path, mode: ShareModeHostPolicy) -> crate::host::HostResult<Sources> {
     prepare(SharesHostPolicy::new(vec![ShareRouteHostPolicy::new(
-        path,
-        Path::new("/work"),
-        mode,
-    )?])?)
+        SharedPathHostPolicy::new(path, mode)?,
+        GuestMountTarget::new(Path::new("/work"))?,
+    )])?)
 }
 
 fn node(path: &Path) -> io::Result<u64> {
@@ -66,10 +65,10 @@ mod flags {
     fn read(w: &mut Watches, s: &Sources) -> io::Result<Vec<Event>> {
         let (bytes, fd) = w.dispatch(s, 0, WATCH_READ, 0, b"", b"")?;
         assert!(fd.is_none());
-        assert_eq!(bytes.len() % RECORD, 0);
-        assert!(bytes.len() <= BATCH * RECORD);
+        assert_eq!(bytes.len() % WATCH_RECORD_SIZE, 0);
+        assert!(bytes.len() <= BATCH * WATCH_RECORD_SIZE);
         Ok(bytes
-            .chunks_exact(RECORD)
+            .chunks_exact(WATCH_RECORD_SIZE)
             .map(|r| {
                 assert_eq!(r[20..24], [0; 4]); // kqueue has no rename cookie.
                 let token = u64::from_le_bytes(r[8..16].try_into().unwrap());

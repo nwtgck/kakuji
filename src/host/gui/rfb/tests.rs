@@ -595,10 +595,23 @@ fn keys(client: &mut RfbClient, key: u32, down: bool) -> Vec<(u32, bool)> {
     let mut bytes = vec![4, u8::from(down), 0, 0];
     bytes.extend_from_slice(&key.to_be_bytes());
     match message(client, &bytes) {
-        Some(RfbEvent::Keys(keys)) => keys.into_iter().collect(),
+        Some(RfbEvent::Keys(keys)) => keys
+            .into_iter()
+            .map(|(code, down)| (code.as_raw(), down))
+            .collect(),
         None => vec![],
         _ => panic!("unexpected event"),
     }
+}
+
+#[test]
+fn lowercase_a_and_right_control_remain_distinct() {
+    let mut client = connected();
+    // The keysym for 'a' is also the Linux code for right Control.
+    assert_eq!(keys(&mut client, 0xffe4, true), [(97, true)]);
+    assert_eq!(keys(&mut client, 97, true), [(30, true)]);
+    assert_eq!(keys(&mut client, 97, false), [(30, false)]);
+    assert_eq!(keys(&mut client, 0xffe4, false), [(97, false)]);
 }
 
 #[test]
@@ -660,6 +673,29 @@ fn numeric_keypad_symbols_do_not_require_guest_num_lock() {
         (0xffb9, 10),
         (0xffae, 52),
         (0xff9c, 107),
+        (0xff8d, 96),
+        (0xffaa, 55),
+        (0xffab, 78),
+        (0xffac, 121),
+        (0xffad, 74),
+        (0xffaf, 98),
+        (0xffbd, 117),
+    ] {
+        assert_eq!(keys(&mut client, symbol, true), [(code, true)]);
+        assert_eq!(keys(&mut client, symbol, false), [(code, false)]);
+    }
+}
+
+#[test]
+fn function_keys_follow_the_gaps_in_linux_key_codes() {
+    let mut client = connected();
+    for (symbol, code) in [
+        (0xffbe, 59),
+        (0xffc7, 68),
+        (0xffc8, 87),
+        (0xffc9, 88),
+        (0xffca, 183),
+        (0xffd5, 194),
     ] {
         assert_eq!(keys(&mut client, symbol, true), [(code, true)]);
         assert_eq!(keys(&mut client, symbol, false), [(code, false)]);

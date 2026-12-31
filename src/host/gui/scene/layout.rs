@@ -1,7 +1,7 @@
 use std::io;
 
 use super::{Area, DisplayMode, Id, MAX_WINDOWS, Rect, Role, Scene, Surface, invalid};
-use crate::host::gui::viewer_call::{Call, call};
+use crate::host::gui::viewer_call::{Call, call_for_connection};
 
 impl Area {
     pub(super) fn union(self, other: Self) -> Self {
@@ -93,26 +93,22 @@ impl Window {
         self.y = self.y.clamp(0, (h - g.height).max(0));
         let id = self.id;
         if self.reported != Some((self.x, self.y)) {
-            call(
+            call_for_connection(
                 out,
                 Call::SetWindowPosition,
-                &[id.conn, id.surface, self.x as u32, self.y as u32],
+                id.conn,
+                &[id.surface, self.x as u32, self.y as u32],
             );
             self.reported = Some((self.x, self.y));
         }
         let oversized = g.width > w || g.height > h;
         if oversized && !self.fitting {
             // A client with a larger minimum size may decline. Do not loop.
-            call(
+            call_for_connection(
                 out,
                 Call::RequestResize,
-                &[
-                    id.conn,
-                    id.surface,
-                    g.width.min(w) as u32,
-                    g.height.min(h) as u32,
-                    0,
-                ],
+                id.conn,
+                &[id.surface, g.width.min(w) as u32, g.height.min(h) as u32, 0],
             );
         }
         self.fitting = oversized;
@@ -173,7 +169,7 @@ impl Scene {
                 // Minimizing dropped guest focus. Even if this is the last
                 // window, focus_top must send a fresh enter after restoring it.
                 self.unfocus_window(id, out);
-                call(out, Call::SetMinimized, &[id.conn, id.surface, 0]);
+                call_for_connection(out, Call::SetMinimized, id.conn, &[id.surface, 0]);
                 self.windows[..=i].rotate_right(1);
             }
         }

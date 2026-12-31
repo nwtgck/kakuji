@@ -1,7 +1,7 @@
 //! Optional playback for the active display. A slow or disconnected audio
 //! client must never hold up either the guest device or the display socket.
-use super::websocket::{self, ClientAction, ClientDecoder};
-use super::{Viewer, retry, write_pending};
+use super::websocket::{self, BrowserOutput, ClientAction, ClientDecoder};
+use super::{Viewer, retry};
 use rustix::event::{PollFd, PollFlags};
 use std::io::{self, Read as _};
 use std::net::TcpStream;
@@ -19,7 +19,7 @@ pub(super) struct Playback {
     stream: TcpStream,
     decoder: ClientDecoder,
     acknowledgements: Vec<u8>,
-    pending: Vec<u8>,
+    pending: BrowserOutput,
     written: usize,
     unacked: u8,
 }
@@ -30,7 +30,7 @@ impl Playback {
             stream,
             decoder: ClientDecoder::default(),
             acknowledgements: Vec::new(),
-            pending: response,
+            pending: BrowserOutput::from_upgrade(response),
             written: 0,
             unacked: 0,
         }
@@ -46,7 +46,8 @@ impl Playback {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        write_pending(&mut self.stream, &mut self.pending, &mut self.written)
+        self.pending
+            .write_pending(&mut self.stream, &mut self.written)
     }
 
     fn ready(&mut self) -> io::Result<()> {

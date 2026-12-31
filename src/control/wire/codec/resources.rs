@@ -111,7 +111,7 @@ pub(super) fn call(format: Format, id: u64, op: Resource) -> Outgoing {
             HandleOp::Read(count) => Frame::call(
                 id,
                 ReadFile {
-                    handle: Some(handle),
+                    handle: Some(handle.as_raw()),
                     path: None,
                     count: Some(count),
                 },
@@ -119,7 +119,7 @@ pub(super) fn call(format: Format, id: u64, op: Resource) -> Outgoing {
             HandleOp::Write(data) => Frame::call(
                 id,
                 WriteFile {
-                    handle: Some(handle),
+                    handle: Some(handle.as_raw()),
                     path: None,
                     data: Some(encode_arg(format, data)),
                 },
@@ -127,17 +127,33 @@ pub(super) fn call(format: Format, id: u64, op: Resource) -> Outgoing {
             HandleOp::Seek { offset, whence } => Frame::call(
                 id,
                 Seek {
-                    handle,
+                    handle: handle.as_raw(),
                     offset,
                     whence: Some(whence),
                 },
             ),
-            HandleOp::Fsync => Frame::call(id, Fsync { handle }),
-            HandleOp::Close => Frame::call(id, Close { handle }),
+            HandleOp::Fsync => Frame::call(
+                id,
+                Fsync {
+                    handle: handle.as_raw(),
+                },
+            ),
+            HandleOp::Close => Frame::call(
+                id,
+                Close {
+                    handle: handle.as_raw(),
+                },
+            ),
         },
         Resource::Sync => Frame::call(id, Sync {}),
-        Resource::Signal { pid, signal } => Frame::call(id, ProcessSignal { pid, signal }),
-        Resource::ProcessInspect(pid) => Frame::call(id, ProcessInspect { pid }),
+        Resource::Signal { pid, signal } => Frame::call(
+            id,
+            ProcessSignal {
+                pid: pid.as_raw(),
+                signal,
+            },
+        ),
+        Resource::ProcessInspect(pid) => Frame::call(id, ProcessInspect { pid: pid.as_raw() }),
         Resource::ProcessList => Frame::call(id, ProcessList {}),
         Resource::Network(query) => match query {
             NetworkQuery::Interfaces => Frame::call(id, NetInterfaceList {}),
@@ -190,7 +206,7 @@ pub(super) fn reply(format: Format, id: u64, value: Outcome) -> Outgoing {
             id,
             Opened {
                 errno: 0,
-                handle: Some(handle),
+                handle: Some(handle.as_raw()),
             },
         ),
         Outcome::Read(bytes) => Frame::reply(
@@ -286,10 +302,7 @@ pub(super) fn outcome(format: Format, value: Value) -> Option<Outcome> {
                 else {
                     return None;
                 };
-                if !(1..=MAX_ID).contains(&handle) {
-                    return None;
-                }
-                Outcome::Opened(handle)
+                Outcome::Opened(ControlFileHandle::from_wire(handle)?)
             }
             "data" => {
                 let ReadResult {

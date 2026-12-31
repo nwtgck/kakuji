@@ -1,5 +1,6 @@
 //! Decode standard and fast-path RDP input into the same seat as the VNC
 //! viewer. Physical keys use the guest keymap, never the host's layout.
+use crate::host::gui::evdev::EvdevKeyCode;
 use crate::host::gui::scene::{MAX_COMMAND_BATCH, Scene};
 use std::io;
 
@@ -189,8 +190,8 @@ impl Input {
                 if flags & EXTENDED1 != 0 {
                     self.pause_prefix = code == 0x1d;
                 } else if pause && code == 0x45 {
-                    scene.key(119, down, commands);
-                } else if let Some(code) = evdev(code, flags & EXTENDED != 0) {
+                    scene.key(EvdevKeyCode::PAUSE, down, commands);
+                } else if let Some(code) = scan_code_to_evdev(code, flags & EXTENDED != 0) {
                     scene.key(code, down, commands);
                 }
             }
@@ -260,36 +261,36 @@ impl Input {
 
 // PC set 1 to Linux input-event-codes.h. Do not treat unrecognized
 // extended codes as their non-extended counterparts (e.g. fake Shift).
-fn evdev(code: u16, extended: bool) -> Option<u32> {
+fn scan_code_to_evdev(code: u16, extended: bool) -> Option<EvdevKeyCode> {
     if !extended {
         return match code {
-            1..=83 | 86..=88 => Some(u32::from(code)),
-            0x64..=0x6e => Some(u32::from(code) - 0x64 + 183), // F13 to F23
-            0x76 => Some(194),                                 // F24
+            1..=83 | 86..=88 => Some(EvdevKeyCode::from_raw(u32::from(code))),
+            0x64..=0x6e => Some(EvdevKeyCode::F13.offset(u32::from(code - 0x64))), // F13 to F23
+            0x76 => Some(EvdevKeyCode::F24),
             _ => None,
         };
     }
     Some(match code {
-        0x1c => 96,  // keypad Enter
-        0x1d => 97,  // right Ctrl
-        0x35 => 98,  // keypad /
-        0x37 => 99,  // Print Screen
-        0x38 => 100, // right Alt
-        0x45 => 69,  // NumLock
-        0x46 => 119, // Break
-        0x47 => 102, // Home
-        0x48 => 103, // Up
-        0x49 => 104, // PageUp
-        0x4b => 105, // Left
-        0x4d => 106, // Right
-        0x4f => 107, // End
-        0x50 => 108, // Down
-        0x51 => 109, // PageDown
-        0x52 => 110, // Insert
-        0x53 => 111, // Delete
-        0x5b => 125, // left Meta
-        0x5c => 126, // right Meta
-        0x5d => 127, // Menu
+        0x1c => EvdevKeyCode::KP_ENTER,
+        0x1d => EvdevKeyCode::RIGHT_CTRL,
+        0x35 => EvdevKeyCode::KP_SLASH, // keypad /
+        0x37 => EvdevKeyCode::SYSRQ,    // Print Screen
+        0x38 => EvdevKeyCode::RIGHT_ALT,
+        0x45 => EvdevKeyCode::NUM_LOCK,
+        0x46 => EvdevKeyCode::PAUSE, // Break
+        0x47 => EvdevKeyCode::HOME,
+        0x48 => EvdevKeyCode::UP,
+        0x49 => EvdevKeyCode::PAGE_UP,
+        0x4b => EvdevKeyCode::LEFT,
+        0x4d => EvdevKeyCode::RIGHT,
+        0x4f => EvdevKeyCode::END,
+        0x50 => EvdevKeyCode::DOWN,
+        0x51 => EvdevKeyCode::PAGE_DOWN,
+        0x52 => EvdevKeyCode::INSERT,
+        0x53 => EvdevKeyCode::DELETE,
+        0x5b => EvdevKeyCode::LEFT_META,
+        0x5c => EvdevKeyCode::RIGHT_META,
+        0x5d => EvdevKeyCode::COMPOSE, // Menu
         _ => return None,
     })
 }

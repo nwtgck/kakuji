@@ -2,17 +2,23 @@
 //! viewer calls pass here, never pixels or audio.
 
 use super::MAX_PAYLOAD;
-use crate::host::gui::viewer_call::{CALL, Call, call};
+use crate::host::gui::evdev::EvdevKeyCode;
+use crate::host::gui::viewer_call::{self, CALL, Call, DisplayConnectionId};
 
 const INPUT_BYTES: usize = 7 + 4 * 4;
 const MAX_HELD: usize = 64;
 const _: () = assert!(MAX_HELD * (4 + INPUT_BYTES) <= MAX_PAYLOAD);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeldInput {
+    Key(EvdevKeyCode),
+    Button(u32),
+}
+
 struct Held {
-    button: bool,
-    connection: u32,
+    input: HeldInput,
+    connection: DisplayConnectionId,
     time: u32,
-    code: u32,
 }
 
 #[derive(Default)]
@@ -78,23 +84,25 @@ impl Pressed {
             return;
         }
         let op = u16::from_le_bytes([bytes[1], bytes[2]]);
-        let button = op == Call::PointerButton as u16;
-        if !button && op != Call::Key as u16 {
-            return;
-        }
-        let connection = word(&bytes[7..]);
         let code = word(&bytes[15..]);
+        let input = if op == Call::Key as u16 {
+            HeldInput::Key(EvdevKeyCode::from_raw(code))
+        } else if op == Call::PointerButton as u16 {
+            HeldInput::Button(code)
+        } else {
+            return;
+        };
+        let connection = DisplayConnectionId::from_raw(word(&bytes[7..]));
         let existing = self
             .held
             .iter()
-            .position(|h| h.connection == connection && h.button == button && h.code == code);
+            .position(|h| h.connection == connection && h.input == input);
         match (word(&bytes[19..]), existing) {
             (1, None) if self.held.len() < MAX_HELD => {
                 self.held.push(Held {
-                    button,
+                    input,
                     connection,
                     time: word(&bytes[11..]),
-                    code,
                 });
             }
             (0, Some(i)) => {
@@ -108,12 +116,17 @@ impl Pressed {
         // Never finish a truncated record with synthetic input bytes.
         if self.received == 0 {
             for h in self.held.iter().rev() {
-                let op = if h.button {
-                    Call::PointerButton
-                } else {
-                    Call::Key
-                };
-                call(out, op, &[h.connection, h.time, h.code, 0]);
+                match h.input {
+                    HeldInput::Key(code) => {
+                        viewer_call::key(out, h.connection, h.time, code, false)
+                    }
+                    HeldInput::Button(code) => viewer_call::call_for_connection(
+                        out,
+                        Call::PointerButton,
+                        h.connection,
+                        &[h.time, code, 0],
+                    ),
+                }
             }
         }
     }
@@ -125,7 +138,23 @@ fn word(bytes: &[u8]) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Call, INPUT_BYTES, MAX_HELD, MAX_PAYLOAD, Pressed, call};
+    use super::{Call, INPUT_BYTES, MAX_HELD, MAX_PAYLOAD, Pressed};
+    use crate::host::gui::viewer_call::call;
+
+    #[test]
+    fn a_browser_key_and_button_with_the_same_code_release_separately() {
+        let mut records = Vec::new();
+        call(&mut records, Call::PointerButton, &[2, 12, 272, 1]);
+        call(&mut records, Call::Key, &[2, 13, 272, 1]);
+        call(&mut records, Call::PointerButton, &[2, 14, 272, 0]);
+        let mut state = Pressed::default();
+        state.observe(&records);
+        let mut release = Vec::new();
+        state.release(&mut release);
+        let mut expected = Vec::new();
+        call(&mut expected, Call::Key, &[2, 13, 272, 0]);
+        assert_eq!(release, expected);
+    }
 
     #[test]
     fn split_stream_skips_paste_and_remembers_only_held_inputs() {

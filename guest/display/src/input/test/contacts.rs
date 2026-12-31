@@ -3,6 +3,7 @@
 use super::{
     A, Backend, Client, Handle, Id, Session, WL_POINTER_INTERFACE, WL_SURFACE_INTERFACE, io, word,
 };
+use crate::DisplayConnectionId;
 use crate::input::PointerMotion;
 use crate::shell::{TOP, Window};
 use crate::shm::Layout;
@@ -21,7 +22,7 @@ use wayland_protocols::wp::{
 
 fn surface(h: &Handle, app: &Client, s: &mut Session) -> Id {
     let surface = app.object(h, &WL_SURFACE_INTERFACE, 6);
-    let mut w = Window::new(1, 7);
+    let mut w = Window::new(DisplayConnectionId::from_raw(1), 7);
     w.kind = Some(TOP);
     w.frame.layout = Some(Layout {
         w: 64,
@@ -71,11 +72,21 @@ fn lock_waits_for_permission_then_releases_and_reconnects() -> io::Result<()> {
             A::Uint(2),
         ],
     )?;
-    s.seat.motion(&h, &surface, 1, 0, 0, None)?;
+    s.seat
+        .motion(&h, &surface, DisplayConnectionId::from_raw(1), 0, 0, None)?;
     s.seat.flush_events(&mut s.events);
-    s.seat.pointer_lock_granted(&h, 2, 7)?;
-    s.seat.pointer_lock_granted(&h, 1, 8)?;
-    s.seat.motion(&h, &surface, 1, 128, 128, motion())?;
+    s.seat
+        .pointer_lock_granted(&h, DisplayConnectionId::from_raw(2), 7)?;
+    s.seat
+        .pointer_lock_granted(&h, DisplayConnectionId::from_raw(1), 8)?;
+    s.seat.motion(
+        &h,
+        &surface,
+        DisplayConnectionId::from_raw(1),
+        128,
+        128,
+        motion(),
+    )?;
     let refused = app.events(&mut h, &objects)?;
     assert!(refused.iter().map(|e| e.0).eq([
         "enter",
@@ -84,9 +95,18 @@ fn lock_waits_for_permission_then_releases_and_reconnects() -> io::Result<()> {
         "relative_motion",
         "frame"
     ]));
-    s.seat.pointer_lock_granted(&h, 1, 7)?;
-    s.seat.motion(&h, &surface, 1, 256, 256, motion())?;
-    s.seat.pointer_lock_lost(&h, 1)?;
+    s.seat
+        .pointer_lock_granted(&h, DisplayConnectionId::from_raw(1), 7)?;
+    s.seat.motion(
+        &h,
+        &surface,
+        DisplayConnectionId::from_raw(1),
+        256,
+        256,
+        motion(),
+    )?;
+    s.seat
+        .pointer_lock_lost(&h, DisplayConnectionId::from_raw(1))?;
     let held = app.events(&mut h, &objects)?;
     assert!(
         held.iter()
@@ -97,10 +117,12 @@ fn lock_waits_for_permission_then_releases_and_reconnects() -> io::Result<()> {
         held[1].1,
         super::words(&[1, 7, 128, (-64i32) as u32, 256, (-256i32) as u32])
     );
-    s.seat.pointer_lock_granted(&h, 1, 7)?;
+    s.seat
+        .pointer_lock_granted(&h, DisplayConnectionId::from_raw(1), 7)?;
     s.seat.release(&h)?;
     s.seat.pointer_leave(&h)?;
-    s.seat.pointer_lock_granted(&h, 1, 7)?;
+    s.seat
+        .pointer_lock_granted(&h, DisplayConnectionId::from_raw(1), 7)?;
     let closed = app.events(&mut h, &objects)?;
     assert!(
         closed
@@ -108,9 +130,17 @@ fn lock_waits_for_permission_then_releases_and_reconnects() -> io::Result<()> {
             .map(|e| e.0)
             .eq(["locked", "unlocked", "leave", "frame"])
     );
-    s.seat.motion(&h, &surface, 1, 128, 128, None)?;
+    s.seat.motion(
+        &h,
+        &surface,
+        DisplayConnectionId::from_raw(1),
+        128,
+        128,
+        None,
+    )?;
     s.seat.flush_events(&mut s.events);
-    s.seat.pointer_lock_granted(&h, 1, 7)?;
+    s.seat
+        .pointer_lock_granted(&h, DisplayConnectionId::from_raw(1), 7)?;
     let reopened = app.events(&mut h, &objects)?;
     assert!(
         reopened
@@ -120,9 +150,17 @@ fn lock_waits_for_permission_then_releases_and_reconnects() -> io::Result<()> {
     );
     s.seat.unmap(&h, &surface);
     s.seat.flush_events(&mut s.events);
-    s.seat.motion(&h, &surface, 1, 128, 128, None)?;
+    s.seat.motion(
+        &h,
+        &surface,
+        DisplayConnectionId::from_raw(1),
+        128,
+        128,
+        None,
+    )?;
     s.seat.flush_events(&mut s.events);
-    s.seat.pointer_lock_granted(&h, 1, 7)?;
+    s.seat
+        .pointer_lock_granted(&h, DisplayConnectionId::from_raw(1), 7)?;
     let remapped = app.events(&mut h, &objects)?;
     assert!(
         remapped
@@ -131,7 +169,8 @@ fn lock_waits_for_permission_then_releases_and_reconnects() -> io::Result<()> {
             .eq(["unlocked", "leave", "frame", "enter", "frame", "locked"])
     );
     s.seat.remove(&h, &surface);
-    s.seat.pointer_lock_granted(&h, 1, 7)?;
+    s.seat
+        .pointer_lock_granted(&h, DisplayConnectionId::from_raw(1), 7)?;
     let destroyed = app.events(&mut h, &objects)?;
     assert!(destroyed.iter().map(|e| e.0).eq(["unlocked"]));
     Ok(())
@@ -150,7 +189,8 @@ fn one_shot_confinement_tracks_the_committed_region() -> io::Result<()> {
     let confine = app.object(&h, &ZWP_CONFINED_POINTER_V1_INTERFACE, 1);
     let objects = [&pointer, &confine];
     s.seat.add_pointer(&h, pointer.clone())?;
-    s.seat.motion(&h, &surface, 1, 0, 0, None)?;
+    s.seat
+        .motion(&h, &surface, DisplayConnectionId::from_raw(1), 0, 0, None)?;
     s.constraint_request(
         &h,
         &manager,
@@ -168,12 +208,33 @@ fn one_shot_confinement_tracks_the_committed_region() -> io::Result<()> {
         vec![(true, 1, 2, 3, 4), (false, 2, 3, 1, 1)],
     );
     s.constraint_request(&h, &confine, "set_region", &[A::Object(region)])?;
-    s.seat.motion(&h, &surface, 1, 200, 200, motion())?;
+    s.seat.motion(
+        &h,
+        &surface,
+        DisplayConnectionId::from_raw(1),
+        200,
+        200,
+        motion(),
+    )?;
     s.seat
         .constraint_commit(&h, &surface, &s.windows[&surface])?;
-    s.seat.motion(&h, &surface, 1, 4096, 4096, motion())?;
+    s.seat.motion(
+        &h,
+        &surface,
+        DisplayConnectionId::from_raw(1),
+        4096,
+        4096,
+        motion(),
+    )?;
     s.seat.pointer_leave(&h)?;
-    s.seat.motion(&h, &surface, 1, 256, 512, None)?;
+    s.seat.motion(
+        &h,
+        &surface,
+        DisplayConnectionId::from_raw(1),
+        256,
+        512,
+        None,
+    )?;
     let events = app.events(&mut h, &objects)?;
     let names = events.iter().map(|e| e.0).collect::<Vec<_>>();
     assert_eq!(
@@ -222,15 +283,19 @@ fn touches_stay_with_their_owner_and_cancel_when_hidden() -> io::Result<()> {
     for id in [1, 1, 2] {
         s.touch_down(&h, surface.clone(), 100, id, 100, 200)?;
     }
-    s.seat.touch_frame(&h, 1)?;
-    s.seat.touch_motion(&h, 2, 105, 1, 0, 0)?;
-    s.seat.touch_motion(&h, 1, 105, 1, -256, 777)?;
-    s.seat.touch_up(&h, 1, 110, 2)?;
-    s.seat.touch_frame(&h, 1)?;
-    s.seat.touch_frame(&h, 1)?;
+    s.seat.touch_frame(&h, DisplayConnectionId::from_raw(1))?;
+    s.seat
+        .touch_motion(&h, DisplayConnectionId::from_raw(2), 105, 1, 0, 0)?;
+    s.seat
+        .touch_motion(&h, DisplayConnectionId::from_raw(1), 105, 1, -256, 777)?;
+    s.seat
+        .touch_up(&h, DisplayConnectionId::from_raw(1), 110, 2)?;
+    s.seat.touch_frame(&h, DisplayConnectionId::from_raw(1))?;
+    s.seat.touch_frame(&h, DisplayConnectionId::from_raw(1))?;
     s.set_visible(&h, &surface, false)?;
-    s.seat.touch_up(&h, 1, 112, 1)?;
-    s.seat.touch_frame(&h, 1)?;
+    s.seat
+        .touch_up(&h, DisplayConnectionId::from_raw(1), 112, 1)?;
+    s.seat.touch_frame(&h, DisplayConnectionId::from_raw(1))?;
     let events = app.events(&mut h, &[&touch])?;
     assert_eq!(
         events.iter().map(|e| e.0).collect::<Vec<_>>(),

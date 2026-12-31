@@ -1,7 +1,7 @@
-use super::{Events, Viewer, region, word, words};
+use super::{ClipboardReadId, Events, Viewer, region, word, words};
 use crate::shell::{POPUP, SUB, TOP, Window};
 use crate::shm::{Layout, Rect};
-use crate::{Handle, Id, Session};
+use crate::{DisplayConnectionId, Handle, Id, Session};
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
@@ -23,7 +23,7 @@ fn id(h: &mut Handle) -> Id {
 }
 
 fn window(number: u32, kind: &'static str) -> Window {
-    let mut w = Window::new(2, number);
+    let mut w = Window::new(DisplayConnectionId::from_raw(2), number);
     w.frame.layout = Some(Layout {
         w: 2,
         h: 1,
@@ -145,6 +145,26 @@ fn pending_events_cannot_double_a_large_frame_or_starve() -> io::Result<()> {
 }
 
 #[test]
+fn window_position_requires_the_matching_connection_and_surface() -> io::Result<()> {
+    let mut session = Session::new()?;
+    let backend = Backend::<Session>::new().map_err(io::Error::other)?;
+    let mut h = backend.handle();
+    let top = id(&mut h);
+    session.windows.insert(top.clone(), window(3, TOP));
+    session.events.attached = true;
+    let (mut viewer, _client) = link()?;
+    let set_position = super::Call::SetWindowPosition as u16;
+    for (conn, surface, expected) in [(3, 2, (0, 0)), (1, 3, (0, 0)), (2, 3, (7, 11))] {
+        let bytes = packet(&command(set_position, &[conn, surface, 7, 11]));
+        assert_eq!(viewer.receive(&bytes, &mut session, &h)?, bytes.len());
+        assert_eq!(session.windows[&top].origin, expected);
+    }
+    let truncated = packet(&command(set_position, &[2]));
+    assert!(viewer.receive(&truncated, &mut session, &h).is_err());
+    Ok(())
+}
+
+#[test]
 fn parent_first_geometry_and_destroy() -> io::Result<()> {
     let mut session = Session::new()?;
     let backend = Backend::<Session>::new().map_err(io::Error::other)?;
@@ -231,7 +251,12 @@ fn pending_frame_survives_later_commits_and_disconnect() -> io::Result<()> {
 fn input_region_subtract_and_readd() {
     let mut bytes = Vec::new();
     let region = vec![(true, 0, 0, 9, 9), (false, 2, 2, 5, 5), (true, 3, 3, 1, 1)];
-    region::encode(&mut bytes, 1, 2, Some(&region));
+    region::encode(
+        &mut bytes,
+        DisplayConnectionId::from_raw(1),
+        2,
+        Some(&region),
+    );
     assert_eq!(&bytes[..3], &[16, 8, 0]);
     assert_eq!(word(&bytes[15..]), 0);
     assert_eq!(word(&bytes[19..]), 5);
@@ -253,9 +278,29 @@ fn input_region_subtract_and_readd() {
 }
 
 #[test]
+fn failed_selection_read_echoes_the_request_id_before_status() -> io::Result<()> {
+    let mut session = Session::new()?;
+    let backend = Backend::<Session>::new().map_err(io::Error::other)?;
+    session.events.attached = true;
+    let mut request = b"\x0a\0\0\0text/plain".to_vec();
+    words(&mut request, &[0x1234_5678, 4096]);
+    session
+        .seat
+        .call(&backend.handle(), 28, &request, &mut session.events)?;
+    // SelectionData: request ID, failed status, no clipboard bytes.
+    assert_eq!(
+        session.events.bytes,
+        [
+            16, 11, 0, 12, 0, 0, 0, 0x78, 0x56, 0x34, 0x12, 3, 0, 0, 0, 0, 0, 0, 0
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn unattached_events_are_not_saved_and_slow_viewers_are_bounded() {
     let mut events = Events::default();
-    events.selection_data(1, 0, b"text");
+    events.selection_data(ClipboardReadId::from_raw(1), 0, b"text");
     assert!(events.bytes.is_empty());
     events.attached = true;
     for i in 0..5000 {

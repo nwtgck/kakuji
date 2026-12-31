@@ -8,8 +8,8 @@ use crate::host::policy::storage::{
 use crate::host::volume::{DiskMode, UpperFs};
 use crate::host::{HostError, HostResult, files};
 use std::fs::File;
-use std::io;
-use std::os::fd::AsFd as _;
+use std::io::{self, Seek as _};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::path::Path;
 
 pub(crate) enum RunImage {
@@ -18,6 +18,36 @@ pub(crate) enum RunImage {
     // A read-only image-store descriptor or a private tar assembled for
     // a build. Neither is a candidate for opening a host file for update.
     Stored(File),
+}
+
+// Keep construction here so only an anonymous launcher-owned file can be
+// handed to the inflater or truncated after a staged extraction.
+pub(super) struct RootfsSpool {
+    file: File,
+}
+
+impl RootfsSpool {
+    pub(super) fn new() -> HostResult<Self> {
+        let file =
+            tempfile::tempfile().map_err(|e| HostError::Io(e).context("Creating rootfs spool"))?;
+        Ok(Self { file })
+    }
+
+    // The loader's sequential writer sets the logical end. The inflater
+    // and disk use positional I/O, preserving the shared file position.
+    pub(super) fn discard_staging_tail(mut self) -> io::Result<()> {
+        let end = self.file.stream_position()?;
+        if end < self.file.metadata()?.len() {
+            self.file.set_len(end)?;
+        }
+        Ok(())
+    }
+}
+
+impl AsFd for RootfsSpool {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.file.as_fd()
+    }
 }
 
 // The launcher keeps the directory descriptors private. These targets

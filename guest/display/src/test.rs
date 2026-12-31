@@ -1,6 +1,6 @@
 //! Drive the real Unix protocol with generated Wayland proxies. No display,
 //! filesystem socket, running guest, or platform window system is needed.
-use super::{Connection, Id, Session, protocol};
+use super::{DisplayConnectionId, Id, Session, protocol};
 use rustix::fs::{MemfdFlags, memfd_create};
 use std::{
     collections::HashMap, fs::File, io::Write, os::fd::AsFd, os::unix::net::UnixStream, sync::Arc,
@@ -191,7 +191,7 @@ impl App {
         let client = server
             .backend
             .handle()
-            .insert_client(socket, Arc::new(Connection(number)))
+            .insert_client(socket, Arc::new(DisplayConnectionId::from_raw(number)))
             .unwrap();
         let connection = ClientConnection::from_socket(peer).unwrap();
         let queue = connection.new_event_queue();
@@ -281,15 +281,21 @@ impl App {
 #[test]
 fn protocol_error_and_disconnect_leave_other_clients_running() {
     let mut server = Server::new();
-    let mut first = App::new(&mut server, 1);
-    let mut second = App::new(&mut server, 2);
+    let mut first = App::new(&mut server, 41);
+    let mut second = App::new(&mut server, 73);
     let a = first.toplevel(&mut server);
     let b = second.toplevel(&mut server);
     assert_eq!(a.id().protocol_id(), b.id().protocol_id());
     let a_id = first.id(&server, &a);
     let b_id = second.id(&server, &b);
-    assert_eq!(server.state.windows[&a_id].conn, 1);
-    assert_eq!(server.state.windows[&b_id].conn, 2);
+    assert_eq!(
+        server.state.windows[&a_id].conn,
+        DisplayConnectionId::from_raw(41)
+    );
+    assert_eq!(
+        server.state.windows[&b_id].conn,
+        DisplayConnectionId::from_raw(73)
+    );
     assert_ne!(
         server.state.windows[&a_id].number,
         server.state.windows[&b_id].number
@@ -573,7 +579,10 @@ fn keyboard_activation_belongs_to_only_one_viewers_target() {
     paint(&one, &a, 1);
     one.send(&mut server);
     let id_a = one.id(&server, &a);
-    server.state.focus(&h, &id_a, 1).unwrap();
+    server
+        .state
+        .focus(&h, &id_a, DisplayConnectionId::from_raw(1))
+        .unwrap();
     paint(&two, &b, 2);
     two.send(&mut server);
     one.receive();
@@ -581,8 +590,14 @@ fn keyboard_activation_belongs_to_only_one_viewers_target() {
     assert!(one.events.active);
     assert!(!two.events.active);
     let id_b = two.id(&server, &b);
-    server.state.focus(&h, &id_b, 2).unwrap();
-    server.state.keyboard_leave(&h, 1).unwrap(); // stale leave
+    server
+        .state
+        .focus(&h, &id_b, DisplayConnectionId::from_raw(2))
+        .unwrap();
+    server
+        .state
+        .keyboard_leave(&h, DisplayConnectionId::from_raw(1))
+        .unwrap(); // stale leave
     server.dispatch();
     one.receive();
     two.receive();
@@ -594,10 +609,19 @@ fn keyboard_activation_belongs_to_only_one_viewers_target() {
     assert!(!two.events.active);
     assert!(two.events.suspended);
     assert!(server.state.seat.active_surface().is_none());
-    server.state.focus(&h, &id_b, 2).unwrap();
+    server
+        .state
+        .focus(&h, &id_b, DisplayConnectionId::from_raw(2))
+        .unwrap();
     assert!(server.state.seat.active_surface().is_none());
-    server.state.focus(&h, &id_a, 1).unwrap();
-    server.state.keyboard_leave(&h, 1).unwrap();
+    server
+        .state
+        .focus(&h, &id_a, DisplayConnectionId::from_raw(1))
+        .unwrap();
+    server
+        .state
+        .keyboard_leave(&h, DisplayConnectionId::from_raw(1))
+        .unwrap();
     server.dispatch();
     one.receive();
     assert!(!one.events.active);
@@ -670,7 +694,10 @@ fn suspending_the_viewer_keeps_the_focused_wayland_window_active() {
     paint(&app, &top, 0x11);
     app.send(&mut server);
     let id = app.id(&server, &top);
-    server.state.focus(&h, &id, 1).unwrap();
+    server
+        .state
+        .focus(&h, &id, DisplayConnectionId::from_raw(1))
+        .unwrap();
     for suspended in [true, false] {
         server.state.set_suspended(&h, suspended).unwrap();
         server.dispatch();
@@ -691,7 +718,10 @@ fn losing_the_viewer_deactivates_a_pre_suspension_client() {
     paint(&app, &top, 0x11);
     app.send(&mut server);
     let id = app.id(&server, &top);
-    server.state.focus(&h, &id, 1).unwrap();
+    server
+        .state
+        .focus(&h, &id, DisplayConnectionId::from_raw(1))
+        .unwrap();
     server.dispatch();
     app.receive();
     assert!(app.events.active);

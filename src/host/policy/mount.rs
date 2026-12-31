@@ -1,5 +1,6 @@
 //! Each binding carries its own host grant, even when two guest paths
 //! share a source. Selection does not open files or directories.
+use crate::host::mount::GuestMountTarget;
 use std::path::PathBuf;
 
 mod authorize;
@@ -21,7 +22,7 @@ pub(crate) struct SharedPathHostPolicy {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ShareRouteHostPolicy {
     source: SharedPathHostPolicy,
-    guest: PathBuf,
+    guest: GuestMountTarget,
 }
 
 pub(crate) struct SharesHostPolicy(Vec<ShareRouteHostPolicy>);

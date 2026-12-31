@@ -37,7 +37,7 @@ pub(super) struct Registry {
 pub(super) struct Mark {
     pub(super) index: u8,
     pub(super) node: u64,
-    pub(super) token: u64,
+    pub(super) token: WatchToken,
     pub(super) path: Vec<u8>,
     direct: Rc<Pin>,
     ancestors: Vec<Rc<Pin>>,
@@ -203,7 +203,7 @@ impl Registry {
         source: &Source,
         index: u8,
         node: u64,
-        token: u64,
+        token: WatchToken,
         path: &[u8],
         room: usize,
     ) -> io::Result<Mark> {
@@ -266,14 +266,9 @@ impl Mark {
             )
     }
 
-    pub(super) fn record(&self, flags: u32, name: &[u8]) -> [u8; RECORD] {
-        let mut record = [0; RECORD];
-        record[..8].copy_from_slice(&self.node.to_le_bytes());
-        record[8..16].copy_from_slice(&self.token.to_le_bytes());
-        record[16..20].copy_from_slice(&flags.to_le_bytes());
+    pub(super) fn record(&self, flags: u32, name: &[u8]) -> [u8; WATCH_RECORD_SIZE] {
         // There is no rename cookie in EVFILT_VNODE. Never invent a pair.
-        record[24..24 + name.len()].copy_from_slice(name);
-        record
+        watch_record(self.node, self.token, flags, 0, name)
     }
 
     fn check_path(&self, source: &Source) -> io::Result<()> {

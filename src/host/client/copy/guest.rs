@@ -162,7 +162,7 @@ impl Guest {
         }
     }
 
-    fn write(&mut self, handle: u64, mut file: impl Read) -> HostResult<()> {
+    fn write(&mut self, handle: wire::ControlFileHandle, mut file: impl Read) -> HostResult<()> {
         let mut buffer = [0; CHUNK];
         loop {
             let n = file.read(&mut buffer)?;

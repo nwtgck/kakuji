@@ -4,7 +4,7 @@
 mod xdg;
 use crate::shell::{CURSOR, SUB, Window};
 use crate::shm::{Pool, Rect};
-use crate::{Handle, Id, Result, Session, check, connection, emit, missing};
+use crate::{Handle, Id, Result, Session, check, connection_id, emit, missing};
 use Argument::{Fd, Fixed, Int, NewId, Object, Str, Uint};
 use std::{ffi::CString, fs::File, os::fd::OwnedFd, sync::Arc};
 use wayland_backend::{
@@ -322,8 +322,10 @@ impl Session {
                     .number
                     .checked_add(1)
                     .ok_or_else(|| missing("surface limit"))?;
-                self.windows
-                    .insert(new.clone(), Window::new(connection(h, &id)?, self.number));
+                self.windows.insert(
+                    new.clone(),
+                    Window::new(connection_id(h, &id)?, self.number),
+                );
                 self.output.scale(h, new)?;
             }
             (

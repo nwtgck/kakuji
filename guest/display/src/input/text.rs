@@ -3,7 +3,7 @@
 
 use super::{Focus, RequestArg};
 use crate::bridge::Events;
-use crate::{Handle, Id, Result, emit};
+use crate::{DisplayConnectionId, Handle, Id, Result, emit};
 use std::{collections::HashMap, ffi::CString};
 use wayland_backend::protocol::Argument as A;
 
@@ -26,8 +26,8 @@ struct Field {
 pub(super) struct TextInputs {
     fields: HashMap<Id, Field>,
     focused: Option<Id>,
-    active: Option<(u32, Id)>,
-    published: Option<(u32, Caret)>,
+    active: Option<(DisplayConnectionId, Id)>,
+    published: Option<(DisplayConnectionId, Caret)>,
 }
 
 impl TextInputs {

@@ -3,6 +3,7 @@ use super::{
     WL_DATA_DEVICE_MANAGER_INTERFACE, WL_DATA_SOURCE_INTERFACE, WL_POINTER_INTERFACE,
     WL_SURFACE_INTERFACE, io, word,
 };
+use crate::DisplayConnectionId;
 use crate::input::DragRequest;
 use wayland_protocols::wp::primary_selection::zv1::client::__interfaces::{
     ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_INTERFACE, ZWP_PRIMARY_SELECTION_DEVICE_V1_INTERFACE,
@@ -35,7 +36,7 @@ fn primary_follows_focus_and_clears_on_source_loss() -> io::Result<()> {
         "create_source",
         [A::NewId(source.clone())].into_iter(),
     )?;
-    seat.focus(&h, &a, 1)?;
+    seat.focus(&h, &a, DisplayConnectionId::from_raw(1))?;
     seat.request(
         &h,
         &device,
@@ -43,9 +44,9 @@ fn primary_follows_focus_and_clears_on_source_loss() -> io::Result<()> {
         [A::Object(source.clone()), A::Uint(1)].into_iter(),
     )?;
     assert!(peer.events(&mut h, &[&recipient])?.is_empty());
-    seat.focus(&h, &b, 2)?;
-    seat.focus(&h, &a, 1)?;
-    seat.focus(&h, &b, 2)?;
+    seat.focus(&h, &b, DisplayConnectionId::from_raw(2))?;
+    seat.focus(&h, &a, DisplayConnectionId::from_raw(1))?;
+    seat.focus(&h, &b, DisplayConnectionId::from_raw(2))?;
     seat.remove_source(&h, &source);
     let events = peer.events(&mut h, &[&recipient])?;
     let offers: Vec<_> = events
@@ -93,7 +94,7 @@ fn viewer_detach_cancels_drag_without_transferring_the_offer() -> io::Result<()>
         [A::NewId(source.clone())].into_iter(),
     )?;
     seat.add_pointer(&h, pointer.clone())?;
-    seat.motion(&h, &origin, 1, 0, 0, None)?;
+    seat.motion(&h, &origin, DisplayConnectionId::from_raw(1), 0, 0, None)?;
     seat.button(&h, 25, 272, 1)?;
     let press = sender.events(&mut h, &[&pointer])?;
     assert_eq!(press[1].0, "button");
@@ -107,11 +108,11 @@ fn viewer_detach_cancels_drag_without_transferring_the_offer() -> io::Result<()>
         serial: word(&press[1].1, 0),
     };
     assert!(seat.start_drag(&h, request, &mut events)?);
-    assert!(seat.drag_icon(1, 8));
+    assert!(seat.drag_icon(DisplayConnectionId::from_raw(1), 8));
     assert!(seat.grab_surface().is_none());
     seat.drag_motion(&h, Some(&dest), 36, 100, 200)?;
     seat.release(&h)?;
-    assert!(!seat.drag_icon(1, 8));
+    assert!(!seat.drag_icon(DisplayConnectionId::from_raw(1), 8));
     assert!(seat.drag_button().is_none());
     seat.drag_drop(&h)?;
     let mut objects = Vec::new();
@@ -148,7 +149,7 @@ fn drag_takes_the_press_and_all_exit_paths_allow_a_new_one() -> io::Result<()> {
         Disconnect,
     }
     for exit in [Exit::Drop, Exit::Cancel, Exit::ButtonUp, Exit::Disconnect] {
-        seat.motion(&h, &origin, 1, 0, 0, None)?;
+        seat.motion(&h, &origin, DisplayConnectionId::from_raw(1), 0, 0, None)?;
         sender.events(&mut h, &[&pointer])?;
         seat.button(&h, 100, 272, 1)?;
         let press = sender.events(&mut h, &[&pointer])?;

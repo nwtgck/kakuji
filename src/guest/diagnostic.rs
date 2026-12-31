@@ -5,6 +5,9 @@ use std::time::Instant;
 
 use serde::Serialize;
 
+#[cfg(unix)]
+use crate::control::observe::SubscriptionGeneration;
+
 // The launcher supplies a new file or a duplicate of its stderr, outside
 // the guest descriptor table. One scheduler writes events across fork/exec.
 pub(crate) struct JsonLines {
@@ -74,19 +77,26 @@ impl JsonLines {
     }
 
     pub(crate) fn record(&self, record: impl Serialize) {
+        #[cfg(unix)]
         self.record_at(record, None);
+        #[cfg(windows)]
+        if self.enabled() {
+            self.record_with(record, |_| {});
+        }
     }
 
-    pub(crate) fn record_at(&self, record: impl Serialize, generation: Option<u64>) {
+    #[cfg(unix)]
+    pub(crate) fn record_at(
+        &self,
+        record: impl Serialize,
+        generation: Option<SubscriptionGeneration>,
+    ) {
         if !self.enabled() {
             return;
         }
-        #[cfg(windows)]
-        let _ = generation;
-        self.record_with(record, |_line| {
-            #[cfg(unix)]
+        self.record_with(record, |line| {
             if let Some(observer) = &self.observer {
-                observer.record(_line, generation);
+                observer.record(line, generation);
             }
         });
     }

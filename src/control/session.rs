@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use super::bridge::network::NetworkKind;
 use super::bridge::{self, Command, Event, WINDOW};
-use super::observe;
+use super::observe::{self, SubscriptionGeneration};
 use super::wire::{self, Fd, Format, Message, Outcome};
 use crate::diagnostic::Required as _;
 
@@ -68,7 +68,7 @@ pub(super) struct Client {
     pub disconnected: bool,
     pub pending: VecDeque<Command>,
     pub filter: u8,
-    pub generation: u64,
+    pub generation: SubscriptionGeneration,
     pub changed: bool,
     subscription_request: Option<(u64, Instant)>,
     http_cancel: Option<Arc<AtomicBool>>,
@@ -103,7 +103,7 @@ impl Client {
             disconnected: false,
             pending: VecDeque::new(),
             filter: 0,
-            generation: 0,
+            generation: SubscriptionGeneration::INACTIVE,
             changed: false,
             subscription_request: None,
             http_cancel: None,
@@ -694,7 +694,7 @@ impl Client {
         }
     }
 
-    pub fn filter_applied(&mut self, generation: u64) -> ControlResult<()> {
+    pub fn filter_applied(&mut self, generation: SubscriptionGeneration) -> ControlResult<()> {
         // The launcher can combine several clients' changes into one filter.
         if generation >= self.generation
             && let Some((id, _)) = self.subscription_request.take()
@@ -709,7 +709,7 @@ impl Client {
 
     pub fn observe(
         &mut self,
-        generation: u64,
+        generation: SubscriptionGeneration,
         bit: u8,
         record: &serde_json::Value,
     ) -> ControlResult<()> {
@@ -726,7 +726,7 @@ impl Client {
         })
     }
 
-    pub fn missed(&mut self, generation: u64, count: u64) -> ControlResult<()> {
+    pub fn missed(&mut self, generation: SubscriptionGeneration, count: u64) -> ControlResult<()> {
         if self.filter != 0 && generation >= self.generation {
             self.lost = self.lost.saturating_add(count);
         }

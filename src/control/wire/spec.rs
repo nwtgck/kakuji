@@ -10,6 +10,7 @@ use super::super::bridge::network::{
 use super::super::bridge::{
     CHUNK, MAX_ARG_BYTES, MAX_ARGS, MAX_CHILDREN, NetworkQuery, ProcessInfo, Snapshot,
 };
+use super::resources::{ControlFileHandle, GuestPid};
 use super::schema::{Fault, Field, Method, Operation};
 use super::{
     EVENT_NAMES, Fd, FileAction, Format, HandleOp, MAX_ACTIVE, MAX_FRAME, MAX_ID, Message, Outcome,
@@ -168,7 +169,12 @@ impl Method {
             protocol: 2,
             scope: 254,
         };
-        let handle = |op| Resource::Handle { handle: 3, op };
+        const EXAMPLE_HANDLE: ControlFileHandle =
+            ControlFileHandle::from_wire(3).expect("valid example file handle");
+        let handle = |op| Resource::Handle {
+            handle: EXAMPLE_HANDLE,
+            op,
+        };
         let socket = |action, kind: &str, port: u16| {
             vec![
                 Message::SocketOpen {
@@ -202,7 +208,7 @@ impl Method {
                     flags: vec!["read".into(), "write".into(), "create".into()],
                     mode: 0o600,
                 },
-                Outcome::Opened(3),
+                Outcome::Opened(EXAMPLE_HANDLE),
             ),
             Self::Fsync => query(handle(HandleOp::Fsync), Outcome::Status(0)),
             Self::Close => query(handle(HandleOp::Close), Outcome::Status(0)),
@@ -260,12 +266,12 @@ impl Method {
                 }]),
             ),
             Self::ProcessInspect => query(
-                Resource::ProcessInspect(1),
+                Resource::ProcessInspect(const { GuestPid::new(1).expect("valid example PID") }),
                 Outcome::Process("Name:\tinit\nState:\tS (sleeping)\n".into()),
             ),
             Self::ProcessSignal => query(
                 Resource::Signal {
-                    pid: 42,
+                    pid: const { GuestPid::new(42).expect("valid example PID") },
                     signal: 15,
                 },
                 Outcome::Status(0),

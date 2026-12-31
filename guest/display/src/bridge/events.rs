@@ -1,7 +1,8 @@
 //! Non-pixel STREAM events. Persistent state (placement, input region, pixels)
 //! is replayed separately, so a slow viewer never queues a history of frames.
 
-use super::words;
+use super::{ClipboardReadId, words};
+use crate::DisplayConnectionId;
 
 #[repr(u16)]
 pub(super) enum Event {
@@ -78,14 +79,24 @@ impl Events {
         }
     }
 
-    pub(crate) fn interactive(&mut self, conn: u32, number: u32, kind: u32, value: u32) {
-        self.push(Event::Interactive, &[conn, number, kind, value], None);
+    pub(crate) fn interactive(
+        &mut self,
+        conn: DisplayConnectionId,
+        number: u32,
+        kind: u32,
+        value: u32,
+    ) {
+        self.push(
+            Event::Interactive,
+            &[conn.as_raw(), number, kind, value],
+            None,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn configure(
         &mut self,
-        conn: u32,
+        conn: DisplayConnectionId,
         number: u32,
         serial: u32,
         w: i32,
@@ -95,24 +106,47 @@ impl Events {
     ) {
         self.push(
             Event::Configure,
-            &[conn, number, serial, w as u32, h as u32, states, cause],
+            &[
+                conn.as_raw(),
+                number,
+                serial,
+                w as u32,
+                h as u32,
+                states,
+                cause,
+            ],
             None,
         );
     }
 
-    pub(crate) fn acked(&mut self, conn: u32, number: u32, serial: u32, w: i32, h: i32) {
+    pub(crate) fn acked(
+        &mut self,
+        conn: DisplayConnectionId,
+        number: u32,
+        serial: u32,
+        w: i32,
+        h: i32,
+    ) {
         self.push(
             Event::Acked,
-            &[conn, number, serial, w as u32, h as u32],
+            &[conn.as_raw(), number, serial, w as u32, h as u32],
             None,
         );
     }
 
-    pub(crate) fn text_input(&mut self, conn: u32, active: bool, x: i32, y: i32, w: i32, h: i32) {
+    pub(crate) fn text_input(
+        &mut self,
+        conn: DisplayConnectionId,
+        active: bool,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    ) {
         self.push(
             Event::TextInput,
             &[
-                conn,
+                conn.as_raw(),
                 u32::from(active),
                 x as u32,
                 y as u32,
@@ -127,30 +161,40 @@ impl Events {
         self.push(Event::KeyboardLocks, &[locks], None);
     }
 
-    pub(crate) fn touch_bound(&mut self, conn: u32, bound: bool) {
-        self.push(Event::TouchBound, &[conn, u32::from(bound)], None);
+    pub(crate) fn touch_bound(&mut self, conn: DisplayConnectionId, bound: bool) {
+        self.push(Event::TouchBound, &[conn.as_raw(), u32::from(bound)], None);
     }
 
-    pub(crate) fn pointer_lock(&mut self, conn: u32, surface: u32) {
-        self.push(Event::PointerLock, &[conn, surface], None);
+    pub(crate) fn pointer_lock(&mut self, conn: DisplayConnectionId, surface: u32) {
+        self.push(Event::PointerLock, &[conn.as_raw(), surface], None);
     }
 
-    pub(crate) fn selection(&mut self, conn: u32, mimes: &[u8]) {
-        self.push(Event::Selection, &[conn], Some(mimes));
+    pub(crate) fn selection(&mut self, conn: Option<DisplayConnectionId>, mimes: &[u8]) {
+        self.push(
+            Event::Selection,
+            &[conn.map_or(0, DisplayConnectionId::as_raw)],
+            Some(mimes),
+        );
     }
 
-    pub(crate) fn selection_data(&mut self, id: u32, status: u32, data: &[u8]) {
-        self.push(Event::SelectionData, &[id, status], Some(data));
+    pub(crate) fn selection_data(&mut self, id: ClipboardReadId, status: u32, data: &[u8]) {
+        self.push(Event::SelectionData, &[id.as_raw(), status], Some(data));
     }
 
-    pub(crate) fn cursor_shape(&mut self, conn: u32, shape: u32) {
-        self.push(Event::CursorShape, &[conn, shape], None);
+    pub(crate) fn cursor_shape(&mut self, conn: DisplayConnectionId, shape: u32) {
+        self.push(Event::CursorShape, &[conn.as_raw(), shape], None);
     }
 
-    pub(crate) fn cursor_surface(&mut self, conn: u32, surface: u32, hx: i32, hy: i32) {
+    pub(crate) fn cursor_surface(
+        &mut self,
+        conn: DisplayConnectionId,
+        surface: u32,
+        hx: i32,
+        hy: i32,
+    ) {
         self.push(
             Event::CursorSurface,
-            &[conn, surface, hx as u32, hy as u32],
+            &[conn.as_raw(), surface, hx as u32, hy as u32],
             None,
         );
     }

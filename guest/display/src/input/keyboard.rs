@@ -1,6 +1,6 @@
 use super::{Focus, Seat};
 use crate::bridge::Events;
-use crate::{Handle, Id, Result, emit};
+use crate::{DisplayConnectionId, Handle, Id, Result, emit};
 use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
 use std::{collections::BTreeSet, fs::File, io::Write, os::fd::AsRawFd};
 use wayland_backend::protocol::Argument as A;
@@ -75,7 +75,7 @@ impl Keyboard {
         }
     }
 
-    pub(super) fn targets(&self, conn: u32) -> bool {
+    pub(super) fn targets(&self, conn: DisplayConnectionId) -> bool {
         self.focus.as_ref().is_some_and(|focus| focus.conn == conn)
     }
 
@@ -151,7 +151,7 @@ impl Seat {
         Ok(())
     }
 
-    pub fn focus(&mut self, h: &Handle, surface: &Id, conn: u32) -> Result<()> {
+    pub fn focus(&mut self, h: &Handle, surface: &Id, conn: DisplayConnectionId) -> Result<()> {
         if self
             .keyboard
             .focus

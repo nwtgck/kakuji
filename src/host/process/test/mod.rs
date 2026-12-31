@@ -381,19 +381,45 @@ fn image_open_keeps_the_path_and_errno() -> io::Result<()> {
 }
 
 #[test]
-fn staging_cleanup_only_shrinks_the_owned_spool() -> io::Result<()> {
+fn staging_cleanup_only_shrinks_the_owned_spool() -> anyhow::Result<()> {
     use std::os::unix::fs::FileExt as _;
-    let mut file = tempfile::tempfile()?;
-    file.write_all(b"valid")?;
-    file.write_all_at(b"unused", 1024)?;
-    discard_staging_tail(file.try_clone()?)?;
-    assert_eq!(file.metadata()?.len(), 5);
-    let mut valid = [0; 5];
-    file.read_exact_at(&mut valid, 0)?;
-    assert_eq!(&valid, b"valid");
-    file.seek(io::SeekFrom::Start(1024))?;
-    discard_staging_tail(file.try_clone()?)?;
-    assert_eq!(file.metadata()?.len(), 5);
+    for has_tail in [true, false] {
+        let spool = RootfsSpool::new()?;
+        let mut writer = File::from(spool.as_fd().try_clone_to_owned()?);
+        writer.write_all(b"valid")?;
+        if has_tail {
+            writer.write_all_at(b"unused", 1024)?;
+        } else {
+            writer.seek(io::SeekFrom::Start(1024))?;
+        }
+        spool.discard_staging_tail()?;
+        assert_eq!(writer.metadata()?.len(), 5);
+        let mut valid = [0; 5];
+        writer.read_exact_at(&mut valid, 0)?;
+        assert_eq!(&valid, b"valid");
+    }
+    Ok(())
+}
+
+#[test]
+fn staging_tail_is_kept_until_the_run_worker_acknowledges_the_disk() -> anyhow::Result<()> {
+    use std::os::unix::fs::FileExt as _;
+    for (reply, expected_len) in [(b"K".as_slice(), 5), (b"?", 1030), (b"", 1030)] {
+        let spool = RootfsSpool::new()?;
+        let mut writer = File::from(spool.as_fd().try_clone_to_owned()?);
+        writer.write_all(b"valid")?;
+        writer.write_all_at(b"unused", 1024)?;
+        let (notice, mut worker) = UnixStream::pair()?;
+        worker.write_all(reply)?;
+        drop(worker);
+        let startup = Startup {
+            notice,
+            loader: None,
+            staged_spool: Some(spool),
+        };
+        assert_eq!(startup.validated()?, reply == b"K");
+        assert_eq!(writer.metadata()?.len(), expected_len);
+    }
     Ok(())
 }
 

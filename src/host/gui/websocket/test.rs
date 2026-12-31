@@ -1,4 +1,6 @@
-use super::{ClientAction, ClientDecoder, MAX_RECORD, ProtocolError, RecordEncoder, close};
+use super::{
+    BrowserOutput, ClientAction, ClientDecoder, MAX_RECORD, ProtocolError, RecordEncoder, close,
+};
 
 fn masked(opcode: u8, data: &[u8]) -> Vec<u8> {
     let mut bytes = vec![opcode];
@@ -22,7 +24,7 @@ fn masked(opcode: u8, data: &[u8]) -> Vec<u8> {
 #[test]
 fn guest_records_span_packets_and_share_a_packet() {
     let mut encoder = RecordEncoder::default();
-    let mut wire = Vec::new();
+    let mut wire = BrowserOutput::default();
     for byte in b"\x06\0\0\0" {
         encoder.encode(&[*byte], &mut wire).unwrap();
         assert!(wire.is_empty());
@@ -32,19 +34,19 @@ fn guest_records_span_packets_and_share_a_packet() {
     encoder.encode(b"x", &mut wire).unwrap();
     encoder.encode(b"els\x02\0\0\0ok", &mut wire).unwrap();
     assert!(encoder.complete());
-    assert_eq!(wire, b"\x02\x02pi\0\x01x\x80\x03els\x82\x02ok");
+    assert_eq!(wire.bytes, b"\x02\x02pi\0\x01x\x80\x03els\x82\x02ok");
 }
 
 #[test]
 fn large_surface_does_not_allocate_a_record_sized_buffer() {
     let mut encoder = RecordEncoder::default();
-    let mut wire = Vec::new();
+    let mut wire = BrowserOutput::default();
     encoder
         .encode(&(MAX_RECORD as u32).to_le_bytes(), &mut wire)
         .unwrap();
     encoder.encode(&[2; 1024], &mut wire).unwrap();
     assert_eq!(wire.len(), 1028);
-    assert_eq!(&wire[..4], b"\x02\x7e\x04\x00");
+    assert_eq!(&wire.bytes[..4], b"\x02\x7e\x04\x00");
     assert!(!encoder.complete());
     for (n, error) in [
         (0_u32, ProtocolError::Invalid),
@@ -64,7 +66,7 @@ fn browser_input_streams_across_header_payload_and_mask_boundaries() {
         let data = vec![19; size];
         let mut input = masked(0x82, &data);
         let mut records = Vec::new();
-        let mut replies = Vec::new();
+        let mut replies = BrowserOutput::default();
         for chunk in input.chunks_mut(3) {
             assert_eq!(
                 decoder.decode(chunk, &mut records, &mut replies),
@@ -94,7 +96,7 @@ fn fragmented_messages_can_have_interleaved_control_frames() {
     for split in 1..=frames.len() {
         let mut decoder = ClientDecoder::default();
         let mut records = Vec::new();
-        let mut replies = Vec::new();
+        let mut replies = BrowserOutput::default();
         let mut closed = false;
         for chunk in frames.clone().chunks_mut(split) {
             let mut out = Vec::new();
@@ -107,7 +109,7 @@ fn fragmented_messages_can_have_interleaved_control_frames() {
         }
         assert!(closed);
         assert_eq!(records, b"\x01\0\0\0\x31\x06\0\0\0abcdef");
-        assert_eq!(replies, b"\x8a\x04ping\x88\x05\x03\xe8bye");
+        assert_eq!(replies.bytes, b"\x8a\x04ping\x88\x05\x03\xe8bye");
     }
 }
 
@@ -131,14 +133,14 @@ fn browser_frames_require_masking_valid_control_data_and_canonical_lengths() {
         (vec![0x82, 0xff, 0, 0, 0, 0, 0, 0, 0, 126, 0, 0, 0, 0], 1002),
     ] {
         let mut records = Vec::new();
-        let mut replies = Vec::new();
+        let mut replies = BrowserOutput::default();
         let err = ClientDecoder::default()
             .decode(&mut input, &mut records, &mut replies)
             .unwrap_err();
         assert_eq!(err.close_code(), code);
         assert!(records.is_empty() && replies.is_empty());
         close(&mut replies, code);
-        assert_eq!(&replies[..2], b"\x88\x02");
+        assert_eq!(&replies.bytes[..2], b"\x88\x02");
     }
 }
 
@@ -147,7 +149,7 @@ fn overlarge_client_messages_are_rejected_before_allocation() {
     for fragmented in [false, true] {
         let mut decoder = ClientDecoder::default();
         let mut records = Vec::new();
-        let mut replies = Vec::new();
+        let mut replies = BrowserOutput::default();
         if fragmented {
             decoder
                 .decode(&mut masked(2, b"x"), &mut records, &mut replies)

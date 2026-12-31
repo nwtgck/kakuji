@@ -490,7 +490,7 @@ fn file_handles_preserve_binary_data_in_both_formats() -> anyhow::Result<()> {
         Message::Resource {
             id: 1,
             op: Resource::Handle {
-                handle: 2,
+                handle: ControlFileHandle::from_wire(2).expect("valid file handle"),
                 op: HandleOp::Write(data.clone()),
             },
         },
@@ -504,6 +504,78 @@ fn file_handles_preserve_binary_data_in_both_formats() -> anyhow::Result<()> {
             assert_eq!(one(format, &frame)?, message);
             if format == Format::Cbor {
                 assert!(frame.windows(4).any(|part| part == [0x43, 0, 255, 0]));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn file_handle_range_is_the_same_in_requests_and_replies() -> anyhow::Result<()> {
+    use serde_json::json;
+    for (handle, valid) in [(0, false), (1, true), (MAX_ID, true), (MAX_ID + 1, false)] {
+        let request =
+            json!({"jsonrpc":"2.0","id":7,"method":"fs.close","params":{"handle":handle}});
+        let reply = json!({"jsonrpc":"2.0","id":7,"result":{"errno":0,"handle":handle}});
+        for (frame, code) in [(request, -32602), (reply, -32600)] {
+            let mut cbor = Vec::new();
+            cbor::write(&mut cbor, &frame)?;
+            let json = format!("{frame}\n").into_bytes();
+            for (format, bytes) in [(Format::Json, json), (Format::Cbor, cbor)] {
+                if valid {
+                    let message = one(format, &bytes)?;
+                    let encoded = encode(format, message.clone())?;
+                    assert_eq!(one(format, &encoded)?, message);
+                } else {
+                    let error = Decoder::default().decode_frame(format, &bytes).unwrap_err();
+                    assert_eq!(error.code, code);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn process_requests_round_trip_the_guest_pid_limits() -> anyhow::Result<()> {
+    for raw in [1, i32::MAX as u32] {
+        let pid = resources::GuestPid::new(raw).expect("valid guest PID");
+        assert_eq!(pid.as_raw(), raw);
+        for op in [
+            Resource::ProcessInspect(pid),
+            Resource::Signal { pid, signal: 31 },
+        ] {
+            let request = Message::Resource { id: 7, op };
+            for format in [Format::Json, Format::Cbor] {
+                let frame = encode(format, request.clone())?;
+                assert_eq!(one(format, &frame)?, request);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn process_requests_reject_out_of_range_guest_pids() -> anyhow::Result<()> {
+    use serde_json::json;
+    for pid in [0, i32::MAX as u32 + 1] {
+        for (method, params, message) in [
+            ("process.inspect", json!({"pid":pid}), "Invalid pid"),
+            (
+                "process.signal",
+                json!({"pid":pid,"signal":15}),
+                "Invalid pid or signal",
+            ),
+        ] {
+            let request = json!({"jsonrpc":"2.0","id":7,"method":method,"params":params});
+            let mut cbor = Vec::new();
+            cbor::write(&mut cbor, &request)?;
+            let json = format!("{request}\n").into_bytes();
+            for (format, frame) in [(Format::Json, json), (Format::Cbor, cbor)] {
+                let error = Decoder::default().decode_frame(format, &frame).unwrap_err();
+                assert_eq!(error.id, Some(7));
+                assert_eq!(error.code, -32602);
+                assert_eq!(error.message, message);
             }
         }
     }

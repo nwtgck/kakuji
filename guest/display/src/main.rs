@@ -11,7 +11,7 @@ mod protocol;
 mod shell;
 mod shm;
 
-use bridge::{Events, Viewer};
+use bridge::{DisplayConnectionId, Events, Viewer};
 use input::Seat;
 use output::Output;
 use rustix::event::{PollFd, PollFlags, poll};
@@ -55,19 +55,16 @@ fn emit(h: &Handle, id: &Id, name: &str, args: Vec<Arg>) -> Result<()> {
     Ok(())
 }
 
-// A client may reuse a Wayland object ID. The viewer instead gets our own
-// monotonically assigned connection and surface IDs, even after reconnecting.
-struct Connection(u32);
-impl ClientData for Connection {}
+impl ClientData for DisplayConnectionId {}
 
-fn connection(h: &Handle, id: &Id) -> Result<u32> {
+fn connection_id(h: &Handle, id: &Id) -> Result<DisplayConnectionId> {
     let client = h
         .get_client(id.clone())
         .and_then(|client| h.get_client_data(client))
         .map_err(|_| missing("client disconnected"))?;
     client
-        .downcast_ref::<Connection>()
-        .map(|connection| connection.0)
+        .downcast_ref::<DisplayConnectionId>()
+        .copied()
         .ok_or_else(|| missing("unknown connection"))
 }
 
@@ -154,7 +151,10 @@ impl Session {
                     }
                     Err(e) => return Err(e),
                 };
-                handle.insert_client(stream, Arc::new(Connection(client_number)))?;
+                handle.insert_client(
+                    stream,
+                    Arc::new(DisplayConnectionId::from_raw(client_number)),
+                )?;
             }
             if apps {
                 backend.dispatch_all_clients(self)?;

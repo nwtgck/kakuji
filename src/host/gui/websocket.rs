@@ -2,8 +2,40 @@
 //! The guest and the viewer own the record contents. Neither gets to
 //! supply the other transport's framing or control messages.
 
+use std::io;
+use std::net::TcpStream;
+
 // The record length excludes its little-endian prefix.
 const MAX_RECORD: usize = 256 * 1024 * 1024;
+
+/// Bytes for the browser socket, distinct from decoded display commands
+/// and audio acknowledgements. Reuse the HTTP upgrade response's buffer.
+#[cfg_attr(test, derive(Default))]
+pub(super) struct BrowserOutput {
+    bytes: Vec<u8>,
+}
+
+impl BrowserOutput {
+    pub(super) fn from_upgrade(response: Vec<u8>) -> Self {
+        Self { bytes: response }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    pub(super) fn write_pending(
+        &mut self,
+        stream: &mut TcpStream,
+        written: &mut usize,
+    ) -> io::Result<()> {
+        super::write_pending(stream, &mut self.bytes, written)
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum ProtocolError {
@@ -26,26 +58,26 @@ impl ProtocolError {
     }
 }
 
-pub(super) fn close(out: &mut Vec<u8>, code: u16) {
-    out.extend_from_slice(&[0x88, 2]);
-    out.extend_from_slice(&code.to_be_bytes());
+pub(super) fn close(out: &mut BrowserOutput, code: u16) {
+    append_frame(out, 0x88, &code.to_be_bytes());
 }
 
 // Both the display fragments and complete PCM packets fit a 16-bit length.
-pub(super) fn binary(out: &mut Vec<u8>, bytes: &[u8]) {
-    frame(out, 0x82, bytes);
+pub(super) fn binary(out: &mut BrowserOutput, bytes: &[u8]) {
+    append_frame(out, 0x82, bytes);
 }
 
-fn frame(out: &mut Vec<u8>, opcode: u8, bytes: &[u8]) {
+fn append_frame(out: &mut BrowserOutput, opcode: u8, bytes: &[u8]) {
     debug_assert!(bytes.len() <= u16::MAX as usize);
-    out.push(opcode);
+    out.bytes.push(opcode);
     if bytes.len() < 126 {
-        out.push(bytes.len() as u8);
+        out.bytes.push(bytes.len() as u8);
     } else {
-        out.push(126);
-        out.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+        out.bytes.push(126);
+        out.bytes
+            .extend_from_slice(&(bytes.len() as u16).to_be_bytes());
     }
-    out.extend_from_slice(bytes);
+    out.bytes.extend_from_slice(bytes);
 }
 
 #[derive(Default)]
@@ -65,7 +97,7 @@ impl RecordEncoder {
     pub(super) fn encode(
         &mut self,
         mut bytes: &[u8],
-        out: &mut Vec<u8>,
+        out: &mut BrowserOutput,
     ) -> Result<(), ProtocolError> {
         const { assert!(super::bridge::MAX_PAYLOAD <= u16::MAX as usize) };
         while !bytes.is_empty() {
@@ -98,7 +130,7 @@ impl RecordEncoder {
             self.remaining -= n;
             let fin = self.remaining == 0;
             let opcode = (if fin { 0x80 } else { 0 }) | (if first { 2 } else { 0 });
-            frame(out, opcode, &bytes[..n]);
+            append_frame(out, opcode, &bytes[..n]);
             bytes = &bytes[n..];
         }
         Ok(())
@@ -187,17 +219,17 @@ impl ClientDecoder {
     pub(super) fn decode(
         &mut self,
         bytes: &mut [u8],
-        to_guest: &mut Vec<u8>,
-        to_browser: &mut Vec<u8>,
+        records: &mut Vec<u8>,
+        to_browser: &mut BrowserOutput,
     ) -> Result<ClientAction, ProtocolError> {
-        self.decode_limited(bytes, to_guest, to_browser, MAX_RECORD)
+        self.decode_limited(bytes, records, to_browser, MAX_RECORD)
     }
 
     pub(super) fn decode_limited(
         &mut self,
         mut bytes: &mut [u8],
-        to_guest: &mut Vec<u8>,
-        to_browser: &mut Vec<u8>,
+        records: &mut Vec<u8>,
+        to_browser: &mut BrowserOutput,
         limit: usize,
     ) -> Result<ClientAction, ProtocolError> {
         while !bytes.is_empty() {
@@ -232,7 +264,7 @@ impl ClientDecoder {
                 self.header.clear();
                 if frame.opcode == 2 {
                     if frame.fin {
-                        to_guest.extend_from_slice(&(frame.len as u32).to_le_bytes());
+                        records.extend_from_slice(&(frame.len as u32).to_le_bytes());
                     } else {
                         self.fragments.resize(4, 0);
                     }
@@ -249,7 +281,7 @@ impl ClientDecoder {
             if frame.opcode >= 8 {
                 self.control.extend_from_slice(chunk);
             } else if self.fragments.is_empty() {
-                to_guest.extend_from_slice(chunk);
+                records.extend_from_slice(chunk);
             } else {
                 // Never reserve an advertised length before receiving the bytes.
                 // Cap geometric growth too. Reserve room for any following
@@ -269,21 +301,19 @@ impl ClientDecoder {
             match frame.opcode {
                 8 => {
                     validate_close(&self.control)?;
-                    to_browser.extend_from_slice(&[0x88, self.control.len() as u8]);
-                    to_browser.extend_from_slice(&self.control);
+                    append_frame(to_browser, 0x88, &self.control);
                     return Ok(ClientAction::Close);
                 }
                 9 => {
-                    to_browser.extend_from_slice(&[0x8a, self.control.len() as u8]);
-                    to_browser.extend_from_slice(&self.control);
+                    append_frame(to_browser, 0x8a, &self.control);
                 }
                 0 if frame.fin => {
                     let len = (self.fragments.len() - 4) as u32;
                     self.fragments[..4].copy_from_slice(&len.to_le_bytes());
-                    if to_guest.is_empty() {
-                        std::mem::swap(to_guest, &mut self.fragments);
+                    if records.is_empty() {
+                        std::mem::swap(records, &mut self.fragments);
                     } else {
-                        to_guest.extend_from_slice(&self.fragments);
+                        records.extend_from_slice(&self.fragments);
                         self.fragments.clear();
                     }
                 }

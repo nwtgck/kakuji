@@ -3,7 +3,7 @@
 use super::{RequestArg, Seat};
 use crate::bridge::{ConstraintArea, Events};
 use crate::shell::InputRegion;
-use crate::{Handle, Id, Result, Session, Window, check, emit, missing};
+use crate::{DisplayConnectionId, Handle, Id, Result, Session, Window, check, emit, missing};
 use std::collections::HashMap;
 use wayland_backend::protocol::Argument::{Fixed, NewId, Object, Uint};
 
@@ -17,7 +17,7 @@ enum State {
 
 struct Constraint {
     object: Id,
-    conn: u32,
+    conn: DisplayConnectionId,
     number: u32,
     lock: bool,
     persistent: bool,
@@ -30,7 +30,7 @@ struct Constraint {
 #[derive(Default)]
 pub(super) struct Constraints {
     surfaces: HashMap<Id, Constraint>,
-    announced: Option<(u32, u32)>,
+    announced: Option<(DisplayConnectionId, u32)>,
 }
 
 impl Constraints {
@@ -204,7 +204,12 @@ impl Session {
 }
 
 impl Seat {
-    pub fn pointer_lock_granted(&mut self, h: &Handle, conn: u32, number: u32) -> Result<()> {
+    pub fn pointer_lock_granted(
+        &mut self,
+        h: &Handle,
+        conn: DisplayConnectionId,
+        number: u32,
+    ) -> Result<()> {
         let p = &mut self.pointer;
         if let Some(focus) = &p.focus
             && let Some(c) = p.constraints.surfaces.get_mut(&focus.surface)
@@ -218,7 +223,7 @@ impl Seat {
         Ok(())
     }
 
-    pub fn pointer_lock_lost(&mut self, h: &Handle, conn: u32) -> Result<()> {
+    pub fn pointer_lock_lost(&mut self, h: &Handle, conn: DisplayConnectionId) -> Result<()> {
         let p = &mut self.pointer;
         if let Some(f) = &p.focus
             && f.conn == conn

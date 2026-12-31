@@ -1,5 +1,6 @@
 mod resources;
-use super::{FLAGS, HandleOp, Resource};
+use super::resources::GuestPid;
+use super::{ControlFileHandle, FLAGS, HandleOp, Resource};
 use crate::control::ControlResult;
 use crate::diagnostic::{DiagnosticError, bail, ensure};
 use std::borrow::Cow;
@@ -567,7 +568,9 @@ fn decode_call(
         })
     };
     let by_handle = |handle, op| {
-        ensure!((1..=MAX_ID).contains(&handle), "Invalid file handle");
+        let Some(handle) = ControlFileHandle::from_wire(handle) else {
+            bail!("Invalid file handle");
+        };
         resource(Resource::Handle { handle, op })
     };
     let socket_stream = |stream| {
@@ -833,15 +836,16 @@ fn decode_call(
         }
         Method::ProcessInspect => {
             let ProcessInspect { pid } = params.deserialized()?;
-            ensure!((1..=i32::MAX as u32).contains(&pid), "Invalid pid");
+            let Some(pid) = GuestPid::new(pid) else {
+                bail!("Invalid pid");
+            };
             resource(Resource::ProcessInspect(pid))?
         }
         Method::ProcessSignal => {
             let ProcessSignal { pid, signal } = params.deserialized()?;
-            ensure!(
-                (1..=i32::MAX as u32).contains(&pid) && (1..=31).contains(&signal),
-                "Invalid pid or signal"
-            );
+            let (Some(pid), 1..=31) = (GuestPid::new(pid), signal) else {
+                bail!("Invalid pid or signal");
+            };
             resource(Resource::Signal { pid, signal })?
         }
         Method::Chmod => {

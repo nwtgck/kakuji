@@ -13,19 +13,40 @@ pub(crate) struct Flow {
     pub(crate) target: SocketAddrV4,
 }
 
+mod packet_id {
+    /// Linux assigns an ID to each queued packet. A retransmitted SYN has
+    /// its own ID even when it belongs to an existing relay connection.
+    #[derive(Debug, Clone, Copy, Eq, PartialEq)]
+    #[repr(transparent)]
+    pub(crate) struct NfQueuePacketId(u32);
+
+    #[allow(dead_code)] // Only guest init exchanges raw IDs with NFQUEUE.
+    impl NfQueuePacketId {
+        pub(crate) fn from_raw(value: u32) -> Self {
+            Self(value)
+        }
+
+        pub(crate) fn as_raw(self) -> u32 {
+            let Self(raw) = self;
+            raw
+        }
+    }
+}
+pub(crate) use packet_id::NfQueuePacketId;
+
 pub(crate) trait Redirect: Send {
     fn listener(&self) -> &TcpListener;
     fn queue(&self) -> BorrowedFd<'_>;
-    fn next(&self) -> io::Result<Option<(u32, Flow)>>;
-    fn accept(&self, token: u32) -> io::Result<()>;
-    fn deny(&self, token: u32) -> io::Result<()>;
-    fn discard(&self, token: u32) -> io::Result<()>;
+    fn next(&self) -> io::Result<Option<(NfQueuePacketId, Flow)>>;
+    fn accept(&self, token: NfQueuePacketId) -> io::Result<()>;
+    fn deny(&self, token: NfQueuePacketId) -> io::Result<()>;
+    fn discard(&self, token: NfQueuePacketId) -> io::Result<()>;
     fn original(&self, socket: &TcpStream) -> Option<Flow>;
 }
 
 enum Phase {
-    Submit(u32),
-    Dialing(u32),
+    Submit(NfQueuePacketId),
+    Dialing(NfQueuePacketId),
     Connecting,
 }
 

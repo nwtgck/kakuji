@@ -2,8 +2,9 @@
 //! absolute symlink target starts at the image root. No path resolved here
 //! is ever passed to a host filesystem operation.
 use super::BuildImage;
-use crate::guest::account;
+use crate::guest::account::{self, GuestAccount, GuestAccountIds};
 use crate::image::{ImageRootfs, rootfs};
+use rustix::process::{Gid, Uid};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::File;
@@ -153,16 +154,19 @@ impl BuildImage {
         self.nodes.len()
     }
 
-    pub(crate) fn workdir_owner(&self) -> io::Result<(u32, u32)> {
+    pub(crate) fn workdir_owner(&self) -> io::Result<GuestAccountIds> {
         let user = self
             .config
             .get("User")
             .and_then(|s| s.as_str())
             .unwrap_or_default();
         if user.is_empty() {
-            return Ok((0, 0));
+            return Ok(GuestAccountIds {
+                uid: Uid::ROOT,
+                gid: Gid::ROOT,
+            });
         }
-        let (uid, gid, _) = account::resolve(user.as_bytes(), |path| {
+        let GuestAccount { ids, home: _home } = account::resolve(user.as_bytes(), |path| {
             let name = self.resolve(Path::new(path))?;
             let Some(node) = self.nodes.get(&name) else {
                 return Err(io::ErrorKind::NotFound.into());
@@ -178,6 +182,6 @@ impl BuildImage {
             file.seek(SeekFrom::Start(*offset))?;
             Ok(file.take(*len))
         })?;
-        Ok((uid, gid))
+        Ok(ids)
     }
 }

@@ -8,14 +8,48 @@ use super::wire::EVENT_NAMES;
 const MAX_RECORDS: usize = 64;
 const MAX_BYTES: usize = 64 * 1024;
 
-#[derive(Default)]
+/// The launcher's revision of the combined event filter. Zero also marks
+/// network events recorded for the file log alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct SubscriptionGeneration(u64);
+
+impl SubscriptionGeneration {
+    pub(crate) const INACTIVE: Self = Self(0);
+
+    pub(super) fn next(self) -> Self {
+        Self(self.as_raw() + 1)
+    }
+
+    pub(crate) fn from_raw(value: u64) -> Self {
+        Self(value)
+    }
+
+    pub(crate) fn as_raw(self) -> u64 {
+        let Self(raw) = self;
+        raw
+    }
+}
+
 pub(crate) struct Observer {
-    generation: Cell<u64>,
+    generation: Cell<SubscriptionGeneration>,
     filter: Cell<u8>,
     confirming: Cell<bool>,
-    pending: RefCell<VecDeque<(u64, Vec<u8>)>>,
+    pending: RefCell<VecDeque<(SubscriptionGeneration, Vec<u8>)>>,
     bytes: Cell<usize>,
     dropped: Cell<u64>,
+}
+
+impl Default for Observer {
+    fn default() -> Self {
+        Self {
+            generation: Cell::new(SubscriptionGeneration::INACTIVE),
+            filter: Cell::new(0),
+            confirming: Cell::new(false),
+            pending: RefCell::new(VecDeque::new()),
+            bytes: Cell::new(0),
+            dropped: Cell::new(0),
+        }
+    }
 }
 
 pub(super) fn bit(name: &str) -> Option<u8> {
@@ -26,7 +60,7 @@ pub(super) fn bit(name: &str) -> Option<u8> {
 }
 
 impl Observer {
-    pub(super) fn subscribe(&self, generation: u64, filter: u8) {
+    pub(super) fn subscribe(&self, generation: SubscriptionGeneration, filter: u8) {
         self.generation.set(generation);
         self.filter.set(filter);
         self.confirming.set(true);
@@ -52,9 +86,9 @@ impl Observer {
         self.enabled() && bit(name).is_some_and(|mask| self.filter.get() & mask != 0)
     }
 
-    pub(crate) fn record(&self, bytes: &[u8], generation: Option<u64>) {
+    pub(crate) fn record(&self, bytes: &[u8], generation: Option<SubscriptionGeneration>) {
         let generation = generation.unwrap_or_else(|| self.generation.get());
-        if generation == 0 || !self.enabled() {
+        if generation == SubscriptionGeneration::INACTIVE || !self.enabled() {
             return;
         }
         // Match the aggregate subscription before using any queue space.
@@ -83,7 +117,7 @@ impl Observer {
 
     pub(super) fn flush(
         &self,
-        mut send: impl FnMut(u8, u64, &[u8]) -> std::io::Result<bool>,
+        mut send: impl FnMut(u8, SubscriptionGeneration, &[u8]) -> std::io::Result<bool>,
     ) -> std::io::Result<()> {
         // A confirmation is reliable and precedes observations for this filter.
         if self.confirming() {
