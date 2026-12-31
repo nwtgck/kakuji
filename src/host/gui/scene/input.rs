@@ -1,7 +1,7 @@
 //! Keyboard focus belongs to a top-level. Pointer focus can target an
 //! individual child and remains captured during a button drag.
 use super::{DisplayMode, Id, Layer, Role, Scene};
-use crate::host::gui::viewer_call::{Call, POPUP_GRABBED, call};
+use crate::host::gui::viewer_call::{Call, POPUP_GRABBED, call, commit};
 
 #[derive(Default)]
 pub(super) struct Seat {
@@ -214,6 +214,35 @@ impl Scene {
         call(commands, Call::Key, &[id.conn, time, code, u32::from(down)]);
     }
 
+    pub(in crate::host::gui) fn commit_text(&self, ch: char, commands: &mut Vec<u8>) {
+        if let Some(id) = self.seat.keyboard {
+            commit(commands, id.conn, ch);
+        }
+    }
+
+    pub(in crate::host::gui) fn synchronize_input(
+        &mut self,
+        caps: bool,
+        num: bool,
+        commands: &mut Vec<u8>,
+    ) {
+        while let Some(key) = self.seat.keys.last() {
+            self.key(key.code, false, commands);
+        }
+        if (self.seat.buttons != 0 || self.seat.dismissing)
+            && let Some(pointer) = self.seat.pointer
+        {
+            self.pointer(pointer.x as u16, pointer.y as u16, 0, commands);
+        }
+        let locks = u32::from(caps) | (u32::from(num) << 1);
+        if self.started {
+            call(commands, Call::KeyboardLocks, &[locks]);
+        } else {
+            // The client may synchronize before the guest asks for Init.
+            self.initial_locks = Some(locks);
+        }
+    }
+
     pub(super) fn track_pointer(&mut self, out: &mut Vec<u8>) {
         // The compositor owns motion while it is moving a window.
         if self.seat.grab.is_none()
@@ -341,7 +370,7 @@ impl Scene {
             x: i32::from(x.min(self.screen.width - 1)),
             y: i32::from(y.min(self.screen.height - 1)),
         };
-        let buttons = buttons & 7;
+        let buttons = buttons & 31;
         let previous = self.seat.pointer.replace(pointer).unwrap_or(pointer);
         if let Some(grab) = self.seat.grab {
             // Measure from the press, so several subpixel steps add up.
@@ -355,7 +384,7 @@ impl Scene {
         if !self.seat.dismissing && self.seat.buttons == 0 && buttons != 0 {
             self.press(commands);
         }
-        // RFB sends the whole button mask. Don't deliver an orphan release
+        // Viewers provide the whole button mask. Don't deliver an orphan release
         // or a second button of a consumed press to another client.
         if self.seat.dismissing {
             self.seat.dismissing = buttons != 0;
@@ -372,7 +401,7 @@ impl Scene {
 
     fn pointer_buttons(&self, buttons: u8, time: u32, commands: &mut Vec<u8>) {
         if let Some(id) = self.seat.hover {
-            for (mask, code) in [(1, 272), (2, 274), (4, 273)] {
+            for (mask, code) in [(1, 272), (2, 274), (4, 273), (8, 275), (16, 276)] {
                 if (self.seat.buttons ^ buttons) & mask != 0 {
                     call(
                         commands,
@@ -390,18 +419,32 @@ impl Scene {
         vertical: i32,
         commands: &mut Vec<u8>,
     ) {
+        self.wheel_120(
+            horizontal.saturating_mul(120),
+            vertical.saturating_mul(120),
+            commands,
+        );
+    }
+
+    // Wayland wheel units are 120 per detent. Retain the smaller deltas
+    // emitted by high-resolution wheels without rounding to a whole click.
+    pub(in crate::host::gui) fn wheel_120(
+        &self,
+        horizontal: i32,
+        vertical: i32,
+        commands: &mut Vec<u8>,
+    ) {
         if self.seat.dismissing {
             return;
         }
         let Some(id) = self.seat.hover else { return };
         for (axis, delta) in [(0, vertical), (1, horizontal)] {
             if delta != 0 {
-                let ticks = delta.saturating_mul(120);
-                let distance = delta.saturating_mul(10 * 256);
+                let distance = delta.saturating_mul(10 * 256) / 120;
                 call(
                     commands,
                     Call::PointerAxis,
-                    &[id.conn, self.time(), axis, distance as u32, ticks as u32],
+                    &[id.conn, self.time(), axis, distance as u32, delta as u32],
                 );
             }
         }

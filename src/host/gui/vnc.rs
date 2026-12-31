@@ -7,15 +7,15 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::io::Errno;
+use rustix::event::{PollFd, PollFlags};
 use zeroize::Zeroizing;
 
 use super::bridge::{GuiChannel, PACKET_CAPACITY};
 use super::display::DisplayMode;
+use super::framebuffer;
 use super::rfb::{MAX_RFB_INPUT, RfbClient, RfbEvent, VncPassword};
 use super::scene::{MAX_COMMAND_BATCH, Scene};
-use super::session::{DisplayEvent, DisplaySession};
+use super::session::DisplaySession;
 use super::{REQUEST_TIMEOUT, retry, write_pending};
 use crate::secret::Secret;
 use updates::Updates;
@@ -60,38 +60,9 @@ pub(super) fn run(
             display.detach();
             viewer = None;
         }
-        // A continuous stream of pointer events must leave room to read
-        // guest updates on the same turn.
-        if display.input_pending() {
-            display.flush(&mut channel, false)?;
-        }
-        // Drain even when the TCP send buffer is full. Only the latest scene
-        // and one in-flight update are needed for an arbitrarily slow client.
-        for _ in 0..32 {
-            if display.input_pending() {
-                break;
-            }
-            let Some(data) = channel.try_receive(&mut packet)? else {
-                break;
-            };
-            let event = display.event(data);
-            let Some(active) = &mut viewer else { continue };
-            match event {
-                Some(DisplayEvent::Bytes(data)) => {
-                    if active
-                        .scene
-                        .feed_bytes(data, display.input_buffer())
-                        .is_ok()
-                    {
-                        continue;
-                    }
-                }
-                Some(DisplayEvent::Close | DisplayEvent::End) => {}
-                None => continue,
-            }
-            display.detach();
-            viewer = None;
-        }
+        framebuffer::receive_guest(&mut channel, &mut display, &mut packet, &mut viewer, |v| {
+            &mut v.scene
+        })?;
         if let Some(active) = &mut viewer
             && active.update().is_err()
         {
@@ -99,39 +70,19 @@ pub(super) fn run(
             viewer = None;
         }
         display.flush(&mut channel, false)?;
-        let mut bridge = PollFlags::empty();
-        if channel.has_pending() || (!display.draining() && display.has_pending(false)) {
-            bridge |= PollFlags::OUT;
-        }
-        if !display.input_pending() {
-            bridge |= PollFlags::IN;
-        }
-        let mut fds = [
-            PollFd::new(&listener, PollFlags::IN),
-            PollFd::new(&channel, bridge),
-            PollFd::new(&listener, PollFlags::empty()),
-            PollFd::new(&listener, PollFlags::empty()),
-        ];
-        let mut n = 2;
-        if let Some(pending) = &handshake {
-            fds[n] = pending.peer.poll_fd(!pending.peer.protocol.rejected());
-            n += 1;
-        }
-        if let Some(active) = &viewer
-            && (!display.has_pending(false) || !active.peer.output.is_empty())
-        {
-            fds[n] = active.peer.poll_fd(!display.has_pending(false));
-            n += 1;
-        }
-        // Check for guest shutdown even when no client or bridge is active.
-        let timeout = Timespec {
-            tv_sec: 0,
-            tv_nsec: 50_000_000,
-        };
-        match poll(&mut fds[..n], Some(&timeout)) {
-            Ok(_) | Err(Errno::INTR) => {}
-            Err(e) => return Err(e.into()),
-        }
+        let read = !display.has_pending(false);
+        framebuffer::wait(
+            &listener,
+            &channel,
+            &display,
+            handshake
+                .as_ref()
+                .map(|pending| pending.peer.poll_fd(!pending.peer.protocol.rejected())),
+            viewer
+                .as_ref()
+                .filter(|v| read || !v.peer.output.is_empty())
+                .map(|v| v.peer.poll_fd(read)),
+        )?;
     }
     Ok(())
 }

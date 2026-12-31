@@ -239,7 +239,7 @@ fn a_fragmented_4k_update_keeps_the_far_corner_dirty() {
         Some("3840x2160".parse().unwrap()),
         Some("2".parse().unwrap()),
     )
-    .vnc_mode();
+    .framebuffer_mode();
     let mut changes = Updates::new(mode);
     let corner = Rect {
         x: 3839,

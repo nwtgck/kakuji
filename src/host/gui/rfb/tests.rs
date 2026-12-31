@@ -326,7 +326,7 @@ fn input_and_refresh_stay_in_physical_pixels_at_each_density() {
         ("8192x32", "1"),
     ] {
         let mode = DisplayOptions::new(Some(size.parse().unwrap()), Some(density.parse().unwrap()))
-            .vnc_mode();
+            .framebuffer_mode();
         let mut client = connected_with_mode(mode);
         let x = mode.width - 1;
         let y = mode.height - 1;
@@ -369,7 +369,7 @@ fn last_two_rows_of_a_4k_frame_use_the_negotiated_pixel_format() {
         Some("3840x2160".parse().unwrap()),
         Some("2".parse().unwrap()),
     )
-    .vnc_mode();
+    .framebuffer_mode();
     let mut client = connected_with_mode(mode);
     let mut buf = vec![0; 3840 * 2160 * 4];
     for (row, pixels) in buf.rchunks_exact_mut(3840 * 4).take(2).zip([

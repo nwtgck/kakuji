@@ -645,7 +645,7 @@ fn gui_and_unix_control_show_the_actual_host_endpoints() -> anyhow::Result<()> {
 
 #[test]
 fn display_size_and_density_leave_the_listener_permissions_unchanged() -> anyhow::Result<()> {
-    for endpoint in ["--gui", "--vnc"] {
+    for endpoint in ["--gui", "--vnc", "--rdp"] {
         let original = json_report(&["run", endpoint, "0", "app.tar"])?;
         let fixed = json_report(&[
             "run",
@@ -658,6 +658,45 @@ fn display_size_and_density_leave_the_listener_permissions_unchanged() -> anyhow
             "app.tar",
         ])?;
         assert_eq!(fixed, original);
+    }
+    Ok(())
+}
+
+#[test]
+fn rdp_adds_only_the_requested_tls_listener() -> anyhow::Result<()> {
+    let baseline = json_report(&["run", "app.tar"])?;
+    for (value, bind, automatic) in [
+        ("0", "127.0.0.1:0", true),
+        ("3389", "127.0.0.1:3389", false),
+        ("[::1]:0", "[::1]:0", true),
+        ("192.0.2.7:3390", "192.0.2.7:3390", false),
+        ("0.0.0.0:0", "0.0.0.0:0", true),
+        ("[::]:3389", "[::]:3389", false),
+    ] {
+        let args = ["run", "--rdp", value, "app.tar"];
+        let mut report = json_report(&args)?;
+        assert_eq!(entries(&report, "gui.listen").count(), 1);
+        let rdp = entries(&report, "gui.listen").next().unwrap();
+        assert_eq!(rdp["subject"], "client");
+        assert_eq!(rdp["reason"], "--rdp");
+        assert_eq!(
+            rdp["target"],
+            json!({
+                "bind": bind, "auto_port": automatic, "transport": "tcp",
+                "protocols": ["rdp"], "authentication": "none", "encryption": "tls",
+                "certificate": "ephemeral_self_signed",
+            })
+        );
+        report["entries"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|e| e["operation"] != "gui.listen");
+        assert_eq!(report, baseline);
+        let text = preview("--show-policy", &args)?;
+        assert!(text.contains(&format!("Serve RDP on {bind}/tcp")));
+        assert_eq!(text.contains("OS-assigned port"), automatic);
+        assert!(text.contains("TLS with a temporary self-signed certificate"));
+        assert!(text.contains("Anyone who can connect can view and control the guest"));
     }
     Ok(())
 }

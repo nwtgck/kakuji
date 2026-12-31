@@ -545,6 +545,7 @@ dependencies = [
  "portable-pty",
  "proc-macro2",
  "rustix",
+ "rustls",
  "rustls-graviola",
  "serde",
  "serde_json",

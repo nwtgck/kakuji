@@ -168,7 +168,7 @@ pub(super) struct RunArgs {
         group = "display_endpoint"
     )]
     gui_bind_address: Option<GuiAddress>,
-    /// Serve the guest GUI over VNC. No encryption. Authentication is off by default. Conflicts with --gui.
+    /// Serve the guest GUI over VNC. No encryption. Authentication is off by default. Conflicts with --gui and --rdp.
     #[arg(
         long = "vnc",
         value_name = "PORT_OR_ADDRESS",
@@ -181,17 +181,24 @@ pub(super) struct RunArgs {
         long = "vnc-password-file",
         value_name = "PATH",
         requires = "vnc_bind_address",
-        conflicts_with = "gui_bind_address"
+        conflicts_with_all = ["gui_bind_address", "rdp_bind_address"]
     )]
     vnc_password_file_path: Option<PathBuf>,
-    /// Set a fixed resolution in pixels for --gui or --vnc. Uses 1x density unless --display-density is set.
+    /// Serve the guest GUI over RDP with TLS. Anyone who can connect can control the guest. Conflicts with --gui and --vnc.
+    #[arg(
+        long = "rdp",
+        value_name = "PORT_OR_ADDRESS",
+        group = "display_endpoint"
+    )]
+    rdp_bind_address: Option<GuiAddress>,
+    /// Set a fixed resolution in pixels for --gui, --vnc or --rdp. Uses 1x density unless --display-density is set.
     #[arg(
         long = "display-size",
         value_name = "WIDTHxHEIGHT",
         requires = "display_endpoint"
     )]
     display_size: Option<DisplaySize>,
-    /// Set the display density for --gui or --vnc (1 to 4). Use 2 for HiDPI.
+    /// Set the display density for --gui, --vnc or --rdp (1 to 4). Use 2 for HiDPI.
     #[arg(
         long = "display-density",
         value_name = "FACTOR",
@@ -268,6 +275,7 @@ impl CliCommand for RunArgs {
             gui_bind_address,
             vnc_bind_address,
             vnc_password_file_path,
+            rdp_bind_address,
             display_size,
             display_density,
             event_log_path,
@@ -304,7 +312,8 @@ impl CliCommand for RunArgs {
             .or(vnc_bind_address.map(|address| GuiListenerHostPolicy::Vnc {
                 address: address.bind_address(),
                 password_file: vnc_password_file_path.map(FileReadHostPolicy::new),
-            }));
+            }))
+            .or(rdp_bind_address.map(|address| GuiListenerHostPolicy::Rdp(address.bind_address())));
         let shares_host_policy = mount_args.host_policy()?;
         let environment_host_policy = EnvironmentHostPolicy::new(guest_env_specs)?;
         let acceleration = cpu_args.acceleration_host_policy(storage_host_policy.profile.is_some());

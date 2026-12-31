@@ -97,6 +97,28 @@ fn desktop(w: u16, h: u16) -> Scene {
 }
 
 #[test]
+fn only_the_latest_suspension_is_sent_after_init() {
+    for suspended in [true, false] {
+        let mut scene = unscaled(8, 8);
+        let mut out = Vec::new();
+        scene.set_suspended(true, &mut out);
+        scene.set_suspended(suspended, &mut out);
+        assert!(out.is_empty());
+        scene.feed(HELLO, &mut out).unwrap();
+        let ops: Vec<_> = calls(&out).into_iter().map(|(op, _)| op).collect();
+        if suspended {
+            assert_eq!(ops, [1, 2, 4, 30, 5]);
+            assert_eq!(calls(&out).last().unwrap().1, [1]);
+        } else {
+            assert_eq!(ops, [1, 2, 4, 30]);
+        }
+        out.clear();
+        scene.set_suspended(suspended, &mut out);
+        assert!(out.is_empty());
+    }
+}
+
+#[test]
 fn compressed_damage_is_retained_until_pixels_are_requested() {
     let mut scene = desktop(4, 3);
     let mut replies = Vec::new();

@@ -7,7 +7,7 @@
 - [Host files](#share-host-files), [outbound access](#outbound-network-access), [network providers](#use-another-guest-as-a-network-provider) and [port forwarding](#port-forwarding)
 - [Guest mounts and FUSE](#mount-a-directory-inside-the-guest), [disk images](#mount-a-disk-image), [namespaces and cgroups](#use-namespaces-and-cgroups) and [TUN/TAP](#create-a-virtual-network-interface-inside-a-guest)
 - [Control and exec](#run-another-command-in-a-guest) and [stdio](#control-a-guest-over-standard-input-and-output)
-- [Browser GUI](#browser-gui), [VNC](#vnc) and [display size and density](#display-size-and-density)
+- [Browser GUI](#browser-gui), [VNC](#vnc), [RDP](#rdp) and [display size and density](#display-size-and-density)
 - [Event log](#guest-event-log) and [profiling](#guest-profiling)
 - [Host access preview](#preview-host-access) and [CLI help](#cli-help)
 
@@ -38,7 +38,7 @@ Use `-o` with a new filename to avoid shell conversion of binary output. Docker 
 
 - The guest has 1 GiB of RAM by default. The temporary disk defaults to 256 MiB and may occupy its full size on the host. Change these limits with `--memory` and `--disk`. For small, temporary writes, [`--disk-fs tmpfs`](#temporary-disk) uses guest RAM.
 - Standard input, output and error are separate byte streams. Terminal emulation and job control are unavailable. Use pipes or files for binary data.
-- Windows supports local [`run`](../src/cli/test/resources/windows/help_kakuji_run.txt) and [`prepare`](../src/cli/test/resources/windows/help_kakuji_prepare.txt). Named images, container commands, persistent writes, host mounts, external networking, Control, the browser GUI and VNC are unavailable. The CLI rejects unsupported options.
+- Windows supports local [`run`](../src/cli/test/resources/windows/help_kakuji_run.txt) and [`prepare`](../src/cli/test/resources/windows/help_kakuji_prepare.txt). Named images, container commands, persistent writes, host mounts, external networking, Control, the browser GUI, VNC and RDP are unavailable. The CLI rejects unsupported options.
 
 ## Local images
 
@@ -819,6 +819,31 @@ Click a window to bring it to the front. If your VNC client forwards the shortcu
 
 VNC supports a mouse and a US keyboard layout. For host IME input, sound or clipboard sharing, use the [browser GUI](#browser-gui).
 
+## RDP
+
+On a Linux or macOS host, use `--rdp` to open a Wayland app in a Remote Desktop client. Kakuji provides the RDP server. You only need the app and its dependencies in the guest image.
+
+```bash
+kakuji run --rdp 3389 ./firefox.tar -- firefox-esr
+```
+
+Connect to `127.0.0.1:3389`. Use `--rdp 0` to let the host pick a free port, or specify an IP address and port such as `--rdp '[::1]:3389'`. The listener runs on the host and grants the guest no [outbound network access](#outbound-network-access).
+
+**Keep the listener on loopback.** Kakuji does not authenticate clients. Anyone who can connect can view and control the guest. Choose a client that supports TLS without Network Level Authentication (NLA). Do not enter real login credentials.
+
+Kakuji requires TLS and generates a new self-signed certificate for each run. Compare the SHA-256 fingerprint in your client with the one Kakuji prints to standard error. If the host CPU cannot run the built-in TLS implementation, `--rdp` fails before guest startup.
+
+For example, open a second terminal and run FreeRDP 3. Replace `FINGERPRINT` with the value after `RDP certificate SHA-256:`, including the colons. The placeholder username and empty password prevent login prompts.
+
+```bash
+xfreerdp3 /v:127.0.0.1:3389 /u:guest /p: \
+  /cert:fingerprint:sha256:FINGERPRINT -clipboard
+```
+
+Kakuji sets the [display size and density](#display-size-and-density) when the guest starts. The default is 1280×720 at 1× density. Disconnecting leaves the app running. A new client takes over after completing the connection.
+
+RDP supports a mouse and a US keyboard layout. If your client sends Unicode text, apps that support Wayland text input can receive it. For host IME composition, sound or clipboard sharing, use the [browser GUI](#browser-gui).
+
 ## Display size and density
 
 For sharper text and icons on a HiDPI display, try `--display-density 2`. This asks apps to draw with twice as many pixels in each direction while keeping the same workspace. For more room to fit windows, increase `--display-size`.
@@ -827,9 +852,9 @@ For sharper text and icons on a HiDPI display, try `--display-density 2`. This a
 kakuji run --vnc 5900 --display-density 2 ./firefox.tar -- firefox-esr
 ```
 
-Both options work with `--gui` and `--vnc`. The following VNC examples all send the same number of pixels.
+Both options work with `--gui`, `--vnc` and `--rdp`. Choose one viewer per guest. The following VNC and RDP examples all send the same number of pixels.
 
-| VNC options | Workspace seen by apps | Image sent to the viewer |
+| VNC or RDP options | Workspace seen by apps | Image sent to the viewer |
 | --- | --- | --- |
 | `--display-size 2560x1440` | 2560×1440 | 2560×1440 |
 | `--display-density 2` | 1280×720 | 2560×1440 |
@@ -837,7 +862,7 @@ Both options work with `--gui` and `--vnc`. The following VNC examples all send 
 
 The browser GUI follows the browser window size and pixel density by default. Setting only the density keeps the workspace responsive to window resizing. Setting `--display-size WIDTHxHEIGHT` fixes the workspace, with a default density of 1.
 
-`--display-density` accepts values from 1 to 4, including 1.25 and 1.5, rounded to the nearest 1/120. This range applies only to explicit settings. With a fixed size, Kakuji divides each dimension by the density and rounds to the nearest whole unit, with a minimum of 1. VNC sends the exact pixel dimensions you requested. The browser receives each window separately, so its pixel count can vary with rounding and how the app handles the requested density.
+`--display-density` accepts values from 1 to 4, including 1.25 and 1.5, rounded to the nearest 1/120. This range applies only to explicit settings. With a fixed size, Kakuji divides each dimension by the density and rounds to the nearest whole unit, with a minimum of 1. VNC and RDP use the requested pixel dimensions. The browser receives each window separately, so its pixel count can vary with rounding and how the app handles the requested density.
 
 `--display-size` allows up to 8192 pixels per side and 14,745,600 pixels in total. High densities use more memory and bandwidth. Apps that round the density to a whole number may hit rendering or buffer limits sooner.
 

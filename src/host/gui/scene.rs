@@ -119,6 +119,8 @@ pub(super) struct Scene {
     dirty: Option<Rect>,
     damage: Option<Rect>,
     started: bool,
+    suspended: bool,
+    initial_locks: Option<u32>,
     epoch: Instant,
     surfaces: BTreeMap<Id, Surface>,
     serial: u64,
@@ -146,6 +148,8 @@ impl Scene {
             dirty: Some(screen),
             damage: Some(screen),
             started: false,
+            suspended: false,
+            initial_locks: None,
             epoch: Instant::now(),
             surfaces: BTreeMap::new(),
             serial: 0,
@@ -176,6 +180,11 @@ impl Scene {
         if let Some(rect) = self.dirty.take() {
             self.paint(rect)
         }
+        &self.output
+    }
+    // Finish a multi-packet update from one stable frame. New guest damage
+    // stays pending until the next call to framebuffer().
+    pub(super) fn last_framebuffer(&self) -> &[u8] {
         &self.output
     }
     fn time(&self) -> u32 {

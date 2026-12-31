@@ -51,6 +51,7 @@ pub(crate) enum GuiListenerHostPolicy {
         address: SocketAddr,
         password_file: Option<FileReadHostPolicy>,
     },
+    Rdp(SocketAddr),
 }
 
 /// Read one caller-selected file. Only shared paths and directory

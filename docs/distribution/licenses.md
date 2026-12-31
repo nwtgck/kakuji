@@ -63,15 +63,15 @@ The ZIPs include `LICENSES/third-party/crosvm/LICENSE` and the separate notice a
 
 `zstd` and `zstd-safe` use BSD-3-Clause. We build the C library bundled with `zstd-sys` under its BSD option. The source archive also contains the legacy decoders, which include BSD-2-Clause code. The binaries omit legacy support. CI checks that the notices for the bindings and library accompany the binaries, including both BSD licenses.
 
-## Registry cryptography
+## Registry and RDP cryptography
 
-The registry client uses the [patched rustls-graviola provider](../../third-party/rustls-graviola/KAKUJI.md) from the [Graviola submodule](../../third-party/graviola) with the Graviola 0.4.6 cryptography library from crates.io. The source archive contains the pinned provider's library sources, manifest, README and upstream license. It also includes Kakuji's patch and build script. Building from either a checkout or this archive requires Git to apply the patch offline.
+The registry client and RDP server use the [patched rustls-graviola provider](../../third-party/rustls-graviola/KAKUJI.md) from the [Graviola submodule](../../third-party/graviola) with the Graviola 0.4.6 cryptography library from crates.io. The source archive contains the pinned provider's library sources, manifest, README and upstream license. It also includes Kakuji's patch and build script. Building from either a checkout or this archive requires Git to apply the patch offline.
 
 The source archive and binary packages include the [ISC notices](../../LICENSES/graviola-ISC.txt) for the files offering that option. Review the headers again when updating either crate.
 
 Graviola includes an [x86-64 scalar Keccak routine](https://github.com/ctz/graviola/blob/8e9010ad7c46e36ef7c3226edefd2db7920ca94b/graviola/src/low/x86_64/sha3_keccak_f1600.rs#L5-L10) marked Apache-2.0 only. The provider excludes the hybrid key exchange that pulls in this routine on x86-64. ARM64 uses a separate implementation and retains the hybrid group. The local check verifies the provider path, versions, license expressions and features. CI also checks the x86-64 release link map for Graviola symbols and rejects any `sha3_keccak_f1600` entry. The source archive retains the original file and includes the Apache 2.0 terms in `third-party/graviola/LICENSE`.
 
-Image digests use Graviola's SHA-256 on supported CPUs. Other CPUs and container session paths use `sha2` under its MIT option.
+Image digests use Graviola's SHA-256 on supported CPUs. Image digests on other CPUs, container session paths and RDP certificate fingerprints use `sha2` under its MIT option.
 
 Cargo still locks and vendors `ring` as an optional dependency of `rustls-webpki`. The selected features leave it out of the release dependency graphs. Keep the complete lockfile and vendored sources for offline builds.
 

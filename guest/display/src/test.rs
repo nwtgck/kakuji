@@ -661,6 +661,26 @@ fn a_closed_short_shm_file_does_not_end_another_application() {
 }
 
 #[test]
+fn suspending_the_viewer_keeps_the_focused_wayland_window_active() {
+    let mut server = Server::new();
+    let h = server.backend.handle();
+    server.state.set_suspended(&h, false).unwrap();
+    let mut app = App::new(&mut server, 1);
+    let top = app.toplevel(&mut server);
+    paint(&app, &top, 0x11);
+    app.send(&mut server);
+    let id = app.id(&server, &top);
+    server.state.focus(&h, &id, 1).unwrap();
+    for suspended in [true, false] {
+        server.state.set_suspended(&h, suspended).unwrap();
+        server.dispatch();
+        app.receive();
+        assert!(app.events.active);
+        assert_eq!(app.events.suspended, suspended);
+    }
+}
+
+#[test]
 fn losing_the_viewer_deactivates_a_pre_suspension_client() {
     let mut server = Server::new();
     let h = server.backend.handle();

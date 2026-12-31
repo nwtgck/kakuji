@@ -158,9 +158,9 @@ impl<W: Write> HostPolicyReport<W> {
         gui_host_policy: &GuiListenerHostPolicy,
     ) -> io::Result<()> {
         let bind = match gui_host_policy {
-            GuiListenerHostPolicy::Http(address) | GuiListenerHostPolicy::Vnc { address, .. } => {
-                address
-            }
+            GuiListenerHostPolicy::Http(address)
+            | GuiListenerHostPolicy::Vnc { address, .. }
+            | GuiListenerHostPolicy::Rdp(address) => address,
         };
         let automatic = if bind.port() == 0 {
             " (OS-assigned port)"
@@ -216,6 +216,20 @@ impl<W: Write> HostPolicyReport<W> {
                     ),
                 )
             }
+            GuiListenerHostPolicy::Rdp(_) => self.add(
+                HostOperation::GUI_LISTEN.at(
+                    json!({
+                        "bind":bind, "auto_port":bind.port()==0, "transport":"tcp",
+                        "protocols":["rdp"], "authentication":"none", "encryption":"tls",
+                        "certificate":"ephemeral_self_signed",
+                    }),
+                    "--rdp",
+                    "run",
+                ),
+                format_args!(
+                    "Serve RDP on {bind}/tcp{automatic} over TLS with a temporary self-signed certificate. Anyone who can connect can view and control the guest. No audio or clipboard sharing."
+                ),
+            ),
         }
     }
 

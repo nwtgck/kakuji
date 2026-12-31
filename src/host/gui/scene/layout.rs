@@ -128,6 +128,12 @@ pub(super) struct Layer {
 }
 
 impl Scene {
+    // A viewer lost these pixels, but the guest buffers have not changed.
+    // Resend from the composed frame and leave its dirty region alone.
+    pub(in crate::host::gui) fn request_repaint(&mut self, rect: Rect) {
+        mark(&mut self.damage, rect);
+    }
+
     pub(super) fn rebuild(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
         let visible = |s: &Surface| !s.pixels.is_empty() && s.placement.role == Role::Window;
         self.windows

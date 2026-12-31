@@ -1,4 +1,7 @@
 use super::{images, runner};
+use anyhow::Context as _;
+use std::net::SocketAddr;
+use std::process::Output;
 
 #[test]
 fn ordinary_runs_have_no_display_service() -> anyhow::Result<()> {
@@ -27,9 +30,7 @@ fn ordinary_runs_have_no_display_service() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[test]
-fn gui_supplies_a_ready_wayland_display_without_a_viewer_or_a_guest_tcp_port() -> anyhow::Result<()>
-{
+fn run_without_viewer(endpoint: &str, guest_port: u16) -> anyhow::Result<Output> {
     let script = r#"
 import os, socket, stat, struct, sys
 assert not os.path.exists('/kakuji-display')
@@ -38,10 +39,13 @@ runtime = os.stat(os.environ['XDG_RUNTIME_DIR'])
 assert stat.S_IMODE(runtime.st_mode) == 0o700
 assert runtime.st_uid == os.getuid()
 for path, mode in [('/dev/snd/pcmC0D0p', os.O_WRONLY), ('/dev/snd/controlC0', os.O_RDWR)]:
-    assert stat.S_ISCHR(os.stat(path).st_mode)
-    os.close(os.open(path, mode | os.O_NONBLOCK))
+    if sys.argv[1] == '--gui':
+        assert stat.S_ISCHR(os.stat(path).st_mode)
+        os.close(os.open(path, mode | os.O_NONBLOCK))
+    else:
+        assert not os.path.exists(path)
 with socket.socket() as server, socket.socket(socket.AF_UNIX) as display:
-    server.bind(('127.0.0.1', 8080))
+    server.bind(('127.0.0.1', int(sys.argv[2])))
     server.listen()
     display.settimeout(5)
     display.connect(os.environ['WAYLAND_DISPLAY'])
@@ -58,15 +62,61 @@ with socket.socket() as server, socket.socket(socket.AF_UNIX) as display:
 print('sync')
 sys.exit(43)
 "#;
-    let output = runner()
-        .args(["--gui", "0"])
+    Ok(runner()
+        .args([endpoint, "0"])
         .arg(images::registry::python()?)
-        .args(["--", "python3", "-S", "-c", script])
-        .output()?;
+        .args(["--", "python3", "-S", "-c", script, endpoint])
+        .arg(guest_port.to_string())
+        .output()?)
+}
+
+#[test]
+fn gui_supplies_a_ready_wayland_display_without_a_viewer_or_a_guest_tcp_port() -> anyhow::Result<()>
+{
+    let output = run_without_viewer("--gui", 8080)?;
     assert_eq!(output.status.code(), Some(43), "{output:?}");
     assert_eq!(output.stdout, b"sync\n");
     let stderr = String::from_utf8(output.stderr)?;
     assert!(stderr.starts_with("GUI at http://127.0.0.1:"), "{stderr}");
     assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    Ok(())
+}
+
+#[test]
+fn rdp_supplies_wayland_without_a_viewer_audio_or_a_guest_tcp_port() -> anyhow::Result<()> {
+    let output = run_without_viewer("--rdp", 3389)?;
+    let stderr = std::str::from_utf8(&output.stderr)?;
+    if !graviola::util::is_cpu_supported() {
+        assert!(!output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(
+            stderr.contains("RDP TLS is not supported on this CPU"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("RDP at "), "{stderr}");
+        return Ok(());
+    }
+    assert_eq!(output.status.code(), Some(43), "{output:?}");
+    assert_eq!(output.stdout, b"sync\n");
+    let mut lines = stderr.lines();
+    let address: SocketAddr = lines
+        .next()
+        .and_then(|line| line.strip_prefix("RDP at "))
+        .context("Missing RDP listener address")?
+        .parse()?;
+    assert_eq!(address.ip(), std::net::Ipv4Addr::LOCALHOST);
+    assert_ne!(address.port(), 0);
+    let fingerprint = lines
+        .next()
+        .and_then(|line| line.strip_prefix("RDP certificate SHA-256: "))
+        .context("Missing RDP certificate fingerprint")?;
+    assert_eq!(fingerprint.split(':').count(), 32, "{stderr}");
+    assert!(
+        fingerprint
+            .split(':')
+            .all(|byte| byte.len() == 2 && byte.bytes().all(|b| b.is_ascii_hexdigit())),
+        "{stderr}"
+    );
+    assert!(lines.next().is_none(), "{stderr}");
     Ok(())
 }

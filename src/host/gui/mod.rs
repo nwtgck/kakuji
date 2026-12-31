@@ -2,8 +2,10 @@ use crate::host::{HostError, HostResult, policy::GuiListenerHostPolicy};
 mod audio;
 pub(crate) mod bridge;
 pub(crate) mod display;
+mod framebuffer;
 mod http;
 mod password_file;
+mod rdp;
 mod rfb;
 mod scene;
 mod session;
@@ -60,6 +62,7 @@ impl FromStr for GuiAddress {
 
 enum Transport {
     Http(UnixDatagram),
+    Rdp(rdp::Server),
     Vnc(Option<VncPassword>),
 }
 
@@ -77,7 +80,7 @@ pub(crate) fn prepare(
     display: DisplayOptions,
 ) -> HostResult<PreparedGui> {
     let password = match &mut gui_host_policy {
-        GuiListenerHostPolicy::Http(_) => None,
+        GuiListenerHostPolicy::Http(_) | GuiListenerHostPolicy::Rdp(_) => None,
         GuiListenerHostPolicy::Vnc { password_file, .. } => {
             password_file.take().map(password_file::read).transpose()?
         }
@@ -110,6 +113,7 @@ impl GuiListener {
         } = gui;
         let (name, address) = match gui_host_policy {
             GuiListenerHostPolicy::Http(address) => ("GUI", address),
+            GuiListenerHostPolicy::Rdp(address) => ("RDP", address),
             GuiListenerHostPolicy::Vnc { address, .. } => ("VNC", address),
         };
         let tcp = TcpListener::bind(address).map_err(|e| {
@@ -126,6 +130,12 @@ impl GuiListener {
                 source.set_nonblocking(true)?;
                 audio.set_nonblocking(true)?;
                 (Transport::Http(audio), Some(source))
+            }
+            GuiListenerHostPolicy::Rdp(_) => {
+                let server = rdp::Server::new(tcp.local_addr()?.ip()).map_err(|error| {
+                    HostError::Io(error).context("Preparing the RDP server certificate")
+                })?;
+                (Transport::Rdp(server), None)
             }
             GuiListenerHostPolicy::Vnc { .. } => (Transport::Vnc(password), None),
         };
@@ -153,8 +163,9 @@ impl GuiListener {
                 Ipv6Addr::LOCALHOST.into()
             });
         }
-        let announcement = match self.transport {
+        let announcement = match &self.transport {
             Transport::Http(_) => format!("GUI at http://{url_address}/"),
+            Transport::Rdp(server) => server.announcement(address),
             Transport::Vnc(_) => format!("VNC at {url_address}"),
         };
         let stopped = Arc::new(AtomicBool::new(false));
@@ -174,12 +185,18 @@ impl GuiListener {
                         display: DisplaySession::default(),
                     }
                     .run(&stop),
+                    Transport::Rdp(server) => server.run(
+                        self.tcp,
+                        self.channel,
+                        &stop,
+                        self.display.framebuffer_mode(),
+                    ),
                     Transport::Vnc(password) => vnc::run(
                         self.tcp,
                         self.channel,
                         &stop,
                         password.as_ref(),
-                        self.display.vnc_mode(),
+                        self.display.framebuffer_mode(),
                     ),
                 };
                 if let Err(error) = result

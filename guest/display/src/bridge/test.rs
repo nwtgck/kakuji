@@ -94,6 +94,10 @@ fn fragmented_init_without_bounds_and_batched_browser_calls() -> io::Result<()> 
     assert!(viewer.read(&mut session, &h));
     assert_eq!((session.output.width, session.output.height), (800, 450));
     assert_eq!(session.output.bounds, (800, 400));
+    assert!(!session.frames.suspended);
+    socket.write_all(&packet(&command(5, &[1])))?;
+    assert!(viewer.read(&mut session, &h));
+    assert!(session.frames.suspended);
     // Bad framing ends this link, without replacing the app state.
     socket.write_all(&packet(&[15, 1, 0, 4, 0, 0, 0]))?;
     assert!(!viewer.read(&mut session, &h));
@@ -103,6 +107,7 @@ fn fragmented_init_without_bounds_and_batched_browser_calls() -> io::Result<()> 
     peer.write_all(&packet(&command(1, &[1, 120, 0])))?;
     assert!(next.read(&mut session, &h));
     assert_eq!(session.output.bounds, (0, 0));
+    assert!(!session.frames.suspended);
     Ok(())
 }
 

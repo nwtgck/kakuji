@@ -129,12 +129,12 @@ impl DisplayOptions {
         }
     }
 
-    pub(super) fn vnc_mode(self) -> DisplayMode {
+    pub(super) fn framebuffer_mode(self) -> DisplayMode {
         match self {
             Self::Automatic => DisplayMode::DEFAULT,
             Self::Fixed(mode) => mode,
             Self::Density(DisplayDensity(density_120)) => {
-                // With no explicit size VNC keeps its 1280x720 workspace.
+                // With no explicit size VNC and RDP keep a 1280x720 workspace.
                 // Even at the maximum 4x density it fits the output limits.
                 let pixels = |logical: u16| {
                     ((u32::from(logical) * u32::from(density_120) + u32::from(UNIT / 2))
@@ -161,7 +161,7 @@ mod tests {
         assert_eq!(display, DisplayOptions::default());
         assert_eq!(display.fixed_mode(), None);
         assert_eq!(display.density_120(), None);
-        assert_eq!(display.vnc_mode(), DisplayMode::DEFAULT);
+        assert_eq!(display.framebuffer_mode(), DisplayMode::DEFAULT);
 
         for (factor, width, height, ticks) in [
             ("1", 1280, 720, 120),
@@ -174,7 +174,7 @@ mod tests {
             let display = DisplayOptions::new(None, Some(factor.parse().unwrap()));
             assert_eq!(display.fixed_mode(), None);
             assert_eq!(display.density_120(), Some(ticks));
-            let mode = display.vnc_mode();
+            let mode = display.framebuffer_mode();
             assert_eq!((mode.logical_width, mode.logical_height), (1280, 720));
             assert_eq!(
                 (mode.width, mode.height, mode.density_120),
@@ -198,7 +198,7 @@ mod tests {
             );
             let mode = display.fixed_mode().unwrap();
             assert_eq!(display.density_120(), Some(ticks));
-            assert_eq!(mode, display.vnc_mode());
+            assert_eq!(mode, display.framebuffer_mode());
             assert_eq!((mode.width, mode.height), pixels);
             assert_eq!((mode.logical_width, mode.logical_height), logical);
         }

@@ -29,7 +29,7 @@ kakuji --version
 
 The [build tool](../tools/kernel-build/) uses `git apply` to apply the [kernel patches](../kernel/patches/) to a private copy of the pinned [Linux kernel](../kernel/linux), then translates it to Safe Rust. This also works with the source archive outside a Git checkout. The guest artifacts can be reused across hosts. Cargo compiles the Linux worker for the target CPU when it builds the CLI.
 
-Linux and macOS executables embed the [Wayland server](../guest/display/) alongside the [browser viewer](../assets/gui/). Cargo embeds the viewer files directly. Building Kakuji requires no Node.js, npm, X11 tools or system Wayland libraries. Kakuji copies the server and its built-in US keyboard layout into the initial RAM disk only for `--gui` or `--vnc`.
+Linux and macOS executables embed the [Wayland server](../guest/display/) alongside the [browser viewer](../assets/gui/). Cargo embeds the viewer files directly. Building Kakuji requires no Node.js, npm, X11 tools or system Wayland libraries. Kakuji copies the server and its built-in US keyboard layout into the initial RAM disk only for `--gui`, `--vnc` or `--rdp`.
 
 Cargo reads dependency manifests when resolving the lockfile for all targets. On Unix it builds the [TLS provider](../third-party/rustls-graviola/KAKUJI.md). On Linux arm64 it also builds [KVM support from crosvm](../third-party/crosvm-kvm/KAKUJI.md). The patches apply to private copies in the build directory. Neither checkout needs its nested submodules.
 

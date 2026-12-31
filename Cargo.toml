@@ -28,6 +28,7 @@ lz4_flex = { version = "0.11.7", default-features = false, features = ["std", "s
 nix = { version = "0.28", default-features = false, features = ["fs"] }
 portable-pty = "0.9.0"
 rustix = { version = "1", features = ["event", "fs", "net", "process", "stdio", "termios"] }
+rustls = { version = "0.23.48", default-features = false, features = ["std", "tls12"] }
 rustls-graviola = { version = "=0.4.6", path = "third-party/rustls-graviola" }
 sha1 = "0.10.6"
 subtle = { version = "2.6.1", default-features = false }

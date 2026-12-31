@@ -241,9 +241,9 @@ impl Seat {
         const POINTER_BUTTON: u16 = Call::PointerButton as u16;
         const POINTER_AXIS: u16 = Call::PointerAxis as u16;
         const KEY: u16 = Call::Key as u16;
-        const KEYBOARD_LOCKS: u16 = 16;
+        const KEYBOARD_LOCKS: u16 = Call::KeyboardLocks as u16;
         const PREEDIT: u16 = 17;
-        const COMMIT_STRING: u16 = 18;
+        const COMMIT_STRING: u16 = Call::CommitString as u16;
         const SET_SELECTION: u16 = 27;
         const READ_SELECTION: u16 = 28;
 

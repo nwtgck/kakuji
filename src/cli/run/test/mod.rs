@@ -35,6 +35,8 @@ fn selection_does_not_promote_command_arguments_to_host_access() -> anyhow::Resu
         "5900",
         "--vnc-password-file",
         "guest-only",
+        "--rdp",
+        "3389",
         "--display-size",
         "guest-size",
         "--display-density",
@@ -70,10 +72,11 @@ fn selection_does_not_promote_command_arguments_to_host_access() -> anyhow::Resu
 }
 
 #[test]
-fn vnc_uses_gui_address_syntax() -> anyhow::Result<()> {
-    for value in ["0", "5900", "192.0.2.7:5901", "[::1]:5900"] {
+fn display_listeners_use_the_same_address_syntax() -> anyhow::Result<()> {
+    for value in ["0", "3389", "5900", "192.0.2.7:5901", "[::1]:5900"] {
         let vnc = parse(&["--vnc", value, "app.tar"])?.build_host_policy_and_input()?;
         let http = parse(&["--gui", value, "app.tar"])?.build_host_policy_and_input()?;
+        let rdp = parse(&["--rdp", value, "app.tar"])?.build_host_policy_and_input()?;
         let Some(GuiListenerHostPolicy::Vnc {
             address: vnc,
             password_file: None,
@@ -84,10 +87,21 @@ fn vnc_uses_gui_address_syntax() -> anyhow::Result<()> {
         let Some(GuiListenerHostPolicy::Http(http)) = http.host_policy.gui else {
             panic!("Expected an HTTP endpoint");
         };
+        let Some(GuiListenerHostPolicy::Rdp(rdp)) = rdp.host_policy.gui else {
+            panic!("Expected an RDP endpoint");
+        };
         assert_eq!(vnc, http);
+        assert_eq!(rdp, http);
     }
-    for value in ["65536", "localhost:5900", "vnc://127.0.0.1:5900"] {
-        assert!(parse(&["--vnc", value, "app.tar"]).is_err());
+    for value in [
+        "65536",
+        "localhost:5900",
+        "vnc://127.0.0.1:5900",
+        "rdp://127.0.0.1:3389",
+    ] {
+        for endpoint in ["--gui", "--vnc", "--rdp"] {
+            assert!(parse(&[endpoint, value, "app.tar"]).is_err());
+        }
     }
     Ok(())
 }
@@ -97,6 +111,7 @@ fn vnc_password_file_requires_vnc_and_only_grants_a_path() -> anyhow::Result<()>
     for (suffix, expected) in [
         (&["app.tar"][..], ErrorKind::MissingRequiredArgument),
         (&["--gui", "0", "app.tar"], ErrorKind::ArgumentConflict),
+        (&["--rdp", "0", "app.tar"], ErrorKind::ArgumentConflict),
     ] {
         let args = [&["--vnc-password-file", "missing"][..], suffix].concat();
         let Err(error) = parse(&args) else {
@@ -127,15 +142,14 @@ fn vnc_password_file_requires_vnc_and_only_grants_a_path() -> anyhow::Result<()>
 }
 
 #[test]
-fn vnc_and_gui_cannot_share_a_guest() {
-    for args in [
-        ["--gui", "0", "--vnc", "5900", "app.tar"],
-        ["--vnc", "0", "--gui", "8080", "app.tar"],
-    ] {
-        let Err(error) = parse(&args) else {
-            panic!("Unexpected simultaneous GUI endpoints");
-        };
-        assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+fn display_listeners_are_mutually_exclusive() {
+    for first in ["--gui", "--vnc", "--rdp"] {
+        for second in ["--gui", "--vnc", "--rdp"] {
+            let Err(error) = parse(&[first, "0", second, "3389", "app.tar"]) else {
+                panic!("Accepted {first} with {second}");
+            };
+            assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+        }
     }
 }
 
@@ -147,7 +161,7 @@ fn display_settings_require_a_viewer_and_preserve_the_guest_command() -> anyhow:
         };
         assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
     }
-    for endpoint in ["--gui", "--vnc"] {
+    for endpoint in ["--gui", "--vnc", "--rdp"] {
         let run = parse(&[
             "--display-density",
             "1.5",
@@ -174,7 +188,7 @@ fn display_settings_require_a_viewer_and_preserve_the_guest_command() -> anyhow:
 
 #[test]
 fn reject_explicit_density_below_one_even_if_it_would_round_up() {
-    for endpoint in ["--gui", "--vnc"] {
+    for endpoint in ["--gui", "--vnc", "--rdp"] {
         for density in ["0.5", "0.9999"] {
             let Err(error) = parse(&[endpoint, "0", "--display-density", density, "app.tar"])
             else {

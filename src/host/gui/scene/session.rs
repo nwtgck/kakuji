@@ -90,6 +90,17 @@ fn role(code: u32) -> Role {
 }
 
 impl Scene {
+    // Only an explicit viewer request changes frame pacing. Keep receiving
+    // the latest pixels and delivering seat events while output is paused.
+    pub(in crate::host::gui) fn set_suspended(&mut self, on: bool, commands: &mut Vec<u8>) {
+        if self.suspended != on {
+            self.suspended = on;
+            if self.started {
+                call(commands, Call::SetSuspended, &[u32::from(on)]);
+            }
+        }
+    }
+
     pub(super) fn decode(&mut self, record: &[u8], commands: &mut Vec<u8>) -> io::Result<()> {
         if record.is_empty() || record.len() > MAX_RECORD {
             return Err(invalid());
@@ -125,6 +136,14 @@ impl Scene {
                         call(commands, Call::SetGpuSource, &[0]); // CPU buffers only.
                         call(commands, Call::DesktopSize, &[w, h]);
                         call(commands, Call::SetBounds, &[w, h, w, h]);
+                        // Init resumes the guest by default, including on
+                        // takeover. Apply only this viewer's pending pause.
+                        if self.suspended {
+                            call(commands, Call::SetSuspended, &[1]);
+                        }
+                        if let Some(locks) = self.initial_locks.take() {
+                            call(commands, Call::KeyboardLocks, &[locks]);
+                        }
                     }
                 }
                 CONNECT => {
