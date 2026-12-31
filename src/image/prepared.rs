@@ -259,6 +259,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn prepare_preserves_explicit_and_implicit_trailer_directories() -> anyhow::Result<()> {
+        // TRAILER!!! terminates the boot initramfs. The image is a separate disk.
+        for explicit_parent in [false, true] {
+            let mut layer = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_ustar();
+            header.set_uid(0);
+            header.set_gid(0);
+            header.set_mode(0o755);
+            if explicit_parent {
+                header.set_entry_type(tar::EntryType::Directory);
+                header.set_size(0);
+                layer.append_data(&mut header, "TRAILER!!!", io::empty())?;
+            }
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_size(2);
+            layer.append_data(&mut header, "TRAILER!!!/file", &b"ok"[..])?;
+            let mut root = crate::image::rootfs::Rootfs::new(tempfile::tempfile()?);
+            root.apply_layer(&layer.into_inner()?[..])?;
+            let tree = root.finish()?;
+            let mut image = tempfile::tempfile()?;
+            write(ImageConfig::default(), tree, &mut image)?;
+            let size = image.stream_position()?;
+            image.seek(SeekFrom::Start(MAGIC.len() as u64))?;
+            let (_, mut loaded) = read(image, size)?;
+            assert_eq!(
+                loaded.entries[b"TRAILER!!!".as_slice()].mode & TYPE_MASK,
+                DIRECTORY
+            );
+            assert!(matches!(
+                loaded.entries[b"TRAILER!!!/file".as_slice()].content,
+                Content::File { offset: _, len: 2 }
+            ));
+            loaded.files.seek(SeekFrom::End(-2))?;
+            assert_eq!(read_array::<2>(&mut loaded.files)?, *b"ok");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn prepare_omits_superseded_contents_and_keeps_hard_links() -> anyhow::Result<()> {
         let mut files = tempfile::tempfile()?;
         files.write_all(b"oldABdeletedCobsolete")?;

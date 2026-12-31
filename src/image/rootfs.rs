@@ -516,7 +516,6 @@ pub(super) fn guest_path(path: &[u8]) -> ImageResult<Vec<u8>> {
             }
         }
     }
-    ensure!(normalized != b"TRAILER!!!", "Reserved archive path");
     if normalized.is_empty() {
         normalized.push(b'.');
     }
