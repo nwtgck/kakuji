@@ -4,7 +4,7 @@
 
 - [Windows](#windows), [local images](#local-images), [raw filesystems](#raw-filesystems), [prepared images](#prepared-images) and [registries](#use-a-named-image)
 - [Commands and terminals](#commands-and-terminals), [environment variables](#guest-environment-variables), [memory and CPUs](#memory-and-cpus), [temporary disks](#temporary-disk) and [keeping changes](#keep-changes-between-runs)
-- [Host files](#share-host-files), [outbound access](#outbound-network-access) and [port forwarding](#port-forwarding)
+- [Host files](#share-host-files), [outbound access](#outbound-network-access), [network providers](#use-another-guest-as-a-network-provider) and [port forwarding](#port-forwarding)
 - [Guest mounts and FUSE](#mount-a-directory-inside-the-guest), [disk images](#mount-a-disk-image), [namespaces and cgroups](#use-namespaces-and-cgroups) and [TUN/TAP](#create-a-virtual-network-interface-inside-a-guest)
 - [Control and exec](#run-another-command-in-a-guest) and [stdio](#control-a-guest-over-standard-input-and-output)
 - [Browser GUI](#browser-gui), [VNC](#vnc) and [display size and density](#display-size-and-density)
@@ -88,7 +88,7 @@ Changes persist even when the command fails. Let the guest shut down cleanly. Fo
 
 `--in-place` requires a raw ext4 or Btrfs file, including with `--idle`. It cannot be combined with `--image`, `--disk`, `--disk-fs` or `--disk-file`. Kakuji never creates or resizes the source file.
 
-With outbound networking enabled, Kakuji temporarily mounts its DNS settings over the guest's `/etc/resolv.conf`. If that path is a symbolic link, its target must already exist as a regular file. Repair a broken link before using `--in-place` or `--disk-file` with any outbound permission.
+When you grant outbound access or [connect to a network provider](#use-another-guest-as-a-network-provider), Kakuji temporarily mounts its DNS settings over the guest's `/etc/resolv.conf`. If that path is a symbolic link, its target must already exist as a regular file. Repair a broken link before using `--in-place` or `--disk-file` with either kind of networking.
 
 ## Prepared images
 
@@ -405,6 +405,112 @@ Port forwarding and outbound TCP share up to 256 simultaneous TCP connections pe
 
 Outbound UDP tracks up to 64 guest socket and destination pairs per guest. Reply routes expire after 60 seconds of inactivity. Only the selected peer can send replies. With standard IPv4 headers the relay accepts payloads up to 65,503 bytes from the guest and 65,507 bytes in reply. Larger datagrams are dropped. The network or host OS may impose smaller limits.
 
+## Use another guest as a network provider
+
+On Linux and macOS, you can keep VPN keys, routes and firewall rules in a separate guest. A root process in the working guest can change its own network settings without changing the provider's.
+
+For example, use a provider image that brings up WireGuard on `wg0`, installs routes through it and forwards DNS queries to a resolver on the VPN. Replace the example VPN endpoint with your own. Run both commands from a private directory, in separate terminals.
+
+```bash
+# Terminal 1. Only the provider has permission to reach the VPN endpoint directly.
+kakuji run --allow-udp 192.0.2.10:51820 --provide-net ./vpn.sock \
+  --provide-net-uplink wg0 --provide-net-forward-with-nat ./vpn.tar
+
+# Terminal 2. The working guest gets a default IPv4 route through the provider.
+kakuji run --net-from ./vpn.sock ./app.tar -- sh
+```
+
+`--net-from` cannot be combined with outbound permissions or `--port`. If the link goes down, the guest stays running without a fallback to the host relay. Choose a provider you trust. It can see the traffic it forwards, including plaintext.
+
+Giving the provider `--allow-net` lets its own applications make outbound connections. Sharing a network also requires a routable interface in the provider, such as a VPN tunnel or a link to another provider. The host relay for `--allow-net` does not forward client traffic.
+
+<details>
+<summary>Try it offline with two guests and no VPN</summary>
+
+Use an image with `iproute2` and `ping`. In the first terminal, put an address in a separate network namespace inside the provider. Leave the shell open.
+
+```bash
+kakuji run --provide-net ./lab.sock --provide-net-uplink lab0 \
+  --provide-net-forward-with-nat ./linux.tar -- sh -ec '
+    ip netns add target
+    ip link add lab0 type veth peer name peer0 netns target
+    ip addr add 192.0.2.1/30 dev lab0
+    ip link set lab0 up
+    ip -n target addr add 192.0.2.2/30 dev peer0
+    ip -n target link set peer0 up
+    exec sh
+  '
+```
+
+In the second terminal, ping the target through the provider. The target has no route back to the client subnet, so the reply also exercises source NAT.
+
+```bash
+kakuji run --net-from ./lab.sock ./linux.tar -- ping -n -c 1 192.0.2.2
+```
+
+Exit the first shell to stop the provider. The virtual interfaces and namespace disappear with the guest.
+
+</details>
+
+### Who controls forwarding?
+
+- `--provide-net` connects guests without enabling IP forwarding. Set up your own forwarding, firewall and NAT rules inside the provider if you want full control.
+- `--provide-net-uplink wg0` restricts downstream forwarding to `wg0`, even if Linux selects a different route. The provider itself can still use its own outbound permissions to establish the VPN.
+- `--provide-net-forward-with-nat` requires an explicit uplink. It enables IPv4 forwarding on the relevant interfaces and masquerades downstream traffic. Setup starts when the named interface appears. The VPN can still be connecting, and the provider image must configure its addresses and routes.
+
+**The two forwarding options are especially likely to change as we improve isolation.** To keep the same forwarding rules across upgrades, use `--provide-net` alone and manage the rules in your provider image.
+
+Each client gets a separate Ethernet link for IPv4 traffic. The provider uses `lan0`, `lan1`, and so on. The client uses `wan0`. The first link from a standalone provider uses `10.203.1.1/30` on the provider and `10.203.1.2/30` on the client. Further links use different /30 subnets in `10.203.0.0/16`. Avoid overlapping routes. The default rules block connections between clients, requests to the provider itself and unsolicited connections to the client.
+
+The client sends DNS queries to the provider's address on that link. Configure the provider to forward UDP and TCP port 53 to your chosen DNS server through the VPN. Kakuji does not pick a VPN resolver for you. You can [inspect the guest network](#inspect-the-guest-network) to see which route Linux selects.
+
+To put a second firewall between your application and the VPN, have an intermediate guest receive and supply a network at the same time.
+
+```bash
+kakuji run --net-from ./vpn.sock --provide-net ./filtered.sock \
+  --provide-net-uplink wan0 --provide-net-forward-with-nat ./firewall.tar
+kakuji run --net-from ./filtered.sock ./app.tar -- sh
+```
+
+With automatic forwarding through `wan0`, the intermediate guest also forwards downstream DNS queries to its own provider.
+
+### Choose a connection between guests
+
+For guests on the same host, use a Unix socket in a private directory. Use matching versions of Kakuji at both ends. The link protocol may change in minor releases.
+
+| Endpoint for `--provide-net` or `--net-from` | Behavior |
+| --- | --- |
+| `./vpn.sock`, `unix:./vpn.sock` | Unix stream. Both sides check for the same host user. |
+| `@vpn`, `unix:@vpn` | Linux abstract Unix stream. No filesystem permissions. Use `./@vpn` for a file. |
+| `unix-seqpacket:./vpn.sock`, `unix-dgram:@vpn` | Linux only. Both accept paths and abstract names. Only SEQPACKET checks the host user. |
+| `8080`, `tcp:8080`, `udp:8080` | IPv4 loopback. A bare port selects TCP. |
+| `192.0.2.2:8080`, `tcp:[::1]:8080`, `udp:192.0.2.2:8080` | Explicit TCP or UDP address. Use a numeric address to listen. |
+| `fd:3` | One connected socket inherited from the parent process. Kakuji detects the socket type. Use a dedicated descriptor numbered 3 or higher. |
+| `stdio:` | One client over dedicated stdin and stdout pipes. Guest stdin gets EOF and guest output goes to stderr. Use a separate endpoint for Control. |
+
+Only `--net-from` accepts hostnames. Use `tcp:vpn:8080` or `udp:vpn:8080`. For TCP you can omit the prefix for dotted names and `localhost`, as in `vpn.example.com:8080`.
+
+The protocol provides no encryption or peer authentication. Anyone who can reach a TCP or UDP listener can request network access through the provider. A VPN inside the provider does not protect the link to the client.
+
+A listener accepts up to nine clients per run. A disconnected client's interface stays reserved. Restart the provider to recover the slots.
+
+UDP links use a guest MTU of 1380 bytes to leave room for headers on a 1500-byte path. For smaller paths, consider a stream. Datagram links time out after 15 seconds without receiving a packet.
+
+For `fd:N`, Linux and macOS support Unix stream and datagram sockets. Linux also supports Unix SEQPACKET, TCP and UDP sockets.
+
+For a single client with two pipes, specify the **read end first, then the write end**. Each argument is an inherited pipe such as `fd:3` or an existing FIFO path. Reverse the order at the other end.
+
+```bash
+# In a private directory, create the pipes once.
+mkfifo to-provider to-client
+
+# Start these in separate terminals, within ten seconds of each other.
+kakuji run --provide-net-rwpair ./to-provider ./to-client ./router.tar
+kakuji run --net-from-rwpair ./to-client ./to-provider ./app.tar -- sh
+```
+
+Here `router.tar` manages forwarding itself. Kakuji leaves the FIFOs in place after exit.
+
 ## Port forwarding
 
 `--port SOURCE=DESTINATION` forwards TCP by default. Add `/udp` to the destination for UDP. The option can be repeated.
@@ -575,6 +681,8 @@ Each additional command starts with the guest's initial user, working directory 
 
 Kakuji removes `./dev.sock` on normal exit. If the launcher is killed, the socket file can remain. Kakuji leaves existing paths alone, so use a new path or confirm the guest has stopped before removing its socket.
 
+On Linux, `--control @dev` and `kakuji exec @dev` use an abstract Unix socket. Both sides check for the same host user. Abstract sockets have no filesystem permissions. Use `./@dev` for a file named `@dev`. HTTP over Unix sockets always takes a filesystem path.
+
 You can also use a loopback port such as `--control 8080` and `kakuji exec 8080 -- ls`. Anyone who can connect can execute guest commands and access files shared with the guest. TCP and HTTP control endpoints have no authentication or encryption. Use them only if you trust other users and processes on the host.
 
 For HTTP clients, select `--control http://127.0.0.1:8080` or `--control http+unix:./dev.sock` explicitly. The GUI listener is independent.
@@ -610,6 +718,19 @@ An idle guest has no stream 0. Keep stdin open for streaming operations. For exa
 
 Closing stdin cancels outstanding streams and stops an idle stdio guest. Socket clients can disconnect and reconnect. Send `machine.shutdown` to end an idle guest explicitly.
 
+### Inspect the guest network
+
+List interfaces and ask guest Linux how it would route a packet. This works without an image or the `ip` command. When available, `ipv4_forwarding` shows whether Linux forwards IPv4 packets arriving on that interface.
+
+```bash
+kakuji run --control stdio: --idle <<'EOF'
+{"jsonrpc":"2.0","id":1,"method":"net.interface.list"}
+{"jsonrpc":"2.0","id":2,"method":"net.route.get","params":{"destination":"127.0.0.1"}}
+EOF
+```
+
+Use `net.route.list` for a summary of all guest routing tables. A lookup does not send a packet or check firewall rules or host permissions.
+
 ### Work with guest files and processes
 
 Use `fs.list` and `fs.stat` to explore the guest filesystem. Paths resolve with the initial guest user's permissions and working directory. To keep a file open across requests, call `fs.open` and use the returned handle on the same connection. You can read, write, seek and sync the file even after renaming it. Finish with `fs.close`. Each open handle uses one guest command slot.
@@ -635,6 +756,7 @@ kakuji control spec exec
 kakuji control spec inspect
 kakuji control spec fs write
 kakuji control spec process
+kakuji control spec net route get
 kakuji control spec socket listen
 kakuji control spec machine shutdown
 kakuji control spec events subscribe

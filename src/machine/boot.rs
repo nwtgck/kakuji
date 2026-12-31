@@ -8,6 +8,7 @@ pub(super) struct HostServices {
     pub gui: bool,
     pub control: Option<&'static [u8]>,
     pub ports: Vec<u8>,
+    pub network_config: Vec<u8>,
     pub shares: Vec<u8>,
     pub stdin: Option<[u8; 9]>,
 }
@@ -27,6 +28,7 @@ pub(super) fn initramfs(
         gui,
         control,
         ports,
+        network_config,
         shares,
         stdin,
     } = &services;
@@ -64,6 +66,7 @@ pub(super) fn initramfs(
         ("control", 0o100400, 0, 0, control.unwrap_or_default()),
         ("shares", 0o100400, 0, 0, shares),
         ("ports", 0o100400, 0, 0, ports),
+        ("network-links", 0o100400, 0, 0, network_config),
         (
             "stdin",
             0o100400,
@@ -82,6 +85,7 @@ pub(super) fn initramfs(
     .filter(|(name, ..)| control.is_some() || *name != "control")
     .filter(|(name, ..)| !shares.is_empty() || *name != "shares")
     .filter(|(name, ..)| stdin.is_some() || *name != "stdin")
+    .filter(|(name, ..)| !network_config.is_empty() || *name != "network-links")
     .filter(|(name, ..)| !ports.is_empty() || *name != "ports");
     // Each newc header and NUL-terminated name is padded together. The
     // payload is padded separately. Account for exactly the selected files.
@@ -284,23 +288,37 @@ fn configure_hvf_gic(
     )
 }
 
-// Only the playback node is disabled in the fixed board template. Remove
-// its status property (FDT_PROP, length, name offset, padded value) using
-// FDT_NOPs. All following properties and string offsets stay in place.
-pub(super) fn enable_playback(dtb: &mut [u8]) -> Result<(), MachineError> {
-    let mut hits = dtb.windows(24).enumerate().filter_map(|(i, p)| {
-        (i % 4 == 0 && p[..8] == [0, 0, 0, 3, 0, 0, 0, 9] && p[12..] == *b"disabled\0\0\0\0")
+// Remove just this node's disabled status using FDT_NOP words. The board
+// is an embedded template. Stop at the first non-property so a missing
+// status can never cause a neighbouring device to be enabled.
+pub(super) fn enable_virtio(dtb: &mut [u8], address: u64) -> Result<(), MachineError> {
+    let name = format!("virtio@{address:x}\0");
+    let mut nodes = dtb.windows(name.len()).enumerate().filter_map(|(i, n)| {
+        (i >= 4 && i % 4 == 0 && n == name.as_bytes() && dtb[i - 4..i] == 1u32.to_be_bytes())
             .then_some(i)
     });
-    match (hits.next(), hits.next()) {
-        (Some(i), None) => {
-            for word in dtb[i..i + 24].chunks_exact_mut(4) {
+    let (Some(i), None) = (nodes.next(), nodes.next()) else {
+        return Err(MachineError::Boot("missing or duplicate virtio node"));
+    };
+    let mut pos = i + name.len().next_multiple_of(4);
+    while let Some(header) = dtb.get(pos..pos + 12) {
+        if header[..4] != 3u32.to_be_bytes() {
+            break;
+        }
+        let len = u32::from_be_bytes(header[4..8].try_into().expect("length")) as usize;
+        if len > dtb.len() - pos - 12 {
+            break;
+        }
+        let end = pos + 12 + len.next_multiple_of(4);
+        if dtb[pos + 12..pos + 12 + len] == *b"disabled\0" && end <= dtb.len() {
+            for word in dtb[pos..end].chunks_exact_mut(4) {
                 word.copy_from_slice(&4u32.to_be_bytes());
             }
-            Ok(())
+            return Ok(());
         }
-        _ => Err(MachineError::Boot("invalid audio device template")),
+        pos = end;
     }
+    Err(MachineError::Boot("invalid disabled virtio device"))
 }
 
 // Patch only unique placeholders in the fixed, build-time device tree.
@@ -351,7 +369,7 @@ mod hvf_tests {
         assert!(contains(timer.as_flattened()));
         // SPI cells are relative to INTID 32. The hardware receives the
         // full device interrupt ID, including the 32 private interrupts.
-        for irq in 48..=53u32 {
+        for irq in 48..=63u32 {
             let spi = [0, irq - 32, 4].map(u32::to_be_bytes);
             assert!(contains(spi.as_flattened()));
         }
@@ -359,7 +377,7 @@ mod hvf_tests {
     }
 
     #[test]
-    fn playback_is_disabled_until_the_launcher_attaches_an_audio_output() {
+    fn only_requested_virtio_nodes_are_enabled() {
         for kind in [
             Board::El1,
             Board::El2,
@@ -373,10 +391,16 @@ mod hvf_tests {
             },
         ] {
             let mut dtb = board(kind, 128 << 20, 4096, false).unwrap();
-            assert!(dtb.windows(8).any(|p| p == b"disabled"));
-            enable_playback(&mut dtb).unwrap();
-            assert!(!dtb.windows(8).any(|p| p == b"disabled"));
-            assert!(enable_playback(&mut dtb).is_err());
+            let disabled = |dt: &[u8]| dt.windows(8).filter(|p| *p == b"disabled").count();
+            assert_eq!(disabled(&dtb), 1 + crate::machine::LINK_SLOTS);
+            assert!(enable_virtio(&mut dtb, 0x0a00_4000).is_err());
+            assert!(enable_virtio(&mut dtb, 0x0a01_0000).is_err());
+            for slot in (5..16).rev() {
+                let address = 0x0a00_0000 + slot * 0x1000;
+                enable_virtio(&mut dtb, address).unwrap();
+                assert!(enable_virtio(&mut dtb, address).is_err());
+                assert_eq!(disabled(&dtb), slot as usize - 5);
+            }
         }
     }
 

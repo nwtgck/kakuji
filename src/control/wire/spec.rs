@@ -4,7 +4,12 @@ use std::fmt::Write as _;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::super::bridge::{CHUNK, MAX_ARG_BYTES, MAX_ARGS, MAX_CHILDREN, ProcessInfo, Snapshot};
+use super::super::bridge::network::{
+    GuestInterface, GuestRoute, InterfaceName, InterfaceStats, NetworkReport,
+};
+use super::super::bridge::{
+    CHUNK, MAX_ARG_BYTES, MAX_ARGS, MAX_CHILDREN, NetworkQuery, ProcessInfo, Snapshot,
+};
 use super::schema::{Fault, Field, Method, Operation};
 use super::{
     EVENT_NAMES, Fd, FileAction, Format, HandleOp, MAX_ACTIVE, MAX_FRAME, MAX_ID, Message, Outcome,
@@ -23,11 +28,13 @@ const IDLE: &str = "Use kakuji run --control stdio: --idle to start Linux withou
 const FILES: &str = "Paths resolve under the original guest user and working directory. Path operations return result.stream except fs.open. Read data on stdout and stderr until both EOFs, then check fs.done for errno 0 or a guest Linux error. A failed notification ends an interrupted operation. Use cancel to stop an operation. File operations share the concurrent execution limit.";
 const HANDLES: &str = "On direct connections fs.open keeps a Linux file open in the guest, using one command slot. Wait for errno 0 and use the returned handle on the same connection. Use fs.read with handle and count or fs.write with handle and data. These return one result with errno instead of a stream. They share the current file offset. Send one operation at a time per handle. Closing a busy handle interrupts that request. Disconnecting closes all handles.";
 const PROCESSES: &str = "Use guest Linux PIDs from process.list or inspect. PIDs can be reused. The guest user must have permission for each operation. Check result.errno for the guest Linux error number or 0 on success.";
+const NETWORK: &str = "Query the guest's initial network namespace on demand, including with --idle and no image. Check result.errno for 0 or a guest Linux error. Interface names use the same encoding as exec arguments. Lists take no parameters. A snapshot can cover up to 128 interfaces, 512 addresses and 512 routes. Oversized snapshots return an error without partial results.";
+const ROUTES: &str = "Routes include destination (IP/prefix), table, metric and Linux type, protocol and scope numbers. Optional fields are gateway, prefsrc (preferred source), oif (output interface index) and oif_name. A lookup queries Linux routing only. It does not resolve names, test connectivity or check firewall or host permissions.";
 const SOCKETS: &str = "Use stdio, TCP or a Unix control connection for guest sockets. Keep it open. Wait for result.stream and result.local before use. Each connect, listen or bind uses one guest command slot until closed. A listener can have up to 16 accepted streams. Port 0 requests a guest-assigned port. A Unix socket path remains after close. The guest's network permissions apply. Forward only to destinations chosen by the controller.";
 const CONNECTIONS: &str = "On a connected or accepted stream send data with fd stdin, receive data with fd stdout. End writes with eof on stdin and keep receiving until eof on stdout. A socket.closed notification ends the stream. socket.close closes both directions. Closing a listener ends its accepted streams. A failed notification indicates an interrupted operation.";
 const DATAGRAMS: &str = "Use socket.bind for UDP or Unix datagrams. Send one socket.datagram notification per packet and read the same notifications for incoming packets. The peer is the destination on send and the source on receive. Use up to 65535 bytes subject to guest Linux limits. In JSON send text or an object with a base64 key. Receive a base64 object. In CBOR use bytes.";
 const WRITE: &str = "The two fs.write examples are alternatives. Each writes the bytes 00 ff. With path, wait for result.stream, send data on stdin, then send eof. Wait for fs.done and check params.errno. If the server discards a malformed data notification, fs.done can still report errno 0 for an empty or incomplete file. Read the file back to verify its contents. New files start with mode 0600. Cancellation or an error can leave a partial file. With a handle from fs.open, include data in the fs.write request itself and check result.errno and result.count. A short write requires another request for the remaining bytes.";
-const ENDPOINTS: &str = "For direct control use a Unix socket path, unix:PATH, a loopback IP and port, or tcp:IP:PORT. A port alone selects 127.0.0.1. Anyone able to connect can run guest commands and access shared files.";
+const ENDPOINTS: &str = "For direct control use a Unix socket path, unix:PATH, a loopback IP and port, or tcp:IP:PORT. PORT and tcp:PORT select 127.0.0.1. On Linux, @NAME and unix:@NAME are abstract sockets without file permissions. Both ends must use the same host account. Use ./@NAME for a file. Anyone able to connect can run guest commands and access shared files.";
 const STDIO: &str = "With run --control stdio: the controller uses stdin and stdout. Send a JSON request or notification first to enable output. When a main command is present, stream 0 carries its data without a terminal. Closing the input pipe ends input on all streams. Read until exit for a main command or EOF for an idle guest. Socket endpoints keep the main command on its original streams.";
 const FRAMING: &str = "Start with one UTF-8 JSON-RPC 2.0 object per LF-terminated line. Batch arrays are unsupported.";
 const HELLO: &str = "The optional hello must be first. Wait for its JSON reply before switching both directions. The reply selects a format. Image validation and guest startup may still be in progress. Without hello, keep using ndjson. With cbor-seq, send a sequence of individual CBOR maps with the same keys, including jsonrpc, without line delimiters.";
@@ -49,6 +56,7 @@ const HTTP: &[&str] = &[
     "POST /exec/{stream}/stdin sends one application/octet-stream body when stdin was requested. Content-Length and chunked transfer are supported. A successful upload ends input. POST /exec/{stream}/cancel takes an empty body. Both return 204 on acceptance. Read completion on the original response.",
     "Use POST /fs/METHOD for all path operations except fs.open. Streams end in fs.done or failed. Upload fs.write input via /exec/{stream}/stdin. File handles and socket methods require a direct connection. POST /fs/sync, /machine/shutdown, /process/list, /process/inspect and /process/signal return a single response.",
     "POST /inspect takes {} and returns one snapshot. POST /events/subscribe takes {} or a list of event names in the events field and streams the subscription result and event notifications.",
+    "POST /net/interface/list and /net/route/list take {}. POST /net/route/get takes the parameters of net.route.get. Each returns one response.",
     "After sending the complete request, you may close the write side and keep reading the response. Closing the connection ends the subscription or execution once detected. An idle TCP connection can take time to detect. Use POST /exec/{stream}/cancel for prompt cancellation.",
     "Responses use the direct protocol messages with request ID 1. Use Accept application/x-ndjson (default) or application/cbor-seq for streams, application/json (default) or application/cbor for single responses. A rejected command returns 422 with one error. Excess HTTP streams receive 429. Unsupported request and response formats return 415 and 406 before execution.",
 ];
@@ -61,6 +69,8 @@ const RULES: &[&str] = &[
     FILES,
     HANDLES,
     PROCESSES,
+    NETWORK,
+    ROUTES,
     WRITE,
     ENDPOINTS,
     STDIO,
@@ -146,6 +156,18 @@ impl Method {
             ]
         };
         let query = |op, value| vec![Message::Resource { id, op }, Message::Outcome { id, value }];
+        let local_route = || GuestRoute {
+            destination: "127.0.0.1/32".into(),
+            gateway: None,
+            prefsrc: Some("127.0.0.1".into()),
+            oif: Some(1),
+            oif_name: Some(InterfaceName(b"lo".to_vec())),
+            table: 255,
+            metric: 0,
+            route_type: 2,
+            protocol: 2,
+            scope: 254,
+        };
         let handle = |op| Resource::Handle { handle: 3, op };
         let socket = |action, kind: &str, port: u16| {
             vec![
@@ -192,6 +214,43 @@ impl Method {
                 Outcome::Position(0),
             ),
             Self::Sync => query(Resource::Sync, Outcome::Status(0)),
+            Self::NetInterfaceList => query(
+                Resource::Network(NetworkQuery::Interfaces),
+                Outcome::Network(NetworkReport::Interfaces(vec![GuestInterface {
+                    ifindex: 1,
+                    name: InterfaceName(b"lo".to_vec()),
+                    mtu: 65536,
+                    up: true,
+                    carrier: true,
+                    ipv4_forwarding: Some(false),
+                    link_address: Some("00:00:00:00:00:00".into()),
+                    stats: Some(InterfaceStats {
+                        rx_packets: 0,
+                        tx_packets: 0,
+                        rx_bytes: 0,
+                        tx_bytes: 0,
+                    }),
+                    addresses: vec!["127.0.0.1/8".into(), "::1/128".into()],
+                }])),
+            ),
+            Self::NetRouteList => query(
+                Resource::Network(NetworkQuery::Routes),
+                Outcome::Network(NetworkReport::Routes(vec![local_route()])),
+            ),
+            Self::NetRouteGet => query(
+                Resource::Network(NetworkQuery::Route {
+                    destination: std::net::Ipv4Addr::LOCALHOST.into(),
+                    source: None,
+                    iif: None,
+                    ipproto: Some(6),
+                }),
+                Outcome::Network(NetworkReport::Route(GuestRoute {
+                    table: 254,
+                    protocol: 0,
+                    scope: 0,
+                    ..local_route()
+                })),
+            ),
             Self::ProcessList => query(
                 Resource::ProcessList,
                 Outcome::Processes(vec![ProcessInfo {
@@ -441,15 +500,16 @@ fn overview(topic: Option<&str>, json: bool) -> ControlResult<String> {
     let sockets = topic == Some("socket");
     let files = topic == Some("fs");
     let processes = topic == Some("process");
+    let net = matches!(topic, Some("net" | "net.route" | "net.interface"));
+    let routes = topic == Some("net.route");
     let mut methods = Vec::new();
     for method in Method::ALL {
         let op = method.spec();
-        if topic.is_none()
-            || op
-                .method
-                .split_once('.')
-                .is_some_and(|(group, _)| Some(group) == topic)
-        {
+        if topic.is_none_or(|group| {
+            op.method
+                .strip_prefix(group)
+                .is_some_and(|tail| tail.starts_with('.'))
+        }) {
             methods.push(Listing {
                 method: op.method,
                 description: op.description,
@@ -457,7 +517,11 @@ fn overview(topic: Option<&str>, json: bool) -> ControlResult<String> {
             });
         }
     }
-    let summary = if processes {
+    let summary = if routes {
+        ROUTES
+    } else if net {
+        NETWORK
+    } else if processes {
         PROCESSES
     } else if sockets {
         SOCKETS
@@ -468,7 +532,11 @@ fn overview(topic: Option<&str>, json: bool) -> ControlResult<String> {
     } else {
         "Use kakuji run --control stdio: --idle to start Linux without an image or main command. Control a guest over a Unix socket, loopback TCP or dedicated stdin and stdout pipes. Send one JSON-RPC 2.0 object per line. Use hello to select CBOR. HTTP requires an explicit HTTP endpoint."
     };
-    let next = if processes {
+    let next = if routes {
+        "kakuji control spec net route get"
+    } else if net {
+        "kakuji control spec net interface list"
+    } else if processes {
         "kakuji control spec process list"
     } else if sockets {
         "kakuji control spec socket connect"
@@ -487,11 +555,17 @@ fn overview(topic: Option<&str>, json: bool) -> ControlResult<String> {
         if events {
             body["events"] = serde_json::json!(EVENT_NAMES);
         } else if topic.is_none() {
-            body["topics"] = serde_json::json!({"socket":"kakuji control spec socket","process":"kakuji control spec process","fs":"kakuji control spec fs", "events":"kakuji control spec events", "http":"kakuji control spec http"});
+            body["topics"] = serde_json::json!({"socket":"kakuji control spec socket","process":"kakuji control spec process","net":"kakuji control spec net","fs":"kakuji control spec fs", "events":"kakuji control spec events", "http":"kakuji control spec http"});
         }
         return Ok(serde_json::to_string_pretty(&body)? + "\n");
     }
-    let mut text = String::from(if processes {
+    let mut text = String::from(if routes {
+        "Kakuji control routes\n"
+    } else if topic == Some("net.interface") {
+        "Kakuji control interfaces\n"
+    } else if net {
+        "Kakuji control networking\n"
+    } else if processes {
         "Kakuji control processes\n"
     } else if sockets {
         "Kakuji control sockets\n"
@@ -525,8 +599,11 @@ fn overview(topic: Option<&str>, json: bool) -> ControlResult<String> {
         writeln!(text, "  kakuji control spec socket")?;
         writeln!(text, "  kakuji control spec fs")?;
         writeln!(text, "  kakuji control spec process")?;
+        writeln!(text, "  kakuji control spec net")?;
         writeln!(text, "  kakuji control spec events")?;
         writeln!(text, "  kakuji control spec http")?;
+    } else if topic == Some("net") {
+        writeln!(text, "  kakuji control spec net route")?;
     }
     writeln!(
         text,
@@ -564,6 +641,8 @@ impl Method {
             Self::OpenFile | Self::Close | Self::Seek | Self::Fsync => &[HANDLES],
             Self::Sync => &[EMPTY_PARAMS],
             Self::ProcessList | Self::ProcessInspect | Self::ProcessSignal => &[PROCESSES],
+            Self::NetInterfaceList => &[NETWORK],
+            Self::NetRouteGet | Self::NetRouteList => &[NETWORK, ROUTES],
             Self::Shutdown => &[IDLE, EMPTY_PARAMS],
             Self::Inspect => &[FRAMING, EMPTY_PARAMS],
             Self::Subscribe | Self::Unsubscribe => &[FRAMING, EMPTY_PARAMS, EVENTS],
@@ -610,6 +689,9 @@ pub(crate) fn spec(path: &[String], all: bool, json: bool) -> ControlResult<Stri
         return overview(Some("events"), json);
     }
     let name = path.join(".");
+    if matches!(name.as_str(), "net" | "net.interface" | "net.route") {
+        return overview(Some(&name), json);
+    }
     let operation = if all {
         None
     } else {

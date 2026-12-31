@@ -28,6 +28,7 @@ mod framed;
 mod layer;
 #[path = "../../../src/guest/layer.rs"]
 mod layer_format;
+mod links;
 mod outbound;
 mod ports;
 #[path = "../../../src/control/bridge/protocol.rs"]
@@ -71,6 +72,11 @@ fn prepare(status: &mut File, input: Option<&File>) -> io::Result<u8> {
     loopback::bring_up()?;
     for dir in ["/lower", "/changes", "/merged", "/sys"] {
         fs::create_dir(dir)?;
+    }
+    match fs::read("/network-links") {
+        Ok(bytes) => links::configure(&bytes)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
     let ports = if std::path::Path::new("/ports").try_exists()? {
         let stream = device("/dev/vport0p6", true, true)?;
@@ -241,13 +247,19 @@ fn launch(gui: bool) -> io::Result<u8> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e),
     };
-    let outbound = std::path::Path::new("/resolver").try_exists()?;
-    let persistent = outbound
+    let resolver = match fs::read("/resolver") {
+        Ok(bytes) => Some(std::net::Ipv4Addr::from(
+            <[u8; 4]>::try_from(bytes).map_err(|_| invalid())?,
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let persistent = resolver.is_some()
         && (std::path::Path::new("/in-place").try_exists()?
             || std::path::Path::new("/persistent").try_exists()?);
     enter_root()?;
-    if outbound {
-        outbound::install_resolver(persistent)?;
+    if let Some(server) = resolver {
+        outbound::install_resolver(persistent, server)?;
     }
     // Anchor later inspection in the kernel's own procfs before mounting
     // shares. Only inspect requests read from it, under the guest identity.

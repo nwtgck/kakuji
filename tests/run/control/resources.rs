@@ -9,6 +9,9 @@ use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+#[path = "network_links.rs"]
+mod network_links;
+
 struct Client {
     guest: Guest,
     tx: UnixStream,
@@ -298,6 +301,106 @@ fn an_unlinked_file_stays_open_until_close() -> anyhow::Result<()> {
         c.call("fs.read", json!({"handle":h}))?["error"]["code"],
         -32001
     );
+    c.shutdown()
+}
+
+#[test]
+fn guest_network_queries_work_without_an_image() -> anyhow::Result<()> {
+    let mut c = Client::start(runner().args(["--control", "stdio:", "--idle"]))?;
+    let interfaces = c.result("net.interface.list", json!({}))?;
+    let lo = interfaces["interfaces"]
+        .as_array()
+        .context("Missing interfaces")?
+        .iter()
+        .find(|i| i["name"] == "lo")
+        .context("Missing loopback")?;
+    assert_eq!(lo["up"], true);
+    assert_eq!(lo["carrier"], true);
+    assert_eq!(lo["ipv4_forwarding"], false);
+    assert_eq!(lo["link_address"], "00:00:00:00:00:00");
+    assert!(lo["stats"]["rx_packets"].is_u64());
+    let routes = c.result("net.route.list", json!({}))?;
+    let routes = routes["routes"].as_array().context("Missing routes")?;
+    for (dest, bits, prefix, proto) in [("127.0.0.1", 32, 8, 1), ("::1", 128, 128, 58)] {
+        assert!(
+            lo["addresses"]
+                .as_array()
+                .context("Missing addresses")?
+                .contains(&json!(format!("{dest}/{prefix}")))
+        );
+        let cidr = format!("{dest}/{bits}");
+        assert!(
+            routes
+                .iter()
+                .any(|route| route["destination"] == cidr && route["oif"] == lo["ifindex"])
+        );
+        let reply = c.result(
+            "net.route.get",
+            json!({"destination":dest, "source":dest, "ipproto":proto}),
+        )?;
+        assert_eq!(reply["errno"], 0, "{reply}");
+        assert_eq!(reply["route"]["oif_name"], "lo");
+        assert_eq!(reply["route"]["destination"], cidr);
+    }
+    let errors = [
+        (json!({"destination":"127.0.0.1","iif":"missing0"}), 19),
+        (json!({"destination":"127.0.0.1","ipproto":255}), 95),
+        (json!({"destination":"192.0.2.1"}), 101),
+    ];
+    for (params, errno) in errors {
+        assert_eq!(c.result("net.route.get", params)?, json!({"errno":errno}));
+    }
+    assert_eq!(
+        c.result("net.route.get", json!({"destination":"127.0.0.1"}))?["errno"],
+        0
+    );
+    c.shutdown()
+}
+
+#[test]
+fn route_lookup_follows_guest_link_changes() -> anyhow::Result<()> {
+    let mut c = Client::start(
+        runner()
+            .args(["--control", "stdio:", "--idle"])
+            .arg(images::custom::debian_tools()?),
+    )?;
+    let params = json!({"destination":"192.0.2.1","source":"192.0.2.2","iif":"lan0","ipproto":6});
+    assert_eq!(
+        c.result("net.route.get", params.clone())?,
+        json!({"errno":19})
+    );
+    let script = "ip link add lan0 type veth peer name lan1
+        ip address add 192.0.2.1/30 dev lan0
+        ip link set lan0 up
+        ip link set lan1 up
+        echo 1 > /proc/sys/net/ipv4/conf/lan0/forwarding
+        ip -json route get 192.0.2.1 from 192.0.2.2 iif lan0 ipproto 6";
+    let expected: Value =
+        serde_json::from_slice(&c.stream("exec", json!({"argv":["sh","-ec",script]}))?)?;
+    let reply = c.result("net.route.get", params.clone())?;
+    assert_eq!(reply["errno"], 0, "{reply}");
+    assert_eq!(reply["route"]["oif_name"], expected[0]["dev"]);
+    let interfaces = c.result("net.interface.list", json!({}))?;
+    let interfaces = interfaces["interfaces"]
+        .as_array()
+        .context("Missing interface list")?;
+    let lan0 = interfaces
+        .iter()
+        .find(|i| i["name"] == "lan0")
+        .context("Missing lan0")?;
+    let lan1 = interfaces
+        .iter()
+        .find(|i| i["name"] == "lan1")
+        .context("Missing lan1")?;
+    assert_eq!(lan0["ipv4_forwarding"], true);
+    assert_eq!(lan1["ipv4_forwarding"], false);
+    assert!(
+        lan0["addresses"]
+            .as_array()
+            .is_some_and(|a| a.contains(&json!("192.0.2.1/30")))
+    );
+    c.stream("exec", json!({"argv":["ip","link","del","lan0"]}))?;
+    assert_eq!(c.result("net.route.get", params)?, json!({"errno":19}));
     c.shutdown()
 }
 

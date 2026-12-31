@@ -66,6 +66,13 @@ impl HostOperation {
     pub const ENVIRONMENT_FILE: Self = Kakuji.operation("environment.file");
     pub const EVENT_LOG_STDERR: Self = Kakuji.operation("event_log.stderr");
     pub const IMAGE_NONE: Self = Kakuji.operation("image.none");
+    pub const LINK_BIND: Self = Kakuji.operation("network_link.bind");
+    pub const LINK_CONNECT: Self = Kakuji.operation("network_link.connect");
+    pub const LINK_FD: Self = Kakuji.operation("network_link.inherit");
+    pub const LINK_PIPE: Self = Kakuji.operation("network_link.pipe");
+    pub const LINK_STDIO: Self = Kakuji.operation("network_link.stdio");
+    pub const LINK_LISTEN: Self = Kakuji.operation("network_link.listen");
+    pub const LINK_RESOLVE: Self = Kakuji.operation("network_link.resolve");
     pub const REGISTRY_DELIVERY: Self = Kakuji.operation("registry.delivery");
     pub const REGISTRY_PULL: Self = Kakuji.operation("registry.pull");
     pub const SESSION_DIRECTORY: Self = Kakuji.operation("session.directory");

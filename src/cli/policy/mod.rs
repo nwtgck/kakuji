@@ -9,6 +9,8 @@ mod endpoints;
 #[cfg(unix)]
 mod images;
 mod launch;
+#[cfg(unix)]
+mod links;
 mod operations;
 mod prepare;
 mod report;
@@ -55,7 +57,7 @@ pub(super) trait CliCommand: Sized {
         input: Self::Input,
     ) -> CliResult<ExitCode>;
 
-    /// Protect a binary or control stream if validation fails before execute.
+    /// Protect a binary or protocol stream if validation fails before execute.
     #[cfg(unix)]
     fn stdout_on_error(&self) -> ErrorStdout {
         ErrorStdout::Ordinary
@@ -65,7 +67,7 @@ pub(super) trait CliCommand: Sized {
 #[cfg(unix)]
 pub(super) enum ErrorStdout {
     Ordinary,
-    Control,
+    Protocol,
     PreparedImage,
 }
 

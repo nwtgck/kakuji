@@ -111,14 +111,15 @@ struct Transfer {
 impl Transfer {
     // Called only after a sparse RAM fault has been ruled out. The device
     // bus accepts naturally aligned, single-register accesses up to 32 bits.
-    fn decode(esr: u64, address: u64) -> Option<Self> {
+    fn decode(esr: u64, address: u64, links: usize) -> Option<Self> {
         const ISV: u64 = 1 << 24;
         const INVALID: u64 = (1 << 10) | (1 << 8) | (1 << 7); // FnV, CM, S1PTW
         let bytes = 1usize << (esr >> 22 & 3);
         if esr & (ISV | INVALID) != ISV
             || bytes > 4
             || !address.is_multiple_of(bytes as u64)
-            || !matches!(address, 0x0900_0000..=0x0900_0fff | 0x0a00_0000..=0x0a00_5fff)
+            || (!(0x0900_0000..=0x0900_0fff).contains(&address)
+                && !crate::machine::virtio_address(address, links))
         {
             return None;
         }

@@ -592,3 +592,42 @@ fn duplicate_and_non_text_fields_do_not_consume_the_next_item() -> anyhow::Resul
     }
     Ok(())
 }
+
+#[test]
+fn routing_queries_use_numeric_addresses_and_guest_interface_names() -> anyhow::Result<()> {
+    let request = |params: serde_json::Value| {
+        json(
+            &serde_json::json!({
+                "jsonrpc":"2.0", "id":4, "method":"net.route.get", "params":params
+            })
+            .to_string(),
+        )
+    };
+    for params in [
+        serde_json::json!({"destination":"localhost"}),
+        serde_json::json!({"destination":"127.0.0.1:8080"}),
+        serde_json::json!({"destination":"::1","source":"127.0.0.1"}),
+        serde_json::json!({"destination":"::1","iif":"0123456789abcdef"}),
+        serde_json::json!({"destination":"::1","iif":""}),
+        serde_json::json!({"destination":"::1","iif":{"base64":"AA=="}}),
+        serde_json::json!({"destination":"::1","ipproto":0}),
+        serde_json::json!({"destination":"::1","ipproto":256}),
+        serde_json::json!({"destination":"::1","host":true}),
+    ] {
+        assert!(request(params).is_err());
+    }
+    let input = request(serde_json::json!({"destination":"::1","iif":{"base64":"/w=="}}))?;
+    let output = json(
+        r#"{"jsonrpc":"2.0","id":4,"result":{"errno":0,"interfaces":[{"name":{"base64":"/w=="},"ifindex":1,"up":true,"carrier":false,"mtu":1500,"addresses":[]}]}}"#,
+    )?;
+    for msg in [input, output] {
+        for format in [Format::Json, Format::Cbor] {
+            let encoded = encode(format, msg.clone())?;
+            if format == Format::Cbor {
+                assert!(encoded.windows(2).any(|w| w == [0x41, 0xff]));
+            }
+            assert_eq!(one(format, &encoded)?, msg);
+        }
+    }
+    Ok(())
+}

@@ -1,10 +1,11 @@
 mod input;
+mod links;
 use super::policy::{
     CliCommand, CommandRequest, ErrorStdout, ExecutionPermit,
     commands::{MainStreamHostPolicy, RunHostPolicy, RunImageHostPolicy},
 };
-use super::shared::named_image::PullPolicy;
 use super::shared::resources::{CpuArgs, parse_disk};
+use super::shared::{endpoint, named_image::PullPolicy};
 use super::{CliError, CliResult};
 use crate::control::Endpoint;
 use crate::host::gui::display::{DisplayDensity, DisplayOptions, DisplaySize};
@@ -66,6 +67,7 @@ fn cpu_mode(host_policy: AccelerationHostPolicy, guest_kvm: bool) -> process::Cp
 }
 
 #[derive(Args)]
+#[group(id = "direct_network")]
 struct NetworkArgs {
     /// Allow outbound TCP and UDP to a hostname, IPv4 address, CIDR, or ** for all destinations. Append :PORT to restrict the port. Use *.example.com for one level and **.example.com for any depth. Patch releases may add more protocols.
     #[arg(long = "allow-net", value_name = "DESTINATION")]
@@ -112,7 +114,7 @@ impl NetworkArgs {
 
 #[derive(Args)]
 #[command(
-    after_help = "With --control stdio: the controller owns stdin and stdout. A main command uses stream 0 without a terminal. With --idle there is no stream 0."
+    after_help = links::RUN_HELP
 )]
 pub(super) struct RunArgs {
     /// Interpret SOURCE as an image name. The registry defaults to Docker Hub. Reuse images from pull and container pull.
@@ -152,9 +154,9 @@ pub(super) struct RunArgs {
     /// Write directly to an existing raw ext4 or Btrfs SOURCE. This modifies the original file.
     #[arg(long = "in-place", requires = "image_source", conflicts_with_all = ["use_named_image", "guest_disk_bytes", "writable_layer_fs", "disk_file_path"])]
     write_image_in_place: bool,
-    /// Accept guest commands at a Unix path, loopback PORT or IP:PORT, stdio:, http://IP:PORT or http+unix:PATH.
+    /// Accept guest commands at a Unix path, Linux @NAME, loopback PORT or IP:PORT, stdio:, http://IP:PORT or http+unix:PATH.
     /// Anyone who can connect can run commands and access shared files.
-    #[arg(long = "control", value_name = "ENDPOINT")]
+    #[arg(long = "control", value_name = "ENDPOINT", value_parser = endpoint::control())]
     control_endpoint: Option<Endpoint>,
     /// Wait for control requests without a main command. Omit SOURCE for an empty guest.
     #[arg(long = "idle", requires = "control_endpoint", conflicts_with_all = ["guest_argv", "force_tty"])]
@@ -205,6 +207,8 @@ pub(super) struct RunArgs {
     #[command(flatten)]
     network_args: NetworkArgs,
     #[command(flatten)]
+    link_args: links::LinkArgs,
+    #[command(flatten)]
     mount_args: super::shared::mount::MountArgs,
     /// Docker tar (plain, gzip or zstd), prepared image, raw ext4 or Btrfs filesystem, or image name with --image. Required unless --idle is set.
     #[arg(value_name = "SOURCE", required_unless_present = "start_idle")]
@@ -240,8 +244,8 @@ impl CliCommand for RunArgs {
     type Input = RunInput;
 
     fn stdout_on_error(&self) -> ErrorStdout {
-        if matches!(self.control_endpoint, Some(Endpoint::Stdio)) {
-            ErrorStdout::Control
+        if matches!(self.control_endpoint, Some(Endpoint::Stdio)) || self.link_args.uses_stdio() {
+            ErrorStdout::Protocol
         } else {
             ErrorStdout::Ordinary
         }
@@ -269,6 +273,7 @@ impl CliCommand for RunArgs {
             event_log_path,
             profile_path,
             network_args,
+            link_args,
             mount_args,
             image_source,
             guest_argv,
@@ -277,6 +282,11 @@ impl CliCommand for RunArgs {
         crate::diagnostic::ensure!(
             !stdio || !force_tty,
             "Use a separate control socket with --tty"
+        );
+        let link_stdio = link_args.uses_stdio();
+        crate::diagnostic::ensure!(
+            !link_stdio || (!stdio && !force_tty),
+            "A stdio: network link cannot share standard streams with --control stdio: or --tty"
         );
         let storage_host_policy = StorageHostPolicy::new(
             guest_disk_bytes,
@@ -287,6 +297,8 @@ impl CliCommand for RunArgs {
             profile_path,
         )?;
         let network_host_policy = network_args.host_policy()?;
+        let (links_host_policy, link_options) =
+            link_args.build_host_policy_and_input(&network_host_policy)?;
         let gui_host_policy = gui_bind_address
             .map(|address| GuiListenerHostPolicy::Http(address.bind_address()))
             .or(vnc_bind_address.map(|address| GuiListenerHostPolicy::Vnc {
@@ -308,6 +320,8 @@ impl CliCommand for RunArgs {
             MainStreamHostPolicy::Idle
         } else if stdio {
             MainStreamHostPolicy::ControlStream
+        } else if link_stdio {
+            MainStreamHostPolicy::NetworkStream
         } else {
             MainStreamHostPolicy::Attached(StdioHostPolicy::auto(force_tty, disable_tty))
         };
@@ -323,12 +337,14 @@ impl CliCommand for RunArgs {
                 storage: storage_host_policy,
                 shares: shares_host_policy,
                 network: network_host_policy,
+                links: links_host_policy,
             },
             input: RunInput {
                 command: guest_argv,
                 display: DisplayOptions::new(display_size, display_density),
                 guest_kvm: cpu_args.provide_guest_kvm,
                 minimal_devices: cpu_args.use_minimal_devices,
+                links: link_options,
             },
         })
     }
@@ -348,6 +364,24 @@ impl CliCommand for RunArgs {
             Some(endpoint) => Some(crate::control::Config::Socket(endpoint)),
             None => None,
         };
+        let links = host_policy
+            .links
+            .map(|links_host_policy| {
+                let stdio = if links_host_policy.uses_stdio() {
+                    let output = crate::cli::output::reserve_stdout()?;
+                    let input = crate::cli::output::reserve_stdin()?;
+                    Some((input, output))
+                } else {
+                    None
+                };
+                let control_stdio = match &control {
+                    Some(crate::control::Config::Stdio { input, output }) => Some([input, output]),
+                    _ => None,
+                };
+                crate::host::link::inherited::reserve(links_host_policy, stdio, control_stdio)
+                    .map(|reserved| (reserved, input.links))
+            })
+            .transpose()?;
         // Consume a password pipe before any helpers or registry requests.
         // Opening the listener still waits until the input image is validated.
         let gui = host_policy
@@ -369,7 +403,9 @@ impl CliCommand for RunArgs {
                 crate::host::terminal::use_tty(&stdio_host_policy)?,
                 stdio_host_policy.stdin,
             ),
-            MainStreamHostPolicy::ControlStream => (false, false, false),
+            MainStreamHostPolicy::ControlStream | MainStreamHostPolicy::NetworkStream => {
+                (false, false, false)
+            }
             MainStreamHostPolicy::Idle => (true, false, false),
         };
         let image = match host_policy.image {
@@ -398,6 +434,7 @@ impl CliCommand for RunArgs {
                 storage,
                 gui,
                 network_host_policy: host_policy.network,
+                links,
             },
         )
         .map(ExitCode::from)

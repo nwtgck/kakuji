@@ -782,6 +782,7 @@ fn unverified_boot_cannot_reach_virtio_devices() -> anyhow::Result<()> {
         0x0a00_3000,
         0x0a00_4000,
         0x0a00_5000,
+        0x0a00_6000,
     ] {
         let mut channel = tempfile::tempfile()?;
         let config = br#"{"Cmd":["sh"]}"#;
@@ -790,6 +791,24 @@ fn unverified_boot_cannot_reach_virtio_devices() -> anyhow::Result<()> {
         // A complete launch configuration followed by a missing root tree.
         channel.rewind()?;
         let mut guest = cpu();
+        if address == 0x0a00_6000 {
+            assert!(matches!(
+                guest.device(address, 4, None),
+                Err(Stop::Device(_))
+            ));
+            let (worker, _peer) = std::os::unix::net::UnixStream::pair()?;
+            let worker = std::os::fd::OwnedFd::from(worker);
+            guest.links = crate::machine::net::devices(vec![crate::host::link::GuestNic {
+                mac: [2; 6],
+                mtu: 1500,
+                channel: worker.into(),
+            }])?;
+            assert_eq!(guest.device(address + 8, 4, None).unwrap(), 1);
+            assert!(matches!(
+                guest.device(address + 4096, 4, None),
+                Err(Stop::Device(_))
+            ));
+        }
         guest.pending = Some((Stream::start(channel, tempfile::tempfile()?, None)?.1, None));
         assert!(matches!(
             guest.device(address, 4, None),

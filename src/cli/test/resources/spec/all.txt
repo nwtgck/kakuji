@@ -18,9 +18,13 @@ On direct connections fs.open keeps a Linux file open in the guest, using one co
 
 Use guest Linux PIDs from process.list or inspect. PIDs can be reused. The guest user must have permission for each operation. Check result.errno for the guest Linux error number or 0 on success.
 
+Query the guest's initial network namespace on demand, including with --idle and no image. Check result.errno for 0 or a guest Linux error. Interface names use the same encoding as exec arguments. Lists take no parameters. A snapshot can cover up to 128 interfaces, 512 addresses and 512 routes. Oversized snapshots return an error without partial results.
+
+Routes include destination (IP/prefix), table, metric and Linux type, protocol and scope numbers. Optional fields are gateway, prefsrc (preferred source), oif (output interface index) and oif_name. A lookup queries Linux routing only. It does not resolve names, test connectivity or check firewall or host permissions.
+
 The two fs.write examples are alternatives. Each writes the bytes 00 ff. With path, wait for result.stream, send data on stdin, then send eof. Wait for fs.done and check params.errno. If the server discards a malformed data notification, fs.done can still report errno 0 for an empty or incomplete file. Read the file back to verify its contents. New files start with mode 0600. Cancellation or an error can leave a partial file. With a handle from fs.open, include data in the fs.write request itself and check result.errno and result.count. A short write requires another request for the remaining bytes.
 
-For direct control use a Unix socket path, unix:PATH, a loopback IP and port, or tcp:IP:PORT. A port alone selects 127.0.0.1. Anyone able to connect can run guest commands and access shared files.
+For direct control use a Unix socket path, unix:PATH, a loopback IP and port, or tcp:IP:PORT. PORT and tcp:PORT select 127.0.0.1. On Linux, @NAME and unix:@NAME are abstract sockets without file permissions. Both ends must use the same host account. Use ./@NAME for a file. Anyone able to connect can run guest commands and access shared files.
 
 With run --control stdio: the controller uses stdin and stdout. Send a JSON request or notification first to enable output. When a main command is present, stream 0 carries its data without a terminal. Closing the input pipe ends input on all streams. Read until exit for a main command or EOF for an idle guest. Socket endpoints keep the main command on its original streams.
 
@@ -63,6 +67,8 @@ POST /exec/{stream}/stdin sends one application/octet-stream body when stdin was
 Use POST /fs/METHOD for all path operations except fs.open. Streams end in fs.done or failed. Upload fs.write input via /exec/{stream}/stdin. File handles and socket methods require a direct connection. POST /fs/sync, /machine/shutdown, /process/list, /process/inspect and /process/signal return a single response.
 
 POST /inspect takes {} and returns one snapshot. POST /events/subscribe takes {} or a list of event names in the events field and streams the subscription result and event notifications.
+
+POST /net/interface/list and /net/route/list take {}. POST /net/route/get takes the parameters of net.route.get. Each returns one response.
 
 After sending the complete request, you may close the write side and keep reading the response. Closing the connection ends the subscription or execution once detected. An idle TCP connection can take time to detect. Use POST /exec/{stream}/cancel for prompt cancellation.
 
@@ -414,6 +420,37 @@ process.signal (client request)
     {"id":1,"jsonrpc":"2.0","method":"process.signal","params":{"pid":42,"signal":15}}
   Server
     {"id":1,"jsonrpc":"2.0","result":{"errno":0}}
+
+net.interface.list (client request)
+  List guest interfaces, addresses and available counters.
+  result.errno  Zero on success, otherwise the guest Linux errno.
+  result.interfaces (optional)  Each entry has ifindex, name, mtu, up (IFF_UP), carrier (IFLA_CARRIER) and addresses (IP/prefix strings). Carrier can be true on a down interface. Neither flag confirms VPN readiness. When available, ipv4_forwarding is a boolean indicating whether Linux enables forwarding of IPv4 packets received on this interface. Routes and firewall rules still apply. Optional link_address is IFLA_ADDRESS in colon-separated hex (a MAC address on Ethernet). Optional stats has rx_packets, tx_packets, rx_bytes and tx_bytes.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"net.interface.list","params":{}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"errno":0,"interfaces":[{"addresses":["127.0.0.1/8","::1/128"],"carrier":true,"ifindex":1,"ipv4_forwarding":false,"link_address":"00:00:00:00:00:00","mtu":65536,"name":"lo","stats":{"rx_bytes":0,"rx_packets":0,"tx_bytes":0,"tx_packets":0},"up":true}]}}
+
+net.route.list (client request)
+  List IPv4 and IPv6 routes in the guest.
+  result.errno  Zero on success, otherwise the guest Linux errno.
+  result.routes (optional)  Up to 512 route summaries across all guest tables. Multipath details are omitted.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"net.route.list","params":{}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"errno":0,"routes":[{"destination":"127.0.0.1/32","metric":0,"oif":1,"oif_name":"lo","prefsrc":"127.0.0.1","protocol":2,"scope":254,"table":255,"type":2}]}}
+
+net.route.get (client request)
+  Ask guest Linux which route it would use for a numeric destination.
+  params.destination  Numeric IPv4 or IPv6 address, without a port, prefix length or zone.
+  params.source (optional)  Numeric source IP in the same address family as destination.
+  params.iif (optional)  Guest input interface name for a forwarded packet. Use 1 to 15 bytes without NUL, encoded like an exec argument.
+  params.ipproto (optional)  IP protocol number from 1 to 255. Linux supports TCP (6), UDP (17), IPv4 ICMP (1) and ICMPv6 (58). Unsupported protocols return a guest errno. Omit for the Linux default.
+  result.errno  Zero on success, otherwise the guest Linux errno.
+  result.route (optional)  The route resolved by Linux for the supplied packet fields.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"net.route.get","params":{"destination":"127.0.0.1","ipproto":6}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"errno":0,"route":{"destination":"127.0.0.1/32","metric":0,"oif":1,"oif_name":"lo","prefsrc":"127.0.0.1","protocol":0,"scope":0,"table":254,"type":2}}}
 
 socket.connect (client request)
   Connect from the guest to a stream server.

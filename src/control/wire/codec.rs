@@ -8,7 +8,7 @@ use super::cbor::{self, Decoder, Value};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 
-use super::super::bridge::{CHUNK, MAX_ARGS, Snapshot};
+use super::super::bridge::{CHUNK, MAX_ARGS, NetworkQuery, Snapshot};
 use super::SocketAction;
 use super::schema::*;
 use super::{ExecOptions, FileAction, Format, MAX_FRAME, MAX_ID, Message, RequestError, Size};
@@ -124,6 +124,7 @@ macro_rules! replies {
 replies! {
     SocketReady, Started, ShuttingDown, Subscription, Snapshot, Selected,
     Status, Opened, ReadResult, WriteResult, Position, ProcessDetails, ProcessTable,
+    NetInterfaces, NetRoutes, NetRoute,
 }
 
 type Outgoing = Frame<Params, Reply, Fault>;
@@ -384,6 +385,8 @@ impl Frame {
                         | Method::Inspect
                         | Method::Sync
                         | Method::ProcessList
+                        | Method::NetInterfaceList
+                        | Method::NetRouteList
                         | Method::Shutdown,
                         None,
                     ) => Value::Map(Vec::new()),
@@ -488,6 +491,9 @@ pub(in crate::control) fn http_call(
         "/fs/truncate" => Method::Truncate,
         "/fs/sync" => Method::Sync,
         "/process/list" => Method::ProcessList,
+        "/net/interface/list" => Method::NetInterfaceList,
+        "/net/route/list" => Method::NetRouteList,
+        "/net/route/get" => Method::NetRouteGet,
         "/process/inspect" => Method::ProcessInspect,
         "/process/signal" => Method::ProcessSignal,
         "/machine/shutdown" => Method::Shutdown,
@@ -785,6 +791,45 @@ fn decode_call(
         Method::ProcessList => {
             let ProcessList {} = params.deserialized()?;
             resource(Resource::ProcessList)?
+        }
+        Method::NetInterfaceList => {
+            let NetInterfaceList {} = params.deserialized()?;
+            resource(Resource::Network(NetworkQuery::Interfaces))?
+        }
+        Method::NetRouteList => {
+            let NetRouteList {} = params.deserialized()?;
+            resource(Resource::Network(NetworkQuery::Routes))?
+        }
+        Method::NetRouteGet => {
+            let NetRouteGet {
+                destination,
+                source,
+                iif,
+                ipproto,
+            } = params.deserialized()?;
+            let Ok(destination) = destination.parse::<std::net::IpAddr>() else {
+                bail!("Expected a numeric guest destination IP");
+            };
+            let Ok(source) = source.map(|s| s.parse::<std::net::IpAddr>()).transpose() else {
+                bail!("Expected a numeric guest source IP");
+            };
+            ensure!(
+                source.is_none_or(|ip| ip.is_ipv4() == destination.is_ipv4()),
+                "Route source and destination must have the same address family"
+            );
+            let iif = iif.map(|value| arg(format, value)).transpose()?;
+            ensure!(
+                iif.as_ref()
+                    .is_none_or(|name| (1..=15).contains(&name.len()) && !name.contains(&0)),
+                "Invalid input interface name"
+            );
+            ensure!(ipproto != Some(0), "Expected ipproto from 1 to 255");
+            resource(Resource::Network(NetworkQuery::Route {
+                destination,
+                source,
+                iif,
+                ipproto,
+            }))?
         }
         Method::ProcessInspect => {
             let ProcessInspect { pid } = params.deserialized()?;

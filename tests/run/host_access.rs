@@ -750,3 +750,120 @@ fn run_image_policy_in_text_and_json() -> anyhow::Result<()> {
     assert_eq!(json_report(&args)?, expected);
     Ok(())
 }
+
+#[test]
+fn network_provider_contact_is_separate_from_the_guest_egress_policy() -> anyhow::Result<()> {
+    let args = [
+        "run",
+        "--net-from",
+        "peer.invalid:1234",
+        "--provide-net",
+        "0.0.0.0:8080",
+        "--provide-net-uplink",
+        "wan0",
+        "--provide-net-forward-with-nat",
+        "missing.tar",
+    ];
+    let report = json_report(&args)?;
+    let connect = entries(&report, "network_link.connect").next().unwrap();
+    assert_eq!(connect["subject"], "kakuji");
+    assert_eq!(
+        connect["target"],
+        json!({"transport":"tcp","host":"peer.invalid","port":1234})
+    );
+    assert_eq!(entries(&report, "network_link.resolve").count(), 1);
+    assert_eq!(
+        entries(&report, "network_link.listen").next().unwrap()["target"]["bind"],
+        "0.0.0.0:8080"
+    );
+    assert_eq!(entries(&report, "network.resolve").count(), 0);
+    assert_eq!(
+        entries(&report, "network.outbound").next().unwrap()["target"],
+        json!({"default":"deny","protocols":[],"via_provider":true})
+    );
+    let text = preview("--show-policy", &args)?;
+    assert!(text.contains("No direct outbound TCP or UDP via this host"));
+    assert!(!text.contains("No guest-selected outbound"));
+    Ok(())
+}
+
+#[test]
+fn network_links_preview_pipe_directions_without_touching_descriptors() -> anyhow::Result<()> {
+    let args = [
+        "run",
+        "--net-from-rwpair",
+        "fd:30000",
+        "missing pipe",
+        "--provide-net",
+        "stdio:",
+        "missing.tar",
+    ];
+    let report = json_report(&args)?;
+    let pipes = entries(&report, "network_link.pipe").collect::<Vec<_>>();
+    assert_eq!(pipes[0]["target"]["fd"], 30000);
+    assert_eq!(pipes[0]["target"]["access"], "read");
+    assert_eq!(pipes[1]["target"]["path"], "missing pipe");
+    assert_eq!(pipes[1]["target"]["access"], "write");
+    assert_eq!(entries(&report, "network_link.stdio").count(), 1);
+    assert_eq!(
+        entries(&report, "stdio").next().unwrap()["target"]["stdout"],
+        "host_stderr"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn control_preview_distinguishes_abstract_names_and_paths() -> anyhow::Result<()> {
+    for value in ["@vpn", "unix:@vpn"] {
+        let run = json_report(&["run", "--control", value, "--idle"])?;
+        let listen = &entries(&run, "control.listen").next().unwrap()["target"];
+        assert_eq!(listen["abstract"], "vpn");
+        assert_eq!(listen["same_user"], true);
+        assert!(listen.get("path").is_none() && listen.get("mode").is_none());
+        let exec = json_report(&["exec", value, "missing"])?;
+        assert_eq!(
+            entries(&exec, "control.connect").next().unwrap()["target"]["same_user"],
+            true
+        );
+        assert_eq!(
+            entries(&exec, "control.connect").next().unwrap()["target"]["abstract"],
+            "vpn"
+        );
+    }
+    for (value, path) in [("./@vpn", "./@vpn"), ("http+unix:@vpn", "@vpn")] {
+        let run = json_report(&["run", "--control", value, "--idle"])?;
+        let listen = &entries(&run, "control.listen").next().unwrap()["target"];
+        assert_eq!(listen["path"], path);
+        assert_eq!(listen["mode"], "0600");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn network_pair_never_replaces_or_truncates_a_file() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("input");
+    let target = dir.path().join("source.tar");
+    rustix::fs::mkfifoat(
+        rustix::fs::CWD,
+        &input,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+    )?;
+    fs::write(&target, b"keep")?;
+    // A forgotten second argument can put the image path in WRITE_TO.
+    let result = Command::new(KAKUJI_BIN)
+        .args(["run", "--net-from-rwpair"])
+        .arg(&input)
+        .arg(&target)
+        .arg("missing")
+        .output()?;
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("Expected an existing FIFO"),
+        "{result:?}"
+    );
+    assert_eq!(fs::read(target)?, b"keep");
+    Ok(())
+}

@@ -1,4 +1,5 @@
 use super::super::bridge::ProcessInfo;
+use super::super::bridge::{NetworkQuery, network::NetworkReport};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FileAction {
@@ -40,6 +41,7 @@ pub(crate) enum Resource {
     },
     Sync,
     ProcessList,
+    Network(NetworkQuery),
     ProcessInspect(u32),
     Signal {
         pid: u32,
@@ -65,5 +67,6 @@ pub(crate) enum Outcome {
     Written(u32),
     Position(u64),
     Processes(Vec<ProcessInfo>),
+    Network(NetworkReport),
     Process(String),
 }

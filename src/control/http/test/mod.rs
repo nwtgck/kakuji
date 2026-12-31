@@ -354,3 +354,52 @@ fn rejected_command_returns_its_http_slot_before_adapter_teardown() -> anyhow::R
     drop(adapter);
     Ok(())
 }
+
+#[test]
+fn http_network_inspections_are_single_responses() -> anyhow::Result<()> {
+    use crate::control::bridge::{NetworkQuery, network::NetworkReport};
+    let mut service = Service::new(None);
+    for (path, params, query, report, expected) in [
+        (
+            "/net/interface/list",
+            "{}",
+            NetworkQuery::Interfaces,
+            Ok(NetworkReport::Interfaces(vec![])),
+            serde_json::json!({"errno":0,"interfaces":[]}),
+        ),
+        (
+            "/net/route/list",
+            "{}",
+            NetworkQuery::Routes,
+            Ok(NetworkReport::Routes(vec![])),
+            serde_json::json!({"errno":0,"routes":[]}),
+        ),
+        (
+            "/net/route/get",
+            r#"{"destination":"192.0.2.1"}"#,
+            NetworkQuery::Route {
+                destination: "192.0.2.1".parse()?,
+                source: None,
+                iif: None,
+                ipproto: None,
+            },
+            Err(101),
+            serde_json::json!({"errno":101}),
+        ),
+    ] {
+        let (mut c, mut reader) = request(
+            &mut service,
+            path,
+            "Content-Type: application/json\r\nAccept: application/json",
+            params.as_bytes(),
+        )?;
+        assert_eq!(command(&mut c)?, Command::Network { stream: 7, query });
+        c.event(7, Event::Network { stream: 7, report })?;
+        c.write()?;
+        let head = status(&mut reader)?;
+        assert!(head.starts_with("HTTP/1.1 200 ") && head.contains("application/json"));
+        let body: serde_json::Value = serde_json::from_reader(reader)?;
+        assert_eq!(body["result"], expected);
+    }
+    Ok(())
+}

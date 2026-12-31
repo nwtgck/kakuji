@@ -1,0 +1,30 @@
+net.route.get (client request)
+  Ask guest Linux which route it would use for a numeric destination.
+  params.destination  Numeric IPv4 or IPv6 address, without a port, prefix length or zone.
+  params.source (optional)  Numeric source IP in the same address family as destination.
+  params.iif (optional)  Guest input interface name for a forwarded packet. Use 1 to 15 bytes without NUL, encoded like an exec argument.
+  params.ipproto (optional)  IP protocol number from 1 to 255. Linux supports TCP (6), UDP (17), IPv4 ICMP (1) and ICMPv6 (58). Unsupported protocols return a guest errno. Omit for the Linux default.
+  result.errno  Zero on success, otherwise the guest Linux errno.
+  result.route (optional)  The route resolved by Linux for the supplied packet fields.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"net.route.get","params":{"destination":"127.0.0.1","ipproto":6}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"errno":0,"route":{"destination":"127.0.0.1/32","metric":0,"oif":1,"oif_name":"lo","prefsrc":"127.0.0.1","protocol":0,"scope":0,"table":254,"type":2}}}
+
+This runtime supports up to 16 simultaneous additional commands per guest over direct sockets, HTTP or stdio. Available resources may allow fewer commands. Inspect reads guest Linux state on demand. Event subscriptions report unsupported Linux system calls, outbound network policy denials and selected guest CPU exceptions.
+
+Query the guest's initial network namespace on demand, including with --idle and no image. Check result.errno for 0 or a guest Linux error. Interface names use the same encoding as exec arguments. Lists take no parameters. A snapshot can cover up to 128 interfaces, 512 addresses and 512 routes. Oversized snapshots return an error without partial results.
+
+Routes include destination (IP/prefix), table, metric and Linux type, protocol and scope numbers. Optional fields are gateway, prefsrc (preferred source), oif (output interface index) and oif_name. A lookup queries Linux routing only. It does not resolve names, test connectivity or check firewall or host permissions.
+
+Limits
+  327680 bytes per message including any LF
+  16384 decoded bytes per data notification
+  256 arguments, 49152 bytes total counting 4 extra bytes per argument
+  9007199254740991 maximum ID or stream number
+  32 active executions and pending inspections per connection
+
+Errors
+  error.code  Signed integer error code.
+  error.message  Description of the error.
+  {"error":{"code":-32602,"message":"Invalid arguments"},"id":1,"jsonrpc":"2.0"}

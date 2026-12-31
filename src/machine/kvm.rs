@@ -19,7 +19,9 @@ impl Interpreter {
         self.console = Some(console);
         diagnostics.ready();
         let mut levels = 0;
-        bus.mmio.write_all(b"S").map_err(Stop::Kvm)?;
+        bus.mmio
+            .write_all(&[b'S', self.links.len() as u8])
+            .map_err(Stop::Kvm)?;
         loop {
             let timeout = self.playback_timeout(Duration::from_millis(250));
             let console = self.console.as_mut().expect("attached at boot");
@@ -29,6 +31,7 @@ impl Interpreter {
                 timeout,
                 diagnostics.poll_control(),
                 self.shares.as_ref().and_then(|shares| shares.wake_fd()),
+                &self.links,
                 Some(PollFd::new(&bus.mmio, PollFlags::IN)),
             )?;
             if let Some(shares) = &mut self.shares
@@ -56,14 +59,16 @@ impl Interpreter {
                     _ => return Err(Stop::Kvm(io::ErrorKind::InvalidData.into())),
                 };
                 // The interrupt controller and architected timers belong to
-                // KVM. Only PL011 and the six virtio transports are routed.
-                if !matches!(address, 0x0900_0000..=0x0900_0fff | 0x0a00_0000..=0x0a00_5fff)
+                // KVM. Only PL011 and assigned virtio transports are routed.
+                if (!(0x0900_0000..=0x0900_0fff).contains(&address)
+                    && !crate::machine::virtio_address(address, self.links.len()))
                     || !matches!(count, 1 | 2 | 4)
                 {
                     return Err(Stop::Device(address));
                 }
                 value = self.device(address, count, write)?;
             }
+            self.poll_links()?;
             self.poll_playback()?;
             let current = self.gic.level_lines();
             if current != levels {

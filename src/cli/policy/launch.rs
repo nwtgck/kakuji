@@ -79,7 +79,7 @@ fn protect_stdout(stdout: ErrorStdout) -> CliResult<()> {
     match stdout {
         ErrorStdout::Ordinary => return Ok(()),
         ErrorStdout::PreparedImage => crate::cli::prepare::check_stdout()?,
-        ErrorStdout::Control => (),
+        ErrorStdout::Protocol => (),
     }
     drop(output::reserve_stdout()?);
     Ok(())

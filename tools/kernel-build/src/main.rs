@@ -150,7 +150,7 @@ fn main() -> BuildResult<()> {
     match build {
         GuestBuild::Complete { work, tracing } => {
             build_kernel(&repo, work, tracing, scratch.path(), &artifacts)?;
-            fs::write(artifacts.join("format"), "linux-aarch64-machine-v42\n")?;
+            fs::write(artifacts.join("format"), "linux-aarch64-machine-v43\n")?;
         }
         // Programs alone are never marked as a complete kernel artifact bundle.
         GuestBuild::Programs => {}

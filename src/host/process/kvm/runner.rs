@@ -49,7 +49,7 @@ fn dispatch(link: &mut File, request: IoParams<'_>) -> base::Result<()> {
 
 // An asserted SPI must be able to wake KVM_RUN even if the guest stopped
 // issuing MMIO. Acknowledge line changes before resuming an MMIO exit.
-fn interrupts(vm: Arc<KvmVm>, mut channel: File) -> HostResult<()> {
+fn interrupts(vm: Arc<KvmVm>, mut channel: File, devices: u32) -> HostResult<()> {
     let mut active = 0;
     loop {
         let mut data = [0; 4];
@@ -59,11 +59,7 @@ fn interrupts(vm: Arc<KvmVm>, mut channel: File) -> HostResult<()> {
             Err(err) => return Err(HostError::Io(err)),
         }
         let levels = u32::from_le_bytes(data);
-        // Only the six virtio devices at SPI 16..21 are connected.
-        ensure!(
-            levels & !(0b111111 << 16) == 0,
-            "Invalid KVM interrupt source"
-        );
+        ensure!(levels & !devices == 0, "Invalid KVM interrupt source");
         let mut changed = levels ^ active;
         while changed != 0 {
             let bit = changed.trailing_zeros();
@@ -132,21 +128,25 @@ pub(super) fn run(memory: u64, device: super::Device) -> HostResult<()> {
     let mut mmio = File::from(OwnedFd::from(mmio));
     let (irq, signals) = UnixStream::pair()?;
     let irq = File::from(OwnedFd::from(irq));
-    let _irq = std::thread::Builder::new().spawn(move || {
-        if let Err(e) = interrupts(vm, irq) {
-            eprintln!("kakuji: KVM interrupt delivery: {e}");
-        }
-    })?;
-
     send_files(
         &io::stdin(),
         version,
         &[file.as_fd(), devices.as_fd(), signals.as_fd()],
     )?;
     drop((file, devices, signals));
-    let mut start = [0];
+    let mut start = [0; 2];
     mmio.read_exact(&mut start)?;
-    ensure!(start == *b"S", "Invalid KVM start message");
+    ensure!(
+        start[0] == b'S' && usize::from(start[1]) <= crate::machine::LINK_SLOTS,
+        "Invalid KVM start message"
+    );
+    // SPIs 16..21 are permanent. Only assigned Ethernet slots extend this mask.
+    let mask = ((1u32 << (6 + start[1])) - 1) << 16;
+    let _irq = std::thread::Builder::new().spawn(move || {
+        if let Err(e) = interrupts(vm, irq, mask) {
+            eprintln!("kakuji: KVM interrupt delivery: {e}");
+        }
+    })?;
     let reason = loop {
         match vcpu.run() {
             Ok(VcpuExit::Mmio) => vcpu

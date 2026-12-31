@@ -3,6 +3,20 @@ include!("cpu.rs");
 mod boot;
 mod console;
 #[cfg(unix)]
+mod net;
+
+// The board provides ten opt-in virtio-net slots after the six base devices.
+// A disabled slot is outside this VM's MMIO aperture.
+#[cfg(any(unix, test))]
+const LINK_MMIO: u64 = 0x0a00_6000;
+#[cfg(any(unix, test))]
+pub(crate) const LINK_SLOTS: usize = 10;
+#[cfg(any(unix, test))]
+fn virtio_address(address: u64, links: usize) -> bool {
+    links <= LINK_SLOTS && (0x0a00_0000..LINK_MMIO + links as u64 * 0x1000).contains(&address)
+}
+
+#[cfg(unix)]
 mod shares;
 #[cfg(unix)]
 mod sound;
@@ -186,6 +200,11 @@ fn launch_image(
         boot::HostServices::default(),
     );
     #[cfg(unix)]
+    let (links, network_config) = match files.links {
+        Some(links) => (net::devices(links.interfaces)?, links.config),
+        None => (Box::default(), Vec::new()),
+    };
+    #[cfg(unix)]
     let (console, streams, services, input) = {
         let control = files
             .control
@@ -220,6 +239,7 @@ fn launch_image(
             gui,
             control,
             ports: mappings.unwrap_or_default(),
+            network_config,
             shares: targets,
             stdin: input.as_ref().map(shares::RegularInput::settings),
         };
@@ -242,7 +262,11 @@ fn launch_image(
     let build = |kind| {
         let mut board = boot::board(kind, memory, initrd.len(), files.minimal_devices)?;
         if playback {
-            boot::enable_playback(&mut board)?;
+            boot::enable_virtio(&mut board, 0x0a00_5000)?;
+        }
+        #[cfg(unix)]
+        for index in 0..links.len() {
+            boot::enable_virtio(&mut board, LINK_MMIO + index as u64 * 0x1000)?;
         }
         Ok::<_, MachineError>(board)
     };
@@ -275,7 +299,7 @@ fn launch_image(
     let (mut machine, cpu) = select_hvf(
         files.host_hvf,
         || {
-            aarch64::hvf::create(memory, &initrd, build)
+            aarch64::hvf::create(memory, &initrd, links.len(), build)
                 .map(|(machine, cpu)| (machine, BootCpu::Hvf(cpu)))
         },
         direct,
@@ -283,6 +307,10 @@ fn launch_image(
     #[cfg(not(any(host_kvm, host_hvf)))]
     let (mut machine, cpu) = direct()?;
     drop((launch, initrd));
+    #[cfg(unix)]
+    {
+        machine.links = links;
+    }
     if let Some(writable) = files.writable_disk {
         machine.writable_disk = Some(
             block::Block::writable(writable, files.disks.mode == DiskMode::Persistent)

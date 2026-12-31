@@ -149,6 +149,8 @@ pub(super) struct Interpreter {
     #[cfg(all(unix, not(kakuji_probe)))]
     pub(super) shares: Option<Box<super::shares::Device>>,
     #[cfg(all(unix, not(kakuji_probe)))]
+    pub(super) links: Box<[super::net::Link]>,
+    #[cfg(all(unix, not(kakuji_probe)))]
     pub(super) sound: Option<Box<super::sound::Playback>>,
     #[cfg(all(unix, not(kakuji_probe)))]
     pub(super) pending: Option<(crate::image::Stream, Option<std::fs::File>)>,
@@ -219,6 +221,8 @@ impl Interpreter {
             uart: [0; 64],
             #[cfg(all(unix, not(kakuji_probe)))]
             shares: None,
+            #[cfg(all(unix, not(kakuji_probe)))]
+            links: Box::default(),
             #[cfg(all(unix, not(kakuji_probe)))]
             sound: None,
             #[cfg(all(unix, not(kakuji_probe)))]
@@ -560,7 +564,7 @@ impl Interpreter {
             // Boot may overlap archive extraction. No virtio device can
             // exchange data with the host before all layers are validated.
             #[cfg(unix)]
-            if self.pending.is_some() && matches!(pa, 0x0a00_0000..=0x0a00_5fff) {
+            if self.pending.is_some() && super::virtio_address(pa, self.links.len()) {
                 self.attach_pending()
                     .map_err(|e| Stop::Loading(Box::new(e)))?;
             }
@@ -581,6 +585,15 @@ impl Interpreter {
                     return result;
                 }
                 Ok(super::virtio::empty_slot(pa))
+            }
+            #[cfg(all(unix, not(kakuji_probe)))]
+            super::LINK_MMIO..=0x0a00_ffff => {
+                let index = ((pa - super::LINK_MMIO) / 0x1000) as usize;
+                let link = self.links.get_mut(index).ok_or(Stop::Device(pa))?;
+                let value = link.access(pa, count, write)?;
+                self.gic
+                    .set_line(super::net::FIRST_IRQ + index as u32, link.irq());
+                Ok(value)
             }
             0x0a00_5000..=0x0a00_5fff => {
                 #[cfg(all(unix, not(kakuji_probe)))]
@@ -1146,6 +1159,8 @@ impl Interpreter {
                     #[cfg(unix)]
                     changes,
                     #[cfg(unix)]
+                    &self.links,
+                    #[cfg(unix)]
                     None,
                 )?;
             }
@@ -1161,12 +1176,27 @@ impl Interpreter {
             }
             self.gic.set_line(super::console::IRQ, console.irq());
             #[cfg(unix)]
+            self.poll_links()?;
+            #[cfg(unix)]
             self.poll_playback()?;
             #[cfg(unix)]
             if diagnostics.service_control() && diagnostics.enabled() != OBSERVE {
                 return Ok(None);
             }
         }
+    }
+
+    #[cfg(unix)]
+    fn poll_links(&mut self) -> Result<(), Stop> {
+        for (index, link) in self.links.iter_mut().enumerate() {
+            link.poll(&mut super::virtio::Memory {
+                base: RAM,
+                data: &mut self.bytes,
+            })?;
+            self.gic
+                .set_line(super::net::FIRST_IRQ + index as u32, link.irq());
+        }
+        Ok(())
     }
 
     #[cfg(unix)]

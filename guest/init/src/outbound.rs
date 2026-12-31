@@ -1,6 +1,6 @@
 //! Guest-local transparent TCP/UDP relay and DNS aliases. This configures Linux
 //! for ordinary unmodified applications, not the host's security boundary.
-mod netlink;
+pub(crate) mod netlink;
 mod queue;
 mod redirect;
 mod routes;
@@ -26,11 +26,15 @@ pub(super) fn configure(relay: &mut Relay) -> io::Result<()> {
     redirect::install(port)?;
     relay.listen(Protocol::Udp, 0, (GATEWAY, 53).into())?;
     relay.redirect = Some(queue.into());
-    Ok(())
+    resolver(GATEWAY)
+}
+
+pub(super) fn resolver(server: Ipv4Addr) -> io::Result<()> {
+    File::create_new("/resolver")?.write_all(&server.octets())
 }
 
 // The image has already become the root but no host share is mounted yet.
-pub(super) fn install_resolver(persistent: bool) -> io::Result<()> {
+pub(super) fn install_resolver(persistent: bool, server: Ipv4Addr) -> io::Result<()> {
     let path = "/etc/resolv.conf";
     if persistent {
         // Cover the existing file for this boot only. Follow a symlink
@@ -54,7 +58,7 @@ pub(super) fn install_resolver(persistent: bool) -> io::Result<()> {
             }
         }
         let source = "/dev/.kakuji-resolver";
-        writeln!(File::create_new(source)?, "nameserver {GATEWAY}")?;
+        writeln!(File::create_new(source)?, "nameserver {server}")?;
         rustix::mount::mount_bind(source, path)?;
         return fs::remove_file(source);
     }
@@ -63,5 +67,5 @@ pub(super) fn install_resolver(persistent: bool) -> io::Result<()> {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         Ok(()) | Err(_) => {}
     }
-    writeln!(File::create_new(path)?, "nameserver {GATEWAY}")
+    writeln!(File::create_new(path)?, "nameserver {server}")
 }

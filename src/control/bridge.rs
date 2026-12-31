@@ -6,16 +6,22 @@ use std::rc::Rc;
 
 #[cfg(test)]
 mod decode;
+pub(crate) mod network;
 mod protocol;
 mod snapshot;
 pub(super) mod socket;
 use protocol::{CAPACITY, HEADER, event, fixed, invalid};
 pub(crate) use protocol::{
-    CHUNK, Command, ExecOptions, FILE_HELPER, MAX_ARG_BYTES, MAX_ARGS, MAX_CHILDREN, Size, WINDOW,
+    CHUNK, Command, ExecOptions, FILE_HELPER, MAX_ARG_BYTES, MAX_ARGS, MAX_CHILDREN, NetworkQuery,
+    Size, WINDOW,
 };
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Event {
+    Network {
+        stream: u64,
+        report: Result<network::NetworkReport, u8>,
+    },
     Snapshot {
         stream: u64,
         snapshot: Snapshot,
@@ -146,6 +152,7 @@ impl Launcher {
         match message {
             Command::StopPrimary { force } => self.0.send(9, 0, &[u8::from(*force)]),
             Command::Inspect { stream } => self.0.send(8, *stream, &[]),
+            Command::Network { stream, query } => self.0.send(10, *stream, &query.encode()),
             Command::Exec {
                 stream,
                 argv,
@@ -210,6 +217,13 @@ impl Launcher {
             return Ok(None);
         };
         Ok(Some(match tag {
+            event::NETWORK => match network::decode(payload) {
+                Some(report) => Event::Network { stream, report },
+                None => Event::Rejected {
+                    stream,
+                    message: "Invalid guest network reply".into(),
+                },
+            },
             event::SNAPSHOT => match snapshot::decode(payload) {
                 Some(snapshot) => Event::Snapshot { stream, snapshot },
                 None => Event::Rejected {
@@ -297,7 +311,7 @@ impl Worker {
     }
     pub(crate) fn try_send(&mut self, message: &Event) -> io::Result<bool> {
         match message {
-            Event::Snapshot { .. } => Err(invalid()),
+            Event::Snapshot { .. } | Event::Network { .. } => Err(invalid()),
             Event::Started { stream } => self.0.send(event::STARTED, *stream, &[]),
             Event::Rejected { stream, message } => {
                 self.0.send(event::REJECTED, *stream, message.as_bytes())

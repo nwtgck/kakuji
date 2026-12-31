@@ -1,6 +1,7 @@
 use crate::cli::policy::{CliCommand, CommandRequest, ExecutionPermit};
+use crate::cli::shared::endpoint;
 use crate::cli::{CliError, CliResult};
-use crate::control::Endpoint;
+use crate::control::DirectEndpoint;
 use crate::host::client;
 use crate::host::policy::{StdioHostPolicy, session::DirectTerminalHostPolicy};
 use clap::Args;
@@ -15,9 +16,9 @@ pub(super) struct ExecArgs {
     /// Keep guest streams separate even when all three use the same terminal.
     #[arg(long = "no-tty")]
     disable_tty: bool,
-    /// Use a direct Unix socket or loopback TCP endpoint from run --control.
-    #[arg(value_name = "ENDPOINT")]
-    control_endpoint: Endpoint,
+    /// Use a direct Unix socket or loopback TCP endpoint from run --control. On Linux, @NAME is abstract and requires the same host user. Use ./@NAME for a file.
+    #[arg(value_name = "ENDPOINT", value_parser = endpoint::exec())]
+    control_endpoint: DirectEndpoint,
     /// Run this command and its arguments directly in the guest.
     #[arg(trailing_var_arg = true, required = true, value_name = "COMMAND", num_args = 1..)]
     guest_argv: Vec<OsString>,
@@ -36,7 +37,7 @@ impl CliCommand for ExecArgs {
             guest_argv,
         } = self;
         let host_policy = DirectTerminalHostPolicy {
-            endpoint: control_endpoint.into_direct()?,
+            endpoint: control_endpoint,
             streams: StdioHostPolicy::auto(force_tty, disable_tty),
         };
         Ok(CommandRequest {

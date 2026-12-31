@@ -1,4 +1,5 @@
 use super::super::bridge::Snapshot;
+use super::super::bridge::network::{GuestInterface, GuestRoute};
 use super::cbor::Value;
 use super::{Fd, Format};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -193,6 +194,24 @@ record!(Fsync { handle: u64 => HANDLE, });
 record!(Sync {});
 record!(Status { errno: u8 => ERRNO, });
 record!(ProcessList {});
+record!(NetInterfaceList {});
+record!(NetRouteList {});
+record!(NetRouteGet {
+    destination: String => "Numeric IPv4 or IPv6 address, without a port, prefix length or zone.",
+} optional {
+    source: String => "Numeric source IP in the same address family as destination.",
+    iif: Value => "Guest input interface name for a forwarded packet. Use 1 to 15 bytes without NUL, encoded like an exec argument.",
+    ipproto: u8 => "IP protocol number from 1 to 255. Linux supports TCP (6), UDP (17), IPv4 ICMP (1) and ICMPv6 (58). Unsupported protocols return a guest errno. Omit for the Linux default.",
+});
+record!(NetInterfaces { errno: u8 => ERRNO, } optional {
+    interfaces: Vec<GuestInterface> => "Each entry has ifindex, name, mtu, up (IFF_UP), carrier (IFLA_CARRIER) and addresses (IP/prefix strings). Carrier can be true on a down interface. Neither flag confirms VPN readiness. When available, ipv4_forwarding is a boolean indicating whether Linux enables forwarding of IPv4 packets received on this interface. Routes and firewall rules still apply. Optional link_address is IFLA_ADDRESS in colon-separated hex (a MAC address on Ethernet). Optional stats has rx_packets, tx_packets, rx_bytes and tx_bytes.",
+});
+record!(NetRoutes { errno: u8 => ERRNO, } optional {
+    routes: Vec<GuestRoute> => "Up to 512 route summaries across all guest tables. Multipath details are omitted.",
+});
+record!(NetRoute { errno: u8 => ERRNO, } optional {
+    route: GuestRoute => "The route resolved by Linux for the supplied packet fields.",
+});
 record!(ProcessInspect { pid: u32 => PID, });
 record!(ProcessSignal { pid: u32 => PID, signal: u8 => "Linux signal number from 1 to 31.", });
 record!(ProcessTable { errno: u8 => ERRNO, } optional {
@@ -335,6 +354,9 @@ methods! {
     ProcessList, "process.list", "client", "List guest processes on demand.", ProcessTable;
     ProcessInspect, "process.inspect", "client", "Read the guest Linux status of a single process.", ProcessDetails;
     ProcessSignal, "process.signal", "client", "Send a signal to one guest process using a guest pidfd.", Status;
+    NetInterfaceList, "net.interface.list", "client", "List guest interfaces, addresses and available counters.", NetInterfaces;
+    NetRouteList, "net.route.list", "client", "List IPv4 and IPv6 routes in the guest.", NetRoutes;
+    NetRouteGet, "net.route.get", "client", "Ask guest Linux which route it would use for a numeric destination.", NetRoute;
     SocketConnect, "socket.connect", "client", "Connect from the guest to a stream server.", SocketReady;
     SocketListen, "socket.listen", "client", "Listen in the guest for incoming streams.", SocketReady;
     SocketAccepted, "socket.accepted", "server", "Forward a new guest connection to its controller.";

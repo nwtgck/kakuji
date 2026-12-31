@@ -27,6 +27,11 @@ fn hierarchy_is_available_without_a_guest() -> anyhow::Result<()> {
         &["exec"],
         &["events"],
         &["events", "subscribe"],
+        &["net"],
+        &["net", "interface", "list"],
+        &["net", "route"],
+        &["net", "route", "list"],
+        &["net", "route", "get"],
         &["--all"],
     ] {
         let output = Command::new(KAKUJI_BIN)

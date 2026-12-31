@@ -292,7 +292,7 @@ kakuji run --kvm --memory 768M \
   ./alpine.tar -- /kakuji run --host-kvm --memory 128M /alpine.tar -- uname -a
 ```
 
-The inner Kakuji uses the outer guest's KVM device to boot a second Linux kernel.
+**For faster nested runs, use `--kvm` for the outer guest and `--host-kvm` for the inner guest.** The inner Kakuji uses the outer guest's `/dev/kvm` to run a second Linux kernel without adding another layer of CPU emulation.
 
 #### Start a service with systemd as PID 1
 
@@ -349,6 +349,7 @@ Kakuji means "each individually" in Japanese. The name also plays on *kaku* ("co
 
 - Run privileged Linux workloads without weakening your existing sandbox.
 - Give each AI agent its own Linux environment.
+- [Route multiple guests through a shared VPN or firewall.](#network-gateways)
 - Experiment with Linux kernel features.
 - Test software across Linux distributions.
 - Spin up disposable development environments.
@@ -456,6 +457,46 @@ kakuji run --port guest:5432=host:5432 --image alpine:3 sh
 ```
 
 [Outbound permissions](docs/usage.md#outbound-network-access) · [Port forwarding](docs/usage.md#port-forwarding)
+
+## Network gateways
+
+On Linux and macOS, you can keep VPN keys and firewall rules in a separate gateway guest. Root access in an application guest doesn't extend to the gateway.
+
+You can share a gateway across guests and chain gateways together. Here, an AI agent and a development shell share a VPN. The agent's traffic passes through a separate firewall first.
+
+```mermaid
+flowchart LR
+    agent[AI agent] --> firewall[Firewall] --> vpn[VPN gateway]
+    shell[Development shell] --> vpn
+    vpn --> internet[Internet]
+```
+
+Run each command in a separate terminal from the same private directory. Start with an image that sets up WireGuard on `wg0`, routes traffic through it and forwards DNS queries over the VPN. Replace the example endpoint with your own.
+
+```bash
+kakuji run --provide-net ./vpn.sock --allow-udp 192.0.2.10:51820 \
+  --provide-net-uplink wg0 --provide-net-forward-with-nat ./vpn.tar
+```
+
+The firewall guest uses `--net-from` to reach the VPN gateway through `wan0` and `--provide-net` to serve the agent. Use an image that loads your firewall rules.
+
+```bash
+kakuji run --net-from ./vpn.sock --provide-net ./filtered.sock \
+  --provide-net-uplink wan0 --provide-net-forward-with-nat ./firewall.tar
+```
+
+Once both gateways are ready, connect the two guests.
+
+```bash
+kakuji run --net-from ./filtered.sock ./agent.tar
+kakuji run --net-from ./vpn.sock ./dev.tar -- sh
+```
+
+Each connection gets its own virtual network interface on the gateway. If a link goes down, guests using `--net-from` have no fallback to the host network.
+
+Without changing the agent's image, you can run `tcpdump` in the firewall guest to see which IP addresses the agent contacts.
+
+[Try it offline without a VPN](docs/usage.md#use-another-guest-as-a-network-provider) · [Configure forwarding](docs/usage.md#who-controls-forwarding) · [Connection types](docs/usage.md#choose-a-connection-between-guests)
 
 ## Control
 

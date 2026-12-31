@@ -40,7 +40,7 @@ Options:
       --in-place
           Write directly to an existing raw ext4 or Btrfs SOURCE. This modifies the original file
       --control <ENDPOINT>
-          Accept guest commands at a Unix path, loopback PORT or IP:PORT, stdio:, http://IP:PORT or http+unix:PATH. Anyone who can connect can run commands and access shared files
+          Accept guest commands at a Unix path, Linux @NAME, loopback PORT or IP:PORT, stdio:, http://IP:PORT or http+unix:PATH. Anyone who can connect can run commands and access shared files
       --idle
           Wait for control requests without a main command. Omit SOURCE for an empty guest
       --gui <PORT_OR_ADDRESS>
@@ -67,6 +67,18 @@ Options:
           Allow outbound TCP and UDP to all destinations. Equivalent to --allow-net '**'. Patch releases may add more protocols
       --port <SOURCE=DESTINATION[/PROTOCOL]>
           Forward a TCP or UDP port between host and guest
+      --net-from <ENDPOINT>
+          Get IPv4 connectivity from a provider on wan0. No direct host relay or fallback. Conflicts with --allow-* and --port
+      --net-from-rwpair <READ_FROM> <WRITE_TO>
+          Like --net-from, using two pipes. Each argument is fd:N or an existing FIFO path
+      --provide-net <ENDPOINT>
+          Connect downstream guests to lan0 through lan8 without enabling IP forwarding. Use a Unix socket, loopback PORT or numeric IP:PORT
+      --provide-net-rwpair <READ_FROM> <WRITE_TO>
+          Like --provide-net, using two pipes. Each argument is fd:N or an existing FIFO path
+      --provide-net-uplink <IFACE>
+          Restrict forwarded downstream traffic to this guest interface with no fallback. Leave IP forwarding unchanged
+      --provide-net-forward-with-nat
+          Set up IPv4 forwarding and source NAT when the uplink appears, without waiting for a VPN connection. Requires --provide-net-uplink
       --mount <SOURCE=DESTINATION>
           Share a host path with the guest as read-only. Repeat for more paths
       --mount-rw <SOURCE=DESTINATION>
@@ -75,3 +87,23 @@ Options:
           Print help
 
 With --control stdio: the controller owns stdin and stdout. A main command uses stream 0 without a terminal. With --idle there is no stream 0.
+
+Direct control and network links accept a Unix socket path, unix:PATH, PORT or tcp:IP:PORT.
+PORT and tcp:PORT select 127.0.0.1. On Linux, @NAME and unix:@NAME are abstract
+sockets without file permissions. Abstract control sockets require the same host user.
+Use ./@NAME for a file.
+
+Network links also accept udp:IP:PORT or udp:PORT (loopback). On Linux, use
+unix-dgram:PATH or unix-seqpacket:PATH. A Unix datagram client binds a random
+abstract return address. Only --net-from accepts hostnames. Use tcp:HOST:PORT
+or udp:HOST:PORT. For TCP, omit tcp: only for dotted names or localhost.
+Named Unix stream and SEQPACKET links require the same host user.
+The link protocol provides no authentication or encryption and may change in minor releases.
+Providers accept up to 9 guests per run. Disconnecting does not free a slot.
+A connected socket (fd:N, N >= 3), stdio: or a pair of pipes connects one guest.
+With stdio: use dedicated pipes. Guest stdin is closed and guest output goes to stderr.
+
+The behavior of --provide-net-uplink and --provide-net-forward-with-nat
+is especially likely to change as we improve network isolation.
+For consistent forwarding rules across upgrades, use --provide-net alone
+and configure forwarding, NAT and firewall rules in the provider image.

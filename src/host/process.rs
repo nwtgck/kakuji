@@ -39,6 +39,8 @@ use super::egress;
 use super::environment;
 use super::files;
 use super::gui::{GuiListener, PreparedGui};
+use super::link;
+use super::link::ReservedLinks;
 use super::policy::images::BuildStepHostPolicy;
 use super::policy::storage::{DiskHostPolicy, StorageHostPolicy};
 use super::terminal::Terminal;
@@ -171,6 +173,11 @@ impl Cpu {
     }
 }
 
+pub(crate) struct LinkOptions {
+    pub(crate) uplink: Option<String>,
+    pub(crate) forward_with_nat: bool,
+}
+
 pub(crate) struct RunOptions {
     pub(crate) idle: bool,
     pub(crate) control: Option<crate::control::Config>,
@@ -183,6 +190,7 @@ pub(crate) struct RunOptions {
     pub(crate) storage: ValidatedStorage,
     pub(crate) gui: Option<PreparedGui>,
     pub(crate) network_host_policy: NetworkHostPolicy,
+    pub(crate) links: Option<(ReservedLinks, LinkOptions)>,
 }
 
 pub(crate) use super::volume::{DiskMode, Disks, ImageSource};
@@ -214,6 +222,7 @@ pub(crate) struct WorkerFiles {
     pub(crate) network_events: Option<File>,
     pub(crate) profile: Option<File>,
     pub(crate) ports: Option<(File, Vec<u8>)>,
+    pub(crate) links: Option<link::GuestLinks>,
 }
 
 // Only the run worker can acknowledge its disk. EOF also wakes the
@@ -407,6 +416,7 @@ pub(crate) fn build_layer(
         storage: prepare_storage(storage_host_policy)?,
         gui: None,
         network_host_policy: NetworkHostPolicy::OFFLINE,
+        links: None,
     };
     launch_worker(
         executable,
@@ -436,12 +446,23 @@ fn launch_worker(
         storage,
         gui,
         network_host_policy,
+        links,
     } = options;
     ensure!(!idle || external.is_some(), "Idle guests require control");
     ensure!(
         !matches!(image, RunImage::Empty) || idle,
         "A guest command requires an image"
     );
+    let links = match links {
+        None => None,
+        Some((reserved, options)) => {
+            ensure!(
+                !reserved.has_upstream() || !network_host_policy.enabled(),
+                "A guest network provider cannot be combined with direct outbound access"
+            );
+            Some(link::open(reserved, options)?)
+        }
+    };
     let storage = storage.bind(image)?;
     let gui = gui.map(GuiListener::bind).transpose()?;
     let mut external = external
@@ -615,7 +636,7 @@ fn launch_worker(
             },
             raw.map_or(0, encode),
             mode as u8,
-            network_host_policy.enabled() as u8,
+            u8::from(network_host_policy.enabled()) | (u8::from(links.is_some()) << 1),
         ],
     )?;
     if upper == UpperFs::Tmpfs {
@@ -694,6 +715,10 @@ fn launch_worker(
             .map_err(|e| e.context("Starting the network broker"))?;
         send_files(&control, b'N', &[worker.as_fd()])?;
     }
+    let _links = match links {
+        None => None,
+        Some(links) => Some(links.start(&mut control)?),
+    };
     if mounts.enabled() {
         super::mount::serve(control, mounts)?;
     }
@@ -1158,7 +1183,7 @@ pub(super) fn receive_files<const N: usize>(kind: u8) -> HostResult<[File; N]> {
 
 // The launcher selects the access mode when opening each resource.
 // fstat also works in a worker whose host policy denies F_GETFL.
-fn check_kind(file: &File, expected: FileType) -> HostResult<()> {
+pub(super) fn check_kind(file: &File, expected: FileType) -> HostResult<()> {
     ensure!(
         FileType::from_raw_mode(rustix::fs::fstat(file)?.st_mode) == expected,
         "Invalid worker descriptor type (expected {expected:?})"
@@ -1270,7 +1295,7 @@ pub(crate) fn receive_worker_files(
     let mut modes = [0; 8];
     super::channel::Control.read_exact(&mut modes)?;
     let [readable, out, err, loading, fs, raw, mode, network] = modes;
-    ensure!(readable <= 1 && network <= 1, "Invalid worker I/O mode");
+    ensure!(readable <= 1 && network <= 3, "Invalid worker I/O mode");
     let decode = |fs| match fs {
         b'e' => Some(DiskFs::Ext4),
         b'b' => Some(DiskFs::Btrfs),
@@ -1291,7 +1316,7 @@ pub(crate) fn receive_worker_files(
             None,
         )
     };
-    let (ports, outbound) = if network != 0 {
+    let (ports, outbound) = if network & 1 != 0 {
         let (ports, outbound) = egress::receive_guest_ports(super::channel::Control)?;
         (Some(ports), outbound)
     } else {
@@ -1433,6 +1458,11 @@ pub(crate) fn receive_worker_files(
         gui,
         playback,
         ports: receive_ports(ports)?,
+        links: if network & 2 != 0 {
+            Some(link::receive()?)
+        } else {
+            None
+        },
         mounts: if mounts {
             super::mount::receive()?
         } else {

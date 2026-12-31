@@ -27,6 +27,8 @@ pub(crate) mod environment;
 pub(crate) mod gui;
 #[cfg(unix)]
 pub(crate) mod http;
+#[cfg(unix)]
+pub(crate) mod link;
 pub(crate) mod memory;
 #[cfg(unix)]
 pub(crate) mod mount;
@@ -42,3 +44,5 @@ pub(crate) use staged::validate_output_path;
 mod tcp;
 #[cfg(unix)]
 pub(crate) mod terminal;
+#[cfg(unix)]
+pub(crate) mod unix;

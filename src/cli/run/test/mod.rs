@@ -787,3 +787,219 @@ fn pull_requires_image_mode_and_a_valid_policy() {
         assert_eq!(error.kind(), expected);
     }
 }
+
+#[test]
+fn supplied_network_rejects_all_direct_guest_network_grants() {
+    for supply in [
+        &["--net-from", "./provider"][..],
+        &["--net-from-rwpair", "fd:3", "fd:4"],
+    ] {
+        for grant in [
+            &["--allow-net", "example.net"][..],
+            &["--allow-tcp", "**"],
+            &["--allow-udp", "localhost:53"],
+            &["--allow-net-all"],
+            &["--port", "0=8080"],
+            &["--port", "guest:123=host:127.0.0.1:123/udp"],
+        ] {
+            for args in [
+                [supply, grant, &["app.tar"]].concat(),
+                [grant, supply, &["app.tar"]].concat(),
+            ] {
+                let Err(error) = parse(&args) else {
+                    panic!("Unexpected direct grant: {args:?}")
+                };
+                assert_eq!(
+                    error.kind(),
+                    ErrorKind::ArgumentConflict,
+                    "{args:?} {error}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn provider_settings_belong_only_to_providers_and_do_not_authorize_host_access()
+-> anyhow::Result<()> {
+    for provider in [
+        &["--provide-net", "./vpn.sock"][..],
+        &["--provide-net-rwpair", "fd:3", "fd:4"],
+    ] {
+        let run = parse(&[provider, &["app.tar"]].concat())?.build_host_policy_and_input()?;
+        assert!(!run.host_policy.network.enabled());
+        assert!(!run.input.links.forward_with_nat);
+        assert_eq!(run.input.links.uplink, None);
+        let relay = parse(
+            &[
+                provider,
+                &[
+                    "--net-from",
+                    "127.0.0.1:8080",
+                    "--provide-net-uplink",
+                    "wan0",
+                    "--provide-net-forward-with-nat",
+                    "app.tar",
+                ],
+            ]
+            .concat(),
+        )?
+        .build_host_policy_and_input()?;
+        let links = relay.host_policy.links.unwrap();
+        assert!(links.upstream().is_some() && links.downstream().is_some());
+        assert!(!relay.host_policy.network.enabled());
+        assert!(relay.input.links.forward_with_nat);
+        assert_eq!(relay.input.links.uplink.as_deref(), Some("wan0"));
+        assert!(
+            parse(&[provider, &["--allow-udp", "vpn.example:51820", "app.tar"]].concat())?
+                .build_host_policy_and_input()?
+                .host_policy
+                .network
+                .egress_enabled()
+        );
+        assert!(
+            parse(&[provider, &["--provide-net-forward-with-nat", "app.tar"]].concat()).is_err()
+        );
+    }
+    assert!(parse(&["--provide-net-uplink", "wg0", "app.tar"]).is_err());
+    for iface in [
+        "",
+        "lo",
+        ".",
+        "..",
+        "lan0",
+        "lan8",
+        "a/b",
+        "wan0:1",
+        "a b",
+        "0123456789abcdef",
+    ] {
+        assert!(
+            parse(&[
+                "--provide-net",
+                "./vpn",
+                "--provide-net-uplink",
+                iface,
+                "app.tar"
+            ])
+            .is_err(),
+            "{iface:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn link_pair_taken_in_order_and_guest_options_are_not_host_grants() -> anyhow::Result<()> {
+    use crate::host::policy::links::{LinkHostPolicy, PipeHostPolicy};
+    let run = parse(&[
+        "--net-from-rwpair",
+        "in pipe",
+        "out,pipe",
+        "./app.tar",
+        "--",
+        "run",
+        "--allow-net-all",
+        "--provide-net",
+        "foo",
+    ])?
+    .build_host_policy_and_input()?;
+    assert!(!run.host_policy.network.enabled());
+    let links = run.host_policy.links.unwrap();
+    assert!(links.downstream().is_none());
+    let Some(LinkHostPolicy::RwPair {
+        read: PipeHostPolicy::Path(read),
+        write: PipeHostPolicy::Path(write),
+    }) = links.upstream()
+    else {
+        panic!("expected a pair of FIFOs")
+    };
+    assert_eq!(read, std::path::Path::new("in pipe"));
+    assert_eq!(write, std::path::Path::new("out,pipe"));
+    assert_eq!(
+        run.input.command,
+        ["run", "--allow-net-all", "--provide-net", "foo"]
+    );
+    for (single, pair) in [
+        ("--provide-net", "--provide-net-rwpair"),
+        ("--net-from", "--net-from-rwpair"),
+    ] {
+        assert!(parse(&[single, "a", single, "b", "app.tar"]).is_err());
+        assert!(parse(&[single, "a", pair, "fd:3", "fd:4", "app.tar"]).is_err());
+        assert!(parse(&[pair, "fd:3", "fd:4", pair, "p1", "p2", "app.tar"]).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn link_stdio_owns_both_streams() -> anyhow::Result<()> {
+    for conflicts in [
+        &["--control", "stdio:"][..],
+        &["--tty"],
+        &["--provide-net", "stdio:"],
+    ] {
+        assert!(
+            parse(&[&["--net-from", "stdio:"][..], conflicts, &["app.tar"]].concat())?
+                .build_host_policy_and_input()
+                .is_err()
+        );
+    }
+    let run = parse(&["--provide-net", "stdio:", "--control", "./ctl", "app.tar"])?
+        .build_host_policy_and_input()?;
+    assert!(matches!(
+        run.host_policy.streams,
+        MainStreamHostPolicy::NetworkStream
+    ));
+    Ok(())
+}
+
+#[test]
+fn inherited_descriptors_are_exclusive_even_in_a_preview() -> anyhow::Result<()> {
+    for args in [
+        &["--net-from-rwpair", "fd:3", "fd:3", "app.tar"][..],
+        &[
+            "--net-from",
+            "fd:4",
+            "--provide-net-rwpair",
+            "fd:3",
+            "fd:4",
+            "app.tar",
+        ],
+    ] {
+        assert!(parse(args)?.build_host_policy_and_input().is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn named_network_pipes_are_distinct_before_opening_them() -> anyhow::Result<()> {
+    for endpoints in [
+        &["--net-from-rwpair", "missing", "missing"][..],
+        &["--provide-net-rwpair", "missing", "./missing"],
+        &[
+            "--net-from-rwpair",
+            "missing",
+            "out",
+            "--provide-net-rwpair",
+            "fd:4",
+            "missing",
+        ],
+    ] {
+        let args = [endpoints, &["app.tar"]].concat();
+        assert!(
+            parse(&args)?.build_host_policy_and_input().is_err(),
+            "{args:?}"
+        );
+    }
+    parse(&[
+        "--net-from-rwpair",
+        "in",
+        "./out",
+        "--provide-net-rwpair",
+        "/in",
+        "fd:4",
+        "app.tar",
+    ])?
+    .build_host_policy_and_input()?;
+    Ok(())
+}

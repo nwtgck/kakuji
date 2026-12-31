@@ -465,9 +465,11 @@ pub(super) fn connect(
 ) -> HostResult<File> {
     let container = host_policy.container.as_ref();
     let record = find(&host_policy.directory, execution, container)?;
-    let connection = DirectEndpoint::Unix(record.paths.control.clone())
-        .connect()
-        .map_err(HostError::Control)?;
+    let connection = DirectEndpoint::Unix(super::unix::UnixSocketAddress::Path(
+        record.paths.control.clone(),
+    ))
+    .connect()
+    .map_err(HostError::Control)?;
     ensure!(
         record.running() && !released(&record.owner)?,
         "Container {container:?} is no longer running"

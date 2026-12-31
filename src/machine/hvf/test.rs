@@ -79,9 +79,9 @@ fn psci_responses_match_the_single_cpu_board() {
 
 #[test]
 fn malformed_accesses_do_not_reach_device_registers() {
-    assert!(Transfer::decode(ABORT, VIRTIO).is_none());
+    assert!(Transfer::decode(ABORT, VIRTIO, 0).is_none());
     for flags in [1 << 7, 1 << 8, 1 << 10, 3 << 22] {
-        assert!(Transfer::decode(ABORT | ISV | flags, VIRTIO).is_none());
+        assert!(Transfer::decode(ABORT | ISV | flags, VIRTIO, 0).is_none());
     }
     let word = ABORT | ISV | 2 << 22;
     for addr in [
@@ -92,10 +92,14 @@ fn malformed_accesses_do_not_reach_device_registers() {
         0x1000_0000,
         0x4000_0000,
     ] {
-        assert!(Transfer::decode(word, addr).is_none());
+        assert!(Transfer::decode(word, addr, 0).is_none());
     }
+    assert!(Transfer::decode(word, 0x0a00_6000, 1).is_some());
+    assert!(Transfer::decode(word, 0x0a00_7000, 1).is_none());
+    assert!(Transfer::decode(word, 0x0a00_fffc, 10).is_some());
+    assert!(Transfer::decode(word, 0x0a01_0000, 10).is_none());
     for addr in [0x0900_0000, 0x0900_0ffc, 0x0a00_0000, 0x0a00_5ffc] {
-        assert!(Transfer::decode(word, addr).is_some());
+        assert!(Transfer::decode(word, addr, 0).is_some());
     }
 }
 
@@ -103,7 +107,7 @@ fn malformed_accesses_do_not_reach_device_registers() {
 fn stores_truncate_and_register_31_is_not_a_general_register() {
     for (size, expect) in [(0, 0x67), (1, 0x4567), (2, 0x01234567)] {
         let access =
-            Transfer::decode(ABORT | ISV | size << 22 | 31 << 16 | 1 << 6, VIRTIO).unwrap();
+            Transfer::decode(ABORT | ISV | size << 22 | 31 << 16 | 1 << 6, VIRTIO, 0).unwrap();
         assert!(access.write);
         assert_eq!(access.register, 31);
         assert_eq!(access.store(0x89abcdef01234567), expect);
@@ -118,15 +122,15 @@ fn loads_extend_signed_values_to_the_requested_register_width() {
         (2, 0x8fff_0002, 0xffff_ffff_8fff_0002),
     ] {
         let signed = ABORT | ISV | size << 22 | 1 << 21 | 29 << 16;
-        let w = Transfer::decode(signed, VIRTIO).unwrap();
+        let w = Transfer::decode(signed, VIRTIO, 0).unwrap();
         assert!(!w.write);
         assert_eq!(w.register, 29);
         assert_eq!(w.load(value), expected & 0xffff_ffff);
-        let x = Transfer::decode(signed | 1 << 15, VIRTIO).unwrap();
+        let x = Transfer::decode(signed | 1 << 15, VIRTIO, 0).unwrap();
         assert_eq!(x.load(value), expected);
     }
     assert_eq!(
-        Transfer::decode(ABORT | ISV, VIRTIO)
+        Transfer::decode(ABORT | ISV, VIRTIO, 0)
             .unwrap()
             .load(0x1234_56ff),
         0xff
@@ -179,4 +183,34 @@ fn relay_wakes_running_cpu_and_preserves_input_during_mmio_until_linux_posts_buf
         assert!(wake.begin_run(|| unreachable!()).unwrap());
         wake.end_run();
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn hvf_watcher_observes_ethernet_without_console_relay_or_guest_dma() -> std::io::Result<()> {
+    use crate::machine::net;
+    use std::fs::File;
+    use std::io::Write as _;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    let (worker, mut peer) = UnixStream::pair()?;
+    worker.set_nonblocking(true)?;
+    let fds = [Some(File::from(OwnedFd::from(worker.try_clone()?)))];
+    let links = net::devices(vec![crate::host::link::GuestNic {
+        mac: [2; 6],
+        mtu: 1500,
+        channel: File::from(OwnedFd::from(worker)),
+    }])
+    .unwrap();
+    let wake = wake::Wake::default();
+    wake.update(false, &links);
+    let mut wait = wake.input(None, &fds).unwrap();
+    assert!(!wait()?);
+    peer.write_all(&[0, 0])?;
+    assert!(wait()?);
+    // Only the CPU owner can consume a carrier record.
+    assert!(wait()?);
+    wake.update(false, &[]);
+    assert!(!wait()?);
+    Ok(())
 }

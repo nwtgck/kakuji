@@ -163,9 +163,26 @@ impl Client {
             }
             Resource::Sync => (helper("sync", Vec::new()), Pending::Sync),
             Resource::ProcessList => {
-                self.process_lists.insert(token);
-                self.requests.insert(token, (id, std::time::Instant::now()));
+                self.requests.insert(
+                    token,
+                    (id, std::time::Instant::now(), super::Inspection::Processes),
+                );
                 self.pending.push_back(Command::Inspect { stream: token });
+                return Ok(());
+            }
+            Resource::Network(query) => {
+                self.requests.insert(
+                    token,
+                    (
+                        id,
+                        std::time::Instant::now(),
+                        super::Inspection::Network(query.kind()),
+                    ),
+                );
+                self.pending.push_back(Command::Network {
+                    stream: token,
+                    query,
+                });
                 return Ok(());
             }
             Resource::ProcessInspect(pid) => (
@@ -311,7 +328,9 @@ impl Client {
                 };
                 self.queue(Message::Outcome { id, value })
             }
-            Event::Snapshot { .. } => crate::diagnostic::bail!("Unexpected guest file snapshot"),
+            Event::Snapshot { .. } | Event::Network { .. } => {
+                crate::diagnostic::bail!("Unexpected guest file snapshot")
+            }
         }
     }
 }

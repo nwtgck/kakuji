@@ -162,6 +162,9 @@ impl Adapter {
                 | "/process/list"
                 | "/process/inspect"
                 | "/process/signal"
+                | "/net/interface/list"
+                | "/net/route/list"
+                | "/net/route/get"
                 | "/machine/shutdown"
         ) {
             return reject(conn, 404, "Unknown control operation");
@@ -183,6 +186,9 @@ impl Adapter {
                     | "/process/list"
                     | "/process/inspect"
                     | "/process/signal"
+                    | "/net/interface/list"
+                    | "/net/route/list"
+                    | "/net/route/get"
             ),
         ) else {
             return reject(conn, 406, "Unsupported response format");

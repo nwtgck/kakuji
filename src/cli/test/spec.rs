@@ -93,6 +93,48 @@ fn inspect() -> anyhow::Result<()> {
 }
 
 #[test]
+fn net() -> anyhow::Result<()> {
+    let expected = include_str!("resources/spec/net/overview.txt");
+    assert_eq!(spec(&["net"])?, expected);
+    Ok(())
+}
+
+#[test]
+fn net_interface() -> anyhow::Result<()> {
+    let expected = include_str!("resources/spec/net/interface/overview.txt");
+    assert_eq!(spec(&["net", "interface"])?, expected);
+    Ok(())
+}
+
+#[test]
+fn net_interface_list() -> anyhow::Result<()> {
+    let expected = include_str!("resources/spec/net/interface/list.txt");
+    assert_eq!(spec(&["net", "interface", "list"])?, expected);
+    Ok(())
+}
+
+#[test]
+fn net_route() -> anyhow::Result<()> {
+    let expected = include_str!("resources/spec/net/route/overview.txt");
+    assert_eq!(spec(&["net", "route"])?, expected);
+    Ok(())
+}
+
+#[test]
+fn net_route_get() -> anyhow::Result<()> {
+    let expected = include_str!("resources/spec/net/route/get.txt");
+    assert_eq!(spec(&["net", "route", "get"])?, expected);
+    Ok(())
+}
+
+#[test]
+fn net_route_list() -> anyhow::Result<()> {
+    let expected = include_str!("resources/spec/net/route/list.txt");
+    assert_eq!(spec(&["net", "route", "list"])?, expected);
+    Ok(())
+}
+
+#[test]
 fn events() -> anyhow::Result<()> {
     let expected = include_str!("resources/spec/events/overview.txt");
     assert_eq!(spec(&["events"])?, expected);

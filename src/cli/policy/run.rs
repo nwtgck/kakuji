@@ -24,6 +24,13 @@ impl MainStreamHostPolicy {
                 )?;
                 "--control"
             }
+            Self::NetworkStream => {
+                report.add(
+                    HostOperation::STDIO.at(json!({"stdin":false,"stdout":"host_stderr","stderr":"host_stderr","terminal":"separate"}),"network link","command"),
+                    format_args!("Close guest stdin and send guest stdout and stderr to host stderr."),
+                )?;
+                "network link"
+            }
             Self::Idle => "--idle",
         };
         report.add(
@@ -81,6 +88,7 @@ impl DescribeHostPolicy for RunHostPolicy {
             storage,
             shares: shares_host_policy,
             network,
+            links,
         } = self;
         match image {
             RunImageHostPolicy::Local(file) => storage::local_image(report, file)?,
@@ -100,7 +108,21 @@ impl DescribeHostPolicy for RunHostPolicy {
         environment.describe(report)?;
         storage::describe_storage(report, storage)?;
         shares(report, shares_host_policy, false)?;
-        report.network(network, false)?;
+        if links
+            .as_ref()
+            .is_some_and(|links_host_policy| links_host_policy.upstream().is_some())
+        {
+            debug_assert!(!network.enabled());
+            report.add(
+                HostOperation::NETWORK_OUTBOUND.at(json!({"default":"deny","protocols":[],"via_provider":true}), "network provider","run"),
+                format_args!("No direct outbound TCP or UDP via this host. The guest can reach destinations through its provider."),
+            )?;
+        } else {
+            report.network(network, false)?;
+        }
+        if let Some(links_host_policy) = links {
+            report.links(links_host_policy)?;
+        }
         if let Some(gui_host_policy) = gui_host_policy {
             report.gui(gui_host_policy)?;
         }

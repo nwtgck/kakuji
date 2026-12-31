@@ -296,7 +296,9 @@ impl Client {
                     .checked_sub(bytes as usize)
                     .or_invariant("Unexpected socket credit")?;
             }
-            Event::Snapshot { .. } => crate::diagnostic::bail!("Unexpected socket inspection"),
+            Event::Snapshot { .. } | Event::Network { .. } => {
+                crate::diagnostic::bail!("Unexpected socket inspection")
+            }
         }
         Ok(())
     }

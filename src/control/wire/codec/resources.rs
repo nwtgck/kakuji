@@ -1,5 +1,35 @@
 use super::super::{FileAction, HandleOp, Outcome, Resource};
 use super::*;
+use crate::control::bridge::network::{InterfaceName, NetworkReport};
+
+// Linux interface names can contain arbitrary non-NUL bytes. Use the same
+// representation as exec arguments, including in nested result records.
+impl Serialize for InterfaceName {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match std::str::from_utf8(&self.0) {
+            Ok(name) => serializer.serialize_str(name),
+            Err(_) if !serializer.is_human_readable() => serializer.serialize_bytes(&self.0),
+            Err(_) => encode_arg(Format::Json, self.0.clone()).serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for InterfaceName {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        let value = Value::deserialize(de)?;
+        let format = if matches!(value, Value::Bytes(_)) {
+            Format::Cbor
+        } else {
+            Format::Json
+        };
+        let name = arg(format, value).map_err(D::Error::custom)?;
+        if !(1..=15).contains(&name.len()) || name.contains(&0) {
+            return Err(D::Error::custom("Invalid interface name"));
+        }
+        Ok(Self(name))
+    }
+}
 
 pub(super) fn path_call(format: Format, id: u64, path: Vec<u8>, action: FileAction) -> Outgoing {
     let id = Some(id);
@@ -109,11 +139,52 @@ pub(super) fn call(format: Format, id: u64, op: Resource) -> Outgoing {
         Resource::Signal { pid, signal } => Frame::call(id, ProcessSignal { pid, signal }),
         Resource::ProcessInspect(pid) => Frame::call(id, ProcessInspect { pid }),
         Resource::ProcessList => Frame::call(id, ProcessList {}),
+        Resource::Network(query) => match query {
+            NetworkQuery::Interfaces => Frame::call(id, NetInterfaceList {}),
+            NetworkQuery::Routes => Frame::call(id, NetRouteList {}),
+            NetworkQuery::Route {
+                destination,
+                source,
+                iif,
+                ipproto,
+            } => Frame::call(
+                id,
+                NetRouteGet {
+                    destination: destination.to_string(),
+                    source: source.map(|s| s.to_string()),
+                    iif: iif.map(|name| encode_arg(format, name)),
+                    ipproto,
+                },
+            ),
+        },
     }
 }
 
 pub(super) fn reply(format: Format, id: u64, value: Outcome) -> Outgoing {
     match value {
+        Outcome::Network(report) => match report {
+            NetworkReport::Interfaces(interfaces) => Frame::reply(
+                id,
+                NetInterfaces {
+                    errno: 0,
+                    interfaces: Some(interfaces),
+                },
+            ),
+            NetworkReport::Routes(routes) => Frame::reply(
+                id,
+                NetRoutes {
+                    errno: 0,
+                    routes: Some(routes),
+                },
+            ),
+            NetworkReport::Route(route) => Frame::reply(
+                id,
+                NetRoute {
+                    errno: 0,
+                    route: Some(route),
+                },
+            ),
+        },
         Outcome::Status(errno) => Frame::reply(id, Status { errno }),
         Outcome::Opened(handle) => Frame::reply(
             id,
@@ -177,6 +248,36 @@ pub(super) fn outcome(format: Format, value: Value) -> Option<Outcome> {
             Outcome::Status(errno)
         }
         Some((key, _)) => match key.as_text()? {
+            "interfaces" => {
+                let NetInterfaces {
+                    errno: 0,
+                    interfaces: Some(interfaces),
+                } = value.deserialized().ok()?
+                else {
+                    return None;
+                };
+                Outcome::Network(NetworkReport::Interfaces(interfaces))
+            }
+            "routes" => {
+                let NetRoutes {
+                    errno: 0,
+                    routes: Some(routes),
+                } = value.deserialized().ok()?
+                else {
+                    return None;
+                };
+                Outcome::Network(NetworkReport::Routes(routes))
+            }
+            "route" => {
+                let NetRoute {
+                    errno: 0,
+                    route: Some(route),
+                } = value.deserialized().ok()?
+                else {
+                    return None;
+                };
+                Outcome::Network(NetworkReport::Route(route))
+            }
             "handle" => {
                 let Opened {
                     errno: 0,

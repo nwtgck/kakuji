@@ -10,7 +10,7 @@ use clap::Args;
 #[derive(Args)]
 pub(in crate::cli) struct SpecArgs {
     /// Follow a topic or operation, such as exec or events subscribe.
-    #[arg(value_name="TOPIC", num_args=0..=2)]
+    #[arg(value_name="TOPIC", num_args=0..=3)]
     topic_path: Vec<String>,
     /// Print the complete protocol specification.
     #[arg(long = "all", conflicts_with = "topic_path")]

@@ -13,6 +13,8 @@ mod files;
 #[cfg(unix)]
 pub(crate) mod images;
 #[cfg(unix)]
+pub(crate) mod links;
+#[cfg(unix)]
 pub(crate) mod mount;
 #[cfg(unix)]
 pub(crate) mod network;

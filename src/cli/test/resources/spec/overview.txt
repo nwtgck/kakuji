@@ -38,6 +38,9 @@ Methods
   process.list        List guest processes on demand.
   process.inspect     Read the guest Linux status of a single process.
   process.signal      Send a signal to one guest process using a guest pidfd.
+  net.interface.list  List guest interfaces, addresses and available counters.
+  net.route.list      List IPv4 and IPv6 routes in the guest.
+  net.route.get       Ask guest Linux which route it would use for a numeric destination.
   socket.connect      Connect from the guest to a stream server.
   socket.listen       Listen in the guest for incoming streams.
   socket.accepted     Forward a new guest connection to its controller.
@@ -58,6 +61,7 @@ Explore
   kakuji control spec socket
   kakuji control spec fs
   kakuji control spec process
+  kakuji control spec net
   kakuji control spec events
   kakuji control spec http
   kakuji control spec --all

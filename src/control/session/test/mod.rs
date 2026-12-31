@@ -442,3 +442,57 @@ fn socket_reply_error_preserves_the_token_for_disconnect_cleanup() -> anyhow::Re
     assert_eq!(c.tokens().collect::<Vec<_>>(), [20]);
     Ok(())
 }
+
+#[test]
+fn mismatched_network_reports_fail_only_the_requested_inspection() -> anyhow::Result<()> {
+    use crate::control::bridge::{NetworkQuery, network::NetworkReport};
+    let mut c = client()?;
+    let mut token = 12;
+    assert!(!c.awaiting_observation() && c.pending.is_empty());
+    for id in [1, 2] {
+        c.request(
+            Message::Resource {
+                id,
+                op: wire::Resource::Network(NetworkQuery::Interfaces),
+            },
+            &mut token,
+        )?;
+    }
+    c.event(
+        12,
+        Event::Network {
+            stream: 12,
+            report: Ok(NetworkReport::Routes(vec![])),
+        },
+    )?;
+    c.event(
+        13,
+        Event::Network {
+            stream: 13,
+            report: Err(75),
+        },
+    )?;
+    assert!(matches!(
+        wire::decode(Format::Json, &c.output[0].bytes)?,
+        Some((
+            Message::Error {
+                id: Some(1),
+                code: -32001,
+                ..
+            },
+            _
+        ))
+    ));
+    assert!(matches!(
+        wire::decode(Format::Json, &c.output[1].bytes)?,
+        Some((
+            Message::Outcome {
+                id: 2,
+                value: Outcome::Status(75)
+            },
+            _
+        ))
+    ));
+    assert!(!c.awaiting_observation() && !c.closing);
+    Ok(())
+}

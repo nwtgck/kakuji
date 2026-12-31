@@ -2,6 +2,8 @@
 use super::Stop;
 use super::ram::Ram;
 use std::ops::Range;
+#[cfg(host_kvm)]
+use std::sync::atomic::{Ordering, fence};
 pub(super) const NEXT: u16 = 1;
 pub(super) const WRITE: u16 = 2;
 
@@ -73,12 +75,20 @@ fn add(addr: u64, offset: u64) -> Result<u64, Stop> {
 }
 
 impl Queue {
-    pub fn chain(
+    pub fn chain(&self, mem: &Memory<'_>, head: u16) -> Result<Vec<(Range<usize>, bool)>, Stop> {
+        let mut chain = Vec::new();
+        self.chain_into(mem, head, &mut chain)?;
+        Ok(chain)
+    }
+
+    // Keep the same validation for devices that reuse descriptor storage.
+    pub fn chain_into(
         &self,
         mem: &Memory<'_>,
         mut head: u16,
-    ) -> Result<Vec<(Range<usize>, bool)>, Stop> {
-        let mut chain = Vec::new();
+        chain: &mut Vec<(Range<usize>, bool)>,
+    ) -> Result<(), Stop> {
+        chain.clear();
         let mut seen = 0u128;
         while head < self.size && seen & (1 << head) == 0 {
             seen |= 1 << head;
@@ -92,7 +102,7 @@ impl Queue {
             }
             chain.push((mem.range(addr, len as usize)?, flags & WRITE != 0));
             if flags & NEXT == 0 {
-                return Ok(chain);
+                return Ok(());
             }
             head = u16::from_le_bytes([raw[14], raw[15]]);
         }
@@ -102,9 +112,9 @@ impl Queue {
 
 pub(super) struct Pending {
     pub head: u16,
-    elem: Range<usize>,
-    idx: Range<usize>,
-    interrupt: bool,
+    elem: usize,
+    idx: usize,
+    flags: Range<usize>,
 }
 pub(super) enum Action {
     Value(u32),
@@ -137,13 +147,19 @@ impl<const N: usize> Transport<N> {
         if count == 0 {
             return Ok(None);
         }
+        // Only KVM can run the driver concurrently with DMA. The driver
+        // publishes the descriptor chain before advancing avail.idx.
+        #[cfg(host_kvm)]
+        if mem.data.is_shared() {
+            fence(Ordering::Acquire);
+        }
         let slot = u64::from(q.seen % q.size);
         let head = u16::from_le_bytes(mem.read(add(q.avail, 4 + slot * 2)?)?);
         Ok(Some(Pending {
             head,
-            elem: mem.range(add(q.used, 4 + slot * 8)?, 8)?,
-            idx: mem.range(add(q.used, 2)?, 2)?,
-            interrupt: u16::from_le_bytes(mem.read(q.avail)?) & 1 == 0,
+            elem: mem.range(add(q.used, 4 + slot * 8)?, 8)?.start,
+            idx: mem.range(add(q.used, 2)?, 2)?.start,
+            flags: mem.range(q.avail, 2)?,
         }))
     }
     pub fn finish(
@@ -157,10 +173,22 @@ impl<const N: usize> Transport<N> {
         let mut bytes = [0u8; 8];
         bytes[..4].copy_from_slice(&u32::from(item.head).to_le_bytes());
         bytes[4..].copy_from_slice(&written.to_le_bytes());
-        mem.data.write(item.elem.start, &bytes)?;
+        mem.data.write(item.elem, &bytes)?;
         q.seen = q.seen.wrapping_add(1);
-        mem.data.write(item.idx.start, &q.seen.to_le_bytes())?;
-        self.irq |= item.interrupt;
+        // Publish the payload and ring entry before the completion index.
+        #[cfg(host_kvm)]
+        if mem.data.is_shared() {
+            fence(Ordering::Release);
+        }
+        mem.data.write(item.idx, &q.seen.to_le_bytes())?;
+        // Linux re-enables notifications and then rechecks used.idx.
+        // Order our store before sampling avail.flags, or both sides can
+        // miss the other's update and leave a completed request asleep.
+        #[cfg(host_kvm)]
+        if mem.data.is_shared() {
+            fence(Ordering::SeqCst);
+        }
+        self.irq |= u16::from_le_bytes(mem.data.dma_array(item.flags)?) & 1 == 0;
         Ok(())
     }
     pub fn access(
@@ -226,3 +254,7 @@ impl<const N: usize> Transport<N> {
         }))
     }
 }
+
+#[cfg(test)]
+#[path = "test/virtio.rs"]
+mod test;

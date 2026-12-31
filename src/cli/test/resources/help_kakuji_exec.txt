@@ -3,7 +3,7 @@ Run another command inside a running guest
 Usage: kakuji exec [OPTIONS] <ENDPOINT> <COMMAND>...
 
 Arguments:
-  <ENDPOINT>    Use a direct Unix socket or loopback TCP endpoint from run --control
+  <ENDPOINT>    Use a direct Unix socket or loopback TCP endpoint from run --control. On Linux, @NAME is abstract and requires the same host user. Use ./@NAME for a file
   <COMMAND>...  Run this command and its arguments directly in the guest
 
 Options:

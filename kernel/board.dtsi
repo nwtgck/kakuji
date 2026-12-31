@@ -44,6 +44,77 @@
         dma-coherent;
         status = "disabled";
     };
+    // Dedicated Ethernet links. The launcher enables only assigned slots.
+    virtio@a006000 {
+        compatible = "virtio,mmio";
+        reg = <0 0xa006000 0 0x1000>;
+        interrupts = <0 22 4>;
+        dma-coherent;
+        status = "disabled";
+    };
+    virtio@a007000 {
+        compatible = "virtio,mmio";
+        reg = <0 0xa007000 0 0x1000>;
+        interrupts = <0 23 4>;
+        dma-coherent;
+        status = "disabled";
+    };
+    virtio@a008000 {
+        compatible = "virtio,mmio";
+        reg = <0 0xa008000 0 0x1000>;
+        interrupts = <0 24 4>;
+        dma-coherent;
+        status = "disabled";
+    };
+    virtio@a009000 {
+        compatible = "virtio,mmio";
+        reg = <0 0xa009000 0 0x1000>;
+        interrupts = <0 25 4>;
+        dma-coherent;
+        status = "disabled";
+    };
+    virtio@a00a000 {
+        compatible = "virtio,mmio";
+        reg = <0 0xa00a000 0 0x1000>;
+        interrupts = <0 26 4>;
+        dma-coherent;
+        status = "disabled";
+    };
+    virtio@a00b000 {
+        compatible = "virtio,mmio";
+        reg = <0 0xa00b000 0 0x1000>;
+        interrupts = <0 27 4>;
+        dma-coherent;
+        status = "disabled";
+    };
+    virtio@a00c000 {
+        compatible = "virtio,mmio";
+        reg = <0 0xa00c000 0 0x1000>;
+        interrupts = <0 28 4>;
+        dma-coherent;
+        status = "disabled";
+    };
+    virtio@a00d000 {
+        compatible = "virtio,mmio";
+        reg = <0 0xa00d000 0 0x1000>;
+        interrupts = <0 29 4>;
+        dma-coherent;
+        status = "disabled";
+    };
+    virtio@a00e000 {
+        compatible = "virtio,mmio";
+        reg = <0 0xa00e000 0 0x1000>;
+        interrupts = <0 30 4>;
+        dma-coherent;
+        status = "disabled";
+    };
+    virtio@a00f000 {
+        compatible = "virtio,mmio";
+        reg = <0 0xa00f000 0 0x1000>;
+        interrupts = <0 31 4>;
+        dma-coherent;
+        status = "disabled";
+    };
     chosen {
         linux,initrd-start = <0 0x46000000>;
         linux,initrd-end = <0 0x46abcdef>;

@@ -55,11 +55,13 @@ impl Config {
                 stop,
                 ready,
             } => {
-                let listener = Listener::bind(Endpoint::Unix(socket))?;
-                let Listener::Unix { identity, .. } = &listener else {
+                let listener = Listener::bind(Endpoint::Unix(
+                    crate::host::unix::UnixSocketAddress::Path(socket),
+                ))?;
+                let Listener::Unix(bound) = &listener else {
                     unreachable!("Container control uses Unix sockets");
                 };
-                lifecycle = Some(Lifecycle::new(stop, ready, *identity));
+                lifecycle = Some(Lifecycle::new(stop, ready, bound.identity()));
                 (Some(listener), Vec::new())
             }
             Self::Stdio { input, output } => {
@@ -454,6 +456,7 @@ impl Server {
                 | Event::Eof { stream, .. }
                 | Event::Exit { stream, .. }
                 | Event::Consumed { stream, .. }
+                | Event::Network { stream, .. }
                 | Event::Snapshot { stream, .. } => *stream,
             };
             if let Some(client) = self.clients.iter_mut().find(|client| client.owns(token)) {

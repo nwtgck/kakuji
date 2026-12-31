@@ -2,6 +2,7 @@
 //! initial environment as the main application. No host paths are involved.
 pub(super) mod file;
 mod inspect;
+mod network;
 pub(super) mod socket;
 pub(super) mod terminal;
 use super::framed::FramedChannel;
@@ -421,6 +422,12 @@ impl Supervisor<'_> {
             }
             return Ok(());
         }
+        if let Command::Network { query, .. } = command {
+            let bytes = network::reply(query);
+            self.replies
+                .push_back(Reply::new(event::NETWORK, stream, bytes));
+            return Ok(());
+        }
         if let Command::Inspect { .. } = command {
             let reply = match inspect::snapshot(&self.proc) {
                 Ok(bytes) => Reply::new(event::SNAPSHOT, stream, bytes),
@@ -506,6 +513,7 @@ impl Supervisor<'_> {
             Command::Data { .. }
             | Command::Credit { .. }
             | Command::StopPrimary { .. }
+            | Command::Network { .. }
             | Command::Inspect { .. }
             | Command::Exec { .. } => return Err(protocol::invalid()),
         }

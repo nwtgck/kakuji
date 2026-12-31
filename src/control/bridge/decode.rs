@@ -1,6 +1,42 @@
 //! Command decoder shared by the guest and launcher protocol tests.
-use super::protocol::{CHUNK, Command, ExecOptions, MAX_ARGS, Size, fixed, invalid};
+use super::protocol::{CHUNK, Command, ExecOptions, MAX_ARGS, NetworkQuery, Size, fixed, invalid};
 use std::io;
+use std::net::IpAddr;
+
+fn network_query(data: &[u8]) -> io::Result<NetworkQuery> {
+    let (family, ipproto, mut addresses) = match data {
+        [1] => return Ok(NetworkQuery::Interfaces),
+        [3] => return Ok(NetworkQuery::Routes),
+        [2, family @ (4 | 6), ipproto, rest @ ..] => (*family, *ipproto, rest),
+        _ => return Err(invalid()),
+    };
+    let address = |bytes: &mut &[u8]| -> io::Result<IpAddr> {
+        if family == 4 {
+            Ok(IpAddr::from(fixed::<4>(
+                bytes.split_off(..4).ok_or_else(invalid)?,
+            )?))
+        } else {
+            Ok(IpAddr::from(fixed::<16>(
+                bytes.split_off(..16).ok_or_else(invalid)?,
+            )?))
+        }
+    };
+    let destination = address(&mut addresses)?;
+    let source = match addresses.split_off_first() {
+        Some(0) => None,
+        Some(1) => Some(address(&mut addresses)?),
+        _ => return Err(invalid()),
+    };
+    if addresses.len() > 15 || addresses.contains(&0) {
+        return Err(invalid());
+    }
+    Ok(NetworkQuery::Route {
+        destination,
+        source,
+        iif: (!addresses.is_empty()).then(|| addresses.to_vec()),
+        ipproto: (ipproto != 0).then_some(ipproto),
+    })
+}
 impl Size {
     fn parse(bytes: &[u8]) -> io::Result<Self> {
         let [a, b, c, d] = fixed(bytes)?;
@@ -17,6 +53,10 @@ impl Size {
 
 pub(crate) fn decode(tag: u8, stream: u64, payload: &[u8]) -> io::Result<Command> {
     Ok(match tag {
+        10 if stream != 0 => Command::Network {
+            stream,
+            query: network_query(payload)?,
+        },
         9 if stream == 0 && matches!(payload, [0 | 1]) => Command::StopPrimary {
             force: payload == [1],
         },

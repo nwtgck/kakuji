@@ -4,12 +4,15 @@ use crate::control::{DirectEndpoint, Endpoint};
 use crate::host::policy::{
     AccelerationHostPolicy, GuiListenerHostPolicy, HvfHostPolicy, NetworkHostPolicy,
 };
+use crate::host::unix::UnixSocketAddress;
 use crate::network::{Direction, Forward, Host, NameScope, Transport};
 use serde_json::json;
+use std::ffi::OsStr;
 use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
 
 // Both explicit control sockets and private container control sockets
-// use control::endpoint::restrict_socket.
+// use host::unix::restrict_socket.
 pub(super) fn socket_permissions() -> (&'static str, &'static str) {
     if cfg!(target_os = "linux") {
         ("/proc/self/fd", " via /proc/self/fd")
@@ -246,7 +249,21 @@ impl<W: Write> HostPolicyReport<W> {
                 ),
                 format_args!("Listen for {label} on {addr}."),
             )?,
-            Endpoint::Unix(socket) | Endpoint::HttpUnix(socket) => {
+            Endpoint::Unix(UnixSocketAddress::Abstract(name)) => {
+                let name = OsStr::from_bytes(name);
+                self.add(
+                    HostOperation::CONTROL_LISTEN.at(
+                        json!({"transport":"unix", "protocol":protocol, "abstract":path(name),"same_user":true}),
+                        "--control",
+                        "run",
+                    ),
+                    format_args!(
+                        "Listen for {label} on abstract Unix socket {}. Require the same host user. No file permissions apply.",
+                        display(name)
+                    ),
+                )?;
+            }
+            Endpoint::Unix(UnixSocketAddress::Path(socket)) | Endpoint::HttpUnix(socket) => {
                 let (permissions, via) = socket_permissions();
                 self.add(
                     HostOperation::CONTROL_LISTEN.at(
@@ -273,7 +290,21 @@ impl<W: Write> HostPolicyReport<W> {
 
     pub(in crate::cli) fn connect(&mut self, endpoint: &DirectEndpoint) -> io::Result<()> {
         match endpoint {
-            DirectEndpoint::Unix(socket) => self.add(
+            DirectEndpoint::Unix(UnixSocketAddress::Abstract(name)) => {
+                let name = OsStr::from_bytes(name);
+                self.add(
+                    HostOperation::CONTROL_CONNECT.at(
+                        json!({"transport":"unix","abstract":path(name),"same_user":true}),
+                        "ENDPOINT",
+                        "exec",
+                    ),
+                    format_args!(
+                        "Connect to the running guest over abstract Unix socket {}. Require the same host user.",
+                        display(name)
+                    ),
+                )
+            }
+            DirectEndpoint::Unix(UnixSocketAddress::Path(socket)) => self.add(
                 HostOperation::CONTROL_CONNECT.at(
                     json!({"transport":"unix","path":path(socket)}),
                     "ENDPOINT",

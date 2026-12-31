@@ -9,6 +9,7 @@ use crate::host::policy::{
         BuildContextReadHostPolicy, BuildStepHostPolicy, ImageTagPublishHostPolicy,
         NamedImageHostPolicy, RegistryFetchHostPolicy, StoredArchivesReadHostPolicy,
     },
+    links::LinksHostPolicy,
     mount::SharesHostPolicy,
     session::{EnvironmentFilesHostPolicy, SessionRegistrationHostPolicy},
     storage::{LocalImageHostPolicy, StorageHostPolicy},
@@ -31,6 +32,7 @@ pub(in crate::cli) enum RunImageHostPolicy {
 pub(in crate::cli) enum MainStreamHostPolicy {
     Attached(StdioHostPolicy),
     ControlStream,
+    NetworkStream,
     Idle,
 }
 
@@ -46,6 +48,7 @@ pub(in crate::cli) struct RunHostPolicy {
     pub storage: StorageHostPolicy,
     pub shares: SharesHostPolicy,
     pub network: NetworkHostPolicy,
+    pub links: Option<LinksHostPolicy>,
 }
 
 #[cfg(unix)]

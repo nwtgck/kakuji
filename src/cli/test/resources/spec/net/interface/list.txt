@@ -1,0 +1,24 @@
+net.interface.list (client request)
+  List guest interfaces, addresses and available counters.
+  result.errno  Zero on success, otherwise the guest Linux errno.
+  result.interfaces (optional)  Each entry has ifindex, name, mtu, up (IFF_UP), carrier (IFLA_CARRIER) and addresses (IP/prefix strings). Carrier can be true on a down interface. Neither flag confirms VPN readiness. When available, ipv4_forwarding is a boolean indicating whether Linux enables forwarding of IPv4 packets received on this interface. Routes and firewall rules still apply. Optional link_address is IFLA_ADDRESS in colon-separated hex (a MAC address on Ethernet). Optional stats has rx_packets, tx_packets, rx_bytes and tx_bytes.
+  Client
+    {"id":1,"jsonrpc":"2.0","method":"net.interface.list","params":{}}
+  Server
+    {"id":1,"jsonrpc":"2.0","result":{"errno":0,"interfaces":[{"addresses":["127.0.0.1/8","::1/128"],"carrier":true,"ifindex":1,"ipv4_forwarding":false,"link_address":"00:00:00:00:00:00","mtu":65536,"name":"lo","stats":{"rx_bytes":0,"rx_packets":0,"tx_bytes":0,"tx_packets":0},"up":true}]}}
+
+This runtime supports up to 16 simultaneous additional commands per guest over direct sockets, HTTP or stdio. Available resources may allow fewer commands. Inspect reads guest Linux state on demand. Event subscriptions report unsupported Linux system calls, outbound network policy denials and selected guest CPU exceptions.
+
+Query the guest's initial network namespace on demand, including with --idle and no image. Check result.errno for 0 or a guest Linux error. Interface names use the same encoding as exec arguments. Lists take no parameters. A snapshot can cover up to 128 interfaces, 512 addresses and 512 routes. Oversized snapshots return an error without partial results.
+
+Limits
+  327680 bytes per message including any LF
+  16384 decoded bytes per data notification
+  256 arguments, 49152 bytes total counting 4 extra bytes per argument
+  9007199254740991 maximum ID or stream number
+  32 active executions and pending inspections per connection
+
+Errors
+  error.code  Signed integer error code.
+  error.message  Description of the error.
+  {"error":{"code":-32602,"message":"Invalid arguments"},"id":1,"jsonrpc":"2.0"}

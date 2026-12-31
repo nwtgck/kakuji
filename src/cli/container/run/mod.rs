@@ -197,6 +197,7 @@ impl CliCommand for RunArgs {
                 gui: None,
                 control,
                 network_host_policy: host_policy.network,
+                links: None,
             },
         )
         .map(ExitCode::from)

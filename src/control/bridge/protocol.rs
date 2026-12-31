@@ -1,12 +1,16 @@
 //! Private messages from the launcher to the execution supervisor.
 use std::collections::BTreeMap;
 use std::io;
+use std::net::IpAddr;
 
 // Shared by the guest supervisor, launcher admission limits and control spec.
 // This counts additional commands, independently of Linux's process budget.
 pub(crate) const MAX_CHILDREN: usize = 16;
 pub(crate) const MAX_PROCESSES: usize = 512;
 pub(crate) const MAX_COMM: usize = 64;
+pub(crate) const MAX_INTERFACES: usize = 128;
+pub(crate) const MAX_ADDRESSES: usize = 512;
+pub(crate) const MAX_ROUTES: usize = 512;
 pub(crate) const CHUNK: usize = 16 * 1024;
 pub(crate) const WINDOW: usize = 128 * 1024;
 pub(crate) const FILE_HELPER: &str = "control-file";
@@ -45,6 +49,18 @@ impl ExecOptions {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NetworkQuery {
+    Interfaces,
+    Route {
+        destination: IpAddr,
+        source: Option<IpAddr>,
+        iif: Option<Vec<u8>>,
+        ipproto: Option<u8>,
+    },
+    Routes,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
     // Reserved for container lifecycle management, never a client stream.
@@ -53,6 +69,10 @@ pub(crate) enum Command {
     },
     Inspect {
         stream: u64,
+    },
+    Network {
+        stream: u64,
+        query: NetworkQuery,
     },
     Exec {
         stream: u64,
@@ -114,4 +134,5 @@ pub(crate) mod event {
     pub(crate) const EXIT: u8 = 7;
     pub(crate) const CONSUMED: u8 = 8;
     pub(crate) const SNAPSHOT: u8 = 9;
+    pub(crate) const NETWORK: u8 = 10;
 }

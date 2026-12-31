@@ -10,6 +10,8 @@ pub(crate) enum ControlError {
     BindTcp(std::net::SocketAddr, #[source] std::io::Error),
     #[error("Opening control socket {0}")]
     BindUnix(std::path::PathBuf, #[source] std::io::Error),
+    #[error("Opening abstract control socket {0}")]
+    BindAbstract(String, #[source] std::io::Error),
     #[error("Starting control service")]
     StartService(#[source] std::io::Error),
     #[error("Unknown control method {0:?}. Run kakuji control spec for a list.")]
@@ -37,6 +39,7 @@ impl ControlError {
             Self::Connect(_, _)
             | Self::BindTcp(_, _)
             | Self::BindUnix(_, _)
+            | Self::BindAbstract(_, _)
             | Self::StartService(_)
             | Self::UnknownMethod(_)
             | Self::Json(_)

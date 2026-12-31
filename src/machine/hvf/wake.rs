@@ -1,8 +1,10 @@
 //! Interrupt a running HVF vCPU when relay input arrives. The wake
 //! thread only checks readiness. All DMA stays with the vCPU thread.
-use crate::machine::Stop;
+use crate::machine::{Stop, console::NetworkInput, net::Link};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use std::fs::File;
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::time::Duration;
 
@@ -15,9 +17,72 @@ pub(super) const IO_INTERVAL: Duration = Duration::from_millis(4);
 pub(super) struct Wake {
     running: AtomicBool,
     network: AtomicBool,
+    interests: AtomicU32,
 }
 
 impl Wake {
+    // Bit 0 watches the console relay. Each Ethernet slot gets three bits
+    // (open, read, write). The helper sees only readiness and never RAM.
+    pub(super) fn update(&self, relay: bool, links: &[Link]) {
+        let mut mask = u32::from(relay);
+        for (i, link) in links.iter().enumerate() {
+            if let Some((_, flags)) = link.interest() {
+                let bits = 1
+                    | u32::from(flags.contains(PollFlags::IN)) << 1
+                    | u32::from(flags.contains(PollFlags::OUT)) << 2;
+                mask |= bits << (1 + 3 * i);
+            }
+        }
+        self.interests.store(mask, Ordering::Release);
+    }
+
+    pub(super) fn input<'a>(
+        &'a self,
+        relay: Option<&'a NetworkInput>,
+        links: &'a [Option<File>],
+    ) -> Option<impl FnMut() -> io::Result<bool> + 'a> {
+        if relay.is_none() && links.is_empty() {
+            return None;
+        }
+        let mut fds = Vec::new();
+        Some(move || {
+            if links.is_empty() {
+                return relay.expect("relay only").wait(IO_INTERVAL);
+            }
+            let mask = self.interests.load(Ordering::Acquire);
+            fds.clear();
+            if mask & 1 != 0
+                && let Some(relay) = relay
+            {
+                fds.push(relay.poll_fd());
+            }
+            for (i, file) in links.iter().enumerate() {
+                let bits = mask >> (1 + 3 * i);
+                if bits & 1 != 0
+                    && let Some(file) = file
+                {
+                    let mut flags = PollFlags::empty();
+                    if bits & 2 != 0 {
+                        flags |= PollFlags::IN;
+                    }
+                    if bits & 4 != 0 {
+                        flags |= PollFlags::OUT;
+                    }
+                    fds.push(PollFd::new(file, flags));
+                }
+            }
+            let wait = Timespec {
+                tv_sec: 0,
+                tv_nsec: IO_INTERVAL.subsec_nanos().into(),
+            };
+            match poll(&mut fds, Some(&wait)) {
+                Ok(0) | Err(rustix::io::Errno::INTR) => Ok(false),
+                Ok(_) => Ok(true),
+                Err(e) => Err(e.into()),
+            }
+        })
+    }
+
     pub(super) fn begin_run(
         &self,
         can_receive: impl FnOnce() -> Result<bool, Stop>,

@@ -13,6 +13,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+use super::bridge::network::NetworkKind;
 use super::bridge::{self, Command, Event, WINDOW};
 use super::observe;
 use super::wire::{self, Fd, Format, Message, Outcome};
@@ -39,6 +40,13 @@ struct Execution {
     end_sent: bool,
     terminal: bool,
     output_closed: [bool; 2],
+}
+
+#[derive(Clone, Copy)]
+enum Inspection {
+    Snapshot,
+    Processes,
+    Network(NetworkKind),
 }
 
 struct Frame {
@@ -72,10 +80,9 @@ pub(super) struct Client {
     queued: usize,
     records: usize,
     lost: u64,
-    requests: BTreeMap<u64, (u64, Instant)>,
+    requests: BTreeMap<u64, (u64, Instant, Inspection)>,
     sessions: BTreeMap<u64, Execution>,
     helpers: BTreeMap<u64, files::Helper>,
-    process_lists: std::collections::BTreeSet<u64>,
 }
 
 impl Client {
@@ -111,7 +118,6 @@ impl Client {
             requests: BTreeMap::new(),
             sessions,
             helpers: BTreeMap::new(),
-            process_lists: std::collections::BTreeSet::new(),
         }
     }
 
@@ -403,7 +409,7 @@ impl Client {
         | Message::Unsubscribe { id }
         | Message::Hello { id, .. } = &message
             && (self.sessions.values().any(|s| s.request == Some(*id))
-                || self.requests.values().any(|(i, _)| i == id)
+                || self.requests.values().any(|(i, _, _)| i == id)
                 || self.helpers.values().any(|h| h.id() == Some(*id)))
         {
             return self.error(Some(*id), -32600, "Request ID still in use");
@@ -473,7 +479,8 @@ impl Client {
                         options,
                     });
                 } else {
-                    self.requests.insert(stream, (id, Instant::now()));
+                    self.requests
+                        .insert(stream, (id, Instant::now(), Inspection::Snapshot));
                     self.pending.push_back(Command::Inspect { stream });
                 }
                 *next_token = next;
@@ -560,14 +567,13 @@ impl Client {
         }
         // Stream tokens are monotonic. Remove the oldest first, and ignore
         // late replies through the same ownership check as disconnected clients.
-        while let Some((&token, &(id, started))) = self.requests.first_key_value() {
+        while let Some((&token, &(id, started, _))) = self.requests.first_key_value() {
             if started.elapsed() < timeout {
                 break;
             }
             self.requests.remove(&token);
-            self.process_lists.remove(&token);
             self.pending.retain(
-                |command| !matches!(command, Command::Inspect { stream } if *stream == token),
+                |command| !matches!(command, Command::Inspect { stream } | Command::Network { stream, .. } if *stream == token),
             );
             self.error(Some(id), -32002, "Guest inspection timed out")?;
         }
@@ -578,15 +584,26 @@ impl Client {
         if self.helpers.contains_key(&token) {
             return self.helper_event(token, event);
         }
-        if let Some((id, _)) = self.requests.remove(&token) {
-            let processes = self.process_lists.remove(&token);
-            return match event {
-                Event::Snapshot { snapshot, .. } if processes => self.queue(Message::Outcome {
-                    id,
-                    value: Outcome::Processes(snapshot.processes),
-                }),
-                Event::Snapshot { snapshot, .. } => self.queue(Message::Snapshot { id, snapshot }),
-                Event::Rejected { message, .. } => self.error(Some(id), -32001, &message),
+        if let Some((id, _, inspection)) = self.requests.remove(&token) {
+            return match (inspection, event) {
+                (Inspection::Processes, Event::Snapshot { snapshot, .. }) => {
+                    self.queue(Message::Outcome {
+                        id,
+                        value: Outcome::Processes(snapshot.processes),
+                    })
+                }
+                (Inspection::Snapshot, Event::Snapshot { snapshot, .. }) => {
+                    self.queue(Message::Snapshot { id, snapshot })
+                }
+                (Inspection::Network(kind), Event::Network { report, .. }) => {
+                    let value = match report {
+                        Ok(report) if report.kind() == kind => Outcome::Network(report),
+                        Ok(_) => return self.error(Some(id), -32001, "Unexpected network reply"),
+                        Err(errno) => Outcome::Status(errno),
+                    };
+                    self.queue(Message::Outcome { id, value })
+                }
+                (_, Event::Rejected { message, .. }) => self.error(Some(id), -32001, &message),
                 _ => self.error(Some(id), -32001, "Unexpected guest inspection reply"),
             };
         }
@@ -671,7 +688,9 @@ impl Client {
                 session.input -= bytes as usize;
                 Ok(())
             }
-            Event::Snapshot { .. } => self.error(None, -32001, "Unexpected guest inspection reply"),
+            Event::Snapshot { .. } | Event::Network { .. } => {
+                self.error(None, -32001, "Unexpected guest inspection reply")
+            }
         }
     }
 
@@ -753,7 +772,7 @@ impl Client {
                 self.error(Some(id), -32002, "Guest exited")?;
             }
         }
-        for (id, _) in std::mem::take(&mut self.requests).into_values() {
+        for (id, _, _) in std::mem::take(&mut self.requests).into_values() {
             self.error(Some(id), -32002, "Guest exited")?;
         }
         if self.primary && !self.idle && !self.first && !self.closing {

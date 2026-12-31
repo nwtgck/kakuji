@@ -58,6 +58,9 @@ pub(super) struct NetworkInput(File);
 
 #[cfg(any(host_hvf, all(test, unix)))]
 impl NetworkInput {
+    pub(super) fn poll_fd(&self) -> PollFd<'_> {
+        PollFd::new(&self.0, PollFlags::IN)
+    }
     pub(super) fn wait(&self, timeout: std::time::Duration) -> io::Result<bool> {
         let mut fds = [PollFd::new(&self.0, PollFlags::IN)];
         let timeout = Timespec {
@@ -568,6 +571,7 @@ impl Console {
         timeout: std::time::Duration,
         observations: Option<PollFd<'_>>,
         changes: Option<PollFd<'_>>,
+        links: &[super::net::Link],
         cpu: Option<PollFd<'_>>,
     ) -> Result<bool, Stop> {
         // In software an asserted interrupt wakes WFI. The hardware CPU
@@ -576,7 +580,7 @@ impl Console {
             return Ok(false);
         }
         let mut mem = Memory { base, data };
-        let mut fds = Vec::with_capacity(1 + OUTPUT_QUEUES.len() + CHANNELS);
+        let mut fds = Vec::with_capacity(1 + OUTPUT_QUEUES.len() + CHANNELS + links.len());
         if self.opened && !self.closed && self.bus.pending(&mem, 0)?.is_some() {
             if !self.readable {
                 return Ok(false);
@@ -612,6 +616,14 @@ impl Console {
         }
         fds.extend(observations);
         fds.extend(changes);
+        fds.extend(links.iter().filter_map(super::net::Link::wait_fd));
+        // A bounded TX/RX batch can leave work ready without a new FD edge.
+        // Still poll the KVM channel on a zero timeout to avoid starving MMIO.
+        let timeout = if links.iter().any(super::net::Link::needs_service) {
+            std::time::Duration::ZERO
+        } else {
+            timeout
+        };
         let cpu_index = fds.len();
         fds.extend(cpu);
         // Terminal size changes do not necessarily make stdin readable.

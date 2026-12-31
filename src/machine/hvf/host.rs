@@ -67,6 +67,7 @@ fn vm_config(memory: u64) -> Result<VirtualMachineConfig, SetupError> {
 pub(in crate::machine) fn create(
     memory: u64,
     initrd: &[u8],
+    links: usize,
     build: impl FnOnce(boot::Board) -> Result<Vec<u8>, MachineError>,
 ) -> Result<(Interpreter, Cpu), SetupError> {
     let config = vm_config(memory)?;
@@ -96,7 +97,7 @@ pub(in crate::machine) fn create(
     })
     .map_err(SetupError::Failed)?;
 
-    // The timer PPIs and the six virtio SPIs must agree with board.dtsi.
+    // The timer PPIs and assigned virtio SPIs must agree with board.dtsi.
     let (base, count) =
         GicConfig::get_spi_interrupt_range().map_err(setup("Reading the GIC SPI range"))?;
     let virtual_timer = GicConfig::get_intid(GicIntId::EL1_VIRTUAL_TIMER)
@@ -106,7 +107,7 @@ pub(in crate::machine) fn create(
     if virtual_timer != VIRTUAL_TIMER
         || physical_timer != 30
         || base > 48
-        || base.saturating_add(count) <= 53
+        || base.saturating_add(count) < crate::machine::net::FIRST_IRQ + links as u32
     {
         return Err(SetupError::Unavailable(MachineError::Hvf(
             "Incompatible GIC interrupt numbers".into(),
@@ -168,6 +169,9 @@ enum Next {
 impl Cpu {
     fn run(&mut self, machine: &mut Interpreter, wake: &Wake) -> Result<Next, Stop> {
         if !wake.begin_run(|| {
+            if !machine.links.is_empty() {
+                return Ok(true);
+            }
             machine
                 .console
                 .as_ref()
@@ -279,7 +283,8 @@ impl Cpu {
     }
 
     fn mmio(&self, machine: &mut Interpreter, esr: u64, address: u64) -> Result<(), Stop> {
-        let access = Transfer::decode(esr, address).ok_or(Stop::Device(address))?;
+        let access =
+            Transfer::decode(esr, address, machine.links.len()).ok_or(Stop::Device(address))?;
         let write = if access.write {
             Some(access.store(self.read_x(access.register)?))
         } else {
@@ -364,15 +369,19 @@ impl Interpreter {
         mut cpu: Cpu,
     ) -> Result<u8, Stop> {
         self.clock = Some(Instant::now());
-        let input = console
-            .network_input()
-            .map(|stream| move || stream.wait(IO_INTERVAL));
+        let relay = console.network_input();
+        let links = self
+            .links
+            .iter()
+            .map(|link| link.interest().and_then(|(fd, _)| fd.try_clone().ok()))
+            .collect::<Vec<_>>();
         self.console = Some(console);
         diagnostics.ready();
         let wake = Wake::default();
         let vm = cpu.vm.clone();
         let handles = [cpu.vcpu.get_handle()];
         let active = &wake;
+        let input = active.input(relay.as_ref(), &links);
         std::thread::scope(|scope| {
             let (resume, waiting) = sync_channel(1);
             let helper = std::thread::Builder::new()
@@ -408,7 +417,15 @@ impl Interpreter {
             }
             let next = cpu.run(self, wake)?;
             let timeout = match next {
-                Next::Run if serviced.elapsed() < IO_INTERVAL => None,
+                Next::Run
+                    if serviced.elapsed() < IO_INTERVAL
+                        && !self
+                            .links
+                            .iter()
+                            .any(crate::machine::net::Link::needs_service) =>
+                {
+                    None
+                }
                 Next::Run => Some(Duration::ZERO),
                 Next::Poll(wait) => Some(wait),
                 Next::PowerOff => {
@@ -430,6 +447,7 @@ impl Interpreter {
                         timeout,
                         diagnostics.poll_control(),
                         self.shares.as_ref().and_then(|dev| dev.wake_fd()),
+                        &self.links,
                         None,
                     )?;
                 }
@@ -439,9 +457,21 @@ impl Interpreter {
                     self.gic.set_line(shares::IRQ, true);
                 }
                 console.poll(RAM, &mut self.bytes)?;
-                wake.rearm(resume, || console.network_can_receive(RAM, &mut self.bytes))?;
+                if self.links.is_empty() {
+                    wake.rearm(resume, || console.network_can_receive(RAM, &mut self.bytes))?;
+                }
                 diagnostics.after_poll(console, !timeout.is_zero());
                 self.gic.set_line(console::IRQ, console.irq());
+                if !self.links.is_empty() {
+                    self.poll_links()?;
+                    let relay = self
+                        .console
+                        .as_ref()
+                        .expect("attached at boot")
+                        .network_can_receive(RAM, &mut self.bytes)?;
+                    wake.update(relay, &self.links);
+                    wake.rearm(resume, || Ok(true))?;
+                }
                 self.poll_playback()?;
                 diagnostics.service_control();
                 serviced = Instant::now();

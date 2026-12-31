@@ -24,7 +24,6 @@ pub(super) fn configure(bytes: &[u8]) -> io::Result<Relay> {
             }
             relay::OUTBOUND if port == 0 && relay.redirect.is_none() => {
                 crate::outbound::configure(&mut relay)?;
-                std::fs::File::create_new("/resolver")?;
             }
             _ => return Err(io::ErrorKind::InvalidData.into()),
         }

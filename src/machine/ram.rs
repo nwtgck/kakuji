@@ -256,6 +256,32 @@ impl Ram {
         Ok(self.read(range).as_ref().try_into().expect("DMA length"))
     }
 
+    // Snapshot a checked DMA range into a reusable device buffer.
+    #[cfg(all(unix, not(kakuji_probe)))]
+    pub fn dma_read_into(&self, mut start: usize, mut bytes: &mut [u8]) -> Result<(), Stop> {
+        if start > self.len || bytes.len() > self.len - start {
+            return Err(Stop::Physical(start as u64));
+        }
+        #[cfg(host_kvm)]
+        if let Some(file) = &self.shared {
+            return file
+                .read_exact_at(bytes, start as u64)
+                .map_err(Stop::Mapping);
+        }
+        #[cfg(host_hvf)]
+        if let Some(ram) = &self.hvf {
+            return ram.read(start, bytes);
+        }
+        while !bytes.is_empty() {
+            let region = self.window(start).expect("validated DMA range");
+            let n = bytes.len().min(region.len());
+            bytes[..n].copy_from_slice(&region[..n]);
+            start += n;
+            bytes = &mut bytes[n..];
+        }
+        Ok(())
+    }
+
     pub fn dma_read(&self, range: Range<usize>) -> Result<Cow<'_, [u8]>, Stop> {
         #[cfg(host_kvm)]
         if let Some(file) = &self.shared {

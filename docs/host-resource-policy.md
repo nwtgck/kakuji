@@ -124,6 +124,13 @@ The relay checks the protocol, destination, and port together. An allowed
 name does not grant direct access to its resolved IP. Authorization to fetch
 an image never supplies a guest network rule.
 
+For [guest network links](usage.md#use-another-guest-as-a-network-provider),
+the launcher opens only the selected transport. A client may need a host
+DNS lookup to locate the provider. The guest sends frames to that provider
+through its virtual interface and gets no direct host relay. The preview
+describes the local endpoint. Destinations reachable through the provider
+depend on that guest's routing and firewall rules.
+
 **Stored images.** A missing image and a failed lookup have different
 outcomes. With `--pull missing`, only the former authorizes a download.
 `--pull never` still permits a prepared cache to be rebuilt from the local

@@ -34,7 +34,7 @@ build:
     mingw_w64_commit: "<mingw-w64-commit>"
 guest:
   architecture: aarch64
-  format: "linux-aarch64-machine-v42"
+  format: "linux-aarch64-machine-v43"
   linux:
     release: "<kernel.release>"
     source: kernel/linux
