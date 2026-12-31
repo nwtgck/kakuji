@@ -138,18 +138,23 @@ fn page_permissions_and_faults_distinguish_user_and_kernel() {
     let mut c = mapped_cpu();
     set_leaf(&mut c, 1 << 10);
     assert!(matches!(
-        c.page(0, Access::Read),
+        c.page(GuestVirtualAddress::from_raw(0), Access::Read),
         Err(Stop::Fault(0, Access::Read, 15))
     ));
     set_leaf(&mut c, (1 << 6) | (1 << 7) | (1 << 10) | (1 << 53));
-    assert_eq!(c.page(0x123, Access::Execute).unwrap(), RAM + 0x4123);
+    assert_eq!(
+        c.page(GuestVirtualAddress::from_raw(0x123), Access::Execute)
+            .unwrap()
+            .as_raw(),
+        RAM + 0x4123
+    );
     assert!(matches!(
-        c.page(0, Access::Write),
+        c.page(GuestVirtualAddress::from_raw(0), Access::Write),
         Err(Stop::Fault(0, Access::Write, 15))
     ));
     set_leaf(&mut c, (1 << 6) | (1 << 10) | (1 << 54));
     assert!(matches!(
-        c.page(0, Access::Execute),
+        c.page(GuestVirtualAddress::from_raw(0), Access::Execute),
         Err(Stop::Fault(0, Access::Execute, 15))
     ));
     assert!(matches!(
@@ -159,7 +164,7 @@ fn page_permissions_and_faults_distinguish_user_and_kernel() {
     assert_eq!(c.bytes.window(0).unwrap()[0x4fff], 0);
     set_leaf(&mut c, 1 << 6);
     assert!(matches!(
-        c.page(0, Access::Read),
+        c.page(GuestVirtualAddress::from_raw(0), Access::Read),
         Err(Stop::Fault(0, Access::Read, 11))
     ));
 }
@@ -171,7 +176,12 @@ fn translation_hits_keep_permissions_separate_across_levels_and_generation_wrap(
     let accesses = [Access::Read, Access::Write, Access::Execute];
     set_leaf(&mut c, PTE_AF | (1 << 6));
     for access in accesses {
-        assert_eq!(c.page(0xffc, access).unwrap(), RAM + 0x4ffc);
+        assert_eq!(
+            c.page(GuestVirtualAddress::from_raw(0xffc), access)
+                .unwrap()
+                .as_raw(),
+            RAM + 0x4ffc
+        );
     }
 
     // A revoked permission must stay revoked when the old tag is reused.
@@ -180,7 +190,7 @@ fn translation_hits_keep_permissions_separate_across_levels_and_generation_wrap(
     for _ in 0..=PAGE_MASK {
         for access in accesses {
             assert!(matches!(
-                c.page(0, access),
+                c.page(GuestVirtualAddress::from_raw(0), access),
                 Err(Stop::Fault(0, kind, 15)) if kind == access
             ));
         }
@@ -188,12 +198,17 @@ fn translation_hits_keep_permissions_separate_across_levels_and_generation_wrap(
     }
     c.sys.user = false;
     for access in accesses {
-        assert_eq!(c.page(0, access).unwrap(), RAM + 0x4000);
+        assert_eq!(
+            c.page(GuestVirtualAddress::from_raw(0), access)
+                .unwrap()
+                .as_raw(),
+            RAM + 0x4000
+        );
     }
     c.sys.user = true;
     for access in accesses {
         assert!(matches!(
-            c.page(0, access),
+            c.page(GuestVirtualAddress::from_raw(0), access),
             Err(Stop::Fault(0, kind, 15)) if kind == access
         ));
     }
@@ -216,19 +231,33 @@ fn hardware_access_flags_require_enablement_and_preserve_write_protection() {
     assert_eq!(c.regs.x[0] & 15, 1);
     c.sys.user = true;
     assert!(matches!(
-        c.page(0, Access::Read),
+        c.page(GuestVirtualAddress::from_raw(0), Access::Read),
         Err(Stop::Fault(0, Access::Read, 11))
     ));
-    assert_eq!(c.table_word(leaf).unwrap(), read_only);
+    assert_eq!(
+        c.table_word(GuestPhysicalAddress::from_raw(leaf)).unwrap(),
+        read_only
+    );
 
     c.sys.tcr |= TCR_HA;
     assert!(matches!(
         c.store(0, &[42]),
         Err(Stop::Fault(0, Access::Write, 15))
     ));
-    assert_eq!(c.table_word(leaf).unwrap(), read_only);
-    assert_eq!(c.page(0, Access::Read).unwrap(), RAM + 0x4000);
-    assert_eq!(c.table_word(leaf).unwrap(), read_only | PTE_AF);
+    assert_eq!(
+        c.table_word(GuestPhysicalAddress::from_raw(leaf)).unwrap(),
+        read_only
+    );
+    assert_eq!(
+        c.page(GuestVirtualAddress::from_raw(0), Access::Read)
+            .unwrap()
+            .as_raw(),
+        RAM + 0x4000
+    );
+    assert_eq!(
+        c.table_word(GuestPhysicalAddress::from_raw(leaf)).unwrap(),
+        read_only | PTE_AF
+    );
     assert!(matches!(
         c.store(0, &[42]),
         Err(Stop::Fault(0, Access::Write, 15))
@@ -238,12 +267,19 @@ fn hardware_access_flags_require_enablement_and_preserve_write_protection() {
     let writable = set_leaf(&mut c, 1 << 6);
     c.store(0, &[42]).unwrap();
     assert_eq!(c.bytes.window(0).unwrap()[0x4000], 42);
-    assert_eq!(c.table_word(leaf).unwrap(), writable | PTE_AF);
+    assert_eq!(
+        c.table_word(GuestPhysicalAddress::from_raw(leaf)).unwrap(),
+        writable | PTE_AF
+    );
     assert!(matches!(
-        c.page(4096, Access::Read),
+        c.page(GuestVirtualAddress::from_raw(4096), Access::Read),
         Err(Stop::Fault(4096, Access::Read, 7))
     ));
-    assert_eq!(c.table_word(leaf + 8).unwrap(), 0);
+    assert_eq!(
+        c.table_word(GuestPhysicalAddress::from_raw(leaf + 8))
+            .unwrap(),
+        0
+    );
 }
 
 #[test]
@@ -257,23 +293,38 @@ fn only_permitted_guest_fetches_mark_the_instruction_page() {
         c.fetch(0),
         Err(Stop::Fault(0, Access::Execute, 15))
     ));
-    assert_eq!(c.table_word(leaf).unwrap(), denied);
+    assert_eq!(
+        c.table_word(GuestPhysicalAddress::from_raw(leaf)).unwrap(),
+        denied
+    );
     let kernel = set_leaf(&mut c, 0);
     assert!(matches!(
-        c.page(0, Access::Read),
+        c.page(GuestVirtualAddress::from_raw(0), Access::Read),
         Err(Stop::Fault(0, Access::Read, 15))
     ));
-    assert_eq!(c.table_word(leaf).unwrap(), kernel);
+    assert_eq!(
+        c.table_word(GuestPhysicalAddress::from_raw(leaf)).unwrap(),
+        kernel
+    );
 
     let executable = set_leaf(&mut c, 1 << 6);
     c.bytes.window_mut(0).unwrap()[0x4000..0x4004].copy_from_slice(&0xd503201fu32.to_le_bytes());
     c.reservation = Some((0, 4));
     assert_eq!(c.observed_instruction(), 0xd503201f);
     assert!(matches!(c.fetch(1), Err(Stop::MisalignedPc(1))));
-    assert_eq!(c.table_word(leaf).unwrap(), executable);
+    assert_eq!(
+        c.table_word(GuestPhysicalAddress::from_raw(leaf)).unwrap(),
+        executable
+    );
     assert_eq!(c.reservation, Some((0, 4)));
-    assert_eq!(c.fetch(0).unwrap(), (0xd503201f, RAM + 0x4000));
-    assert_eq!(c.table_word(leaf).unwrap(), executable | PTE_AF);
+    assert_eq!(
+        c.fetch(0).unwrap(),
+        (0xd503201f, GuestPhysicalAddress::from_raw(RAM + 0x4000))
+    );
+    assert_eq!(
+        c.table_word(GuestPhysicalAddress::from_raw(leaf)).unwrap(),
+        executable | PTE_AF
+    );
 }
 
 #[cfg(not(kakuji_probe))]
@@ -295,10 +346,27 @@ fn access_flag_update_targets_the_block_descriptor_only() {
     c.sys.tcr |= TCR_HA;
     let descriptor = (RAM + 0x20_0000) | (1 << 6) | 1;
     c.bytes.window_mut(0).unwrap()[0x2000..0x2008].copy_from_slice(&descriptor.to_le_bytes());
-    assert_eq!(c.page(0x12_3456, Access::Read).unwrap(), RAM + 0x32_3456);
-    assert_eq!(c.table_word(RAM + 0x2000).unwrap(), descriptor | PTE_AF);
-    assert_eq!(c.table_word(RAM + 0x1000).unwrap(), RAM + 0x2003);
-    assert_eq!(c.table_word(RAM + 0x3000).unwrap(), 0);
+    assert_eq!(
+        c.page(GuestVirtualAddress::from_raw(0x12_3456), Access::Read)
+            .unwrap()
+            .as_raw(),
+        RAM + 0x32_3456
+    );
+    assert_eq!(
+        c.table_word(GuestPhysicalAddress::from_raw(RAM + 0x2000))
+            .unwrap(),
+        descriptor | PTE_AF
+    );
+    assert_eq!(
+        c.table_word(GuestPhysicalAddress::from_raw(RAM + 0x1000))
+            .unwrap(),
+        RAM + 0x2003
+    );
+    assert_eq!(
+        c.table_word(GuestPhysicalAddress::from_raw(RAM + 0x3000))
+            .unwrap(),
+        0
+    );
 }
 
 #[test]
@@ -320,10 +388,15 @@ fn changing_translation_tables_never_reuses_a_previous_mapping() {
     for base in [RAM, RAM + 0x10000, RAM] {
         c.regs.x[0] = base;
         c.privileged(0xd5182000, 0).unwrap(); // MSR TTBR0_EL1, X0
-        assert_eq!(c.page(0x123, Access::Read).unwrap(), base + 0x4123);
+        assert_eq!(
+            c.page(GuestVirtualAddress::from_raw(0x123), Access::Read)
+                .unwrap()
+                .as_raw(),
+            base + 0x4123
+        );
         c.sys.user = true;
         assert!(matches!(
-            c.page(0x123, Access::Read),
+            c.page(GuestVirtualAddress::from_raw(0x123), Access::Read),
             Err(Stop::Fault(0x123, Access::Read, 15))
         ));
         c.sys.user = false;
@@ -632,7 +705,7 @@ fn cached_kernel_instruction_can_be_patched_and_restored() {
             let pc = ENTRY + (4 * i) as u64;
             (bytes == nop.to_le_bytes()
                 && matches!(
-                    translated::site(nop, pc),
+                    translated::site(nop, GuestPhysicalAddress::from_raw(pc)),
                     translated::Site::Original(Op::Hint)
                 ))
             .then_some(pc)
@@ -668,7 +741,10 @@ fn patched_kernel_words_share_a_batch_and_observe_code_stores() {
                 .enumerate()
                 .all(|(j, word)| {
                     matches!(
-                        translated::site(u32::from_le_bytes(*word), pc + 4 * j as u64),
+                        translated::site(
+                            u32::from_le_bytes(*word),
+                            GuestPhysicalAddress::from_raw(pc + 4 * j as u64)
+                        ),
                         translated::Site::Original(_)
                     )
                 })
@@ -708,7 +784,7 @@ fn a_bound_system_word_retires_at_the_end_of_the_batch() {
                 (pc & batch::LINE_MASK != 0
                     && bytes == word.to_le_bytes()
                     && matches!(
-                        translated::site(word, pc),
+                        translated::site(word, GuestPhysicalAddress::from_raw(pc)),
                         translated::Site::Original(Op::Illegal(_))
                     ))
                 .then_some(pc)
@@ -762,8 +838,18 @@ fn display_without_a_playback_channel_needs_no_sound_device_or_timer() -> std::i
         false,
         [Some(OwnedFd::from(display).into()), None, None],
     ));
-    assert_eq!(guest.device(0x0a00_1104, 4, None).unwrap(), 5);
-    assert_eq!(guest.device(0x0a00_5008, 4, None).unwrap(), 0);
+    assert_eq!(
+        guest
+            .device(GuestPhysicalAddress::from_raw(0x0a00_1104), 4, None)
+            .unwrap(),
+        5
+    );
+    assert_eq!(
+        guest
+            .device(GuestPhysicalAddress::from_raw(0x0a00_5008), 4, None)
+            .unwrap(),
+        0
+    );
     let idle = Duration::from_secs(1);
     assert_eq!(guest.playback_timeout(idle), idle);
     Ok(())
@@ -793,7 +879,7 @@ fn unverified_boot_cannot_reach_virtio_devices() -> anyhow::Result<()> {
         let mut guest = cpu();
         if address == 0x0a00_6000 {
             assert!(matches!(
-                guest.device(address, 4, None),
+                guest.device(GuestPhysicalAddress::from_raw(address), 4, None),
                 Err(Stop::Device(_))
             ));
             let (worker, _peer) = std::os::unix::net::UnixStream::pair()?;
@@ -803,15 +889,20 @@ fn unverified_boot_cannot_reach_virtio_devices() -> anyhow::Result<()> {
                 mtu: 1500,
                 channel: worker.into(),
             }])?;
-            assert_eq!(guest.device(address + 8, 4, None).unwrap(), 1);
+            assert_eq!(
+                guest
+                    .device(GuestPhysicalAddress::from_raw(address + 8), 4, None)
+                    .unwrap(),
+                1
+            );
             assert!(matches!(
-                guest.device(address + 4096, 4, None),
+                guest.device(GuestPhysicalAddress::from_raw(address + 4096), 4, None),
                 Err(Stop::Device(_))
             ));
         }
         guest.pending = Some((Stream::start(channel, tempfile::tempfile()?, None)?.1, None));
         assert!(matches!(
-            guest.device(address, 4, None),
+            guest.device(GuestPhysicalAddress::from_raw(address), 4, None),
             Err(Stop::Loading(_))
         ));
         assert!(guest.disk.is_none());

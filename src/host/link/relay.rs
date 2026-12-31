@@ -1,11 +1,11 @@
 //! One launcher thread for all of a guest's stream links. Each port has a single
 //! lifetime peer and two bounded queues. It cannot deliver data to any other
 //! port. Only Linux inside the guest can route among its interfaces.
-use super::DOWNSTREAMS;
 use super::endpoint::Listener;
 use super::handshake::Handshake;
 use super::peer::Peer;
 use super::service::{self, Service};
+use super::{DOWNSTREAMS, LinkSlot};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -125,7 +125,7 @@ fn serve(listener: Option<Listener>, mut ports: Vec<Port>, watch: UnixStream) ->
 
 pub(super) struct Port {
     worker: File,
-    slot: u8,
+    slot: LinkSlot,
     state: State,
 }
 
@@ -155,12 +155,12 @@ impl Port {
     pub(super) fn upstream(worker: File, stream: Peer) -> Self {
         Self {
             worker,
-            slot: 0,
+            slot: LinkSlot::UNASSIGNED,
             state: State::online(stream),
         }
     }
 
-    pub(super) fn downstream(worker: File, slot: u8) -> Self {
+    pub(super) fn downstream(worker: File, slot: LinkSlot) -> Self {
         Self {
             worker,
             slot,

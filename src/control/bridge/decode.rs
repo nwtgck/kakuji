@@ -1,5 +1,7 @@
 //! Command decoder shared by the guest and launcher protocol tests.
-use super::protocol::{CHUNK, Command, ExecOptions, MAX_ARGS, NetworkQuery, Size, fixed, invalid};
+use super::protocol::{
+    CHUNK, Command, ExecOptions, MAX_ARGS, NetworkQuery, Size, WorkerToken, fixed, invalid,
+};
 use std::io;
 use std::net::IpAddr;
 
@@ -51,13 +53,13 @@ impl Size {
     }
 }
 
-pub(crate) fn decode(tag: u8, stream: u64, payload: &[u8]) -> io::Result<Command> {
+pub(crate) fn decode(tag: u8, stream: WorkerToken, payload: &[u8]) -> io::Result<Command> {
     Ok(match tag {
-        10 if stream != 0 => Command::Network {
+        10 if stream != WorkerToken::PRIMARY => Command::Network {
             stream,
             query: network_query(payload)?,
         },
-        9 if stream == 0 && matches!(payload, [0 | 1]) => Command::StopPrimary {
+        9 if stream == WorkerToken::PRIMARY && matches!(payload, [0 | 1]) => Command::StopPrimary {
             force: payload == [1],
         },
         8 if payload.is_empty() => Command::Inspect { stream },

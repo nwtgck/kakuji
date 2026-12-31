@@ -1,7 +1,10 @@
 //! One Linux instance, with private RAM, CPU, interrupts and devices.
 include!("cpu.rs");
+pub(crate) use block::DiskByteOffset;
 mod boot;
 mod console;
+#[cfg(host_kvm)]
+pub(crate) use interrupt::SpiIndex;
 #[cfg(unix)]
 mod net;
 

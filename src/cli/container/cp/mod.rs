@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::cli::CliResult;
 use crate::cli::policy::{CliCommand, CommandRequest, ExecutionPermit};
 use crate::diagnostic::{bail, ensure};
-use crate::host::client::copy;
+use crate::host::client::copy::{self, GuestCopyPathBuf};
 use crate::host::policy::session::{
     CopyPathHostPolicy, SessionControlHostPolicy, SessionCopyHostPolicy,
 };
@@ -27,7 +27,7 @@ pub(super) struct CpArgs {
 
 enum Operand<'a> {
     Local(&'a Path),
-    Container(&'a str, PathBuf),
+    Container(&'a str, GuestCopyPathBuf),
 }
 
 fn operand(path: &Path) -> CliResult<Operand<'_>> {
@@ -45,7 +45,7 @@ fn operand(path: &Path) -> CliResult<Operand<'_>> {
         let Ok(name) = std::str::from_utf8(name) else {
             bail!("Invalid container name");
         };
-        let path = Path::new("/").join(OsStr::from_bytes(&rest[1..]));
+        let path = GuestCopyPathBuf::rooted(OsStr::from_bytes(&rest[1..]));
         return Ok(Operand::Container(name, path));
     }
     ensure!(bytes != b"-", "Copying tar streams is not supported");
@@ -55,7 +55,7 @@ fn operand(path: &Path) -> CliResult<Operand<'_>> {
 impl<'a> CliCommand for &'a CpArgs {
     const NAME: &'static str = "container cp";
     type HostPolicy = SessionCopyHostPolicy<'a>;
-    type Input = PathBuf;
+    type Input = GuestCopyPathBuf;
 
     fn build_host_policy_and_input(self) -> CliResult<CommandRequest<Self>> {
         let CpArgs {

@@ -48,7 +48,7 @@ fn fixture() -> (Block, Ram) {
         file: Storage::Raw(File::open("linux.bin").unwrap()),
         #[cfg(not(kakuji_probe))]
         file: Storage::Image(crate::image::disk::test_disk()),
-        sectors: 1,
+        sectors: SectorCount::from_raw(1),
         bus,
         reads: 0,
         bytes: 0,
@@ -64,7 +64,9 @@ fn kick(disk: &mut Block, bytes: &mut Ram) -> Result<(), Stop> {
 fn read_completes_once_and_acknowledging_drops_the_line() {
     let (mut disk, mut data) = fixture();
     let mut sector = [0; 512];
-    disk.file.read_exact_at(&mut sector, 0).unwrap();
+    disk.file
+        .read_exact_at(&mut sector, DiskByteOffset::from_raw(0))
+        .unwrap();
     kick(&mut disk, &mut data).unwrap();
     assert_eq!(&data.window(0).unwrap()[DATA..DATA + 512], sector);
     assert_eq!(data.window(0).unwrap()[STATUS], 0);
@@ -99,7 +101,9 @@ fn sector_read_can_cross_a_ram_mapping_boundary() {
         2,
     );
     let mut sector = [0; 512];
-    disk.file.read_exact_at(&mut sector, 0).unwrap();
+    disk.file
+        .read_exact_at(&mut sector, DiskByteOffset::from_raw(0))
+        .unwrap();
     kick(&mut disk, &mut ram).unwrap();
     assert_eq!(ram.read(start..start + 512).as_ref(), sector);
     assert_eq!(ram.window(start - 1).unwrap()[0], 0xab);
@@ -120,6 +124,25 @@ fn out_of_range_and_unsupported_requests_complete_as_guest_errors() {
         assert_eq!(data.window(0).unwrap()[USED + 2], 1);
         assert!(data.window(0).unwrap()[DATA..].iter().all(|&x| x == 0));
     }
+}
+
+#[test]
+fn sector_ranges_are_checked_before_converting_to_byte_offsets() {
+    let bytes = u64::MAX - (SECTOR - 1);
+    let capacity = SectorCount::from_bytes(bytes);
+    let start = SectorIndex::from_raw(bytes / SECTOR - 3);
+    assert_eq!(
+        capacity.checked_offset(start, SectorCount::from_raw(3)),
+        Some(DiskByteOffset::from_raw(bytes - 3 * SECTOR))
+    );
+    assert_eq!(
+        capacity.checked_offset(start, SectorCount::from_raw(4)),
+        None
+    );
+    assert_eq!(
+        capacity.checked_offset(SectorIndex::from_raw(u64::MAX), SectorCount::from_raw(1)),
+        None
+    );
 }
 
 #[test]
@@ -280,7 +303,14 @@ mod scratch {
 
     #[test]
     fn discard_obeys_the_advertised_granularity_and_capacity() {
-        for (start, count, expected) in [(8, 8, 0), (7, 8, 1), (16, 16, 1), (u64::MAX, 8, 1)] {
+        for (start, count, expected) in [
+            (8, 8, 0),
+            (16, 8, 0),
+            (8, 16, 0),
+            (7, 8, 1),
+            (16, 16, 1),
+            (u64::MAX, 8, 1),
+        ] {
             let (mut disk, mut ram, file) = setup();
             file.write_all_at(&[0x5a; SIZE], 0).unwrap();
             let supported =
@@ -312,7 +342,8 @@ mod scratch {
             file.read_exact_at(&mut bytes, 0).unwrap();
             let mut want = [0x5a; SIZE];
             if supported && expected == 0 {
-                want[4096..8192].fill(0);
+                let first = start as usize * 512;
+                want[first..first + count as usize * 512].fill(0);
             }
             assert_eq!(bytes, want);
         }

@@ -1,15 +1,17 @@
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::unix::ffi::OsStrExt as _;
-use std::path::Path;
 
 use crate::control::bridge::CHUNK;
-use crate::control::wire::{self, Fd, FileAction, Format, HandleOp, Message, Outcome, Resource};
+use crate::control::wire::{
+    self, ControlRequestId, Fd, FileAction, Format, HandleOp, Message, Outcome, Resource,
+};
 use crate::diagnostic::{bail, ensure};
 use crate::host::HostResult;
 use crate::host::client::{Incoming, negotiate};
 
-use super::{Node, temporary_name};
+use super::{GuestCopyPath, Node};
+
+const COPY_REQUEST: ControlRequestId = ControlRequestId::from_raw(2);
 
 pub(super) struct Guest {
     socket: File,
@@ -39,17 +41,21 @@ impl Guest {
 
     fn stream(
         &mut self,
-        path: &Path,
+        path: GuestCopyPath<'_>,
         action: FileAction,
         mut output: impl FnMut(&[u8]) -> HostResult<()>,
     ) -> HostResult<bool> {
         let stat = matches!(action, FileAction::Stat(_));
         let request = Message::File {
-            id: 2,
+            id: COPY_REQUEST,
             action,
-            path: path.as_os_str().as_bytes().to_vec(),
+            path: path.wire_bytes(),
         };
-        let Message::Started { id: 2, stream } = self.request(request)? else {
+        let Message::Started {
+            id: COPY_REQUEST,
+            stream,
+        } = self.request(request)?
+        else {
             bail!("Expected a container file stream");
         };
         let mut stdout_done = false;
@@ -93,12 +99,12 @@ impl Guest {
         }
     }
 
-    fn action(&mut self, path: &Path, action: FileAction) -> HostResult<()> {
+    fn action(&mut self, path: GuestCopyPath<'_>, action: FileAction) -> HostResult<()> {
         self.stream(path, action, |_| Ok(()))?;
         Ok(())
     }
 
-    pub(super) fn stat(&mut self, path: &Path) -> HostResult<Option<Node>> {
+    pub(super) fn stat(&mut self, path: GuestCopyPath<'_>) -> HostResult<Option<Node>> {
         let mut bytes = Vec::new();
         if !self.stream(path, FileAction::Stat(false), |data| {
             ensure!(
@@ -120,7 +126,7 @@ impl Guest {
         Ok(Some(Node::from_mode(stat.mode)?))
     }
 
-    pub(super) fn list(&mut self, path: &Path, limit: usize) -> HostResult<Vec<u8>> {
+    pub(super) fn list(&mut self, path: GuestCopyPath<'_>, limit: usize) -> HostResult<Vec<u8>> {
         let mut names = Vec::new();
         self.stream(path, FileAction::List, |data| {
             ensure!(
@@ -133,15 +139,19 @@ impl Guest {
         Ok(names)
     }
 
-    pub(super) fn mkdir(&mut self, path: &Path) -> HostResult<()> {
+    pub(super) fn mkdir(&mut self, path: GuestCopyPath<'_>) -> HostResult<()> {
         self.action(path, FileAction::Mkdir(0o700))
     }
 
-    pub(super) fn chmod(&mut self, path: &Path, mode: u16) -> HostResult<()> {
+    pub(super) fn chmod(&mut self, path: GuestCopyPath<'_>, mode: u16) -> HostResult<()> {
         self.action(path, FileAction::Chmod(mode))
     }
 
-    pub(super) fn download(&mut self, path: &Path, file: &mut impl Write) -> HostResult<()> {
+    pub(super) fn download(
+        &mut self,
+        path: GuestCopyPath<'_>,
+        file: &mut impl Write,
+    ) -> HostResult<()> {
         self.stream(path, FileAction::Read, |data| {
             file.write_all(data)?;
             Ok(())
@@ -150,14 +160,20 @@ impl Guest {
     }
 
     fn resource(&mut self, op: Resource) -> HostResult<Outcome> {
-        match self.request(Message::Resource { id: 2, op })? {
+        match self.request(Message::Resource {
+            id: COPY_REQUEST,
+            op,
+        })? {
             Message::Outcome {
-                id: 2,
+                id: COPY_REQUEST,
                 value: Outcome::Status(errno),
             } if errno != 0 => {
                 bail!("Container file handle operation failed with Linux errno {errno}")
             }
-            Message::Outcome { id: 2, value } => Ok(value),
+            Message::Outcome {
+                id: COPY_REQUEST,
+                value,
+            } => Ok(value),
             _ => bail!("Expected a container file handle response"),
         }
     }
@@ -187,10 +203,16 @@ impl Guest {
 
     // The streaming fs.write operation truncates an existing path. Use a
     // new, exclusive handle so a failed copy never truncates the target.
-    pub(super) fn upload(&mut self, path: &Path, file: impl Read, mode: u16) -> HostResult<()> {
-        let temporary = path.with_file_name(temporary_name()?);
+    pub(super) fn upload(
+        &mut self,
+        path: GuestCopyPath<'_>,
+        file: impl Read,
+        mode: u16,
+    ) -> HostResult<()> {
+        let temporary = path.temporary()?;
+        let temporary = temporary.as_path();
         let open = Resource::Open {
-            path: temporary.as_os_str().as_bytes().to_vec(),
+            path: temporary.wire_bytes(),
             flags: vec!["write".into(), "exclusive".into()],
             mode: 0o600,
         };
@@ -208,14 +230,11 @@ impl Guest {
                 close? == Outcome::Status(0),
                 "Expected container file close"
             );
-            self.chmod(&temporary, mode)?;
-            self.action(
-                &temporary,
-                FileAction::Rename(path.as_os_str().as_bytes().to_vec()),
-            )
+            self.chmod(temporary, mode)?;
+            self.action(temporary, FileAction::Rename(path.wire_bytes()))
         })();
         if result.is_err() {
-            let _ = self.action(&temporary, FileAction::Unlink);
+            let _ = self.action(temporary, FileAction::Unlink);
         }
         result
     }

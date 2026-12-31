@@ -96,6 +96,34 @@ fn replay_then_native_scale_preserves_each_pixel_and_single_pixel_damage() {
 }
 
 #[test]
+fn damage_and_pointer_position_use_different_source_resolutions() {
+    let mut scene = output((7, 5), (5, 3), 180);
+    let mut frame = window(1, 10, 6, BLACK);
+    viewport(&mut frame, 2, 5, 3);
+    let mut out = Vec::new();
+    scene.feed(&frame, &mut out).unwrap();
+    assert_eq!(scene.framebuffer(), BLACK.repeat(35));
+    scene.take_damage();
+
+    // Screen pixel (5, 2) samples buffer pixel (7, 2). Projecting damage
+    // through an intermediate logical pixel would lose that precision.
+    let mut patch = vec![2];
+    patch.extend(words(&[1, 21, 10, 6, 1, 7, 2, 1, 1]));
+    patch.extend(WHITE);
+    scene.feed(&patch, &mut out).unwrap();
+    assert_eq!(scene.take_damage(), Some(rect(5, 2, 1, 1)));
+    let mut expected = BLACK.repeat(35);
+    let offset = (2 * 7 + 5) * 4;
+    expected[offset..offset + 4].copy_from_slice(&WHITE);
+    assert_eq!(scene.framebuffer(), expected);
+
+    out.clear();
+    scene.pointer(5, 2, 0, &mut out);
+    // The Wayland position uses the logical 5x3 surface in 24.8 units.
+    assert_eq!(calls(&out), [(6, vec![1, 21, 914, 307])]);
+}
+
+#[test]
 fn downscaled_child_uses_its_own_viewport_and_logical_input_region() {
     let mut scene = output((4, 3), (4, 3), 120);
     let mut out = Vec::new();

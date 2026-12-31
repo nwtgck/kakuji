@@ -13,11 +13,11 @@ fn client() -> anyhow::Result<Client> {
 
 fn started() -> anyhow::Result<Client> {
     let mut c = client()?;
-    let mut token = 20;
+    let mut token = WorkerToken::from_raw(20);
     c.request(
         Message::Exec {
             options: Default::default(),
-            id: 1,
+            id: ControlRequestId::from_raw(1),
             argv: vec![b"cat".to_vec()],
             tty: None,
         },
@@ -25,10 +25,65 @@ fn started() -> anyhow::Result<Client> {
     )?;
     assert!(matches!(
         c.pending.pop_front(),
-        Some(Command::Exec { stream: 20, .. })
+        Some(Command::Exec { stream, .. }) if stream == WorkerToken::from_raw(20)
     ));
-    c.event(20, Event::Started { stream: 20 })?;
+    c.event(
+        WorkerToken::from_raw(20),
+        Event::Started {
+            stream: WorkerToken::from_raw(20),
+        },
+    )?;
     Ok(c)
+}
+
+#[test]
+fn reverse_starts_return_the_request_and_stream_assigned_before_dispatch() -> anyhow::Result<()> {
+    let mut c = client()?;
+    let mut next = WorkerToken::from_raw(40);
+    // Use the same numbers in the opposite order for request IDs and streams.
+    for id in [2, 1] {
+        c.request(
+            Message::Exec {
+                id: ControlRequestId::from_raw(id),
+                argv: vec![b"cat".to_vec()],
+                tty: None,
+                options: Default::default(),
+            },
+            &mut next,
+        )?;
+    }
+    for (token, id, number) in [(41, 1, 2), (40, 2, 1)] {
+        let token = WorkerToken::from_raw(token);
+        let stream = ClientStreamId::from_raw(number);
+        assert!(
+            matches!(c.pending.pop_back(), Some(Command::Exec { stream, .. }) if stream == token)
+        );
+        c.event(token, Event::Started { stream: token })?;
+        let reply = c.output.pop_front().expect("start reply");
+        assert_eq!(
+            wire::decode(Format::Json, &reply.bytes)?,
+            Some((
+                Message::Started {
+                    id: ControlRequestId::from_raw(id),
+                    stream
+                },
+                reply.bytes.len()
+            ))
+        );
+    }
+    c.request(
+        Message::Cancel {
+            stream: ClientStreamId::FIRST,
+        },
+        &mut next,
+    )?;
+    assert_eq!(
+        c.pending.pop_front(),
+        Some(Command::Cancel {
+            stream: WorkerToken::from_raw(40)
+        })
+    );
+    Ok(())
 }
 
 #[test]
@@ -36,27 +91,36 @@ fn malformed_complete_frame_does_not_discard_the_next_request() -> anyhow::Resul
     let mut c = client()?;
     c.input
         .extend(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"stream\":0}}\n");
-    c.input
-        .extend(wire::encode(Format::Json, Message::Inspect { id: 8 })?);
-    let mut next = 12;
+    c.input.extend(wire::encode(
+        Format::Json,
+        Message::Inspect {
+            id: ControlRequestId::from_raw(8),
+        },
+    )?);
+    let mut next = WorkerToken::from_raw(12);
     assert!(!c.process(&mut next)?);
     assert!(!c.closing && c.input.is_empty());
     assert!(matches!(
         wire::decode(Format::Json, &c.output[0].bytes)?,
         Some((
             Message::Error {
-                id: Some(7),
+                id: Some(id),
                 code: -32600,
                 ..
             },
             _
-        ))
+        )) if id == ControlRequestId::from_raw(7)
     ));
     assert!(matches!(
         c.pending.pop_front(),
-        Some(Command::Inspect { stream: 12 })
+        Some(Command::Inspect { stream }) if stream == WorkerToken::from_raw(12)
     ));
-    assert_eq!(c.requests.get(&12).map(|v| v.0), Some(8));
+    assert_eq!(
+        c.requests
+            .get(&WorkerToken::from_raw(12))
+            .map(|(id, _, _)| *id),
+        Some(ControlRequestId::from_raw(8))
+    );
     Ok(())
 }
 
@@ -66,9 +130,9 @@ fn only_the_client_that_opened_a_file_can_use_its_handle() -> anyhow::Result<()>
 
     let mut owner = client()?;
     let mut other = client()?;
-    let mut next = 41;
+    let mut next = WorkerToken::from_raw(41);
     owner.resource(
-        7,
+        ControlRequestId::from_raw(7),
         Resource::Open {
             path: b"/tmp/file".to_vec(),
             mode: 0o600,
@@ -89,7 +153,7 @@ fn only_the_client_that_opened_a_file_can_use_its_handle() -> anyhow::Result<()>
     )?;
     let Some((
         Message::Outcome {
-            id: 7,
+            id,
             value: Outcome::Opened(handle),
         },
         _,
@@ -97,28 +161,29 @@ fn only_the_client_that_opened_a_file_can_use_its_handle() -> anyhow::Result<()>
     else {
         panic!("Expected a file handle");
     };
+    assert_eq!(id, ControlRequestId::from_raw(7));
     assert_eq!(handle.as_raw(), 41);
     let close = Resource::Handle {
         handle,
         op: HandleOp::Close,
     };
-    other.resource(8, close.clone(), &mut next)?;
+    other.resource(ControlRequestId::from_raw(8), close.clone(), &mut next)?;
     assert!(other.pending.is_empty());
     assert!(matches!(
         wire::decode(Format::Json, &other.output[0].bytes)?,
         Some((
             Message::Error {
-                id: Some(8),
+                id: Some(id),
                 code: -32001,
                 ..
             },
             _
-        ))
+        )) if id == ControlRequestId::from_raw(8)
     ));
-    owner.resource(8, close, &mut next)?;
+    owner.resource(ControlRequestId::from_raw(8), close, &mut next)?;
     assert!(matches!(
         owner.pending.back(),
-        Some(Command::Eof { stream: 41 })
+        Some(Command::Eof { stream }) if *stream == WorkerToken::from_raw(41)
     ));
     Ok(())
 }
@@ -126,12 +191,16 @@ fn only_the_client_that_opened_a_file_can_use_its_handle() -> anyhow::Result<()>
 #[test]
 fn exhausted_stream_numbers_leave_inspection_available() -> anyhow::Result<()> {
     let mut c = client()?;
-    c.next = wire::MAX_ID + 1;
-    let mut next = 1;
+    c.next_stream = ClientStreamId::from_raw(wire::MAX_ID);
+    assert_eq!(
+        c.next_stream.issue(),
+        Some(ClientStreamId::from_raw(wire::MAX_ID))
+    );
+    let mut next = WorkerToken::from_raw(1);
     c.request(
         Message::Exec {
             options: Default::default(),
-            id: 5,
+            id: ControlRequestId::from_raw(5),
             argv: vec![b"cat".to_vec()],
             tty: None,
         },
@@ -141,48 +210,95 @@ fn exhausted_stream_numbers_leave_inspection_available() -> anyhow::Result<()> {
         wire::decode(Format::Json, &c.output[0].bytes)?,
         Some((
             Message::Error {
-                id: Some(5),
+                id: Some(id),
                 code: -32000,
                 ..
             },
             _
-        ))
+        )) if id == ControlRequestId::from_raw(5)
     ));
     assert!(c.sessions.is_empty() && !c.closing);
-    c.request(Message::Inspect { id: 6 }, &mut next)?;
+    c.request(
+        Message::Inspect {
+            id: ControlRequestId::from_raw(6),
+        },
+        &mut next,
+    )?;
     assert!(matches!(
         c.pending.pop_front(),
-        Some(Command::Inspect { stream: 1 })
+        Some(Command::Inspect { stream }) if stream == WorkerToken::from_raw(1)
     ));
+    Ok(())
+}
+
+#[test]
+fn handle_limit_does_not_exhaust_private_tokens() -> anyhow::Result<()> {
+    let mut c = client()?;
+    let mut next = WorkerToken::from_raw(wire::MAX_ID);
+    let id = ControlRequestId::from_raw(1);
+    c.resource(id, wire::Resource::Sync, &mut next)?;
+    assert!(
+        matches!(c.pending.pop_front(), Some(Command::Exec { stream, .. }) if stream == WorkerToken::from_raw(wire::MAX_ID))
+    );
+    let private = WorkerToken::from_raw(wire::MAX_ID + 1);
+    assert_eq!(next, private);
+    c.resource(
+        ControlRequestId::from_raw(2),
+        wire::Resource::Sync,
+        &mut next,
+    )?;
+    assert_eq!(next, private);
+    assert!(c.pending.is_empty());
+    assert!(
+        matches!(wire::decode(Format::Json, &c.output[0].bytes)?, Some((Message::Error { id: Some(id), code: -32000, .. }, _)) if id == ControlRequestId::from_raw(2))
+    );
+    c.request(
+        Message::Inspect {
+            id: ControlRequestId::from_raw(3),
+        },
+        &mut next,
+    )?;
+    assert_eq!(
+        c.pending.pop_front(),
+        Some(Command::Inspect { stream: private })
+    );
     Ok(())
 }
 
 #[test]
 fn exhausted_tokens_reject_one_request_without_wrapping() -> anyhow::Result<()> {
     let mut c = client()?;
-    let mut next = u64::MAX;
-    c.request(Message::Inspect { id: 9 }, &mut next)?;
-    assert_eq!(next, u64::MAX);
+    let mut next = WorkerToken::from_raw(u64::MAX);
+    c.request(
+        Message::Inspect {
+            id: ControlRequestId::from_raw(9),
+        },
+        &mut next,
+    )?;
+    assert_eq!(next, WorkerToken::from_raw(u64::MAX));
     assert!(c.pending.is_empty() && !c.closing);
     assert!(matches!(
         wire::decode(Format::Json, &c.output[0].bytes)?,
         Some((
             Message::Error {
-                id: Some(9),
+                id: Some(id),
                 code: -32000,
                 ..
             },
             _
-        ))
+        )) if id == ControlRequestId::from_raw(9)
     ));
     c.request(
         Message::Subscribe {
-            id: 10,
+            id: ControlRequestId::from_raw(10),
             events: vec![],
         },
         &mut next,
     )?;
-    assert_eq!(c.subscription_request.map(|r| r.0), Some(10));
+    assert_eq!(
+        c.subscription_request.map(|(id, _)| id),
+        Some(ControlRequestId::from_raw(10))
+    );
     Ok(())
 }
 
@@ -191,14 +307,16 @@ fn pipelined_filter_changes_wait_for_their_own_confirmation() -> anyhow::Result<
     let mut c = client()?;
     for message in [
         Message::Subscribe {
-            id: 1,
+            id: ControlRequestId::from_raw(1),
             events: vec![],
         },
-        Message::Unsubscribe { id: 2 },
+        Message::Unsubscribe {
+            id: ControlRequestId::from_raw(2),
+        },
     ] {
         c.input.extend(wire::encode(Format::Json, message)?);
     }
-    let mut next = 1;
+    let mut next = WorkerToken::from_raw(1);
     c.process(&mut next)?;
     let initial = SubscriptionGeneration::from_raw(4);
     c.generation = initial;
@@ -240,12 +358,12 @@ fn dropped_event_counts_belong_to_their_subscription_generation() -> anyhow::Res
 #[test]
 fn full_worker_window_still_allows_inspection_and_cancel() -> anyhow::Result<()> {
     let mut c = started()?;
-    let mut next = 21;
+    let mut next = WorkerToken::from_raw(21);
     for _ in 0..(4 * WINDOW / bridge::CHUNK) {
         c.input.extend(wire::encode(
             Format::Json,
             Message::Data {
-                stream: 1,
+                stream: ClientStreamId::FIRST,
                 fd: Fd::Stdin,
                 bytes: vec![b'x'; bridge::CHUNK],
             },
@@ -253,32 +371,39 @@ fn full_worker_window_still_allows_inspection_and_cancel() -> anyhow::Result<()>
         c.process(&mut next)?;
         c.pump_input();
     }
-    assert_eq!(c.sessions[&20].input, WINDOW);
+    assert_eq!(c.sessions[&WorkerToken::from_raw(20)].input, WINDOW);
     assert!(c.readable());
-    for msg in [Message::Inspect { id: 2 }, Message::Cancel { stream: 1 }] {
+    for msg in [
+        Message::Inspect {
+            id: ControlRequestId::from_raw(2),
+        },
+        Message::Cancel {
+            stream: ClientStreamId::FIRST,
+        },
+    ] {
         c.input.extend(wire::encode(Format::Json, msg)?);
     }
     c.process(&mut next)?;
     assert!(matches!(
         c.pending.pop_back(),
-        Some(Command::Cancel { stream: 20 })
+        Some(Command::Cancel { stream }) if stream == WorkerToken::from_raw(20)
     ));
     assert!(matches!(
         c.pending.pop_back(),
-        Some(Command::Inspect { stream: 21 })
+        Some(Command::Inspect { stream }) if stream == WorkerToken::from_raw(21)
     ));
-    assert!(c.sessions[&20].buffered.is_empty());
+    assert!(c.sessions[&WorkerToken::from_raw(20)].buffered.is_empty());
     Ok(())
 }
 
 #[test]
 fn end_of_input_follows_the_last_buffered_byte() -> anyhow::Result<()> {
     let mut c = started()?;
-    let mut next = 21;
+    let mut next = WorkerToken::from_raw(21);
     for _ in 0..(WINDOW / bridge::CHUNK) {
         c.request(
             Message::Data {
-                stream: 1,
+                stream: ClientStreamId::FIRST,
                 fd: Fd::Stdin,
                 bytes: vec![0; bridge::CHUNK],
             },
@@ -289,7 +414,7 @@ fn end_of_input_follows_the_last_buffered_byte() -> anyhow::Result<()> {
     c.pending.clear();
     c.request(
         Message::Data {
-            stream: 1,
+            stream: ClientStreamId::FIRST,
             fd: Fd::Stdin,
             bytes: b"end".to_vec(),
         },
@@ -297,7 +422,7 @@ fn end_of_input_follows_the_last_buffered_byte() -> anyhow::Result<()> {
     )?;
     c.request(
         Message::Eof {
-            stream: 1,
+            stream: ClientStreamId::FIRST,
             fd: Fd::Stdin,
         },
         &mut next,
@@ -305,9 +430,9 @@ fn end_of_input_follows_the_last_buffered_byte() -> anyhow::Result<()> {
     c.pump_input();
     assert!(c.pending.is_empty());
     c.event(
-        20,
+        WorkerToken::from_raw(20),
         Event::Consumed {
-            stream: 20,
+            stream: WorkerToken::from_raw(20),
             bytes: 3,
         },
     )?;
@@ -316,11 +441,16 @@ fn end_of_input_follows_the_last_buffered_byte() -> anyhow::Result<()> {
     assert_eq!(
         c.pending.pop_front(),
         Some(Command::Data {
-            stream: 20,
+            stream: WorkerToken::from_raw(20),
             bytes: b"end".to_vec()
         })
     );
-    assert_eq!(c.pending.pop_front(), Some(Command::Eof { stream: 20 }));
+    assert_eq!(
+        c.pending.pop_front(),
+        Some(Command::Eof {
+            stream: WorkerToken::from_raw(20)
+        })
+    );
     assert!(c.pending.is_empty());
     Ok(())
 }
@@ -334,15 +464,15 @@ fn http_body_is_never_accepted_as_a_direct_command() -> anyhow::Result<()> {
         Format::Json,
         Message::Exec {
             options: Default::default(),
-            id: 1,
+            id: ControlRequestId::from_raw(1),
             argv: vec![b"true".to_vec()],
             tty: None,
         },
     )?);
-    let mut next = 1;
+    let mut next = WorkerToken::from_raw(1);
     c.process(&mut next)?;
     assert!(c.closing && c.pending.is_empty() && c.sessions.is_empty());
-    assert_eq!(next, 1);
+    assert_eq!(next, WorkerToken::from_raw(1));
     Ok(())
 }
 
@@ -350,20 +480,30 @@ fn http_body_is_never_accepted_as_a_direct_command() -> anyhow::Result<()> {
 fn expired_inspection_does_not_block_execution() -> anyhow::Result<()> {
     use anyhow::Context as _;
     let mut c = client()?;
-    let mut token = 10;
-    c.request(Message::Inspect { id: 1 }, &mut token)?;
-    c.requests.get_mut(&10).context("missing timer")?.1 -= std::time::Duration::from_secs(3);
+    let mut token = WorkerToken::from_raw(10);
+    c.request(
+        Message::Inspect {
+            id: ControlRequestId::from_raw(1),
+        },
+        &mut token,
+    )?;
+    c.requests
+        .get_mut(&WorkerToken::from_raw(10))
+        .context("missing timer")?
+        .1 -= std::time::Duration::from_secs(3);
     c.expire_observations()?;
     let reply = c.output.pop_front().context("missing error reply")?;
     assert!(matches!(
         wire::decode(Format::Json, &reply.bytes)?,
         Some((Message::Error { code: -32002, .. }, _))
     ));
-    assert!(c.pending.is_empty() && !c.owns(10) && !c.awaiting_observation());
+    assert!(
+        c.pending.is_empty() && !c.owns(WorkerToken::from_raw(10)) && !c.awaiting_observation()
+    );
     c.request(
         Message::Exec {
             options: Default::default(),
-            id: 4,
+            id: ControlRequestId::from_raw(4),
             argv: vec![b"cat".to_vec()],
             tty: None,
         },
@@ -371,7 +511,7 @@ fn expired_inspection_does_not_block_execution() -> anyhow::Result<()> {
     )?;
     assert!(matches!(
         c.pending.pop_front(),
-        Some(Command::Exec { stream: 11, .. })
+        Some(Command::Exec { stream, .. }) if stream == WorkerToken::from_raw(11)
     ));
     Ok(())
 }
@@ -383,9 +523,9 @@ fn primary_acknowledges_delivered_eof_and_finishes_missing_output() -> anyhow::R
     let mut client = Client::new(writer.try_clone()?, writer, true);
     client.first = false;
     client.event(
-        0,
+        WorkerToken::PRIMARY,
         Event::Eof {
-            stream: 0,
+            stream: WorkerToken::PRIMARY,
             stderr: true,
         },
     )?;
@@ -394,7 +534,7 @@ fn primary_acknowledges_delivered_eof_and_finishes_missing_output() -> anyhow::R
     assert_eq!(
         client.pending.pop_front(),
         Some(Command::Credit {
-            stream: 0,
+            stream: WorkerToken::PRIMARY,
             bytes: 0
         })
     );
@@ -404,7 +544,7 @@ fn primary_acknowledges_delivered_eof_and_finishes_missing_output() -> anyhow::R
         wire::decode(Format::Json, &client.output[0].bytes)?,
         Some((
             Message::Eof {
-                stream: 0,
+                stream: ClientStreamId::PRIMARY,
                 fd: Fd::Stdout
             },
             _
@@ -414,7 +554,7 @@ fn primary_acknowledges_delivered_eof_and_finishes_missing_output() -> anyhow::R
         wire::decode(Format::Json, &client.output[1].bytes)?,
         Some((
             Message::Exit {
-                stream: 0,
+                stream: ClientStreamId::PRIMARY,
                 code: 125,
                 ..
             },
@@ -430,10 +570,10 @@ fn subscription_timeout_removes_the_filter_and_discards_late_confirmations() -> 
     let mut c = client()?;
     c.request(
         Message::Subscribe {
-            id: 4,
+            id: ControlRequestId::from_raw(4),
             events: vec![],
         },
-        &mut 1,
+        &mut WorkerToken::from_raw(1),
     )?;
     c.subscription_request
         .as_mut()
@@ -455,22 +595,37 @@ fn subscription_timeout_removes_the_filter_and_discards_late_confirmations() -> 
 #[test]
 fn shutdown_cannot_stop_a_guest_with_a_main_command() -> anyhow::Result<()> {
     let mut c = client()?;
-    let mut next = 1;
-    c.request(Message::Shutdown { id: 1 }, &mut next)?;
+    let mut next = WorkerToken::from_raw(1);
+    c.request(
+        Message::Shutdown {
+            id: ControlRequestId::from_raw(1),
+        },
+        &mut next,
+    )?;
     assert!(!c.shutdown_requested());
     assert!(matches!(
         wire::decode(Format::Json, &c.output[0].bytes)?,
         Some((
             Message::Error {
-                id: Some(1),
+                id: Some(id),
                 code: -32001,
                 ..
             },
             _
-        ))
+        )) if id == ControlRequestId::from_raw(1)
     ));
-    c.request(Message::Inspect { id: 2 }, &mut next)?;
-    assert_eq!(c.pending.pop_front(), Some(Command::Inspect { stream: 1 }));
+    c.request(
+        Message::Inspect {
+            id: ControlRequestId::from_raw(2),
+        },
+        &mut next,
+    )?;
+    assert_eq!(
+        c.pending.pop_front(),
+        Some(Command::Inspect {
+            stream: WorkerToken::from_raw(1)
+        })
+    );
     Ok(())
 }
 
@@ -478,10 +633,10 @@ fn shutdown_cannot_stop_a_guest_with_a_main_command() -> anyhow::Result<()> {
 fn unfinished_connect_cannot_keep_an_idle_guest_alive_after_stdin_closes() -> anyhow::Result<()> {
     let mut c = client()?.with_idle(true);
     c.primary = true;
-    let mut token = 10;
+    let mut token = WorkerToken::from_raw(10);
     c.request(
         Message::SocketOpen {
-            id: 1,
+            id: ControlRequestId::from_raw(1),
             action: wire::SocketAction::Connect,
             kind: "tcp".into(),
             address: "127.0.0.1:8080".into(),
@@ -497,29 +652,34 @@ fn unfinished_connect_cannot_keep_an_idle_guest_alive_after_stdin_closes() -> an
 #[test]
 fn socket_reply_error_preserves_the_token_for_disconnect_cleanup() -> anyhow::Result<()> {
     let mut c = client()?;
-    let mut token = 20;
+    let mut token = WorkerToken::from_raw(20);
     c.request(
         Message::SocketOpen {
-            id: 1,
+            id: ControlRequestId::from_raw(1),
             action: wire::SocketAction::Bind,
             kind: "udp".into(),
             address: "127.0.0.1:0".into(),
         },
         &mut token,
     )?;
-    c.event(20, Event::Started { stream: 20 })?;
+    c.event(
+        WorkerToken::from_raw(20),
+        Event::Started {
+            stream: WorkerToken::from_raw(20),
+        },
+    )?;
     assert!(
         c.event(
-            20,
+            WorkerToken::from_raw(20),
             Event::Data {
-                stream: 20,
+                stream: WorkerToken::from_raw(20),
                 stderr: false,
                 bytes: vec![0; 4]
             }
         )
         .is_err()
     );
-    assert_eq!(c.tokens().collect::<Vec<_>>(), [20]);
+    assert_eq!(c.tokens().collect::<Vec<_>>(), [WorkerToken::from_raw(20)]);
     Ok(())
 }
 
@@ -527,9 +687,10 @@ fn socket_reply_error_preserves_the_token_for_disconnect_cleanup() -> anyhow::Re
 fn mismatched_network_reports_fail_only_the_requested_inspection() -> anyhow::Result<()> {
     use crate::control::bridge::{NetworkQuery, network::NetworkReport};
     let mut c = client()?;
-    let mut token = 12;
+    let mut token = WorkerToken::from_raw(12);
     assert!(!c.awaiting_observation() && c.pending.is_empty());
     for id in [1, 2] {
+        let id = ControlRequestId::from_raw(id);
         c.request(
             Message::Resource {
                 id,
@@ -539,16 +700,16 @@ fn mismatched_network_reports_fail_only_the_requested_inspection() -> anyhow::Re
         )?;
     }
     c.event(
-        12,
+        WorkerToken::from_raw(12),
         Event::Network {
-            stream: 12,
+            stream: WorkerToken::from_raw(12),
             report: Ok(NetworkReport::Routes(vec![])),
         },
     )?;
     c.event(
-        13,
+        WorkerToken::from_raw(13),
         Event::Network {
-            stream: 13,
+            stream: WorkerToken::from_raw(13),
             report: Err(75),
         },
     )?;
@@ -556,22 +717,22 @@ fn mismatched_network_reports_fail_only_the_requested_inspection() -> anyhow::Re
         wire::decode(Format::Json, &c.output[0].bytes)?,
         Some((
             Message::Error {
-                id: Some(1),
+                id: Some(id),
                 code: -32001,
                 ..
             },
             _
-        ))
+        )) if id == ControlRequestId::from_raw(1)
     ));
     assert!(matches!(
         wire::decode(Format::Json, &c.output[1].bytes)?,
         Some((
             Message::Outcome {
-                id: 2,
+                id,
                 value: Outcome::Status(75)
             },
             _
-        ))
+        )) if id == ControlRequestId::from_raw(2)
     ));
     assert!(!c.awaiting_observation() && !c.closing);
     Ok(())

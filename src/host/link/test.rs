@@ -1,9 +1,29 @@
-use super::{handshake, peer::Peer, relay};
+use super::{LinkSlot, handshake, peer::Peer, relay};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
+
+#[test]
+fn slots_distinguish_a_missing_upstream_from_an_assigned_link() {
+    let root = LinkSlot::UNASSIGNED;
+    assert!(!root.is_assigned());
+    assert!(!root.fits(0));
+    assert!(root.fits(9));
+    assert_eq!(root.downstream(1).as_raw(), 1);
+    let parent = LinkSlot::from_raw(252);
+    assert!(parent.is_assigned());
+    assert_eq!(parent.available_downstreams(), 2);
+    assert!(parent.fits(2));
+    assert!(!parent.fits(3));
+    let last = parent.downstream(2);
+    assert_eq!(last.as_raw(), 254);
+    assert!(last.is_assigned());
+    assert!(last.fits(0));
+    assert_eq!(last.available_downstreams(), 0);
+    assert!(!LinkSlot::from_raw(255).is_assigned());
+}
 
 #[test]
 fn address_candidates_share_the_connection_deadline() {
@@ -41,7 +61,7 @@ fn expect(stream: &mut UnixStream, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn client(stream: UnixStream) -> io::Result<(u8, Peer)> {
+fn client(stream: UnixStream) -> io::Result<(LinkSlot, Peer)> {
     stream.set_nonblocking(true)?;
     let mut peer = Peer::Stream(File::from(OwnedFd::from(stream)));
     Ok((handshake::join(&mut peer)?, peer))
@@ -53,13 +73,13 @@ fn concurrent_links_negotiate_independently_and_cannot_exchange_frames() -> io::
     let (second, mut lan1) = pair()?;
     let (external1, peer1) = pair()?;
     let (external2, peer2) = pair()?;
-    let mut one = relay::Port::downstream(first, 2);
-    let mut two = relay::Port::downstream(second, 3);
+    let mut one = relay::Port::downstream(first, LinkSlot::from_raw(2));
+    let mut two = relay::Port::downstream(second, LinkSlot::from_raw(3));
     one.offer(Peer::Stream(external1))?;
     two.offer(Peer::Stream(external2))?;
     let _parent = relay::start(None, vec![one, two])?;
     let (slot, joined2) = client(peer2)?;
-    assert_eq!(slot, 3);
+    assert_eq!(slot, LinkSlot::from_raw(3));
     let (worker2, mut wan2) = pair()?;
     let _child = relay::start(None, vec![relay::Port::upstream(worker2, joined2)])?;
     expect(&mut lan1, &[0, 0])?;
@@ -68,7 +88,7 @@ fn concurrent_links_negotiate_independently_and_cannot_exchange_frames() -> io::
     wan2.write_all(&packet)?;
     expect(&mut lan1, &packet)?;
     let (slot, joined1) = client(peer1)?;
-    assert_eq!(slot, 2);
+    assert_eq!(slot, LinkSlot::from_raw(2));
     expect(&mut lan0, &[0, 0])?;
     drop(joined1);
     assert_eq!(lan0.read(&mut [0])?, 0);
@@ -108,7 +128,7 @@ fn split_and_coalesced_stream_frames_preserve_bytes_after_backpressure() -> io::
 fn a_crossed_handshake_cannot_enable_the_link() -> io::Result<()> {
     let (server, mut client) = pair()?;
     let mut server = Peer::Stream(server);
-    let mut setup = handshake::Handshake::offer(7)?;
+    let mut setup = handshake::Handshake::offer(LinkSlot::from_raw(7))?;
     let mut hello = [0; 41];
     hello[..8].copy_from_slice(b"KAKUJI\x01\x01");
     hello[9..25].fill(5);
@@ -131,10 +151,10 @@ fn a_crossed_handshake_cannot_enable_the_link() -> io::Result<()> {
 
 fn two_relays(server: Peer, mut client: Peer) -> io::Result<()> {
     let (worker, mut lan) = pair()?;
-    let mut port = relay::Port::downstream(worker, 254);
+    let mut port = relay::Port::downstream(worker, LinkSlot::from_raw(254));
     port.offer(server)?;
     let _parent = relay::start(None, vec![port])?;
-    assert_eq!(handshake::join(&mut client)?, 254);
+    assert_eq!(handshake::join(&mut client)?, LinkSlot::from_raw(254));
     let (worker, mut wan) = pair()?;
     let child = relay::start(None, vec![relay::Port::upstream(worker, client)])?;
     expect(&mut lan, &[0, 0])?;
@@ -195,7 +215,7 @@ fn seqpacket_rejects_a_truncated_handshake() -> io::Result<()> {
     let mut hello = [0u8; 42];
     hello[..8].copy_from_slice(b"KAKUJI\x01\x01");
     client.write_all(&hello)?;
-    let mut setup = handshake::Handshake::offer(1)?;
+    let mut setup = handshake::Handshake::offer(LinkSlot::from_raw(1))?;
     assert_eq!(
         setup.advance(&mut server).unwrap_err().kind(),
         io::ErrorKind::InvalidData
@@ -253,8 +273,8 @@ fn named_listeners_assign_separate_slots_and_reject_excess_connections() -> anyh
         let service = relay::start(
             Some(listener),
             vec![
-                relay::Port::downstream(first, 1),
-                relay::Port::downstream(second, 2),
+                relay::Port::downstream(first, LinkSlot::from_raw(1)),
+                relay::Port::downstream(second, LinkSlot::from_raw(2)),
             ],
         )?;
         // A failed exchange before carrier-up leaves the slot available.
@@ -268,12 +288,12 @@ fn named_listeners_assign_separate_slots_and_reject_excess_connections() -> anyh
         assert_eq!(rustix::event::poll(&mut closed, Some(&timeout))?, 1);
         assert_eq!(malformed.read(&mut [0])?, 0);
         let mut a = connect()?;
-        assert_eq!(handshake::join(&mut a)?, 1);
+        assert_eq!(handshake::join(&mut a)?, LinkSlot::from_raw(1));
         expect(&mut lan0, &[0, 0])?;
         drop(a);
         assert_eq!(lan0.read(&mut [0])?, 0);
         let mut b = connect()?;
-        assert_eq!(handshake::join(&mut b)?, 2);
+        assert_eq!(handshake::join(&mut b)?, LinkSlot::from_raw(2));
         expect(&mut lan1, &[0, 0])?;
         let mut third = connect()?;
         assert!(handshake::join(&mut third).is_err());
@@ -289,7 +309,7 @@ fn named_listeners_assign_separate_slots_and_reject_excess_connections() -> anyh
 fn failed_direct_setup_releases_the_dedicated_worker_channel() -> io::Result<()> {
     let (worker, mut nic) = pair()?;
     let (server, mut client) = pair()?;
-    let mut port = relay::Port::downstream(worker, 1);
+    let mut port = relay::Port::downstream(worker, LinkSlot::from_raw(1));
     port.offer(Peer::Stream(server))?;
     let _service = relay::start(None, vec![port])?;
     client.write_all(&[0; 41])?;

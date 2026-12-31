@@ -10,6 +10,8 @@ mod sha256;
 
 pub(crate) mod disk;
 mod launch;
+mod offset;
+mod path;
 #[cfg(unix)]
 mod pipeline;
 mod prepared;

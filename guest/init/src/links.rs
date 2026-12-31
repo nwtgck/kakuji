@@ -4,15 +4,16 @@ mod devices;
 mod filter;
 mod forwarding;
 
+use crate::guest_network::{GuestInterfaceIndex, LinkSlot};
 use crate::outbound::{self, netlink::Netlink};
 use std::io;
 use std::net::Ipv4Addr;
 
 #[derive(Debug)]
 struct Link {
-    slot: u8,
+    slot: LinkSlot,
     name: String,
-    index: u32,
+    index: GuestInterfaceIndex,
     upstream: bool,
 }
 
@@ -23,17 +24,17 @@ impl Link {
             0x4b,
             0x41,
             0x4b,
-            self.slot,
+            self.slot.as_raw(),
             if self.upstream { 2 } else { 1 },
         ]
     }
 
     fn provider(&self) -> Ipv4Addr {
-        Ipv4Addr::new(10, 203, self.slot, 1)
+        Ipv4Addr::new(10, 203, self.slot.as_raw(), 1)
     }
 
     fn consumer(&self) -> Ipv4Addr {
-        Ipv4Addr::new(10, 203, self.slot, 2)
+        Ipv4Addr::new(10, 203, self.slot.as_raw(), 2)
     }
 
     fn local(&self) -> Ipv4Addr {
@@ -64,7 +65,8 @@ impl<'a> Links<'a> {
         let &[1, parent, count @ 0..=9, nat @ 0..=1, ref name @ ..] = bytes else {
             return Err(invalid());
         };
-        if parent == 0 && count == 0 || parent.saturating_add(count) == 255 {
+        let parent = LinkSlot::from_raw(parent);
+        if !parent.fits(count) {
             return Err(invalid());
         }
         let uplink = if name.is_empty() {
@@ -86,19 +88,19 @@ impl<'a> Links<'a> {
             Some(name)
         };
         let mut devices = Vec::new();
-        if parent != 0 {
+        if parent != LinkSlot::UNASSIGNED {
             devices.push(Link {
                 slot: parent,
                 name: "wan0".into(),
-                index: 0,
+                index: GuestInterfaceIndex::UNSPECIFIED,
                 upstream: true,
             });
         }
         for n in 0..count {
             devices.push(Link {
-                slot: parent + n + 1,
+                slot: parent.downstream(n + 1),
                 name: format!("lan{n}"),
-                index: 0,
+                index: GuestInterfaceIndex::UNSPECIFIED,
                 upstream: false,
             });
         }

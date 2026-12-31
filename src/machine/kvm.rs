@@ -1,7 +1,7 @@
 //! Link the regular Kakuji virtual devices to a hardware CPU. Only one side
 //! of the link can process an MMIO transaction at a time. Polling for I/O
 //! remains independent while the guest is running or sleeping in WFI.
-use super::{Diagnostics, Interpreter, RAM, Stop};
+use super::{Diagnostics, GuestPhysicalAddress, Interpreter, RAM, Stop};
 use crate::host::process::kvm::{Bus, MMIO_SIZE, READ, RESET, SHUTDOWN, WRITE};
 use crate::machine::console::Console;
 use rustix::event::{PollFd, PollFlags};
@@ -66,7 +66,7 @@ impl Interpreter {
                 {
                     return Err(Stop::Device(address));
                 }
-                value = self.device(address, count, write)?;
+                value = self.device(GuestPhysicalAddress::from_raw(address), count, write)?;
             }
             self.poll_links()?;
             self.poll_playback()?;

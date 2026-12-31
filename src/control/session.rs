@@ -14,9 +14,9 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use super::bridge::network::NetworkKind;
-use super::bridge::{self, Command, Event, WINDOW};
+use super::bridge::{self, Command, Event, WINDOW, WorkerToken};
 use super::observe::{self, SubscriptionGeneration};
-use super::wire::{self, Fd, Format, Message, Outcome};
+use super::wire::{self, ClientStreamId, ControlRequestId, Fd, Format, Message, Outcome};
 use crate::diagnostic::Required as _;
 
 use super::wire::MAX_ACTIVE;
@@ -28,18 +28,51 @@ const MAX_RECORDS: usize = 64;
 // A blocked stdin must leave room for control messages and other streams.
 const MAX_BUFFERED_INPUT: usize = 512 * 1024;
 
-#[derive(Default)]
 struct Execution {
-    number: u64,
+    number: ClientStreamId,
     file: bool,
     sockets: Option<Box<socket::Sockets>>,
-    request: Option<u64>,
+    request: Option<ControlRequestId>,
     input: usize,
     buffered: VecDeque<u8>,
     eof: bool,
     end_sent: bool,
     terminal: bool,
     output_closed: [bool; 2],
+}
+
+impl Execution {
+    fn new(number: ClientStreamId, request: Option<ControlRequestId>) -> Self {
+        Self {
+            number,
+            request,
+            file: false,
+            sockets: None,
+            input: 0,
+            buffered: VecDeque::new(),
+            eof: false,
+            end_sent: false,
+            terminal: false,
+            output_closed: [false; 2],
+        }
+    }
+}
+
+impl WorkerToken {
+    fn checked_next(self) -> Option<Self> {
+        self.as_raw().checked_add(1).map(Self::from_raw)
+    }
+
+    // File helpers can publish a token as a handle. Keep that sequence within
+    // the wire limit without narrowing the private exec and inspect tokens.
+    fn issue_resource_token(&mut self) -> Option<Self> {
+        let token = *self;
+        if token.as_raw() > wire::MAX_ID {
+            return None;
+        }
+        *self = Self::from_raw(token.as_raw() + 1);
+        Some(token)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -52,7 +85,7 @@ enum Inspection {
 struct Frame {
     bytes: Vec<u8>,
     offset: usize,
-    credit: Option<(u64, u32)>,
+    credit: Option<(WorkerToken, u32)>,
     observation: bool,
 }
 
@@ -70,26 +103,29 @@ pub(super) struct Client {
     pub filter: u8,
     pub generation: SubscriptionGeneration,
     pub changed: bool,
-    subscription_request: Option<(u64, Instant)>,
+    subscription_request: Option<(ControlRequestId, Instant)>,
     http_cancel: Option<Arc<AtomicBool>>,
     format: Format,
-    next: u64,
+    next_stream: ClientStreamId,
     decoder: wire::Decoder,
     input: Vec<u8>,
     output: VecDeque<Frame>,
     queued: usize,
     records: usize,
     lost: u64,
-    requests: BTreeMap<u64, (u64, Instant, Inspection)>,
-    sessions: BTreeMap<u64, Execution>,
-    helpers: BTreeMap<u64, files::Helper>,
+    requests: BTreeMap<WorkerToken, (ControlRequestId, Instant, Inspection)>,
+    sessions: BTreeMap<WorkerToken, Execution>,
+    helpers: BTreeMap<WorkerToken, files::Helper>,
 }
 
 impl Client {
     pub fn new(reader: File, writer: File, primary: bool) -> Self {
         let mut sessions = BTreeMap::new();
         if primary {
-            sessions.insert(0, Execution::default());
+            sessions.insert(
+                WorkerToken::PRIMARY,
+                Execution::new(ClientStreamId::PRIMARY, None),
+            );
         }
         Self {
             reader,
@@ -108,7 +144,7 @@ impl Client {
             subscription_request: None,
             http_cancel: None,
             format: Format::Json,
-            next: 1,
+            next_stream: ClientStreamId::FIRST,
             decoder: wire::Decoder::default(),
             input: Vec::new(),
             output: VecDeque::new(),
@@ -124,7 +160,7 @@ impl Client {
     pub fn with_idle(mut self, idle: bool) -> Self {
         self.idle = idle;
         if idle {
-            self.sessions.remove(&0);
+            self.sessions.remove(&WorkerToken::PRIMARY);
         }
         self
     }
@@ -147,23 +183,23 @@ impl Client {
 
     // Private HTTP adapters issue a single request on each connection. A
     // cancellation wakes the poll loop independently of a blocked upload.
-    pub fn http(socket: File, stream: u64, cancel: Arc<AtomicBool>) -> io::Result<Self> {
+    pub fn http(socket: File, stream: ClientStreamId, cancel: Arc<AtomicBool>) -> io::Result<Self> {
         let mut client = Self::new(socket.try_clone()?, socket, false);
-        client.next = stream;
+        client.next_stream = stream;
         client.format = Format::Cbor;
         client.http_cancel = Some(cancel);
         Ok(client)
     }
 
-    pub fn tokens(&self) -> impl Iterator<Item = u64> + '_ {
+    pub fn tokens(&self) -> impl Iterator<Item = WorkerToken> + '_ {
         self.sessions
             .keys()
             .copied()
-            .filter(|&key| key != 0)
+            .filter(|&key| key != WorkerToken::PRIMARY)
             .chain(self.helpers.keys().copied())
     }
 
-    pub fn owns(&self, token: u64) -> bool {
+    pub fn owns(&self, token: WorkerToken) -> bool {
         self.sessions.contains_key(&token)
             || self.requests.contains_key(&token)
             || self.helpers.contains_key(&token)
@@ -227,7 +263,12 @@ impl Client {
         Ok(())
     }
 
-    fn error(&mut self, id: Option<u64>, code: i32, message: &str) -> ControlResult<()> {
+    fn error(
+        &mut self,
+        id: Option<ControlRequestId>,
+        code: i32,
+        message: &str,
+    ) -> ControlResult<()> {
         self.queue(Message::Error {
             id,
             code,
@@ -298,7 +339,7 @@ impl Client {
     }
 
     // A bounded number of requests per pass keeps other clients responsive.
-    pub fn process(&mut self, next_token: &mut u64) -> ControlResult<bool> {
+    pub fn process(&mut self, next_token: &mut WorkerToken) -> ControlResult<bool> {
         if self
             .http_cancel
             .as_ref()
@@ -360,7 +401,7 @@ impl Client {
         Ok(true)
     }
 
-    fn request(&mut self, message: Message, next_token: &mut u64) -> ControlResult<()> {
+    fn request(&mut self, message: Message, next_token: &mut WorkerToken) -> ControlResult<()> {
         let first = std::mem::take(&mut self.first);
         let Some(message) = self.socket_input(message)? else {
             return Ok(());
@@ -445,7 +486,7 @@ impl Client {
                     return self.error(Some(id), -32000, "Too many active requests");
                 }
                 let stream = *next_token;
-                let Some(next) = stream.checked_add(1) else {
+                let Some(next) = stream.checked_next() else {
                     return self.error(Some(id), -32000, "Control token space exhausted");
                 };
                 if let Message::Exec {
@@ -455,23 +496,15 @@ impl Client {
                     if !options.valid(&argv) {
                         return self.error(Some(id), -32602, "Invalid command arguments");
                     }
-                    let number = self.next;
-                    if number > wire::MAX_ID {
+                    let Some(number) = self.next_stream.issue() else {
                         return self.error(Some(id), -32000, "Control stream space exhausted");
-                    }
-                    self.next += 1;
-                    self.sessions.insert(
-                        stream,
-                        Execution {
-                            number,
-                            sockets,
-                            file: file.is_some(),
-                            eof: file == Some(false),
-                            request: Some(id),
-                            terminal: tty.is_some(),
-                            ..Execution::default()
-                        },
-                    );
+                    };
+                    let mut session = Execution::new(number, Some(id));
+                    session.sockets = sockets;
+                    session.file = file.is_some();
+                    session.eof = file == Some(false);
+                    session.terminal = tty.is_some();
+                    self.sessions.insert(stream, session);
                     self.pending.push_back(Command::Exec {
                         stream,
                         argv,
@@ -530,7 +563,7 @@ impl Client {
                         exec.eof = true;
                         return Ok(());
                     }
-                    Message::Cancel { .. } if key != 0 => {
+                    Message::Cancel { .. } if key != WorkerToken::PRIMARY => {
                         exec.buffered.clear();
                         exec.eof = true;
                         exec.end_sent = true;
@@ -580,7 +613,7 @@ impl Client {
         Ok(())
     }
 
-    pub fn event(&mut self, token: u64, event: Event) -> ControlResult<()> {
+    pub fn event(&mut self, token: WorkerToken, event: Event) -> ControlResult<()> {
         if self.helpers.contains_key(&token) {
             return self.helper_event(token, event);
         }
@@ -652,13 +685,13 @@ impl Client {
                     stream,
                     fd: fd(stderr),
                 })?;
-                if token == 0 {
+                if token == WorkerToken::PRIMARY {
                     // Zero-byte credit acknowledges a primary EOF once the
                     // controller's pipe has accepted it and all preceding data.
                     self.output
                         .back_mut()
                         .or_invariant("Missing EOF frame")?
-                        .credit = Some((0, 0));
+                        .credit = Some((WorkerToken::PRIMARY, 0));
                 }
                 Ok(())
             }
@@ -749,7 +782,7 @@ impl Client {
                 self.error(Some(id), -32002, "Guest exited before execution started")?;
             } else if let Some(mut sockets) = session.sockets {
                 sockets.failed(self, session.number)?;
-            } else if key == 0 && !self.first && !self.closing {
+            } else if key == WorkerToken::PRIMARY && !self.first && !self.closing {
                 // Boot or exec can fail before the guest attaches its pipes.
                 for (closed, fd) in session
                     .output_closed
@@ -757,10 +790,13 @@ impl Client {
                     .zip([Fd::Stdout, Fd::Stderr])
                 {
                     if !closed {
-                        self.queue(Message::Eof { stream: 0, fd })?;
+                        self.queue(Message::Eof {
+                            stream: ClientStreamId::PRIMARY,
+                            fd,
+                        })?;
                     }
                 }
-            } else if key != 0 {
+            } else if key != WorkerToken::PRIMARY {
                 self.queue(Message::Failed {
                     stream: session.number,
                     message: "Guest exited".into(),
@@ -777,7 +813,7 @@ impl Client {
         }
         if self.primary && !self.idle && !self.first && !self.closing {
             self.queue(Message::Exit {
-                stream: 0,
+                stream: ClientStreamId::PRIMARY,
                 code,
                 signal: None,
             })?;

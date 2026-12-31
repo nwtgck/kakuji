@@ -2,10 +2,11 @@
 //! submits them to the reporting queue and can reuse them on completion.
 //! The guest's advertised memory size never changes.
 use super::Stop;
+use super::interrupt::SpiInterruptId;
 use super::ram::Ram;
 use super::virtio::{Action, Memory, QueueError, Transport};
 
-pub(super) const IRQ: u32 = 50;
+pub(super) const IRQ: SpiInterruptId = SpiInterruptId::new(50);
 const REPORTING: u32 = 1 << 5;
 const MAX_QUEUE: u16 = 32;
 // virtio-mmio numbers the negotiated queues consecutively. Inflate and

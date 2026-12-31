@@ -6,6 +6,7 @@ use super::policy::links::LinkSocketHostPolicy;
 use super::process::{self, LinkOptions};
 use super::{HostError, HostResult};
 use crate::diagnostic::ensure;
+use crate::guest::network::LinkSlot;
 use inherited::{Inherited, ReservedLink};
 use peer::Peer;
 use rustix::fs::FileType;
@@ -28,7 +29,16 @@ mod service;
 mod test;
 
 const DOWNSTREAMS: u8 = 9;
-const MAX_SLOT: u8 = 254;
+
+impl LinkSlot {
+    fn is_assigned(self) -> bool {
+        (1..=Self::MAX.as_raw()).contains(&self.as_raw())
+    }
+
+    fn available_downstreams(self) -> u8 {
+        DOWNSTREAMS.min(Self::MAX.as_raw().saturating_sub(self.as_raw()))
+    }
+}
 
 // Don't spend a whole hostname's timeout on its first address. The last
 // address may use all remaining time, as may a single numeric address.
@@ -144,14 +154,14 @@ pub(super) fn open(reserved: ReservedLinks, options: LinkOptions) -> HostResult<
     let mut services = LinkServices::default();
     let mut workers = Vec::new();
     let mut ports = Vec::new();
-    let mut join_stream = |mut stream: Peer| -> HostResult<u8> {
+    let mut join_stream = |mut stream: Peer| -> HostResult<LinkSlot> {
         let slot = handshake::join(&mut stream)
             .map_err(|e| HostError::Io(e).context("Joining the provider network"))?;
         ports.push(relay::Port::upstream(channel(&mut workers)?, stream));
         Ok(slot)
     };
     let parent = match reserved.from.map(Endpoint::from) {
-        None => 0,
+        None => LinkSlot::UNASSIGNED,
         Some(Endpoint::Datagram(host_policy)) => {
             let (slot, worker, service) = datagram::connect(host_policy)
                 .map_err(|e| HostError::Io(e).context("Joining the provider network"))?;
@@ -171,11 +181,11 @@ pub(super) fn open(reserved: ReservedLinks, options: LinkOptions) -> HostResult<
         None => 0,
         Some(link) => {
             ensure!(
-                parent < MAX_SLOT,
+                parent < LinkSlot::MAX,
                 "Guest network chain has no remaining slots"
             );
             let count = match &link {
-                ReservedLink::Socket(_) => DOWNSTREAMS.min(MAX_SLOT - parent),
+                ReservedLink::Socket(_) => parent.available_downstreams(),
                 ReservedLink::Direct(_) => 1,
             };
             match Endpoint::from(link) {
@@ -195,11 +205,15 @@ pub(super) fn open(reserved: ReservedLinks, options: LinkOptions) -> HostResult<
                         HostError::Io(e).context("Listening for guest network clients")
                     })?);
                     for i in 1..=count {
-                        ports.push(relay::Port::downstream(channel(&mut workers)?, parent + i));
+                        ports.push(relay::Port::downstream(
+                            channel(&mut workers)?,
+                            parent.downstream(i),
+                        ));
                     }
                 }
                 Endpoint::Connected(peer) => {
-                    let mut port = relay::Port::downstream(channel(&mut workers)?, parent + 1);
+                    let mut port =
+                        relay::Port::downstream(channel(&mut workers)?, parent.downstream(1));
                     port.offer(peer)?;
                     ports.push(port);
                 }
@@ -212,7 +226,7 @@ pub(super) fn open(reserved: ReservedLinks, options: LinkOptions) -> HostResult<
     }
     let mut config = vec![
         GUEST_CONFIG_VERSION,
-        parent,
+        parent.as_raw(),
         count,
         u8::from(options.forward_with_nat),
     ];
@@ -268,31 +282,31 @@ pub(super) fn receive() -> HostResult<GuestLinks> {
     );
     let mut config = vec![0; usize::from(size)];
     Control.read_exact(&mut config)?;
-    let (parent, count) = (config[1], config[2]);
+    let parent = LinkSlot::from_raw(config[1]);
+    let count = config[2];
     ensure!(
         config[0] == GUEST_CONFIG_VERSION
             && count <= DOWNSTREAMS
-            && parent <= MAX_SLOT - count
-            && (parent != 0 || count != 0)
+            && parent.fits(count)
             && config[3] <= 1,
         "Invalid network link settings"
     );
     let mut interfaces = Vec::new();
-    let mut port = |slot, side, transport| -> HostResult<()> {
+    let mut port = |slot: LinkSlot, side, transport| -> HostResult<()> {
         let [file] = process::receive_files(b'L')?;
         process::check_kind(&file, FileType::Socket)?;
         interfaces.push(GuestNic {
-            mac: [0x02, 0x4b, 0x41, 0x4b, slot, side],
+            mac: [0x02, 0x4b, 0x41, 0x4b, slot.as_raw(), side],
             mtu: if udp & transport != 0 { UDP_MTU } else { 1500 },
             channel: file,
         });
         Ok(())
     };
-    if parent != 0 {
+    if parent != LinkSlot::UNASSIGNED {
         port(parent, 2, UDP_UPSTREAM)?;
     }
     for i in 1..=count {
-        port(parent + i, 1, UDP_DOWNSTREAM)?;
+        port(parent.downstream(i), 1, UDP_DOWNSTREAM)?;
     }
     Ok(GuestLinks { interfaces, config })
 }

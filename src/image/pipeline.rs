@@ -11,7 +11,8 @@ use std::io::{BufReader, BufWriter, Read, Seek as _, Write};
 use std::os::unix::fs::FileExt as _;
 
 use super::{
-    Image, ImageResult, ImageRootfs, Launch, archive::MAX_JSON_BYTES, launch::ImageConfig, prepared,
+    Image, ImageResult, ImageRootfs, Launch, archive::MAX_JSON_BYTES, launch::ImageConfig,
+    offset::ImageFileOffset, prepared,
 };
 use crate::diagnostic::ensure;
 
@@ -126,15 +127,11 @@ impl Stream {
     }
     pub(crate) fn finish(mut self) -> ImageResult<ImageRootfs> {
         let count = length(&mut self.input)?;
-        let mut entries = prepared::read_entries(&mut self.input, count)?;
+        let entries = prepared::read_entries(&mut self.input, count)?;
         // A sequential retry can leave a tail until the launcher receives
         // our acknowledgement. Never expose that tail to the guest.
         let size = super::regular_file_size(&self.spool)?.min(self.spool.stream_position()?);
-        prepared::validate_entries(&mut entries, 0, size)?;
-        Ok(ImageRootfs {
-            entries,
-            files: self.spool,
-        })
+        prepared::validate_entries(entries, self.spool, ImageFileOffset::START, size)
     }
 }
 
@@ -194,6 +191,8 @@ mod test {
 
     #[test]
     fn reject_out_of_bounds_spool_ranges() -> anyhow::Result<()> {
+        use crate::image::offset::ImageDataOffset;
+        use crate::image::path::ImageEntryPath;
         use crate::image::rootfs::{Content, DIRECTORY, ImageNode, REGULAR};
         let node = |inode, mode, content| ImageNode {
             inode,
@@ -202,7 +201,7 @@ mod test {
             modified: rustix::fs::Timespec::default(),
             content,
         };
-        for (capacity, end) in [(0, 0), (2, 3), (3, 2), (3, 3), (9, 2)] {
+        for (capacity, end) in [(0, 0), (2, 3), (3, 2), (3, 3), (9, 2), (9, 3)] {
             let mut channel = tempfile::tempfile()?;
             let config = br#"{"Cmd":["sh"]}"#;
             channel.write_all(&(config.len() as u32).to_le_bytes())?;
@@ -211,20 +210,40 @@ mod test {
             prepared::write_entries(
                 &mut channel,
                 [
-                    (b".".to_vec(), node(1, DIRECTORY, Content::Empty)),
+                    (ImageEntryPath::root(), node(1, DIRECTORY, Content::Empty)),
                     (
-                        b"sh".to_vec(),
-                        node(2, REGULAR, Content::File { offset: 1, len: 2 }),
+                        ImageEntryPath::from_tar(b"sh")?,
+                        node(
+                            2,
+                            REGULAR,
+                            Content::File {
+                                offset: ImageDataOffset::from_raw(1),
+                                len: 2,
+                            },
+                        ),
                     ),
                 ]
                 .into(),
             )?;
             channel.rewind()?;
             let mut spool = tempfile::tempfile()?;
+            spool.write_all(b"xok")?;
             spool.set_len(capacity)?;
             spool.seek(std::io::SeekFrom::Start(end))?;
             let (_, stream) = Stream::start(channel, spool, None)?;
-            assert_eq!(stream.finish().is_ok(), capacity.min(end) == 3);
+            if capacity.min(end) < 3 {
+                assert!(stream.finish().is_err());
+                continue;
+            }
+            let tree = stream.finish()?;
+            assert_eq!(tree.data_start, ImageFileOffset::START);
+            let Content::File { offset, len: 2 } = tree.entries[b"sh".as_slice()].content else {
+                anyhow::bail!("Expected the two-byte executable");
+            };
+            let mut data = [0; 2];
+            tree.files
+                .read_exact_at(&mut data, tree.data_start.resolve(offset).as_raw())?;
+            assert_eq!(&data, b"ok");
         }
         Ok(())
     }

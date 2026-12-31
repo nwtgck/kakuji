@@ -1,4 +1,5 @@
 //! One read-only NETLINK_ROUTE exchange per query or dump. No subscriptions.
+use super::header::{DUMP_INTR, NLMSG_DONE, NLMSG_ERROR, NetlinkFlags, NetlinkMessageType};
 use crate::outbound::netlink::Message;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::{Errno, Result};
@@ -7,11 +8,6 @@ use rustix::net::{
     AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType, recvfrom, sendto, socket_with,
 };
 use std::time::{Duration, Instant};
-
-pub(crate) const DUMP: u16 = 0x300;
-const NLMSG_ERROR: u16 = 2;
-const NLMSG_DONE: u16 = 3;
-const NLM_F_DUMP_INTR: u16 = 0x10;
 
 pub(crate) struct Reader {
     started: Instant,
@@ -29,7 +25,7 @@ impl Reader {
     pub(crate) fn read(
         &mut self,
         request: Message,
-        response: u16,
+        response: NetlinkMessageType,
         dump: bool,
         mut record: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
@@ -42,7 +38,7 @@ impl Reader {
             None, // NETLINK_ROUTE
         )?;
         let kernel = SocketAddrNetlink::new(0, 0);
-        sendto(&fd, &request.0, SendFlags::empty(), &kernel)?;
+        sendto(&fd, request.as_bytes(), SendFlags::empty(), &kernel)?;
         loop {
             // The supervisor also handles the main command's stdio. Bound the
             // time spent waiting for a complete dump across *all* exchanges.
@@ -82,7 +78,7 @@ fn take<'a>(bytes: &mut &'a [u8], len: usize, header: usize) -> Result<&'a [u8]>
 
 fn records(
     mut bytes: &[u8],
-    response: u16,
+    response: NetlinkMessageType,
     dump: bool,
     record: &mut impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<bool> {
@@ -91,12 +87,12 @@ fn records(
     }
     while !bytes.is_empty() {
         let header = bytes.get(..16).ok_or(Errno::PROTO)?;
-        let kind = u16::from_ne_bytes(fixed(&header[4..6])?);
-        let flags = u16::from_ne_bytes(fixed(&header[6..8])?);
+        let kind = NetlinkMessageType::from_raw(u16::from_ne_bytes(fixed(&header[4..6])?));
+        let flags = NetlinkFlags::from_raw(u16::from_ne_bytes(fixed(&header[6..8])?));
         if number(&header[8..12])? != 1 {
             return Err(Errno::PROTO);
         }
-        if flags & NLM_F_DUMP_INTR != 0 {
+        if flags.contains(DUMP_INTR) {
             return Err(Errno::AGAIN);
         }
         let body = take(&mut bytes, number(&header[..4])? as usize, 16)?;
@@ -159,43 +155,53 @@ pub(crate) fn ipv4_forwarding(families: &[u8]) -> Result<Option<bool>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{NLM_F_DUMP_INTR, NLMSG_DONE, NLMSG_ERROR, attributes, records};
+    use super::{attributes, records};
     use crate::outbound::netlink::Message;
+    use crate::outbound::netlink::header::{
+        DUMP_INTR, MULTI, NLMSG_DONE, NLMSG_ERROR, NO_FLAGS, RTM_NEWLINK, RTM_NEWROUTE,
+    };
     use rustix::io::Errno;
 
     #[test]
     fn only_a_complete_dump_succeeds() {
         let mut packet = Message::default();
         for i in [1, 2] {
-            packet.push(16, 2, false, &[i; 4], |_| {});
+            packet.push(RTM_NEWLINK, MULTI, &[i; 4], |_| {});
         }
         let mut seen = Vec::new();
         let mut visit = |body: &[u8]| {
             seen.push(body[0]);
             Ok(())
         };
-        assert_eq!(records(&packet.0, 16, true, &mut visit), Ok(false));
+        assert_eq!(
+            records(packet.as_bytes(), RTM_NEWLINK, true, &mut visit),
+            Ok(false)
+        );
         let mut end = Message::default();
-        end.push(NLMSG_DONE, 2, false, &[0; 4], |_| {});
-        assert_eq!(records(&end.0, 16, true, &mut visit), Ok(true));
+        end.push(NLMSG_DONE, MULTI, &[0; 4], |_| {});
+        assert_eq!(
+            records(end.as_bytes(), RTM_NEWLINK, true, &mut visit),
+            Ok(true)
+        );
         assert_eq!(seen, [1, 2]);
     }
 
     #[test]
     fn failures_and_truncations_do_not_become_success() {
         let mut packet = Message::default();
-        packet.push(NLMSG_ERROR, 0, false, &(-101_i32).to_ne_bytes(), |_| {});
-        let check = |bytes: &[u8]| records(bytes, 24, false, &mut |_| Ok(()));
-        assert_eq!(check(&packet.0), Err(Errno::NETUNREACH));
-        for len in 0..packet.0.len() {
-            assert_eq!(check(&packet.0[..len]), Err(Errno::PROTO));
+        packet.push(NLMSG_ERROR, NO_FLAGS, &(-101_i32).to_ne_bytes(), |_| {});
+        let check = |bytes: &[u8]| records(bytes, RTM_NEWROUTE, false, &mut |_| Ok(()));
+        assert_eq!(check(packet.as_bytes()), Err(Errno::NETUNREACH));
+        for len in 0..packet.as_bytes().len() {
+            assert_eq!(check(&packet.as_bytes()[..len]), Err(Errno::PROTO));
         }
-        packet.0[8..12].copy_from_slice(&9_u32.to_ne_bytes());
-        assert_eq!(check(&packet.0), Err(Errno::PROTO));
+        let Message { mut bytes } = packet;
+        bytes[8..12].copy_from_slice(&9_u32.to_ne_bytes());
+        assert_eq!(check(&bytes), Err(Errno::PROTO));
         let mut interrupted = Message::default();
-        interrupted.push(NLMSG_DONE, NLM_F_DUMP_INTR, false, &[0; 4], |_| {});
+        interrupted.push(NLMSG_DONE, DUMP_INTR, &[0; 4], |_| {});
         assert_eq!(
-            records(&interrupted.0, 16, true, &mut |_| Ok(())),
+            records(interrupted.as_bytes(), RTM_NEWLINK, true, &mut |_| Ok(())),
             Err(Errno::AGAIN)
         );
     }

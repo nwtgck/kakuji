@@ -3,11 +3,12 @@
 mod link;
 
 use super::Stop;
+use super::interrupt::SpiInterruptId;
 use super::virtio::{Action, Memory, QueueError, Transport};
 pub(super) use link::{Link, devices};
 use std::ops::Range;
 
-pub(super) const FIRST_IRQ: u32 = 54;
+pub(super) const FIRST_IRQ: SpiInterruptId = SpiInterruptId::first_of(54, super::LINK_SLOTS);
 
 const RX: usize = 0;
 const TX: usize = 1;

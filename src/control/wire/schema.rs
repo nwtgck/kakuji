@@ -1,7 +1,7 @@
 use super::super::bridge::Snapshot;
 use super::super::bridge::network::{GuestInterface, GuestRoute};
 use super::cbor::Value;
-use super::{Fd, Format};
+use super::{ClientStreamId, Fd, Format};
 use serde::{Deserialize, Deserializer, Serialize};
 
 #[derive(Serialize)]
@@ -63,25 +63,25 @@ record!(SocketBind {
     address: String => ENDPOINT,
 });
 record!(SocketReady {
-    stream: u64 => STREAM,
+    stream: ClientStreamId => STREAM,
     local: String => "Bound address in the guest, including any assigned port. Empty for unnamed sockets.",
 });
 record!(SocketAccepted {
-    listener: u64 => "The listening socket's stream.",
-    stream: u64 => "New stream for this connection.",
+    listener: ClientStreamId => "The listening socket's stream.",
+    stream: ClientStreamId => "New stream for this connection.",
     peer: String => "Remote address, empty for an unnamed peer.",
 });
 record!(SocketShutdown {
-    stream: u64 => STREAM,
+    stream: ClientStreamId => STREAM,
     how: super::Half => "read, write or both.",
 });
-record!(SocketClose { stream:u64 => STREAM, });
+record!(SocketClose { stream: ClientStreamId => STREAM, });
 record!(SocketClosed {
-    stream:u64 => STREAM,
+    stream: ClientStreamId => STREAM,
     errno:i32 => "Zero on close, otherwise a guest Linux errno.",
 });
 record!(SocketDatagram {
-    stream:u64 => STREAM,
+    stream: ClientStreamId => STREAM,
     peer:String => "Destination on send, source on receive. Use the address format of the bound socket.",
     data:Value => "One datagram, possibly empty. Use text or a base64 object in JSON, bytes in CBOR.",
 });
@@ -101,39 +101,39 @@ record!(Exec {
     cols: u16 => "Initial terminal width in columns, 1 to 65535. Defaults to 80.",
 });
 record!(Started {
-    stream: u64 => "Positive stream number assigned to this operation.",
+    stream: ClientStreamId => "Positive stream number assigned to this operation.",
 });
 record!(Fault {
     code: i32 => "Signed integer error code.",
     message: String => "Description of the error.",
 });
 record!(Data {
-    stream: u64 => STREAM,
+    stream: ClientStreamId => STREAM,
     fd: Fd => FD,
     data: Value => "Always a string in JSON. Use a byte string in CBOR.",
 } optional {
     encoding: String => r#"For binary data in JSON, set "encoding":"base64" alongside "data". Omit for UTF-8 text and CBOR."#,
 });
 record!(Eof {
-    stream: u64 => STREAM,
+    stream: ClientStreamId => STREAM,
     fd: Fd => FD,
 });
 record!(Resize {
-    stream: u64 => STREAM,
+    stream: ClientStreamId => STREAM,
     rows: u16 => ROWS,
     cols: u16 => COLS,
 });
 record!(Cancel {
-    stream: u64 => STREAM,
+    stream: ClientStreamId => STREAM,
 });
 record!(Exit {
-    stream: u64 => STREAM,
+    stream: ClientStreamId => STREAM,
 } optional {
     code: u8 => "Exit status from 0 to 255. Supply exactly one of code and signal.",
     signal: u8 => "Linux signal number from 1 to 64.",
 });
 record!(Failed {
-    stream: u64 => STREAM,
+    stream: ClientStreamId => STREAM,
     message: String => "Reason the server could not complete the execution.",
 });
 
@@ -153,12 +153,12 @@ record!(WriteFile {} optional {
     data: Value => r#"With handle only, up to 16384 bytes. In JSON use text or an object such as {"base64":"AP8="}. In CBOR use bytes."#,
 });
 record!(ReadResult {} optional {
-    stream: u64 => "Output stream for a path.",
+    stream: ClientStreamId => "Output stream for a path.",
     errno: u8 => ERRNO,
     data: Value => r#"With handle only. In JSON expect text or an object such as {"base64":"AP8="}. Empty at EOF."#,
 });
 record!(WriteResult {} optional {
-    stream: u64 => "With path only. Send data notifications to this stream, then eof.",
+    stream: ClientStreamId => "With path only. Send data notifications to this stream, then eof.",
     errno: u8 => ERRNO,
     count: u32 => "Bytes written for a successful handle write. This can be a short write.",
 });
@@ -225,7 +225,7 @@ record!(Chmod {
     mode: u16 => "Permission bits as an integer from 0 to 4095. For example, 493 is octal 0755.",
 });
 record!(FileDone {
-    stream: u64 => STREAM,
+    stream: ClientStreamId => STREAM,
     errno: u8 => "Zero on success, otherwise the guest Linux errno.",
 });
 record!(Shutdown {});

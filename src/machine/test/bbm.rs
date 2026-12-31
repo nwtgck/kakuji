@@ -112,7 +112,7 @@ fn split_respects_inherited_permissions() {
     c.sys.user = true;
     c.fetch(0).unwrap();
     assert!(matches!(
-        c.page(0, Access::Read),
+        c.page(GuestVirtualAddress::from_raw(0), Access::Read),
         Err(Stop::Fault(0, Access::Read, 15))
     ));
 }

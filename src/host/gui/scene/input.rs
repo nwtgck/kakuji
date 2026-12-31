@@ -3,6 +3,7 @@
 use super::{DisplayConnectionId, DisplayMode, Id, Layer, Role, Scene};
 use crate::host::gui::evdev::EvdevKeyCode;
 use crate::host::gui::viewer_call::{self, Call, POPUP_GRABBED, call, call_for_connection, commit};
+use crate::host::gui::wheel::WheelDelta120;
 
 #[derive(Default)]
 pub(super) struct Seat {
@@ -30,17 +31,7 @@ impl Pointer {
     fn local(self, layer: &Layer) -> (i32, i32) {
         // Sample in the same rectangle as paint(), retaining Wayland 24.8
         // precision. At density >= 1 each logical cell spans at least one pixel.
-        fn fixed(pixel: i32, pixels: i32, logical: i32) -> i32 {
-            if logical == pixels {
-                return pixel * 256;
-            }
-            (i64::from(pixel) * 256 * i64::from(logical)).div_euclid(i64::from(pixels)) as i32
-        }
-        let b = layer.pixels;
-        (
-            fixed(self.x - b.x, b.width, layer.logical.width),
-            fixed(self.y - b.y, b.height, layer.logical.height),
-        )
+        layer.pixels.local_position(self.x, self.y, &layer.logical)
     }
 
     fn drag_from(self, start: Self, mode: DisplayMode) -> (i32, i32) {
@@ -255,14 +246,14 @@ impl Scene {
             Some((layer, pointer.local(layer)))
         } else {
             self.layers.iter().rev().find_map(|layer| {
-                if !layer.pixels.contains(pointer.x, pointer.y) {
+                if !layer.pixels.contains_pixel(pointer.x, pointer.y) {
                     return None;
                 }
                 let (x, y) = pointer.local(layer);
                 let hit = self.surfaces[&layer.id]
                     .input
                     .as_ref()
-                    .is_none_or(|areas| areas.iter().any(|r| r.contains(x / 256, y / 256)));
+                    .is_none_or(|areas| areas.iter().any(|r| r.accepts_input(x, y)));
                 hit.then_some((layer, (x, y)))
             })
         };
@@ -408,25 +399,12 @@ impl Scene {
         }
     }
 
-    pub(in crate::host::gui) fn wheel(
-        &mut self,
-        horizontal: i32,
-        vertical: i32,
-        commands: &mut Vec<u8>,
-    ) {
-        self.wheel_120(
-            horizontal.saturating_mul(120),
-            vertical.saturating_mul(120),
-            commands,
-        );
-    }
-
     // Wayland wheel units are 120 per detent. Retain the smaller deltas
     // emitted by high-resolution wheels without rounding to a whole click.
-    pub(in crate::host::gui) fn wheel_120(
+    pub(in crate::host::gui) fn wheel(
         &self,
-        horizontal: i32,
-        vertical: i32,
+        horizontal: WheelDelta120,
+        vertical: WheelDelta120,
         commands: &mut Vec<u8>,
     ) {
         if self.seat.dismissing {
@@ -434,7 +412,8 @@ impl Scene {
         }
         let Some(id) = self.seat.hover else { return };
         for (axis, delta) in [(0, vertical), (1, horizontal)] {
-            if delta != 0 {
+            if delta != WheelDelta120::ZERO {
+                let delta = delta.as_raw();
                 let distance = delta.saturating_mul(10 * 256) / 120;
                 call_for_connection(
                     commands,

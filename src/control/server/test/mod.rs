@@ -51,16 +51,18 @@ fn bad_stream_transition_only_cancels_the_affected_connection() -> anyhow::Resul
     }
     // A duplicate start cannot be associated with a pending request.
     for stream in [1, 1, 2] {
-        assert!(worker.try_send(&Event::Started { stream })?);
+        assert!(worker.try_send(&Event::Started {
+            stream: WorkerToken::from_raw(stream)
+        })?);
     }
     assert!(worker.flush()?);
     server.from_worker()?;
     assert_eq!(server.clients.len(), 1);
-    assert!(server.clients[0].owns(2));
+    assert!(server.clients[0].owns(WorkerToken::from_raw(2)));
     server.to_worker()?;
     assert!(matches!(
         worker.try_recv()?,
-        Some(Command::Cancel { stream: 1 })
+        Some(Command::Cancel { stream }) if stream == WorkerToken::from_raw(1)
     ));
     assert!(worker.try_recv()?.is_none());
     server.clients[0].write()?;
@@ -183,7 +185,9 @@ fn launcher_escalates_after_the_stop_client_exits() -> anyhow::Result<()> {
     ));
     let (exit, rx) = mpsc::channel();
     let server = thread::spawn(move || server.run(rx));
-    assert!(worker.try_send(&Event::Started { stream: 0 })?);
+    assert!(worker.try_send(&Event::Started {
+        stream: WorkerToken::PRIMARY
+    })?);
     assert!(worker.flush()?);
     assert_eq!(ready.recv_timeout(Duration::from_secs(5))?, (13, 17));
 

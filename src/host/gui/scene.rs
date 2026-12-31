@@ -1,6 +1,7 @@
 //! The desktop seen by a single viewer of the guest's session link.
 //! The guest Wayland server retains clients while a viewer is absent. Rebuild the
 //! desktop from the guest's initial snapshot on each new connection.
+mod area;
 mod input;
 mod layout;
 mod session;
@@ -12,6 +13,7 @@ use std::time::Instant;
 
 use super::display::DisplayMode;
 use super::viewer_call::DisplayConnectionId;
+use area::{Area, LogicalPixels};
 use input::Seat;
 use layout::{Layer, Window};
 
@@ -33,14 +35,6 @@ pub(super) struct Rect {
     pub y: u16,
     pub width: u16,
     pub height: u16,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Area {
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
 }
 
 // Wayland object IDs are only unique within a client connection.
@@ -70,14 +64,14 @@ struct Placement {
     x: i32,
     y: i32,
     z: i32,
-    geometry: Area,
+    geometry: Area<LogicalPixels>,
 }
 
 #[derive(Default)]
 struct Surface {
     order: u64,
     placement: Placement,
-    input: Option<Vec<Area>>,
+    input: Option<Vec<Area<LogicalPixels>>>,
     width: usize,
     height: usize,
     pixels: Vec<u8>,
@@ -95,18 +89,13 @@ impl Surface {
             self.height.div_ceil(scale) as i32,
         )
     }
-    fn geometry(&self) -> Area {
+    fn geometry(&self) -> Area<LogicalPixels> {
         let geometry = self.placement.geometry;
         if geometry.width > 0 && geometry.height > 0 {
             return geometry;
         }
         let (width, height) = self.size();
-        Area {
-            x: 0,
-            y: 0,
-            width,
-            height,
-        }
+        Area::new(0, 0, width, height)
     }
 }
 

@@ -4,21 +4,20 @@
 mod test;
 
 use super::protocol::{CAPACITY, HEADER, MAX_ADDRESSES, MAX_INTERFACES, MAX_ROUTES, NetworkQuery};
+use crate::guest_network::GuestInterfaceIndex;
 use crate::outbound::netlink::Message;
-use crate::outbound::netlink::read::{DUMP, Reader, attributes, fixed, ipv4_forwarding, number};
+use crate::outbound::netlink::header::{
+    DUMP, NO_FLAGS, NetlinkMessageType, RTM_GETADDR, RTM_GETLINK, RTM_GETROUTE, RTM_NEWADDR,
+    RTM_NEWLINK, RTM_NEWROUTE,
+};
+use crate::outbound::netlink::read::{Reader, attributes, fixed, ipv4_forwarding, number};
 use rustix::io::{Errno, Result};
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 // Linux UAPI: rtnetlink.h, if_link.h and if_addr.h.
-const RTM_NEWLINK: u16 = 16;
-const RTM_GETLINK: u16 = 18;
 const IFLA_IFNAME: u16 = 3;
-const RTM_NEWADDR: u16 = 20;
-const RTM_GETADDR: u16 = 22;
-const RTM_NEWROUTE: u16 = 24;
-const RTM_GETROUTE: u16 = 26;
 const AF_INET: u8 = 2;
 const AF_INET6: u8 = 10;
 const RTA_DST: u16 = 1;
@@ -93,9 +92,9 @@ fn snapshot(query: NetworkQuery) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn dump(kind: u16, header: &[u8]) -> Message {
+fn dump(kind: NetlinkMessageType, header: &[u8]) -> Message {
     let mut request = Message::default();
-    request.push(kind, DUMP, false, header, |_| {});
+    request.push(kind, DUMP, header, |_| {});
     request
 }
 
@@ -133,9 +132,8 @@ fn encode_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
-#[derive(Default)]
 struct Interface {
-    index: u32,
+    index: GuestInterfaceIndex,
     name: Vec<u8>,
     mtu: u32,
     up: bool,
@@ -147,8 +145,22 @@ struct Interface {
 }
 
 impl Interface {
+    fn new(index: GuestInterfaceIndex, up: bool) -> Self {
+        Self {
+            index,
+            name: Vec::new(),
+            mtu: 0,
+            up,
+            carrier: false,
+            ipv4_forwarding: None,
+            link_address: Vec::new(),
+            stats: None,
+            addresses: Vec::new(),
+        }
+    }
+
     fn encode(&self, out: &mut Vec<u8>) {
-        out.extend(self.index.to_le_bytes());
+        out.extend(self.index.as_raw().to_le_bytes());
         out.extend(self.mtu.to_le_bytes());
         out.push(
             u8::from(self.up)
@@ -173,7 +185,7 @@ impl Interface {
 }
 
 enum LinkBy {
-    Index(u32),
+    Index(GuestInterfaceIndex),
     Name(Vec<u8>),
 }
 
@@ -184,10 +196,10 @@ fn link(reader: &mut Reader, by: LinkBy) -> Result<Interface> {
     const RTEXT_FILTER_NAME_ONLY: u32 = 1 << 8;
     let mut header = [0; 16];
     if let LinkBy::Index(index) = by {
-        header[4..8].copy_from_slice(&index.to_ne_bytes());
+        header[4..8].copy_from_slice(&index.as_raw().to_ne_bytes());
     }
     let mut request = Message::default();
-    request.push(RTM_GETLINK, 0, false, &header, |fields| {
+    request.push(RTM_GETLINK, NO_FLAGS, &header, |fields| {
         fields.attr(IFLA_EXT_MASK, &RTEXT_FILTER_NAME_ONLY.to_ne_bytes());
         if let LinkBy::Name(mut name) = by {
             name.push(0);
@@ -209,11 +221,9 @@ fn interface(body: &[u8]) -> Result<Interface> {
     const IFLA_CARRIER: u16 = 33;
     const IFLA_AF_SPEC: u16 = 26;
     let (header, fields) = body.split_at_checked(16).ok_or(Errno::PROTO)?;
-    let mut link = Interface {
-        index: number(&header[4..8])?,
-        up: number(&header[8..12])? & 1 != 0, // IFF_UP
-        ..Interface::default()
-    };
+    let index = GuestInterfaceIndex::from_raw(number(&header[4..8])?);
+    let up = number(&header[8..12])? & 1 != 0; // IFF_UP
+    let mut link = Interface::new(index, up);
     attributes(fields, |kind, bytes| {
         match kind {
             IFLA_IFNAME => {
@@ -243,7 +253,7 @@ fn interface(body: &[u8]) -> Result<Interface> {
         }
         Ok(())
     })?;
-    if link.index == 0 || link.name.is_empty() {
+    if link.index == GuestInterfaceIndex::UNSPECIFIED || link.name.is_empty() {
         return Err(Errno::PROTO);
     }
     Ok(link)
@@ -260,7 +270,7 @@ fn address(body: &[u8], links: &mut [Interface], total: &mut usize) -> Result<()
     if *total >= MAX_ADDRESSES {
         return Err(Errno::OVERFLOW);
     }
-    let index = number(&header[4..])?;
+    let index = GuestInterfaceIndex::from_raw(number(&header[4..])?);
     let link = links
         .iter_mut()
         .find(|link| link.index == index)
@@ -292,7 +302,7 @@ fn ip_attr(message: &mut Message, kind: u16, ip: IpAddr) {
 fn lookup(
     destination: IpAddr,
     source: Option<IpAddr>,
-    input: Option<u32>,
+    input: Option<GuestInterfaceIndex>,
     ipproto: Option<u8>,
 ) -> Message {
     let mut header = [0; 12];
@@ -307,13 +317,13 @@ fn lookup(
         header[8..].copy_from_slice(&RTM_F_LOOKUP_TABLE.to_ne_bytes());
     }
     let mut request = Message::default();
-    request.push(RTM_GETROUTE, 0, false, &header, |fields| {
+    request.push(RTM_GETROUTE, NO_FLAGS, &header, |fields| {
         ip_attr(fields, RTA_DST, destination);
         if let Some(source) = source {
             ip_attr(fields, RTA_SRC, source);
         }
         if let Some(index) = input {
-            fields.attr(RTA_IIF, &index.to_ne_bytes());
+            fields.attr(RTA_IIF, &index.as_raw().to_ne_bytes());
         }
         if let Some(protocol) = ipproto {
             fields.attr(RTA_IP_PROTO, &[protocol]);
@@ -345,7 +355,7 @@ fn routes(
     // Resolve each output once, after the route dump is complete.
     let mut names = BTreeMap::new();
     for route in &routes {
-        let name = if route.output == 0 {
+        let name = if route.output == GuestInterfaceIndex::UNSPECIFIED {
             &[][..]
         } else {
             match names.entry(route.output) {
@@ -365,7 +375,7 @@ struct Route {
     prefix: u8,
     gateway: Option<IpAddr>,
     preferred: Option<IpAddr>,
-    output: u32,
+    output: GuestInterfaceIndex,
     table: u32,
     metric: u32,
     kind: u8,
@@ -379,7 +389,7 @@ impl Route {
         out.push(self.prefix);
         encode_ip(out, self.gateway);
         encode_ip(out, self.preferred);
-        out.extend(self.output.to_le_bytes());
+        out.extend(self.output.as_raw().to_le_bytes());
         encode_bytes(out, name);
         out.extend(self.table.to_le_bytes());
         out.extend(self.metric.to_le_bytes());
@@ -399,7 +409,7 @@ fn route(body: &[u8]) -> Result<Route> {
     let mut table = u32::from(header[4]);
     let mut gateway = None;
     let mut preferred = None;
-    let mut output = 0;
+    let mut output = GuestInterfaceIndex::UNSPECIFIED;
     let mut metric = 0;
     attributes(fields, |kind, value| {
         match kind {
@@ -412,7 +422,7 @@ fn route(body: &[u8]) -> Result<Route> {
                 gateway = Some(ip(family, addr)?);
             }
             RTA_PREFSRC => preferred = Some(ip(family, value)?),
-            RTA_OIF => output = number(value)?,
+            RTA_OIF => output = GuestInterfaceIndex::from_raw(number(value)?),
             RTA_TABLE => table = number(value)?,
             RTA_PRIORITY => metric = number(value)?,
             _ => {}

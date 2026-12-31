@@ -2,6 +2,7 @@
 //! buffer. Attach the device only when the launcher supplies a nonblocking
 //! playback channel, independently of the display channel.
 use super::Stop;
+use super::interrupt::SpiInterruptId;
 use super::ram::Ram;
 use super::virtio::{Action, Memory, Pending, QueueError, Transport};
 use std::fs::File;
@@ -9,7 +10,7 @@ use std::io::Write as _;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
-pub(super) const IRQ: u32 = 53;
+pub(super) const IRQ: SpiInterruptId = SpiInterruptId::new(53);
 const CONTROL: usize = 0;
 const EVENT: usize = 1;
 const TX: usize = 2;

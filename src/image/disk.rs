@@ -1,8 +1,9 @@
 //! A read-only EROFS layout over the final image tree. Only filesystem
 //! metadata lives here. File contents stay in the image or extraction spool.
-use super::rootfs::parent_and_name;
+use super::offset::ImageFileOffset;
 use super::{Content, ImageNode, ImageRootfs};
 use crate::host::FileExt as _;
+use crate::machine::DiskByteOffset;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
@@ -19,13 +20,13 @@ pub(crate) struct Disk {
 }
 
 struct Extent {
-    address: u64,
+    address: DiskByteOffset,
     data: Data,
 }
 
 enum Data {
     Metadata(Vec<u8>),
-    File { offset: u64, len: u64 },
+    File { offset: ImageFileOffset, len: u64 },
 }
 
 impl Data {
@@ -116,7 +117,7 @@ impl Disk {
         let mut links = vec![0u32; nodes.len()];
         let mut dirs: Vec<Vec<Entry<'_>>> = (0..nodes.len()).map(|_| Vec::new()).collect();
         for (path, node) in entries {
-            let (parent, name) = parent_and_name(path);
+            let (parent, name) = path.parent_and_name();
             if name.is_empty() || name.len() > 255 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -145,7 +146,7 @@ impl Disk {
                 Content::File { .. } => 1,
                 Content::Symlink(_) => 7,
             };
-            if path != b"." {
+            if path.as_bytes() != b"." {
                 links[index] += 1;
                 dirs[parent].push(Entry { name, nid, kind });
             }
@@ -167,7 +168,7 @@ impl Disk {
             let data = match &node.content {
                 Content::Empty => Data::Metadata(directory(std::mem::take(&mut dirs[i]))),
                 Content::File { offset, len } => Data::File {
-                    offset: *offset,
+                    offset: root.data_start.resolve(*offset),
                     len: *len,
                 },
                 Content::Symlink(target) => Data::Metadata(target.clone()),
@@ -182,7 +183,7 @@ impl Disk {
             );
             if len != 0 {
                 extents.push(Extent {
-                    address: size,
+                    address: DiskByteOffset::from_raw(size),
                     data,
                 });
                 size += len.next_multiple_of(BLOCK as u64);
@@ -197,7 +198,7 @@ impl Disk {
         extents.insert(
             0,
             Extent {
-                address: 0,
+                address: DiskByteOffset::from_raw(0),
                 data: Data::Metadata(header),
             },
         );
@@ -212,8 +213,12 @@ impl Disk {
         self.size
     }
 
-    pub(crate) fn read_exact_at(&self, mut dst: &mut [u8], mut offset: u64) -> io::Result<()> {
-        if offset > self.size || dst.len() as u64 > self.size - offset {
+    pub(crate) fn read_exact_at(
+        &self,
+        mut dst: &mut [u8],
+        mut offset: DiskByteOffset,
+    ) -> io::Result<()> {
+        if offset.as_raw() > self.size || dst.len() as u64 > self.size - offset.as_raw() {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
         if dst.is_empty() {
@@ -221,7 +226,7 @@ impl Disk {
         }
         let first = self.extents.partition_point(|e| e.address <= offset) - 1;
         for extent in &self.extents[first..] {
-            let start = offset - extent.address;
+            let start = offset.as_raw() - extent.address.as_raw();
             let len = extent.data.len();
             let n = ((len.next_multiple_of(BLOCK as u64) - start) as usize).min(dst.len());
             let (chunk, rest) = dst.split_at_mut(n);
@@ -232,9 +237,9 @@ impl Disk {
                     Data::Metadata(bytes) => {
                         content.copy_from_slice(&bytes[start as usize..start as usize + used])
                     }
-                    Data::File { offset, .. } => {
-                        self.source.read_exact_at(content, offset + start)?
-                    }
+                    Data::File { offset, .. } => self
+                        .source
+                        .read_exact_at(content, offset.as_raw() + start)?,
                 }
             }
             // Never expose bytes of another file or a discarded layer.
@@ -243,7 +248,7 @@ impl Disk {
             if dst.is_empty() {
                 return Ok(());
             }
-            offset += n as u64;
+            offset.advance(n);
         }
         Err(io::ErrorKind::UnexpectedEof.into())
     }
@@ -255,7 +260,7 @@ pub(crate) fn test_disk() -> Disk {
     Disk {
         source: tempfile::tempfile().unwrap(),
         extents: vec![Extent {
-            address: 0,
+            address: DiskByteOffset::from_raw(0),
             data: Data::Metadata(bytes),
         }],
         size: 512,

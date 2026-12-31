@@ -1,17 +1,21 @@
 //! Virtio-mmio v2 block devices with one split virtqueue per disk.
 //! Only guest physical RAM can back descriptors and buffers.
+mod position;
 use super::Stop;
+use super::interrupt::SpiInterruptId;
 use super::ram::Ram;
 use super::virtio::*;
 #[cfg(windows)]
 use crate::host::FileExt as _;
+pub(crate) use position::DiskByteOffset;
+use position::{SectorCount, SectorIndex};
 use std::fs::File;
 use std::ops::Range;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt as _;
 
-pub(super) const IRQ: u32 = 48;
-pub(super) const SCRATCH_IRQ: u32 = 52;
+pub(super) const IRQ: SpiInterruptId = SpiInterruptId::new(48);
+pub(super) const SCRATCH_IRQ: SpiInterruptId = SpiInterruptId::new(52);
 const MAX_QUEUE: u16 = 128;
 
 const SECTOR: u64 = 512;
@@ -49,13 +53,13 @@ enum Storage {
 }
 
 impl Storage {
-    fn read_exact_at(&self, dst: &mut [u8], offset: u64) -> std::io::Result<()> {
+    fn read_exact_at(&self, dst: &mut [u8], offset: DiskByteOffset) -> std::io::Result<()> {
         match self {
-            Self::Raw(file) => file.read_exact_at(dst, offset),
+            Self::Raw(file) => file.read_exact_at(dst, offset.as_raw()),
             #[cfg(not(kakuji_probe))]
             Self::Image(image) => image.read_exact_at(dst, offset),
             #[cfg(not(kakuji_probe))]
-            Self::Writable { file, .. } => file.read_exact_at(dst, offset),
+            Self::Writable { file, .. } => file.read_exact_at(dst, offset.as_raw()),
         }
     }
 
@@ -82,25 +86,25 @@ impl Storage {
 }
 
 #[cfg(all(target_os = "linux", not(kakuji_probe)))]
-fn punch_hole(file: &File, offset: u64, len: u64) -> bool {
+fn punch_hole(file: &File, offset: DiskByteOffset, count: SectorCount) -> bool {
     use rustix::fs::{FallocateFlags, fallocate};
     fallocate(
         file,
         FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE,
-        offset,
-        len,
+        offset.as_raw(),
+        count.as_raw() * SECTOR,
     )
     .is_ok()
 }
 
 #[cfg(any(not(target_os = "linux"), kakuji_probe))]
-fn punch_hole(_: &File, _: u64, _: u64) -> bool {
+fn punch_hole(_: &File, _: DiskByteOffset, _: SectorCount) -> bool {
     false
 }
 
 pub(super) struct Block {
     file: Storage,
-    sectors: u64,
+    sectors: SectorCount,
     bus: Transport<1>,
     pub reads: u64,
     pub bytes: u64,
@@ -118,7 +122,7 @@ impl Block {
     fn new(file: Storage, len: u64) -> Self {
         Self {
             file,
-            sectors: len / SECTOR,
+            sectors: SectorCount::from_bytes(len),
             bus: Transport::default(),
             reads: 0,
             bytes: 0,
@@ -160,7 +164,11 @@ impl Block {
         let len = len as u64;
         // Probe past EOF so that the formatted filesystem is untouched.
         let mut features = FEATURES;
-        if punch_hole(&file, len, SECTOR * u64::from(MIN_SECTORS)) {
+        if punch_hole(
+            &file,
+            DiskByteOffset::from_raw(len),
+            SectorCount::from_raw(MIN_SECTORS),
+        ) {
             features |= DISCARD;
         }
         // A persisted disk has a host write cache. Let Linux order its
@@ -185,7 +193,8 @@ impl Block {
         }
         let raw = mem.data.dma_array::<16>(header.clone())?;
         let kind = u32::from_le_bytes(raw[0..4].try_into().expect("opcode"));
-        let sector = u64::from_le_bytes(raw[8..16].try_into().expect("sector"));
+        let sector =
+            SectorIndex::from_raw(u64::from_le_bytes(raw[8..16].try_into().expect("sector")));
         let completion = match kind {
             T_IN | T_OUT => self.transfer(mem.data, kind, sector, buffers)?,
             T_FLUSH if self.file.features() & FLUSH != 0 => match self.file.writable() {
@@ -208,7 +217,7 @@ impl Block {
         &mut self,
         ram: &mut Ram,
         kind: u32,
-        sector: u64,
+        sector: SectorIndex,
         buffers: &[(Range<usize>, bool)],
     ) -> Result<Completion, Stop> {
         let dest = if kind == T_OUT {
@@ -232,13 +241,13 @@ impl Block {
             }
             total += range.len();
         }
-        if total as u64 % SECTOR != 0
-            || sector > self.sectors
-            || total as u64 / SECTOR > self.sectors - sector
-        {
+        if total as u64 % SECTOR != 0 {
             return Ok(Completion::IoError);
         }
-        let mut offset = sector * SECTOR;
+        let count = SectorCount::from_bytes(total as u64);
+        let Some(mut offset) = self.sectors.checked_offset(sector, count) else {
+            return Ok(Completion::IoError);
+        };
         for (range, _) in buffers {
             let mut start = range.start;
             while start < range.end {
@@ -246,7 +255,7 @@ impl Block {
                     let remaining = super::ram::REGION - start % super::ram::REGION;
                     let count = remaining.min(range.end - start);
                     let data = ram.dma_read(start..start + count)?;
-                    if file.write_all_at(&data, offset).is_err() {
+                    if file.write_all_at(&data, offset.as_raw()).is_err() {
                         return Ok(Completion::IoError);
                     }
                     count
@@ -259,7 +268,7 @@ impl Block {
                     }
                 };
                 start += count;
-                offset += count as u64;
+                offset.advance(count);
             }
         }
         if kind == T_IN {
@@ -289,7 +298,8 @@ impl Block {
         let Ok(raw) = ram.dma_array::<16>(range.clone()) else {
             return Completion::IoError;
         };
-        let sector = u64::from_le_bytes(raw[0..8].try_into().expect("sector"));
+        let sector =
+            SectorIndex::from_raw(u64::from_le_bytes(raw[0..8].try_into().expect("sector")));
         let count = u32::from_le_bytes(raw[8..12].try_into().expect("sector count"));
         if raw[12..] != [0; 4] {
             return Completion::Unsupported;
@@ -297,13 +307,15 @@ impl Block {
         if count == 0
             || count > MAX_DISCARD_SECTORS
             || !count.is_multiple_of(MIN_SECTORS)
-            || !sector.is_multiple_of(u64::from(MIN_SECTORS))
-            || sector > self.sectors
-            || u64::from(count) > self.sectors - sector
+            || !sector.is_aligned(MIN_SECTORS)
         {
             return Completion::IoError;
         }
-        if punch_hole(file, sector * SECTOR, u64::from(count) * SECTOR) {
+        let count = SectorCount::from_raw(count);
+        let Some(offset) = self.sectors.checked_offset(sector, count) else {
+            return Completion::IoError;
+        };
+        if punch_hole(file, offset, count) {
             Completion::Ok(0)
         } else {
             Completion::IoError
@@ -322,8 +334,8 @@ impl Block {
         let features = self.file.features();
         if write.is_none() && offset >= 0x100 {
             return match (offset, bytes) {
-                (0x100, 4) => Ok(self.sectors as u32),
-                (0x104, 4) => Ok((self.sectors >> 32) as u32),
+                (0x100, 4) => Ok(self.sectors.as_raw() as u32),
+                (0x104, 4) => Ok((self.sectors.as_raw() >> 32) as u32),
                 (0x108, 4) => Ok(MAX_SEGMENT as u32),
                 (0x10c, 4) => Ok(MAX_SEGMENTS as u32),
                 (0x114, 4) => Ok(SECTOR as u32),

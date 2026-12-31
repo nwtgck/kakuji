@@ -21,7 +21,7 @@ fn outgoing_data_reuses_the_payload_allocation() -> anyhow::Result<()> {
         let frame = Frame::from_message(
             format,
             Message::Data {
-                stream: 42,
+                stream: ClientStreamId::from_raw(42),
                 fd: Fd::Stdout,
                 bytes,
             },
@@ -56,7 +56,7 @@ fn incoming_cbor_moves_payload_through_the_schema() -> anyhow::Result<()> {
     let input = encode(
         Format::Cbor,
         Message::Data {
-            stream: 7,
+            stream: ClientStreamId::from_raw(7),
             fd: Fd::Stdin,
             bytes: vec![0xff; CHUNK],
         },
@@ -83,7 +83,12 @@ fn incoming_cbor_moves_payload_through_the_schema() -> anyhow::Result<()> {
 fn http_accepts_one_complete_parameter_map() -> anyhow::Result<()> {
     assert_eq!(
         http_call("/inspect", Format::Cbor, b"\xd9\xd9\xf7\xbf\xff")?,
-        (Message::Inspect { id: 1 }, false),
+        (
+            Message::Inspect {
+                id: ControlRequestId::from_raw(1)
+            },
+            false
+        ),
     );
     for input in [b"".as_slice(), b"\xbf", b"\xa0\xa0", b"\x80", b"\xff"] {
         assert!(matches!(

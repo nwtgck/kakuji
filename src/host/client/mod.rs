@@ -19,8 +19,11 @@ use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::io::{Errno, read, write};
 
 use crate::control::bridge::{CHUNK, Size};
-use crate::control::wire::{self, Fd, Format, Message};
+use crate::control::wire::{self, ClientStreamId, ControlRequestId, Fd, Format, Message};
 use crate::host::terminal::{RawInput, window_size};
+
+const HELLO_REQUEST: ControlRequestId = ControlRequestId::from_raw(1);
+const EXEC_REQUEST: ControlRequestId = ControlRequestId::from_raw(2);
 
 fn terminal_size() -> Option<Size> {
     window_size().map(|size| Size {
@@ -84,12 +87,15 @@ fn exec(
 
 fn negotiate(mut socket: &File, incoming: &mut Incoming) -> HostResult<Format> {
     let hello = Message::Hello {
-        id: 1,
+        id: HELLO_REQUEST,
         accept: vec!["cbor-seq".into(), "ndjson".into()],
     };
     socket.write_all(&wire::encode(Format::Json, hello).map_err(HostError::Control)?)?;
     let format = match incoming.response(socket, Format::Json)? {
-        Message::Selected { id: 1, format } => format,
+        Message::Selected {
+            id: HELLO_REQUEST,
+            format,
+        } => format,
         _ => bail!("Expected a control format selection"),
     };
 
@@ -101,17 +107,20 @@ fn start(
     incoming: &mut Incoming,
     argv: Vec<Vec<u8>>,
     tty: Option<Size>,
-) -> HostResult<(Format, u64)> {
+) -> HostResult<(Format, ClientStreamId)> {
     let format = negotiate(socket, incoming)?;
     let request = Message::Exec {
-        id: 2,
+        id: EXEC_REQUEST,
         argv,
         tty,
         options: Default::default(),
     };
     socket.write_all(&wire::encode(format, request).map_err(HostError::Control)?)?;
     match incoming.response(socket, format)? {
-        Message::Started { id: 2, stream } if stream != 0 => Ok((format, stream)),
+        Message::Started {
+            id: EXEC_REQUEST,
+            stream,
+        } if stream != ClientStreamId::PRIMARY => Ok((format, stream)),
         _ => bail!("Expected a stream for the additional command"),
     }
 }
@@ -205,7 +214,7 @@ fn relay(
     socket: &File,
     incoming: &mut Incoming,
     format: Format,
-    stream: u64,
+    stream: ClientStreamId,
     mut size: Option<Size>,
     [stdin, stdout, stderr]: [BorrowedFd<'_>; 3],
 ) -> HostResult<GuestExitCode> {

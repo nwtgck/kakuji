@@ -10,27 +10,33 @@ fn one(format: Format, frame: &[u8]) -> crate::control::ControlResult<Message> {
 fn messages_round_trip() -> anyhow::Result<()> {
     let messages = [
         Message::File {
-            id: 1,
+            id: ControlRequestId::from_raw(1),
             path: b"/tmp/\xff".to_vec(),
             action: FileAction::Write,
         },
         Message::FileDone {
-            stream: 1,
+            stream: ClientStreamId::from_raw(1),
             errno: 13,
         },
-        Message::Shutdown { id: 2 },
-        Message::ShuttingDown { id: 2 },
+        Message::Shutdown {
+            id: ControlRequestId::from_raw(2),
+        },
+        Message::ShuttingDown {
+            id: ControlRequestId::from_raw(2),
+        },
         Message::Subscribe {
-            id: 1,
+            id: ControlRequestId::from_raw(1),
             events: vec![],
         },
         Message::Subscribe {
-            id: 2,
+            id: ControlRequestId::from_raw(2),
             events: vec!["syscall.unsupported".into()],
         },
-        Message::Unsubscribe { id: 3 },
+        Message::Unsubscribe {
+            id: ControlRequestId::from_raw(3),
+        },
         Message::Subscription {
-            id: 3,
+            id: ControlRequestId::from_raw(3),
             subscribed: false,
         },
         Message::Event {
@@ -38,61 +44,66 @@ fn messages_round_trip() -> anyhow::Result<()> {
         },
         Message::Dropped { count: 5 },
         Message::Hello {
-            id: 1,
+            id: ControlRequestId::from_raw(1),
             accept: vec!["cbor-seq".into()],
         },
         Message::Selected {
-            id: 1,
+            id: ControlRequestId::from_raw(1),
             format: Format::Cbor,
         },
         Message::Exec {
             options: Default::default(),
-            id: 2,
+            id: ControlRequestId::from_raw(2),
             argv: vec![b"cat".to_vec(), vec![0xff]],
             tty: Some(Size { rows: 42, cols: 95 }),
         },
-        Message::Started { id: 2, stream: 14 },
+        Message::Started {
+            id: ControlRequestId::from_raw(2),
+            stream: ClientStreamId::from_raw(14),
+        },
         Message::Error {
             id: None,
             code: -32700,
             message: "Invalid request".into(),
         },
         Message::Error {
-            id: Some(0),
+            id: Some(ControlRequestId::from_raw(0)),
             code: -32601,
             message: "Unknown control method".into(),
         },
         Message::Data {
-            stream: 14,
+            stream: ClientStreamId::from_raw(14),
             fd: Fd::Stdin,
             bytes: vec![0, 255, 10],
         },
         Message::Data {
-            stream: 14,
+            stream: ClientStreamId::from_raw(14),
             fd: Fd::Stdout,
             bytes: b"hi\n".to_vec(),
         },
         Message::Eof {
-            stream: 0,
+            stream: ClientStreamId::from_raw(0),
             fd: Fd::Stderr,
         },
         Message::Exit {
-            stream: 0,
+            stream: ClientStreamId::from_raw(0),
             code: 47,
             signal: None,
         },
         Message::Exit {
-            stream: 14,
+            stream: ClientStreamId::from_raw(14),
             code: 130,
             signal: Some(2),
         },
-        Message::Cancel { stream: 14 },
+        Message::Cancel {
+            stream: ClientStreamId::from_raw(14),
+        },
         Message::Resize {
-            stream: 14,
+            stream: ClientStreamId::from_raw(14),
             size: Size { rows: 30, cols: 80 },
         },
         Message::Failed {
-            stream: 1,
+            stream: ClientStreamId::from_raw(1),
             message: "Guest closed".into(),
         },
     ];
@@ -166,7 +177,7 @@ fn optional_parameters_and_terminal_defaults() -> anyhow::Result<()> {
         json(r#"{"jsonrpc":"2.0","id":0,"method":"exec","params":{"argv":["cat"]}}"#)?,
         Message::Exec {
             options: Default::default(),
-            id: 0,
+            id: ControlRequestId::from_raw(0),
             argv: vec![b"cat".to_vec()],
             tty: None
         }
@@ -177,7 +188,7 @@ fn optional_parameters_and_terminal_defaults() -> anyhow::Result<()> {
         )?,
         Message::Exec {
             options: Default::default(),
-            id: 99,
+            id: ControlRequestId::from_raw(99),
             argv: vec![b"x".to_vec(), vec![255]],
             tty: Some(Size { rows: 24, cols: 80 })
         }
@@ -185,24 +196,28 @@ fn optional_parameters_and_terminal_defaults() -> anyhow::Result<()> {
     assert_eq!(
         json(r#"{"jsonrpc":"2.0","id":1,"method":"events.subscribe"}"#)?,
         Message::Subscribe {
-            id: 1,
+            id: ControlRequestId::from_raw(1),
             events: vec![]
         }
     );
     assert_eq!(
         json(r#"{"jsonrpc":"2.0","id":2,"method":"events.unsubscribe"}"#)?,
-        Message::Unsubscribe { id: 2 }
+        Message::Unsubscribe {
+            id: ControlRequestId::from_raw(2)
+        }
     );
     assert_eq!(
         json(r#"{"jsonrpc":"2.0","id":3,"method":"inspect"}"#)?,
-        Message::Inspect { id: 3 }
+        Message::Inspect {
+            id: ControlRequestId::from_raw(3)
+        }
     );
     assert_eq!(
         json(
             r#"{"jsonrpc":"2.0","id":4,"result":{"memory_limit":null,"memory_used":null,"processes":[]}}"#
         )?,
         Message::Snapshot {
-            id: 4,
+            id: ControlRequestId::from_raw(4),
             snapshot: super::super::bridge::Snapshot {
                 memory_limit: None,
                 memory_used: None,
@@ -247,7 +262,11 @@ fn json_errors_keep_the_request_id() -> anyhow::Result<()> {
         let Err(crate::control::ControlError::Request(error)) = json(frame) else {
             panic!("Expected a request error for {frame}");
         };
-        assert_eq!((error.id, error.code), (id, code), "{frame}");
+        assert_eq!(
+            (error.id.map(ControlRequestId::as_raw), error.code),
+            (id, code),
+            "{frame}"
+        );
     }
     Ok(())
 }
@@ -295,18 +314,28 @@ fn rejects_invalid_fields_and_ids() {
 #[test]
 fn frame_and_payload_limits() -> anyhow::Result<()> {
     use super::super::bridge::{CHUNK, MAX_ARG_BYTES, MAX_ARGS};
-    let frame = encode(Format::Json, Message::Inspect { id: MAX_ID })?;
+    let frame = encode(
+        Format::Json,
+        Message::Inspect {
+            id: ControlRequestId::from_raw(MAX_ID),
+        },
+    )?;
     let mut padded = vec![b' '; MAX_FRAME - frame.len()];
     padded.extend(&frame);
     padded.extend(&frame);
     assert_eq!(
         decode(Format::Json, &padded)?,
-        Some((Message::Inspect { id: MAX_ID }, MAX_FRAME))
+        Some((
+            Message::Inspect {
+                id: ControlRequestId::from_raw(MAX_ID)
+            },
+            MAX_FRAME
+        ))
     );
     assert!(decode(Format::Json, &vec![b' '; MAX_FRAME]).is_err());
     let argv = |arg: Vec<u8>| Message::Exec {
         options: Default::default(),
-        id: 9,
+        id: ControlRequestId::from_raw(9),
         argv: vec![arg],
         tty: None,
     };
@@ -319,7 +348,7 @@ fn frame_and_payload_limits() -> anyhow::Result<()> {
                 format,
                 Message::Exec {
                     options: Default::default(),
-                    id: 1,
+                    id: ControlRequestId::from_raw(1),
                     argv: vec![vec![42]; MAX_ARGS + 1],
                     tty: None
                 }
@@ -327,7 +356,7 @@ fn frame_and_payload_limits() -> anyhow::Result<()> {
             .is_err()
         );
         let max = Message::Data {
-            stream: 1,
+            stream: ClientStreamId::from_raw(1),
             fd: Fd::Stdout,
             bytes: vec![255; CHUNK],
         };
@@ -336,7 +365,7 @@ fn frame_and_payload_limits() -> anyhow::Result<()> {
             encode(
                 format,
                 Message::Data {
-                    stream: 1,
+                    stream: ClientStreamId::from_raw(1),
                     fd: Fd::Stdout,
                     bytes: vec![255; CHUNK + 1]
                 }
@@ -352,11 +381,11 @@ fn frame_and_payload_limits() -> anyhow::Result<()> {
 #[test]
 fn cbor_payload_is_a_byte_string_and_can_follow_json() -> anyhow::Result<()> {
     let hello = Message::Hello {
-        id: 1,
+        id: ControlRequestId::from_raw(1),
         accept: vec!["cbor-seq".to_owned()],
     };
     let message = Message::Data {
-        stream: 42,
+        stream: ClientStreamId::from_raw(42),
         fd: Fd::Stdin,
         bytes: vec![0, 255],
     };
@@ -445,7 +474,9 @@ fn invalid_message_does_not_consume_the_next_one() -> anyhow::Result<()> {
                 cbor::write(&mut frame, &value)?;
             }
             let len = frame.len();
-            let next = Message::Inspect { id: 1 };
+            let next = Message::Inspect {
+                id: ControlRequestId::from_raw(1),
+            };
             frame.extend(encode(format, next.clone())?);
             let Err(crate::control::ControlError::Request(error)) = decode(format, &frame) else {
                 panic!("Expected a request error");
@@ -473,7 +504,9 @@ fn malformed_cbor_map_waits_for_its_boundary() -> anyhow::Result<()> {
         assert!(decode(Format::Cbor, &input[..n])?.is_none());
     }
     let used = input.len();
-    let next = Message::Inspect { id: 41 };
+    let next = Message::Inspect {
+        id: ControlRequestId::from_raw(41),
+    };
     input.extend(encode(Format::Cbor, next.clone())?);
     let Err(crate::control::ControlError::Request(err)) = decode(Format::Cbor, &input) else {
         panic!("Expected a request error");
@@ -488,14 +521,14 @@ fn file_handles_preserve_binary_data_in_both_formats() -> anyhow::Result<()> {
     let data = vec![0, 255, 0];
     for message in [
         Message::Resource {
-            id: 1,
+            id: ControlRequestId::from_raw(1),
             op: Resource::Handle {
                 handle: ControlFileHandle::from_wire(2).expect("valid file handle"),
                 op: HandleOp::Write(data.clone()),
             },
         },
         Message::Outcome {
-            id: 1,
+            id: ControlRequestId::from_raw(1),
             value: Outcome::Read(data),
         },
     ] {
@@ -545,7 +578,10 @@ fn process_requests_round_trip_the_guest_pid_limits() -> anyhow::Result<()> {
             Resource::ProcessInspect(pid),
             Resource::Signal { pid, signal: 31 },
         ] {
-            let request = Message::Resource { id: 7, op };
+            let request = Message::Resource {
+                id: ControlRequestId::from_raw(7),
+                op,
+            };
             for format in [Format::Json, Format::Cbor] {
                 let frame = encode(format, request.clone())?;
                 assert_eq!(one(format, &frame)?, request);
@@ -573,7 +609,7 @@ fn process_requests_reject_out_of_range_guest_pids() -> anyhow::Result<()> {
             let json = format!("{request}\n").into_bytes();
             for (format, frame) in [(Format::Json, json), (Format::Cbor, cbor)] {
                 let error = Decoder::default().decode_frame(format, &frame).unwrap_err();
-                assert_eq!(error.id, Some(7));
+                assert_eq!(error.id, Some(ControlRequestId::from_raw(7)));
                 assert_eq!(error.code, -32602);
                 assert_eq!(error.message, message);
             }
@@ -619,7 +655,7 @@ fn fragmented_indefinite_cbor_sequence() -> anyhow::Result<()> {
     assert_eq!(
         msg,
         Message::Exec {
-            id: 2,
+            id: ControlRequestId::from_raw(2),
             argv: vec![b"cat".to_vec(), vec![b'a', 255]],
             tty: None,
             options: Default::default(),
@@ -627,7 +663,12 @@ fn fragmented_indefinite_cbor_sequence() -> anyhow::Result<()> {
     );
     assert_eq!(
         decoder.decode(Format::Cbor, &both[used..])?,
-        Some((Message::Inspect { id: 7 }, second.len()))
+        Some((
+            Message::Inspect {
+                id: ControlRequestId::from_raw(7)
+            },
+            second.len()
+        ))
     );
     Ok(())
 }
@@ -659,7 +700,12 @@ fn duplicate_and_non_text_fields_do_not_consume_the_next_item() -> anyhow::Resul
         assert_eq!(err.consumed, Some(invalid.len()));
         assert_eq!(
             decoder.decode(Format::Cbor, &both[invalid.len()..])?,
-            Some((Message::Inspect { id: 2 }, valid.len()))
+            Some((
+                Message::Inspect {
+                    id: ControlRequestId::from_raw(2)
+                },
+                valid.len()
+            ))
         );
     }
     Ok(())

@@ -3,6 +3,7 @@
 //! port 3 carries the clock, exit code and optional final input position.
 //! The optional streams have fixed port numbers even when used separately.
 use super::Stop;
+use super::interrupt::SpiInterruptId;
 use super::ram::Ram;
 use super::virtio::{Action, Memory, QueueError, Transport};
 #[cfg(unix)]
@@ -23,7 +24,7 @@ use std::os::fd::BorrowedFd;
 #[cfg(unix)]
 use std::rc::Rc;
 
-pub(super) const IRQ: u32 = 49;
+pub(super) const IRQ: SpiInterruptId = SpiInterruptId::new(49);
 const LIMIT: u16 = 16;
 const CONTROL_RX: usize = 2;
 const CONTROL_TX: usize = 3;

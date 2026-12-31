@@ -4,7 +4,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::atomic::Ordering;
 
 use super::super::bridge::CHUNK;
-use super::{Adapter, ExchangeError, Fd, Format, Message, send, wire};
+use super::{Adapter, ClientStreamId, ExchangeError, Fd, Format, Message, send, wire};
 use crate::host::http::{Connection, Request};
 
 pub(super) fn mime(format: Format, sequence: bool) -> &'static str {
@@ -71,7 +71,11 @@ enum UploadError {
     Eof(#[source] ControlError),
 }
 
-fn upload(conn: &mut Connection, socket: &UnixStream, stream: u64) -> Result<(), UploadError> {
+fn upload(
+    conn: &mut Connection,
+    socket: &UnixStream,
+    stream: ClientStreamId,
+) -> Result<(), UploadError> {
     let mut body = conn.body(u64::MAX).map_err(UploadError::Body)?;
     let mut buf = [0; CHUNK];
     loop {
@@ -137,7 +141,7 @@ impl Adapter {
             .and_then(|s| s.split_once('/'))
             && let Ok(stream) = id.parse::<u64>()
         {
-            return self.follow_up(conn, &request, stream, action);
+            return self.follow_up(conn, &request, ClientStreamId::from_raw(stream), action);
         }
         if !matches!(
             request.path.as_str(),
@@ -208,7 +212,7 @@ impl Adapter {
         &self,
         conn: &mut Connection,
         request: &Request,
-        stream: u64,
+        stream: ClientStreamId,
         action: &str,
     ) -> Result<(), ExchangeError> {
         match action {

@@ -41,7 +41,7 @@ fn el2_is_optional_and_does_not_change_the_normal_board() {
         Err(Stop::Register(_))
     ));
     assert!(matches!(
-        cpu.device(0x0802_0004, 4, None),
+        cpu.device(GuestPhysicalAddress::from_raw(0x0802_0004), 4, None),
         Err(Stop::Device(_))
     ));
     cpu.regs.x[0] = 0x8400_0008;
@@ -75,7 +75,12 @@ fn hvc_banks_the_stack_and_never_calls_outer_psci() {
 #[test]
 fn nested_translation_never_reuses_outer_mappings_or_upgrades_permissions() {
     let mut cpu = cpu();
-    assert_eq!(cpu.page(0, Access::Read).unwrap(), 0);
+    assert_eq!(
+        cpu.page(GuestVirtualAddress::from_raw(0), Access::Read)
+            .unwrap()
+            .as_raw(),
+        0
+    );
     cpu.store(RAM + 0x1000, &(RAM + 0x2003).to_le_bytes())
         .unwrap();
     cpu.store(
@@ -84,15 +89,76 @@ fn nested_translation_never_reuses_outer_mappings_or_upgrades_permissions() {
     )
     .unwrap();
     enter(&mut cpu);
-    assert_eq!(cpu.page(0, Access::Read).unwrap(), FRAME);
-    assert_eq!(cpu.page(1 << 39, Access::Read).unwrap(), FRAME);
-    assert_eq!(cpu.page(0, Access::Execute).unwrap(), FRAME);
-    assert!(matches!(cpu.page(0, Access::Write), Err(Stop::Stage2(f)) if f.status == 15));
-    assert_eq!(cpu.page(4096, Access::Write).unwrap(), FRAME);
-    assert!(matches!(cpu.page(4096, Access::Execute), Err(Stop::Stage2(f)) if f.status == 15));
-    assert!(matches!(cpu.page(1 << 40, Access::Read), Err(Stop::Stage2(f)) if f.status == 0));
+    assert_eq!(
+        cpu.page(GuestVirtualAddress::from_raw(0), Access::Read)
+            .unwrap()
+            .as_raw(),
+        FRAME
+    );
+    assert_eq!(
+        cpu.page(GuestVirtualAddress::from_raw(1 << 39), Access::Read)
+            .unwrap()
+            .as_raw(),
+        FRAME
+    );
+    assert_eq!(
+        cpu.page(GuestVirtualAddress::from_raw(0), Access::Execute)
+            .unwrap()
+            .as_raw(),
+        FRAME
+    );
+    assert!(
+        matches!(cpu.page(GuestVirtualAddress::from_raw(0), Access::Write), Err(Stop::Stage2(f)) if f.status == 15)
+    );
+    assert_eq!(
+        cpu.page(GuestVirtualAddress::from_raw(4096), Access::Write)
+            .unwrap()
+            .as_raw(),
+        FRAME
+    );
+    assert!(
+        matches!(cpu.page(GuestVirtualAddress::from_raw(4096), Access::Execute), Err(Stop::Stage2(f)) if f.status == 15)
+    );
+    assert!(
+        matches!(cpu.page(GuestVirtualAddress::from_raw(1 << 40), Access::Read), Err(Stop::Stage2(f)) if f.status == 0)
+    );
     cpu.el2_entry(0, Some(0));
-    assert_eq!(cpu.page(0, Access::Read).unwrap(), 0);
+    assert_eq!(
+        cpu.page(GuestVirtualAddress::from_raw(0), Access::Read)
+            .unwrap()
+            .as_raw(),
+        0
+    );
+}
+
+#[test]
+fn at_s1e1r_returns_the_intermediate_page_but_loads_use_both_stages() {
+    let mut cpu = cpu();
+    // The inner tables at IPA 0x1000 and 0x2000 map VA 0x3080 to IPA 0x4080.
+    // Stage 2 maps the two tables and the data page to distinct RAM frames.
+    for (ipa, pa) in [
+        (0x1000, FRAME + 0x1000),
+        (0x2000, FRAME + 0x2000),
+        (0x4000, FRAME),
+    ] {
+        cpu.store(
+            RAM + 0x3000 + (ipa >> 12) * 8,
+            &(pa | READ | PTE_AF | 3).to_le_bytes(),
+        )
+        .unwrap();
+    }
+    cpu.store(FRAME + 0x1000, &0x2003u64.to_le_bytes()).unwrap();
+    cpu.store(FRAME + 0x2018, &(0x4000 | PTE_AF | 3).to_le_bytes())
+        .unwrap();
+    cpu.store(FRAME + 0x80, &[0x42]).unwrap();
+    cpu.sys.sctlr = 1;
+    cpu.sys.tcr = 34;
+    cpu.sys.ttbr[0] = 0x1000;
+
+    cpu.at_s1e1r(0x3080);
+    assert_eq!(cpu.hyp.as_ref().unwrap().par, 0x4000);
+    enter(&mut cpu);
+    assert_eq!(cpu.load_bytes::<1>(0x3080).unwrap(), [0x42]);
 }
 
 #[test]
@@ -102,11 +168,12 @@ fn stage_one_table_reads_also_require_stage_two_access() {
     cpu.sys.tcr = 16;
     cpu.sys.ttbr[0] = 0x1000;
     enter(&mut cpu);
-    let Err(Stop::Stage2(fault)) = cpu.page(0x3080, Access::Read) else {
+    let Err(Stop::Stage2(fault)) = cpu.page(GuestVirtualAddress::from_raw(0x3080), Access::Read)
+    else {
         panic!("unmapped inner table")
     };
     assert_eq!(
-        (fault.ipa, fault.address, fault.table),
+        (fault.ipa.as_raw(), fault.address.as_raw(), fault.table),
         (0x1000, 0x3080, true)
     );
     cpu.take_stage2_fault(&fault);
@@ -155,8 +222,15 @@ fn stage_two_software_faults_and_block_offsets_are_preserved() {
     cpu.store(RAM + 0x3000, &(FRAME | READ | 3).to_le_bytes())
         .unwrap();
     enter(&mut cpu);
-    assert!(matches!(cpu.page(0, Access::Read), Err(Stop::Stage2(f)) if f.status == 11));
-    assert_eq!(cpu.page(0x345678, Access::Read).unwrap(), RAM + 0x145678);
+    assert!(
+        matches!(cpu.page(GuestVirtualAddress::from_raw(0), Access::Read), Err(Stop::Stage2(f)) if f.status == 11)
+    );
+    assert_eq!(
+        cpu.page(GuestVirtualAddress::from_raw(0x345678), Access::Read)
+            .unwrap()
+            .as_raw(),
+        RAM + 0x145678
+    );
 }
 
 #[test]
@@ -185,10 +259,18 @@ fn physical_irq_preempts_a_masked_vcpu_and_virtual_eoi_releases_the_timer() {
     let gicc = 0x0801_0000;
     let gich = 0x0802_0000;
     let gicv = 0x0803_0000;
-    cpu.device(gicd, 4, Some(1)).unwrap();
-    cpu.device(gicd + 0x100, 4, Some(1 << 27)).unwrap();
-    cpu.device(gicc, 4, Some(1)).unwrap();
-    cpu.device(gicc + 4, 4, Some(0xff)).unwrap();
+    cpu.device(GuestPhysicalAddress::from_raw(gicd), 4, Some(1))
+        .unwrap();
+    cpu.device(
+        GuestPhysicalAddress::from_raw(gicd + 0x100),
+        4,
+        Some(1 << 27),
+    )
+    .unwrap();
+    cpu.device(GuestPhysicalAddress::from_raw(gicc), 4, Some(1))
+        .unwrap();
+    cpu.device(GuestPhysicalAddress::from_raw(gicc + 4), 4, Some(0xff))
+        .unwrap();
     cpu.gic.timers[1].ctrl = 1;
     cpu.gic.timers[1].compare = 40;
     cpu.gic.timers[1].offset = 50;
@@ -201,24 +283,50 @@ fn physical_irq_preempts_a_masked_vcpu_and_virtual_eoi_releases_the_timer() {
     assert_eq!(cpu.hyp.as_ref().unwrap().sys.spsr, 0x3c5);
 
     // Linux marks the physical timer active, forwards it as virtual PPI 27.
-    cpu.device(gicd + 0x300, 4, Some(1 << 27)).unwrap();
+    cpu.device(
+        GuestPhysicalAddress::from_raw(gicd + 0x300),
+        4,
+        Some(1 << 27),
+    )
+    .unwrap();
     assert_eq!(cpu.gic.pending(90), None);
-    cpu.device(gich, 4, Some(1)).unwrap();
-    cpu.device(gicv, 4, Some(1)).unwrap();
-    cpu.device(gicv + 4, 4, Some(0xff)).unwrap();
-    cpu.device(gich + 0x100, 4, Some(1 << 31 | 1 << 28 | 27 << 10 | 27))
+    cpu.device(GuestPhysicalAddress::from_raw(gich), 4, Some(1))
         .unwrap();
+    cpu.device(GuestPhysicalAddress::from_raw(gicv), 4, Some(1))
+        .unwrap();
+    cpu.device(GuestPhysicalAddress::from_raw(gicv + 4), 4, Some(0xff))
+        .unwrap();
+    cpu.device(
+        GuestPhysicalAddress::from_raw(gich + 0x100),
+        4,
+        Some(1 << 31 | 1 << 28 | 27 << 10 | 27),
+    )
+    .unwrap();
     cpu.hyp.as_deref_mut().unwrap().sys.spsr = 5;
     cpu.sys.vbar = 0x10000;
     enter(&mut cpu);
     cpu.nested_irq();
     assert!(cpu.stage2);
     assert_eq!(cpu.regs.pc, 0x10280);
-    assert_eq!(cpu.device(gicv + 0xc, 4, None).unwrap(), 27);
-    assert_eq!(cpu.device(gicv + 0xc, 4, None).unwrap(), 1023);
-    cpu.device(gicv + 0x10, 4, Some(27)).unwrap();
+    assert_eq!(
+        cpu.device(GuestPhysicalAddress::from_raw(gicv + 0xc), 4, None)
+            .unwrap(),
+        27
+    );
+    assert_eq!(
+        cpu.device(GuestPhysicalAddress::from_raw(gicv + 0xc), 4, None)
+            .unwrap(),
+        1023
+    );
+    cpu.device(GuestPhysicalAddress::from_raw(gicv + 0x10), 4, Some(27))
+        .unwrap();
     assert_eq!(cpu.gic.pending(90), Some(27));
-    assert_eq!(cpu.device(gich + 0x30, 4, None).unwrap() & 1, 1);
+    assert_eq!(
+        cpu.device(GuestPhysicalAddress::from_raw(gich + 0x30), 4, None)
+            .unwrap()
+            & 1,
+        1
+    );
 }
 
 #[test]

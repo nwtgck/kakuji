@@ -57,9 +57,8 @@ pub(super) struct Local<'a, A> {
 // Only the parent path explicitly provided by the user is resolved by
 // pathname. All further descent uses one name at a time under an open FD.
 fn anchor<A>(path: &Path) -> HostResult<Anchor<'_, A>> {
-    let argument = Argument::new(path);
-    let path = argument.path;
-    let (parent, name) = match (path.parent(), path.file_name()) {
+    let (path, argument) = Argument::split(path);
+    let (parent, name) = match (path.parent(), argument.name) {
         (Some(parent), Some(name)) if parent.as_os_str().is_empty() => (Path::new("."), name),
         (Some(parent), Some(name)) => (parent, name),
         _ => (path, OsStr::new(".")),

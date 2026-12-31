@@ -17,7 +17,8 @@ use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 
 use super::launch::ImageConfig;
-use super::rootfs::{ImageRootfs, guest_path};
+use super::path::archive_path;
+use super::rootfs::ImageRootfs;
 
 pub(super) const MAX_ARCHIVE_BYTES: u64 = 8 << 30;
 const MAX_ARCHIVE_MEMBERS: usize = 8192;
@@ -119,7 +120,7 @@ impl Image {
                 entry.header().entry_type().is_file(),
                 "Expected a regular image tar member"
             );
-            let path = guest_path(&entry.path_bytes())?;
+            let path = archive_path(&entry.path_bytes())?;
             let member = Member {
                 offset: entry.raw_file_position(),
                 len: entry.size(),
@@ -169,7 +170,7 @@ impl Image {
 
     fn member(&self, name: &str) -> ImageResult<Member> {
         self.members
-            .get(&guest_path(name.as_bytes())?)
+            .get(&archive_path(name.as_bytes())?)
             .copied()
             .with_context(|| format!("Missing image member {name}"))
             .map_err(ImageError::Anyhow)

@@ -13,6 +13,7 @@ mod session;
 mod viewer_call;
 mod vnc;
 mod websocket;
+mod wheel;
 
 use std::io::{self, Read as _, Write as _};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};

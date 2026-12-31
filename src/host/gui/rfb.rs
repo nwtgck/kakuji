@@ -9,6 +9,7 @@ use std::io;
 
 use super::display::DisplayMode;
 use super::scene::Rect;
+use super::wheel::WheelDetents;
 use auth::VncChallenge;
 pub(super) use auth::VncPassword;
 use keyboard::{KeyEvents, Keyboard};
@@ -30,8 +31,8 @@ pub(super) enum RfbEvent {
         x: u16,
         y: u16,
         buttons: u8,
-        horizontal: i32,
-        vertical: i32,
+        horizontal: WheelDetents,
+        vertical: WheelDetents,
     },
 }
 
@@ -307,8 +308,8 @@ impl<'password> RfbClient<'password> {
                     x: word(2).min(self.mode.width - 1),
                     y: word(4).min(self.mode.height - 1),
                     buttons: mask & 7,
-                    horizontal: step(7) - step(6),
-                    vertical: step(5) - step(4),
+                    horizontal: WheelDetents::from_raw(step(7) - step(6)),
+                    vertical: WheelDetents::from_raw(step(5) - step(4)),
                 })
             }
             6 => {

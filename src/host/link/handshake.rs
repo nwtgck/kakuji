@@ -2,7 +2,7 @@
 //! descriptor protocol. Both endpoints confirm this exact connection before
 //! passing Ethernet frames. Random echoes detect crossed streams; they are
 //! neither authentication nor encryption.
-use super::MAX_SLOT;
+use super::LinkSlot;
 use super::peer::Peer;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::io::{self, Read, Write};
@@ -23,21 +23,21 @@ pub(super) struct Handshake {
     sent: usize,
     expected: [u8; HEADER],
     received: [u8; HEADER],
-    slot: u8,
+    slot: LinkSlot,
     pub(super) deadline: Instant,
 }
 
 impl Handshake {
-    fn new(slot: u8) -> io::Result<Self> {
+    fn new(slot: LinkSlot) -> io::Result<Self> {
         let mut expected = [0; HEADER];
         expected[..6].copy_from_slice(b"KAKUJI");
         expected[6] = VERSION;
         expected[7] = HELLO;
-        if slot == 0 {
+        if slot == LinkSlot::UNASSIGNED {
             getrandom::fill(&mut expected[9..25]).map_err(io::Error::other)?;
         }
         Ok(Self {
-            provider: slot != 0,
+            provider: slot != LinkSlot::UNASSIGNED,
             step: HELLO,
             sent: 0,
             expected,
@@ -47,8 +47,8 @@ impl Handshake {
         })
     }
 
-    pub(super) fn offer(slot: u8) -> io::Result<Self> {
-        debug_assert!((1..=MAX_SLOT).contains(&slot));
+    pub(super) fn offer(slot: LinkSlot) -> io::Result<Self> {
+        debug_assert!(slot.is_assigned());
         Self::new(slot)
     }
 
@@ -90,13 +90,13 @@ impl Handshake {
                 match self.step {
                     HELLO => self.expected[9..25].copy_from_slice(&self.received[9..25]),
                     OFFER => {
-                        self.slot = self.received[8];
-                        self.expected[8] = self.slot;
+                        self.slot = LinkSlot::from_raw(self.received[8]);
+                        self.expected[8] = self.slot.as_raw();
                         self.expected[25..].copy_from_slice(&self.received[25..]);
                     }
                     _ => {}
                 }
-                if self.received != self.expected || !(1..=MAX_SLOT).contains(&self.slot) {
+                if self.received != self.expected || !self.slot.is_assigned() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "Invalid guest network handshake, version, or role",
@@ -107,7 +107,7 @@ impl Handshake {
                 return Ok(true);
             }
             if self.provider && self.step == HELLO {
-                self.expected[8] = self.slot;
+                self.expected[8] = self.slot.as_raw();
                 getrandom::fill(&mut self.expected[25..]).map_err(io::Error::other)?;
             }
             self.step += 1;
@@ -124,8 +124,8 @@ impl Handshake {
 
 // A client must get its subnet before it starts Linux. The provider uses
 // the same state machine in the relay and never waits for a specific client.
-pub(super) fn join(stream: &mut Peer) -> io::Result<u8> {
-    let mut handshake = Handshake::new(0)?;
+pub(super) fn join(stream: &mut Peer) -> io::Result<LinkSlot> {
+    let mut handshake = Handshake::new(LinkSlot::UNASSIGNED)?;
     loop {
         let timeout =
             Timespec::try_from(handshake.deadline.saturating_duration_since(Instant::now()))

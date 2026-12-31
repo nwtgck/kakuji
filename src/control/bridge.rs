@@ -13,43 +13,43 @@ pub(super) mod socket;
 use protocol::{CAPACITY, HEADER, event, fixed, invalid};
 pub(crate) use protocol::{
     CHUNK, Command, ExecOptions, FILE_HELPER, MAX_ARG_BYTES, MAX_ARGS, MAX_CHILDREN, NetworkQuery,
-    Size, WINDOW,
+    Size, WINDOW, WorkerToken,
 };
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Event {
     Network {
-        stream: u64,
+        stream: WorkerToken,
         report: Result<network::NetworkReport, u8>,
     },
     Snapshot {
-        stream: u64,
+        stream: WorkerToken,
         snapshot: Snapshot,
     },
     Started {
-        stream: u64,
+        stream: WorkerToken,
     },
     Rejected {
-        stream: u64,
+        stream: WorkerToken,
         message: String,
     },
     Data {
-        stream: u64,
+        stream: WorkerToken,
         stderr: bool,
         bytes: Vec<u8>,
     },
     Eof {
-        stream: u64,
+        stream: WorkerToken,
         stderr: bool,
     },
     Exit {
-        stream: u64,
+        stream: WorkerToken,
         code: u8,
         signal: Option<u8>,
     },
     // Return input credit when bytes leave the worker's input queue.
     Consumed {
-        stream: u64,
+        stream: WorkerToken,
         bytes: u32,
     },
 }
@@ -96,10 +96,13 @@ impl Link {
         }
         PollFd::new(&self.channel, events)
     }
-    fn send(&mut self, tag: u8, stream: u64, payload: &[u8]) -> io::Result<bool> {
+    fn send(&mut self, tag: u8, token: WorkerToken, payload: &[u8]) -> io::Result<bool> {
+        self.send_frame(tag, token.as_raw(), payload)
+    }
+    fn send_frame(&mut self, tag: u8, identifier: u64, payload: &[u8]) -> io::Result<bool> {
         let accepted = self
             .channel
-            .try_send([&[tag], &stream.to_le_bytes(), payload])?;
+            .try_send([&[tag], &identifier.to_le_bytes(), payload])?;
         self.blocked = !accepted;
         Ok(accepted)
     }
@@ -143,7 +146,8 @@ impl Launcher {
         generation: SubscriptionGeneration,
         mask: u8,
     ) -> io::Result<bool> {
-        self.0.send(9, generation.as_raw(), &[mask])
+        let Self(link) = self;
+        link.send_frame(9, generation.as_raw(), &[mask])
     }
 
     pub(super) fn poll_fd(&self) -> PollFd<'_> {
@@ -153,10 +157,13 @@ impl Launcher {
         self.0.channel.flush_pending()
     }
     pub(super) fn try_send(&mut self, message: &Command) -> io::Result<bool> {
+        let Self(link) = self;
         match message {
-            Command::StopPrimary { force } => self.0.send(9, 0, &[u8::from(*force)]),
-            Command::Inspect { stream } => self.0.send(8, *stream, &[]),
-            Command::Network { stream, query } => self.0.send(10, *stream, &query.encode()),
+            Command::StopPrimary { force } => {
+                link.send(9, WorkerToken::PRIMARY, &[u8::from(*force)])
+            }
+            Command::Inspect { stream } => link.send(8, *stream, &[]),
+            Command::Network { stream, query } => link.send(10, *stream, &query.encode()),
             Command::Exec {
                 stream,
                 argv,
@@ -185,14 +192,13 @@ impl Launcher {
                     payload.extend(arg);
                     payload.push(0);
                 }
-                self.0
-                    .send(if tty.is_some() { 2 } else { 1 }, *stream, &payload)
+                link.send(if tty.is_some() { 2 } else { 1 }, *stream, &payload)
             }
-            Command::Data { stream, bytes } => self.0.send(3, *stream, bytes),
-            Command::Eof { stream } => self.0.send(4, *stream, &[]),
-            Command::Cancel { stream } => self.0.send(5, *stream, &[]),
-            Command::Resize { stream, size } => self.0.send(6, *stream, &size.bytes()),
-            Command::Credit { stream, bytes } => self.0.send(7, *stream, &bytes.to_le_bytes()),
+            Command::Data { stream, bytes } => link.send(3, *stream, bytes),
+            Command::Eof { stream } => link.send(4, *stream, &[]),
+            Command::Cancel { stream } => link.send(5, *stream, &[]),
+            Command::Resize { stream, size } => link.send(6, *stream, &size.bytes()),
+            Command::Credit { stream, bytes } => link.send(7, *stream, &bytes.to_le_bytes()),
         }
     }
     pub(super) fn try_observation(&mut self) -> io::Result<Option<Notice>> {
@@ -218,9 +224,11 @@ impl Launcher {
         }
     }
     pub(super) fn try_recv(&mut self) -> io::Result<Option<Event>> {
-        let Some((tag, stream, payload)) = self.0.receive()? else {
+        let Self(link) = self;
+        let Some((tag, raw_token, payload)) = link.receive()? else {
             return Ok(None);
         };
+        let stream = WorkerToken::from_raw(raw_token);
         Ok(Some(match tag {
             event::NETWORK => match network::decode(payload) {
                 Some(report) => Event::Network { stream, report },
@@ -300,7 +308,7 @@ impl EventChannel {
                 .subscribe(SubscriptionGeneration::from_raw(generation), *mask);
         }
         self.observer
-            .flush(|tag, generation, data| self.link.send(tag, generation.as_raw(), data))
+            .flush(|tag, generation, data| self.link.send_frame(tag, generation.as_raw(), data))
     }
 }
 
@@ -310,23 +318,25 @@ impl Worker {
         self.0.channel.flush_pending()
     }
     pub(crate) fn try_recv(&mut self) -> io::Result<Option<Command>> {
-        let Some((tag, stream, payload)) = self.0.receive()? else {
+        let Self(link) = self;
+        let Some((tag, raw_token, payload)) = link.receive()? else {
             return Ok(None);
         };
-        decode::decode(tag, stream, payload).map(Some)
+        decode::decode(tag, WorkerToken::from_raw(raw_token), payload).map(Some)
     }
     pub(crate) fn try_send(&mut self, message: &Event) -> io::Result<bool> {
+        let Self(link) = self;
         match message {
             Event::Snapshot { .. } | Event::Network { .. } => Err(invalid()),
-            Event::Started { stream } => self.0.send(event::STARTED, *stream, &[]),
+            Event::Started { stream } => link.send(event::STARTED, *stream, &[]),
             Event::Rejected { stream, message } => {
-                self.0.send(event::REJECTED, *stream, message.as_bytes())
+                link.send(event::REJECTED, *stream, message.as_bytes())
             }
             Event::Data {
                 stream,
                 stderr,
                 bytes,
-            } => self.0.send(
+            } => link.send(
                 if *stderr {
                     event::STDERR
                 } else {
@@ -335,7 +345,7 @@ impl Worker {
                 *stream,
                 bytes,
             ),
-            Event::Eof { stream, stderr } => self.0.send(
+            Event::Eof { stream, stderr } => link.send(
                 if *stderr {
                     event::ERR_END
                 } else {
@@ -348,11 +358,9 @@ impl Worker {
                 stream,
                 code,
                 signal,
-            } => self
-                .0
-                .send(event::EXIT, *stream, &[*code, signal.unwrap_or(0)]),
+            } => link.send(event::EXIT, *stream, &[*code, signal.unwrap_or(0)]),
             Event::Consumed { stream, bytes } => {
-                self.0.send(event::CONSUMED, *stream, &bytes.to_le_bytes())
+                link.send(event::CONSUMED, *stream, &bytes.to_le_bytes())
             }
         }
     }

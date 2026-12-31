@@ -8,7 +8,7 @@ mod test;
 use super::handshake::{ACCEPT, HEADER, HELLO, OFFER, START, TIMEOUT, VERSION};
 use super::inherited::ReservedLink;
 use super::service::{self, Service};
-use super::{DOWNSTREAMS, MAX_SLOT};
+use super::{DOWNSTREAMS, LinkSlot};
 use crate::host::policy::links::LinkSocketHostPolicy;
 use endpoint::Endpoint;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -69,11 +69,11 @@ fn exchange(socket: &Endpoint, request: Header, end: Instant) -> io::Result<Head
             Err(e) => return Err(e),
         }
         if request[7] == HELLO {
-            let slot = buf[8];
+            let slot = LinkSlot::from_raw(buf[8]);
             let mut offer = kind(request, OFFER);
-            offer[8] = slot;
+            offer[8] = slot.as_raw();
             offer[25..].copy_from_slice(&buf[25..HEADER]);
-            if (1..=MAX_SLOT).contains(&slot) && buf[..HEADER] == offer {
+            if slot.is_assigned() && buf[..HEADER] == offer {
                 return Ok(offer);
             }
         } else if buf[..HEADER] == kind(request, START) {
@@ -124,7 +124,7 @@ fn join(
     Err(last)
 }
 
-pub(super) fn connect(host_policy: ReservedLink) -> io::Result<(u8, File, Service)> {
+pub(super) fn connect(host_policy: ReservedLink) -> io::Result<(LinkSlot, File, Service)> {
     let (socket, session) = match host_policy {
         ReservedLink::Socket(LinkSocketHostPolicy::UdpName { host, port }) => {
             let addresses = (host.as_str(), port).to_socket_addrs()?;
@@ -133,28 +133,27 @@ pub(super) fn connect(host_policy: ReservedLink) -> io::Result<(u8, File, Servic
         host_policy => join(std::iter::once(Endpoint::open(host_policy, false)))?,
     };
     let (host, worker) = super::channel_pair()?;
-    let mut port = Port::new(session[8], host);
+    let slot = LinkSlot::from_raw(session[8]);
+    let mut port = Port::new(slot, host);
     port.peer = Some(Peer::new(None, session));
     port.raise();
     let service = start(socket, vec![port], false)?;
-    Ok((session[8], worker, service))
+    Ok((slot, worker, service))
 }
 
 pub(super) fn provide(
     host_policy: ReservedLink,
-    parent: u8,
+    parent: LinkSlot,
     workers: Vec<File>,
 ) -> io::Result<Service> {
     let socket = Endpoint::open(host_policy, true)?;
-    if workers.is_empty()
-        || workers.len() > usize::from(DOWNSTREAMS.min(MAX_SLOT.saturating_sub(parent)))
-    {
+    if workers.is_empty() || workers.len() > usize::from(parent.available_downstreams()) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let ports = workers
         .into_iter()
         .enumerate()
-        .map(|(index, worker)| Port::new(parent + index as u8 + 1, worker))
+        .map(|(index, worker)| Port::new(parent.downstream(index as u8 + 1), worker))
         .collect();
     start(socket, ports, true)
 }
@@ -193,7 +192,7 @@ impl Peer {
 }
 
 struct Port {
-    slot: u8,
+    slot: LinkSlot,
     worker: File,
     peer: Option<Peer>,
     online: bool,
@@ -206,7 +205,7 @@ struct Port {
 }
 
 impl Port {
-    fn new(slot: u8, worker: File) -> Self {
+    fn new(slot: LinkSlot, worker: File) -> Self {
         Self {
             slot,
             worker,
@@ -394,7 +393,7 @@ fn dispatch(
         } else if let Some(port) = ports.iter_mut().find(|port| port.peer.is_none()) {
             let mut session = [0; HEADER];
             session.copy_from_slice(data);
-            session[8] = port.slot;
+            session[8] = port.slot.as_raw();
             getrandom::fill(&mut session[25..]).map_err(io::Error::other)?;
             let peer = Peer::new(source, session);
             peer.control(socket, OFFER);

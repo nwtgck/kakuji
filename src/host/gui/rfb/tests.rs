@@ -1,4 +1,5 @@
 use super::super::display::DisplayOptions;
+use super::super::wheel::WheelDetents;
 use super::{DisplayMode, MAX_RFB_INPUT, PixelFormat, Rect, RfbClient, RfbEvent, VncPassword};
 use std::io;
 
@@ -340,8 +341,8 @@ fn input_and_refresh_stay_in_physical_pixels_at_each_density() {
                     x: px.min(x),
                     y: py.min(y),
                     buttons: 1,
-                    horizontal: 0,
-                    vertical: 0
+                    horizontal: WheelDetents::ZERO,
+                    vertical: WheelDetents::ZERO,
                 })
             );
         }
@@ -719,8 +720,8 @@ fn pointer_masks_track_only_wheel_press_edges() {
                 x: 1279,
                 y: 719,
                 buttons,
-                horizontal,
-                vertical
+                horizontal: WheelDetents::from_raw(horizontal),
+                vertical: WheelDetents::from_raw(vertical),
             })
         );
     }
@@ -742,8 +743,8 @@ fn fresh_connection_resets_keys_pointer_format_and_cursor() {
             x: 0,
             y: 0,
             buttons: 0,
-            horizontal: 0,
-            vertical: -1
+            horizontal: WheelDetents::ZERO,
+            vertical: WheelDetents::from_raw(-1),
         })
     );
     let mut out = vec![];

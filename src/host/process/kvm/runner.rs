@@ -1,6 +1,7 @@
 //! Hardware vCPU companion. No guest images, environment, mounts, control
 //! endpoints, host terminals, or network sockets enter this process.
 use super::{HostError, HostResult, MMIO_SIZE, READ, RESET, SHUTDOWN, WRITE, ensure, send_files};
+use crate::machine::SpiIndex;
 use crosvm_kvm::{IrqChipAArch64, KvmKernelIrqChip, base, hypervisor, vm_memory};
 use hypervisor::kvm::{Kvm, KvmVm};
 use hypervisor::{
@@ -61,11 +62,10 @@ fn interrupts(vm: Arc<KvmVm>, mut channel: File, devices: u32) -> HostResult<()>
         let levels = u32::from_le_bytes(data);
         ensure!(levels & !devices == 0, "Invalid KVM interrupt source");
         let mut changed = levels ^ active;
-        while changed != 0 {
-            let bit = changed.trailing_zeros();
+        while let Some(spi) = SpiIndex::first_set(changed) {
             // KVM_IRQ_LINE encodes ARM SPI type 1 above the full GIC INTID.
-            let irq = (1 << 24) | (32 + bit);
-            vm.set_irq_line(irq, levels & (1 << bit) != 0)
+            let irq = (1 << 24) | spi.interrupt_id().as_raw();
+            vm.set_irq_line(irq, levels & spi.mask() != 0)
                 .map_err(hypervisor("Applying a KVM interrupt"))?;
             changed &= changed - 1;
         }

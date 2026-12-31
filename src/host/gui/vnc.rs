@@ -16,6 +16,7 @@ use super::framebuffer;
 use super::rfb::{MAX_RFB_INPUT, RfbClient, RfbEvent, VncPassword};
 use super::scene::{MAX_COMMAND_BATCH, Scene};
 use super::session::DisplaySession;
+use super::wheel::WheelDetents;
 use super::{REQUEST_TIMEOUT, retry, write_pending};
 use crate::secret::Secret;
 use updates::Updates;
@@ -257,8 +258,12 @@ impl<'password> Viewer<'password> {
                     vertical,
                 } => {
                     self.scene.pointer(x, y, buttons, commands);
-                    if horizontal != 0 || vertical != 0 {
-                        self.scene.wheel(horizontal, vertical, commands);
+                    if horizontal != WheelDetents::ZERO || vertical != WheelDetents::ZERO {
+                        self.scene.wheel(
+                            horizontal.to_delta_120(),
+                            vertical.to_delta_120(),
+                            commands,
+                        );
                     }
                 }
             }

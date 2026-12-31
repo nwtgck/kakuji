@@ -19,7 +19,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use super::session::Client;
-use super::wire::{self, Fd, Format, Message};
+use super::wire::{self, ClientStreamId, Fd, Format, Message};
 use crate::host::http::Connection;
 use rustix::net::sockopt;
 
@@ -57,11 +57,11 @@ pub(super) struct Service {
 struct Shared {
     address: Option<SocketAddr>,
     stop: Arc<AtomicBool>,
-    streams: Mutex<BTreeMap<u64, Control>>,
+    streams: Mutex<BTreeMap<ClientStreamId, Control>>,
 }
 
 impl Shared {
-    fn streams(&self) -> Result<MutexGuard<'_, BTreeMap<u64, Control>>, ExchangeError> {
+    fn streams(&self) -> Result<MutexGuard<'_, BTreeMap<ClientStreamId, Control>>, ExchangeError> {
         self.streams.lock().map_err(|_| ExchangeError::Unavailable)
     }
 }
@@ -101,7 +101,9 @@ impl Service {
         peer.set_write_timeout(Some(Duration::from_secs(2)))?;
         // HTTP follow-up requests use the stream number across connections.
         // Avoid sequential numbers and never expose a guest PID as a handle.
-        let number = (getrandom::u64().map_err(SetupError::StreamNumber)? % wire::MAX_ID) + 1;
+        let number = ClientStreamId::from_raw(
+            (getrandom::u64().map_err(SetupError::StreamNumber)? % wire::MAX_ID) + 1,
+        );
         let cancel = Arc::new(AtomicBool::new(false));
         let client = Client::http(File::from(OwnedFd::from(server)), number, cancel.clone())?;
         let shared = self.shared.clone();
@@ -147,7 +149,7 @@ impl Drop for Service {
 struct Adapter {
     shared: Arc<Shared>,
     peer: UnixStream,
-    number: u64,
+    number: ClientStreamId,
     cancel: Arc<AtomicBool>,
     decoder: wire::Decoder,
     buffer: Vec<u8>,

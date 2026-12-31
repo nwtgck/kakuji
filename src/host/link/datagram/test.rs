@@ -1,8 +1,8 @@
 use super::super::inherited::{Inherited, ReservedLink};
 use super::endpoint::Endpoint;
 use super::{
-    ACCEPT, CLOSE, DATA, FRAME, HEADER, Header, MAX_RECORD, OFFER, Port, READY, START, connect,
-    dispatch, hello, join, kind, provide,
+    ACCEPT, CLOSE, DATA, FRAME, HEADER, Header, LinkSlot, MAX_RECORD, OFFER, Port, READY, START,
+    connect, dispatch, hello, join, kind, provide,
 };
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -57,9 +57,9 @@ fn frame(len: usize) -> Vec<u8> {
 fn connected_pair_delivers_bidirectional_frames_and_close() -> io::Result<()> {
     let (listener, client) = datagrams()?;
     let (channel, mut server) = worker()?;
-    let _service = provide(fd(listener), 3, vec![channel])?;
+    let _service = provide(fd(listener), LinkSlot::from_raw(3), vec![channel])?;
     let (slot, channel, client) = connect(fd(File::from(OwnedFd::from(client))))?;
-    assert_eq!(slot, 4);
+    assert_eq!(slot, LinkSlot::from_raw(4));
     let mut downstream = UnixStream::from(OwnedFd::from(channel));
     downstream.set_nonblocking(false)?;
     downstream.set_read_timeout(Some(WAIT))?;
@@ -102,7 +102,11 @@ fn a_silent_address_does_not_prevent_reaching_the_next_provider() -> io::Result<
     let (first, silent) = datagrams()?;
     let (second, provider) = datagrams()?;
     let (channel, mut guest) = worker()?;
-    let _service = provide(fd(File::from(OwnedFd::from(provider))), 2, vec![channel])?;
+    let _service = provide(
+        fd(File::from(OwnedFd::from(provider))),
+        LinkSlot::from_raw(2),
+        vec![channel],
+    )?;
     let (_socket, session) = join(
         [first, second]
             .into_iter()
@@ -137,7 +141,7 @@ fn losing_a_selected_provider_never_connects_to_a_different_one() -> io::Result<
 fn duplicate_setup_early_frames_and_bad_packets_do_not_change_carrier() -> io::Result<()> {
     let (listener, peer) = datagrams()?;
     let (channel, mut guest) = worker()?;
-    let _service = provide(fd(listener), 0, vec![channel])?;
+    let _service = provide(fd(listener), LinkSlot::UNASSIGNED, vec![channel])?;
     let hello = hello()?;
     peer.send(&hello)?;
     let offer = read_header(&peer)?;
@@ -178,7 +182,7 @@ fn close_precedes_late_data_in_one_batch() -> io::Result<()> {
     let (listener, _peer) = datagrams()?;
     let socket = Endpoint::connected(listener);
     let (channel, _guest) = worker()?;
-    let mut ports = [Port::new(1, channel)];
+    let mut ports = [Port::new(LinkSlot::from_raw(1), channel)];
     dispatch(&socket, &mut ports, true, None, &hello()?)?;
     let session = ports[0].peer.as_ref().unwrap().session;
     for code in [ACCEPT, READY, CLOSE] {
@@ -196,7 +200,7 @@ fn expired_challenge_releases_slot_but_active_session_is_never_reassigned() -> i
     let (listener, _peer) = datagrams()?;
     let socket = Endpoint::connected(listener);
     let (channel, _guest) = worker()?;
-    let mut ports = [Port::new(1, channel)];
+    let mut ports = [Port::new(LinkSlot::from_raw(1), channel)];
     let hello = hello()?;
     dispatch(&socket, &mut ports, true, None, &hello)?;
     let first = ports[0].peer.as_ref().unwrap().session;

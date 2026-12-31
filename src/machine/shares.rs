@@ -4,6 +4,7 @@ mod fuse;
 mod wire;
 
 use super::Stop;
+use super::interrupt::SpiInterruptId;
 use super::ram::Ram;
 use super::virtio::{Action, Memory, QueueError, Transport};
 use crate::host::mount::Mount;
@@ -37,7 +38,7 @@ impl RegularInput {
     }
 }
 
-pub(super) const IRQ: u32 = 51;
+pub(super) const IRQ: SpiInterruptId = SpiInterruptId::new(51);
 const QUEUE_SIZE: u16 = 128;
 const MAX_IO: usize = 128 * 1024;
 

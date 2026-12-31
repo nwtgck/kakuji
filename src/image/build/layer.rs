@@ -12,6 +12,7 @@ use crate::diagnostic::{bail, ensure};
 use crate::guest::layer as wire;
 use crate::image::BuildImage;
 use crate::image::ImageResult;
+use crate::image::offset::ImageFileOffset;
 
 pub(super) struct Layer<'a> {
     image: &'a mut BuildImage,
@@ -181,7 +182,8 @@ impl<'a> Layer<'a> {
                     .stream_position()?
                     .checked_sub(len.next_multiple_of(512))
                     .ok_or(io::Error::from(io::ErrorKind::UnexpectedEof))?;
-                self.image.record_file(path, offset, len);
+                self.image
+                    .record_file(path, ImageFileOffset::from_raw(offset), len);
             }
             wire::SYMLINK | wire::HARDLINK => {
                 let target = read_name(&mut input, len)?;

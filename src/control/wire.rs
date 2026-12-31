@@ -2,6 +2,7 @@
 // the prepared image format can each change incompatibly and independently.
 mod cbor;
 mod codec;
+mod ids;
 mod schema;
 mod spec;
 #[cfg(test)]
@@ -13,6 +14,7 @@ pub(crate) use cbor::Decoder;
 pub(crate) use codec::decode;
 pub(crate) use codec::encode;
 pub(super) use codec::{HttpCallError, http_call};
+pub(crate) use ids::{ClientStreamId, ControlRequestId};
 use serde::{Deserialize, Serialize};
 pub(crate) use spec::spec;
 
@@ -69,124 +71,124 @@ pub(crate) enum Half {
 #[cfg_attr(test, derive(Clone))]
 pub(crate) enum Message {
     SocketOpen {
-        id: u64,
+        id: ControlRequestId,
         action: SocketAction,
         kind: String,
         address: String,
     },
     SocketReady {
-        id: u64,
-        stream: u64,
+        id: ControlRequestId,
+        stream: ClientStreamId,
         local: String,
     },
     SocketAccepted {
-        listener: u64,
-        stream: u64,
+        listener: ClientStreamId,
+        stream: ClientStreamId,
         peer: String,
     },
     SocketShutdown {
-        stream: u64,
+        stream: ClientStreamId,
         how: Half,
     },
     SocketClose {
-        stream: u64,
+        stream: ClientStreamId,
     },
     SocketClosed {
-        stream: u64,
+        stream: ClientStreamId,
         errno: i32,
     },
     SocketDatagram {
-        stream: u64,
+        stream: ClientStreamId,
         peer: String,
         bytes: Vec<u8>,
     },
     Hello {
-        id: u64,
+        id: ControlRequestId,
         accept: Vec<String>,
     },
     Selected {
-        id: u64,
+        id: ControlRequestId,
         format: Format,
     },
     Exec {
-        id: u64,
+        id: ControlRequestId,
         argv: Vec<Vec<u8>>,
         options: ExecOptions,
         tty: Option<Size>,
     },
     Started {
-        id: u64,
-        stream: u64,
+        id: ControlRequestId,
+        stream: ClientStreamId,
     },
     Error {
-        id: Option<u64>,
+        id: Option<ControlRequestId>,
         code: i32,
         message: String,
     },
     Data {
-        stream: u64,
+        stream: ClientStreamId,
         fd: Fd,
         bytes: Vec<u8>,
     },
     Eof {
-        stream: u64,
+        stream: ClientStreamId,
         fd: Fd,
     },
     Resize {
-        stream: u64,
+        stream: ClientStreamId,
         size: Size,
     },
     Cancel {
-        stream: u64,
+        stream: ClientStreamId,
     },
     Exit {
-        stream: u64,
+        stream: ClientStreamId,
         code: u8,
         signal: Option<u8>,
     },
     Failed {
-        stream: u64,
+        stream: ClientStreamId,
         message: String,
     },
     File {
-        id: u64,
+        id: ControlRequestId,
         path: Vec<u8>,
         action: FileAction,
     },
     Resource {
-        id: u64,
+        id: ControlRequestId,
         op: Resource,
     },
     Outcome {
-        id: u64,
+        id: ControlRequestId,
         value: Outcome,
     },
     FileDone {
-        stream: u64,
+        stream: ClientStreamId,
         errno: u8,
     },
     Shutdown {
-        id: u64,
+        id: ControlRequestId,
     },
     ShuttingDown {
-        id: u64,
+        id: ControlRequestId,
     },
     Inspect {
-        id: u64,
+        id: ControlRequestId,
     },
     Snapshot {
-        id: u64,
+        id: ControlRequestId,
         snapshot: super::bridge::Snapshot,
     },
     Subscribe {
-        id: u64,
+        id: ControlRequestId,
         events: Vec<String>,
     },
     Unsubscribe {
-        id: u64,
+        id: ControlRequestId,
     },
     Subscription {
-        id: u64,
+        id: ControlRequestId,
         subscribed: bool,
     },
     Event {
@@ -203,7 +205,7 @@ pub(crate) struct RequestError {
     // Only a complete frame boundary lets the caller resume on this connection.
     pub(crate) consumed: Option<usize>,
     pub(crate) reply: bool,
-    pub(crate) id: Option<u64>,
+    pub(crate) id: Option<ControlRequestId>,
     pub(crate) code: i32,
     pub(crate) message: String,
 }

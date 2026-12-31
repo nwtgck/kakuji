@@ -1,4 +1,8 @@
 use super::decode::*;
+#[path = "cpu/aarch64/address.rs"]
+mod address;
+use address::GuestPhysicalAddress;
+pub(super) use address::{GuestVirtualAddress, Stage1Address};
 #[path = "cpu/aarch64/hypervisor.rs"]
 mod hypervisor;
 #[path = "cpu/aarch64/vgic.rs"]
@@ -82,13 +86,13 @@ const TABLE_UXN: u64 = 1 << 60;
 const TABLE_NO_USER_DATA: u64 = 1 << 61;
 const TABLE_RDONLY: u64 = 1 << 62;
 
-struct Translation {
-    physical: u64,
+struct Translation<Address> {
+    output: Address,
     mark_accessed: Option<DescriptorUpdate>,
 }
 
 struct DescriptorUpdate {
-    address: u64,
+    address: GuestPhysicalAddress,
     value: u64,
 }
 
@@ -251,10 +255,10 @@ impl Interpreter {
         self.bytes.read(0..self.bytes.len()).into_owned()
     }
 
-    fn table_word(&self, pa: u64) -> Result<u64, Stop> {
-        let base = pa.wrapping_sub(RAM) as usize;
+    fn table_word(&self, pa: GuestPhysicalAddress) -> Result<u64, Stop> {
+        let base = pa.ram_offset();
         let Some(b) = self.bytes.window(base).and_then(|s| s.first_chunk()) else {
-            return Err(Stop::Physical(pa));
+            return Err(Stop::Physical(pa.as_raw()));
         };
         Ok(u64::from_le_bytes(*b))
     }
@@ -263,7 +267,11 @@ impl Interpreter {
     // Keep translation hits in the dispatch loop without inlining the
     // page walk and any allocation needed to set a descriptor access bit.
     #[inline(always)]
-    fn page(&mut self, va: u64, access: Access) -> Result<u64, Stop> {
+    fn page(
+        &mut self,
+        va: GuestVirtualAddress,
+        access: Access,
+    ) -> Result<GuestPhysicalAddress, Stop> {
         #[cfg(kernel_translation)]
         {
             self.cached_page(va, access)
@@ -275,47 +283,65 @@ impl Interpreter {
     }
 
     #[inline(never)]
-    fn walk(&mut self, va: u64, access: Access) -> Result<u64, Stop> {
-        let mapping = self.translate(va, access)?;
+    fn walk(
+        &mut self,
+        va: GuestVirtualAddress,
+        access: Access,
+    ) -> Result<GuestPhysicalAddress, Stop> {
+        let mapping = self.translate_as(va, access, self.sys.user)?;
         if let Some(update) = mapping.mark_accessed {
             // Only this CPU can change guest RAM during a walk. A second
             // CPU would require an atomic descriptor update and retry.
             self.store_part(update.address, &update.value.to_le_bytes())?;
         }
-        Ok(mapping.physical)
+        Ok(mapping.output)
     }
 
     // A diagnostic may inspect a mapping without recording a guest access.
-    fn translate(&self, va: u64, access: Access) -> Result<Translation, Stop> {
-        self.translate_as(va, access, self.sys.user)
-    }
-
-    fn translate_as(&self, va: u64, access: Access, user: bool) -> Result<Translation, Stop> {
+    fn translate_as(
+        &self,
+        va: GuestVirtualAddress,
+        access: Access,
+        user: bool,
+    ) -> Result<Translation<GuestPhysicalAddress>, Stop> {
         if self.stage2 {
-            let mut mapping = self.stage1::<true>(&self.sys, va, access, user)?;
-            mapping.physical = self.translate_stage2(va, mapping.physical, access, false)?;
-            return Ok(mapping);
+            let Translation {
+                output,
+                mark_accessed,
+            } = self.stage1::<true>(&self.sys, va, access, user)?;
+            return Ok(Translation {
+                output: self.translate_stage2(va, output, access, false)?,
+                mark_accessed,
+            });
         }
         let sys = match &self.hyp {
             Some(hyp) if hyp.active => &hyp.sys,
             _ => &self.sys,
         };
-        self.stage1::<false>(sys, va, access, user)
+        let Translation {
+            output,
+            mark_accessed,
+        } = self.stage1::<false>(sys, va, access, user)?;
+        Ok(Translation {
+            output: output.without_stage2(),
+            mark_accessed,
+        })
     }
 
     fn stage1<const STAGE2: bool>(
         &self,
         sys: &Sys,
-        va: u64,
+        virtual_address: GuestVirtualAddress,
         access: Access,
         user: bool,
-    ) -> Result<Translation, Stop> {
+    ) -> Result<Translation<Stage1Address>, Stop> {
+        let va = virtual_address.as_raw();
         if sys.sctlr & 1 == 0 {
             if user {
                 return Err(Stop::Fault(va, access, 4));
             }
             return Ok(Translation {
-                physical: va,
+                output: Stage1Address::from_raw(va),
                 mark_accessed: None,
             });
         }
@@ -340,11 +366,11 @@ impl Interpreter {
                 } else {
                     511
                 };
-            let descriptor = table + index * 8;
+            let descriptor = Stage1Address::from_raw(table + index * 8);
             let address = if STAGE2 {
-                self.translate_stage2(va, descriptor, access, true)?
+                self.translate_stage2(virtual_address, descriptor, access, true)?
             } else {
-                descriptor
+                descriptor.without_stage2()
             };
             let pte = match self.table_word(address) {
                 Ok(pte) => pte,
@@ -388,7 +414,7 @@ impl Interpreter {
             let offset = (1u64 << shift) - 1;
             // Linux still handles write protection, including copy-on-write.
             return Ok(Translation {
-                physical: (table & !offset) | (va & offset),
+                output: Stage1Address::from_raw((table & !offset) | (va & offset)),
                 mark_accessed: clear.then_some(DescriptorUpdate {
                     address,
                     value: pte | PTE_AF,
@@ -398,14 +424,15 @@ impl Interpreter {
         Err(Stop::Fault(va, access, 4))
     }
 
-    fn fetch(&mut self, pc: u64) -> Result<(u32, u64), Stop> {
+    fn fetch(&mut self, pc: u64) -> Result<(u32, GuestPhysicalAddress), Stop> {
         if pc & 3 != 0 {
             return Err(Stop::MisalignedPc(pc));
         }
+        let pc = GuestVirtualAddress::from_raw(pc);
         let pa = self.page(pc, Access::Execute)?;
-        let offset = pa.wrapping_sub(RAM) as usize;
+        let offset = pa.ram_offset();
         let Some(word) = self.bytes.window(offset).and_then(|s| s.first_chunk()) else {
-            return Err(self.bus_fault(pc, Access::Execute, Stop::Physical(pa)));
+            return Err(self.bus_fault(pc, Access::Execute, Stop::Physical(pa.as_raw())));
         };
         Ok((u32::from_le_bytes(*word), pa))
     }
@@ -420,11 +447,11 @@ impl Interpreter {
         if (va & PAGE_MASK) as usize + N > 4096 {
             return None;
         }
-        let pa = self.translate_as(va, access, user).ok()?.physical;
-        self.bytes
-            .window(pa.wrapping_sub(RAM) as usize)?
-            .first_chunk()
-            .copied()
+        let pa = self
+            .translate_as(GuestVirtualAddress::from_raw(va), access, user)
+            .ok()?
+            .output;
+        self.bytes.window(pa.ram_offset())?.first_chunk().copied()
     }
 
     fn observed_instruction(&self) -> u32 {
@@ -456,8 +483,8 @@ impl Interpreter {
     #[inline(always)]
     fn load_bytes<const N: usize>(&mut self, address: u64) -> Result<[u8; N], Stop> {
         if N <= 4096 - (address & PAGE_MASK) as usize {
-            let pa = self.page(address, Access::Read)?;
-            let pos = pa.wrapping_sub(RAM) as usize;
+            let pa = self.page(GuestVirtualAddress::from_raw(address), Access::Read)?;
+            let pos = pa.ram_offset();
             if let Some(bytes) = self.bytes.window(pos).and_then(|v| v.first_chunk()) {
                 return Ok(*bytes);
             }
@@ -471,26 +498,29 @@ impl Interpreter {
     // (notably GICV) that the device cannot service. Deliver a synchronous
     // external abort at the inner VA, without terminating the outer Linux.
     #[cold]
-    fn bus_fault(&self, va: u64, access: Access, error: Stop) -> Stop {
+    fn bus_fault(&self, va: GuestVirtualAddress, access: Access, error: Stop) -> Stop {
         match error {
-            Stop::Device(_) | Stop::Physical(_) if self.stage2 => Stop::Fault(va, access, 0x10),
+            Stop::Device(_) | Stop::Physical(_) if self.stage2 => {
+                Stop::Fault(va.as_raw(), access, 0x10)
+            }
             error => error,
         }
     }
 
     fn load(&mut self, address: u64, data: &mut [u8]) -> Result<(), Stop> {
         let count = data.len().min(4096 - (address & PAGE_MASK) as usize);
-        let pa = self.page(address, Access::Read)?;
-        let pos = pa.wrapping_sub(RAM) as usize;
+        let va = GuestVirtualAddress::from_raw(address);
+        let pa = self.page(va, Access::Read)?;
+        let pos = pa.ram_offset();
         if let Some(bytes) = self.bytes.window(pos).and_then(|v| v.get(..count)) {
             data[..count].copy_from_slice(bytes);
         } else if count <= 4 {
             let result = self
                 .device(pa, count, None)
-                .map_err(|error| self.bus_fault(address, Access::Read, error))?;
+                .map_err(|error| self.bus_fault(va, Access::Read, error))?;
             data[..count].copy_from_slice(&result.to_le_bytes()[..count]);
         } else {
-            return Err(self.bus_fault(address, Access::Read, Stop::Physical(pa)));
+            return Err(self.bus_fault(va, Access::Read, Stop::Physical(pa.as_raw())));
         }
         if count < data.len() {
             self.load(address.wrapping_add(count as u64), &mut data[count..])?;
@@ -500,38 +530,39 @@ impl Interpreter {
 
     #[inline(always)]
     fn store(&mut self, address: u64, data: &[u8]) -> Result<(), Stop> {
-        let pa = self.page(address, Access::Write)?;
+        let va = GuestVirtualAddress::from_raw(address);
+        let pa = self.page(va, Access::Write)?;
         let count = 4096 - (address & PAGE_MASK) as usize;
         if data.len() > count {
-            return self.store_split(address, pa, data, count);
+            return self.store_split(va, pa, data, count);
         }
         self.store_part(pa, data)
-            .map_err(|error| self.bus_fault(address, Access::Write, error))
+            .map_err(|error| self.bus_fault(va, Access::Write, error))
     }
 
     #[inline(never)]
     fn store_split(
         &mut self,
-        address: u64,
-        pa: u64,
+        va: GuestVirtualAddress,
+        pa: GuestPhysicalAddress,
         data: &[u8],
         count: usize,
     ) -> Result<(), Stop> {
         // Check the next page before committing any bytes of this store.
-        let next = address.wrapping_add(count as u64);
-        self.page(next, Access::Write)?;
+        let next = va.as_raw().wrapping_add(count as u64);
+        self.page(GuestVirtualAddress::from_raw(next), Access::Write)?;
         self.store_part(pa, &data[..count])
-            .map_err(|error| self.bus_fault(address, Access::Write, error))?;
+            .map_err(|error| self.bus_fault(va, Access::Write, error))?;
         self.store(next, &data[count..])
     }
 
     #[inline(always)]
-    fn store_part(&mut self, pa: u64, data: &[u8]) -> Result<(), Stop> {
-        let pos = pa.wrapping_sub(RAM) as usize;
+    fn store_part(&mut self, pa: GuestPhysicalAddress, data: &[u8]) -> Result<(), Stop> {
+        let pos = pa.ram_offset();
         if pos < self.bytes.len() && data.len() <= self.bytes.len() - pos {
             self.bytes.window_mut(pos)?[..data.len()].copy_from_slice(data);
             #[cfg(not(kakuji_probe))]
-            if pa & !PAGE_MASK == self.executing_frame {
+            if pa.frame().as_raw() == self.executing_frame {
                 self.executing_frame = batch::INVALID;
             }
         } else if data.len() <= 4 {
@@ -539,7 +570,7 @@ impl Interpreter {
             v[..data.len()].copy_from_slice(data);
             self.device(pa, data.len(), Some(u32::from_le_bytes(v)))?;
         } else {
-            return Err(Stop::Physical(pa));
+            return Err(Stop::Physical(pa.as_raw()));
         }
         self.reservation = None;
         Ok(())
@@ -556,7 +587,13 @@ impl Interpreter {
         Ok(())
     }
 
-    fn device(&mut self, pa: u64, count: usize, write: Option<u32>) -> Result<u32, Stop> {
+    fn device(
+        &mut self,
+        pa: GuestPhysicalAddress,
+        count: usize,
+        write: Option<u32>,
+    ) -> Result<u32, Stop> {
+        let pa = pa.as_raw();
         // Device accesses can change both RAM and pending interrupts.
         #[cfg(not(kakuji_probe))]
         {
@@ -592,7 +629,7 @@ impl Interpreter {
                 let link = self.links.get_mut(index).ok_or(Stop::Device(pa))?;
                 let value = link.access(pa, count, write)?;
                 self.gic
-                    .set_line(super::net::FIRST_IRQ + index as u32, link.irq());
+                    .set_line(super::net::FIRST_IRQ.offset(index), link.irq());
                 Ok(value)
             }
             0x0a00_5000..=0x0a00_5fff => {
@@ -1194,7 +1231,7 @@ impl Interpreter {
                 data: &mut self.bytes,
             })?;
             self.gic
-                .set_line(super::net::FIRST_IRQ + index as u32, link.irq());
+                .set_line(super::net::FIRST_IRQ.offset(index), link.irq());
         }
         Ok(())
     }

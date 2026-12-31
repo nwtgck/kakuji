@@ -1,8 +1,8 @@
 //! Guest helpers own all Linux file descriptions. A handle is scoped to
 //! this client and can never address a launcher descriptor or another guest.
-use super::{Client, Command, ControlResult, Event, Message, bridge, wire};
+use super::{Client, Command, ControlResult, Event, Message, WorkerToken, bridge, wire};
 use crate::diagnostic::{Required as _, ensure};
-use wire::{ControlFileHandle, FileAction, HandleOp, Outcome, Resource};
+use wire::{ControlFileHandle, ControlRequestId, FileAction, HandleOp, Outcome, Resource};
 
 pub(super) fn helper(action: &str, path: Vec<u8>) -> Vec<Vec<u8>> {
     vec![
@@ -69,18 +69,18 @@ enum Pending {
 }
 
 pub(super) struct Helper {
-    request: Option<(u64, Pending)>,
+    request: Option<(ControlRequestId, Pending)>,
     bytes: Vec<u8>,
 }
 
 impl Helper {
-    pub fn id(&self) -> Option<u64> {
-        self.request.map(|p| p.0)
+    pub fn id(&self) -> Option<ControlRequestId> {
+        self.request.map(|(id, _kind)| id)
     }
     pub fn awaiting_query(&self) -> bool {
         matches!(self.request, Some((_, Pending::Status | Pending::Signal)))
     }
-    fn response(&self, token: u64) -> ControlResult<Option<(u64, Outcome)>> {
+    fn response(&self, token: WorkerToken) -> ControlResult<Option<(ControlRequestId, Outcome)>> {
         let (id, kind) = self
             .request
             .or_invariant("Unsolicited guest file response")?;
@@ -138,18 +138,21 @@ impl Helper {
 }
 
 impl Client {
-    pub(super) fn resource(&mut self, id: u64, op: Resource, next: &mut u64) -> ControlResult<()> {
+    pub(super) fn resource(
+        &mut self,
+        id: ControlRequestId,
+        op: Resource,
+        next: &mut WorkerToken,
+    ) -> ControlResult<()> {
         if let Resource::Handle { handle, op } = op {
             return self.use_handle(id, handle, op);
         }
         if self.sessions.len() + self.requests.len() + self.helpers.len() >= wire::MAX_ACTIVE {
             return self.error(Some(id), -32000, "Too many active requests");
         }
-        let token = *next;
-        if token > wire::MAX_ID {
+        let Some(token) = next.issue_resource_token() else {
             return self.error(Some(id), -32000, "Control token space exhausted");
-        }
-        *next += 1;
+        };
         let (argv, kind) = match op {
             Resource::Open { path, mode, flags } => {
                 let mut argv = helper("open", path);
@@ -216,13 +219,13 @@ impl Client {
 
     fn use_handle(
         &mut self,
-        id: u64,
+        id: ControlRequestId,
         handle: ControlFileHandle,
         op: HandleOp,
     ) -> ControlResult<()> {
         // Tokens also identify non-file helpers. Resolve this handle only
         // against this client's helpers before sending a worker command.
-        let stream = handle.as_raw();
+        let stream = handle.worker_token();
         let Some(helper) = self.helpers.get_mut(&stream) else {
             return self.error(Some(id), -32001, "Unknown file handle");
         };
@@ -279,7 +282,7 @@ impl Client {
         Ok(())
     }
 
-    pub(super) fn helper_event(&mut self, token: u64, event: Event) -> ControlResult<()> {
+    pub(super) fn helper_event(&mut self, token: WorkerToken, event: Event) -> ControlResult<()> {
         match event {
             Event::Started { .. } | Event::Consumed { .. } | Event::Eof { .. } => Ok(()),
             Event::Rejected { message, .. } => {

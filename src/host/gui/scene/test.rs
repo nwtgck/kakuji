@@ -2,6 +2,7 @@ use std::io;
 
 use super::{DisplayMode, MAX_COMMANDS, MAX_SURFACES, MAX_WINDOWS, Rect, Scene};
 use crate::host::gui::evdev::EvdevKeyCode;
+use crate::host::gui::wheel::{WheelDelta120, WheelDetents};
 
 mod density;
 
@@ -270,7 +271,7 @@ fn only_a_grab_consumes_the_click_on_a_different_client() {
             // The popup may be gone before the viewer lifts either button.
             scene.feed(&event(3, &[2, 7, u32::MAX]), &mut out).unwrap();
             scene.pointer(1, 1, 5, &mut out);
-            scene.wheel(0, 1, &mut out);
+            scene.wheel(WheelDelta120::ZERO, WheelDelta120::from_raw(120), &mut out);
             scene.pointer(1, 1, 4, &mut out);
             scene.pointer(1, 1, 0, &mut out);
             assert_eq!(calls(&out), [(22, vec![2, 7])]);
@@ -304,7 +305,11 @@ fn identical_surface_ids_on_two_connections_have_independent_focus_and_backing()
     scene.pointer(1, 1, 1, &mut replies);
     scene.key(EvdevKeyCode::LEFT_SHIFT, false, &mut replies);
     scene.key(EvdevKeyCode::A, true, &mut replies);
-    scene.wheel(1, -1, &mut replies);
+    scene.wheel(
+        WheelDetents::from_raw(1).to_delta_120(),
+        WheelDetents::from_raw(-1).to_delta_120(),
+        &mut replies,
+    );
     let events = calls(&replies);
     assert_eq!(
         events.iter().map(|p| p.0).collect::<Vec<_>>(),

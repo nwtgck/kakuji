@@ -7,7 +7,7 @@ pub(super) mod socket;
 pub(super) mod terminal;
 use super::framed::FramedChannel;
 use super::protocol::event;
-use super::protocol::{self, CAPACITY, CHUNK, Command, HEADER, WINDOW};
+use super::protocol::{self, CAPACITY, CHUNK, Command, HEADER, WINDOW, WorkerToken};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::{OFlags, fcntl_setfl};
 use rustix::io::{Errno, ioctl_fionread};
@@ -26,12 +26,12 @@ const MAX_REPLIES: usize = 32;
 
 struct Reply {
     tag: u8,
-    stream: u64,
+    stream: WorkerToken,
     bytes: Vec<u8>,
 }
 
 impl Reply {
-    fn new(tag: u8, stream: u64, bytes: impl Into<Vec<u8>>) -> Self {
+    fn new(tag: u8, stream: WorkerToken, bytes: impl Into<Vec<u8>>) -> Self {
         Self {
             tag,
             stream,
@@ -54,7 +54,7 @@ struct Drain {
 
 struct Execution {
     primary: Option<Primary>,
-    stream: u64,
+    stream: WorkerToken,
     child: Child,
     terminal: Option<Terminal>,
     exit: OwnedFd,
@@ -77,7 +77,7 @@ fn retry(error: &io::Error) -> bool {
 impl Execution {
     fn start(
         parent: &Program,
-        stream: u64,
+        stream: WorkerToken,
         argv: &[Vec<u8>],
         tty: Option<protocol::Size>,
         default_term: bool,
@@ -114,7 +114,11 @@ impl Execution {
         Self::spawn(&mut program, stream, tty)
     }
 
-    fn spawn(program: &mut Program, stream: u64, tty: Option<protocol::Size>) -> io::Result<Self> {
+    fn spawn(
+        program: &mut Program,
+        stream: WorkerToken,
+        tty: Option<protocol::Size>,
+    ) -> io::Result<Self> {
         let (terminal, mut child) = match tty {
             Some(size) => {
                 let (terminal, child) = Terminal::spawn(program, size)?;
@@ -153,7 +157,7 @@ impl Execution {
             }
         };
         Ok(Self {
-            primary: (stream == 0).then(Primary::default),
+            primary: (stream == WorkerToken::PRIMARY).then(Primary::default),
             stream,
             child,
             terminal,
@@ -405,7 +409,7 @@ impl Supervisor<'_> {
         let (header, payload) = frame
             .split_at_checked(HEADER)
             .ok_or_else(protocol::invalid)?;
-        let stream = u64::from_le_bytes(protocol::fixed(&header[1..])?);
+        let stream = WorkerToken::from_raw(u64::from_le_bytes(protocol::fixed(&header[1..])?));
         let command = super::decode::decode(header[0], stream, payload)?;
         if let Command::StopPrimary { force } = command {
             // The pidfd belongs to the exact child we spawned. Its numeric
@@ -453,7 +457,7 @@ impl Supervisor<'_> {
             } else if self
                 .executions
                 .iter()
-                .filter(|exec| exec.stream != 0)
+                .filter(|exec| exec.stream != WorkerToken::PRIMARY)
                 .count()
                 >= protocol::MAX_CHILDREN
             {
@@ -553,7 +557,7 @@ pub(super) fn serve(
 }
 
 pub(super) fn serve_stdio(port: File, parent: &mut Program, default_term: bool, proc: File) -> u8 {
-    let primary = match Execution::spawn(parent, 0, None) {
+    let primary = match Execution::spawn(parent, WorkerToken::PRIMARY, None) {
         Ok(exec) => exec,
         Err(error) => {
             eprintln!(
@@ -599,7 +603,7 @@ fn run(
         // Publish readiness only after spawn and pidfd_open have succeeded.
         supervisor
             .replies
-            .push_back(Reply::new(event::STARTED, 0, []));
+            .push_back(Reply::new(event::STARTED, WorkerToken::PRIMARY, []));
     }
     loop {
         if let Some(child) = &mut primary
@@ -628,7 +632,7 @@ fn run(
             if let Some(code) =
                 supervisor.executions[i].pump(&mut supervisor.replies, &mut scratch[..])?
             {
-                if supervisor.executions[i].stream == 0 {
+                if supervisor.executions[i].stream == WorkerToken::PRIMARY {
                     return Ok(code);
                 }
                 supervisor.executions.swap_remove(i);
@@ -637,7 +641,11 @@ fn run(
             }
         }
         while let Some(reply) = supervisor.replies.front() {
-            if !link.try_send([&[reply.tag], &reply.stream.to_le_bytes(), &reply.bytes])? {
+            if !link.try_send([
+                &[reply.tag],
+                &reply.stream.as_raw().to_le_bytes(),
+                &reply.bytes,
+            ])? {
                 break;
             }
             supervisor.replies.pop_front();

@@ -1,14 +1,12 @@
 //! Configure the guest's IPv4 output chains with one atomic nftables
 //! transaction. Linux tracks the original destination on the accepted socket.
-use super::netlink::{CREATE, Message, Netlink};
+use super::netlink::{Message, Netlink};
+use crate::outbound::netlink::header::{
+    ACK, APPEND, BATCH_BEGIN, BATCH_END, CREATE, NEW_CHAIN, NEW_RULE, NEW_TABLE, NO_FLAGS,
+};
 use rustix::net::netlink;
 use std::io;
 
-const BEGIN: u16 = 16;
-const END: u16 = 17;
-const NEW_TABLE: u16 = 10 << 8;
-const NEW_CHAIN: u16 = NEW_TABLE | 3;
-const NEW_RULE: u16 = NEW_TABLE | 6;
 const TABLE: &[u8] = b"kakuji\0";
 const CHAIN: &[u8] = b"outbound\0";
 const DIAL: &[u8] = b"dial\0";
@@ -18,7 +16,7 @@ const REGISTER: u32 = 1;
 
 impl Message {
     fn chain(&mut self, name: &[u8], kind: &[u8], priority: i32) {
-        self.push(NEW_CHAIN, CREATE, false, IPV4, |chain| {
+        self.push(NEW_CHAIN, CREATE, IPV4, |chain| {
             chain.attr(1, TABLE);
             chain.attr(3, name);
             chain.nested(4, |hook| {
@@ -30,8 +28,7 @@ impl Message {
     }
 
     fn rule(&mut self, chain: &[u8], protocol: u8, action: impl FnOnce(&mut Self)) {
-        const APPEND: u16 = 0x800;
-        self.push(NEW_RULE, CREATE | APPEND, false, IPV4, |rule| {
+        self.push(NEW_RULE, CREATE | APPEND, IPV4, |rule| {
             rule.attr(1, TABLE);
             rule.attr(2, chain);
             rule.nested(4, |expressions| {
@@ -49,8 +46,8 @@ impl Message {
 
 pub(super) fn install(port: u16) -> io::Result<()> {
     let mut request = Message::default();
-    request.push(BEGIN, 0, false, BATCH, |_| {});
-    request.push(NEW_TABLE, CREATE, false, IPV4, |table| table.attr(1, TABLE));
+    request.push(BATCH_BEGIN, NO_FLAGS, BATCH, |_| {});
+    request.push(NEW_TABLE, CREATE, IPV4, |table| table.attr(1, TABLE));
     // Hold the initial SYN after connection tracking but before redirection.
     request.chain(DIAL, b"filter\0", -110);
     request.chain(CHAIN, b"nat\0", -100);
@@ -93,6 +90,6 @@ pub(super) fn install(port: u16) -> io::Result<()> {
         });
         expressions.expression(b"redir\0", |data| data.number(1, REGISTER));
     });
-    request.push(END, 0, true, BATCH, |_| {});
+    request.push(BATCH_END, ACK, BATCH, |_| {});
     Netlink::new(Some(netlink::NETFILTER))?.send(request)
 }

@@ -15,6 +15,23 @@ pub(crate) const CHUNK: usize = 16 * 1024;
 pub(crate) const WINDOW: usize = 128 * 1024;
 pub(crate) const FILE_HELPER: &str = "control-file";
 
+/// The supervisor sees one token space shared by all clients of this guest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct WorkerToken(u64);
+
+impl WorkerToken {
+    pub(crate) const PRIMARY: Self = Self(0);
+
+    pub(crate) const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    pub(crate) fn as_raw(self) -> u64 {
+        let Self(raw) = self;
+        raw
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Size {
     pub rows: u16,
@@ -68,36 +85,36 @@ pub(crate) enum Command {
         force: bool,
     },
     Inspect {
-        stream: u64,
+        stream: WorkerToken,
     },
     Network {
-        stream: u64,
+        stream: WorkerToken,
         query: NetworkQuery,
     },
     Exec {
-        stream: u64,
+        stream: WorkerToken,
         argv: Vec<Vec<u8>>,
         options: ExecOptions,
         tty: Option<Size>,
     },
     Data {
-        stream: u64,
+        stream: WorkerToken,
         bytes: Vec<u8>,
     },
     Eof {
-        stream: u64,
+        stream: WorkerToken,
     },
     Cancel {
-        stream: u64,
+        stream: WorkerToken,
     },
     Resize {
-        stream: u64,
+        stream: WorkerToken,
         size: Size,
     },
     // Return output credit after the launcher has drained bytes to the client.
     // On stream 0, zero bytes acknowledge one output EOF.
     Credit {
-        stream: u64,
+        stream: WorkerToken,
         bytes: u32,
     },
 }

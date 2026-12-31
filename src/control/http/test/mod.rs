@@ -1,9 +1,11 @@
 use super::*;
-use crate::control::bridge::{Command, Event};
+use crate::control::bridge::{Command, Event, WorkerToken};
 use anyhow::Context as _;
 use std::io::{BufRead, BufReader};
 use std::net::{TcpListener, TcpStream};
 use std::time::Instant;
+
+const TOKEN: WorkerToken = WorkerToken::from_raw(7);
 
 fn request(
     service: &mut Service,
@@ -25,7 +27,7 @@ fn request(
 
 fn command(client: &mut Client) -> anyhow::Result<Command> {
     let deadline = Instant::now() + Duration::from_secs(3);
-    let mut next = 7;
+    let mut next = TOKEN;
     loop {
         client.read()?;
         client.process(&mut next)?;
@@ -104,14 +106,14 @@ fn tcp_exec(half_close: bool) -> anyhow::Result<(Service, Client, BufReader<TcpS
     }
     assert!(matches!(
         command(&mut client)?,
-        Command::Exec { stream: 7, .. }
+        Command::Exec { stream: TOKEN, .. }
     ));
-    client.event(7, Event::Started { stream: 7 })?;
+    client.event(TOKEN, Event::Started { stream: TOKEN })?;
     client.write()?;
     let mut reader = BufReader::new(peer);
     assert!(status(&mut reader)?.starts_with("HTTP/1.1 200 "));
     assert!(frame(&mut reader)?["result"]["stream"].is_u64());
-    assert_eq!(command(&mut client)?, Command::Eof { stream: 7 });
+    assert_eq!(command(&mut client)?, Command::Eof { stream: TOKEN });
     Ok((service, client, reader))
 }
 
@@ -134,25 +136,25 @@ fn half_closed_tcp_request_receives_delayed_output_and_exit() -> anyhow::Result<
     thread::sleep(Duration::from_millis(300));
     for event in [
         Event::Data {
-            stream: 7,
+            stream: TOKEN,
             stderr: false,
             bytes: b"after\n".to_vec(),
         },
         Event::Eof {
-            stream: 7,
+            stream: TOKEN,
             stderr: false,
         },
         Event::Eof {
-            stream: 7,
+            stream: TOKEN,
             stderr: true,
         },
         Event::Exit {
-            stream: 7,
+            stream: TOKEN,
             code: 17,
             signal: None,
         },
     ] {
-        client.event(7, event)?;
+        client.event(TOKEN, event)?;
         client.write()?;
     }
     assert_eq!(frame(&mut reader)?["params"]["data"], "after\n");
@@ -210,7 +212,7 @@ fn rejected_requests_do_not_start_commands() -> anyhow::Result<()> {
         let (mut c, mut reader) = request(&mut service, "/exec", headers, body.as_bytes())?;
         assert!(status(&mut reader)?.starts_with(&format!("HTTP/1.1 {expected} ")));
         c.read()?;
-        let mut next = 1;
+        let mut next = WorkerToken::from_raw(1);
         assert!(!c.process(&mut next)?);
         assert!(c.pending.is_empty());
     }
@@ -243,9 +245,9 @@ fn failed_continue_response_cancels_the_claimed_input() -> anyhow::Result<()> {
     )?;
     assert!(matches!(
         command(&mut control)?,
-        Command::Exec { stream: 7, .. }
+        Command::Exec { stream: TOKEN, .. }
     ));
-    control.event(7, Event::Started { stream: 7 })?;
+    control.event(TOKEN, Event::Started { stream: TOKEN })?;
     control.write()?;
     assert!(status(&mut reader)?.starts_with("HTTP/1.1 200 "));
     let stream = frame(&mut reader)?["result"]["stream"]
@@ -262,7 +264,7 @@ fn failed_continue_response_cancels_the_claimed_input() -> anyhow::Result<()> {
          Content-Length: 1\r\n\r\n"
     )?;
     let _client = service.accept(File::from(OwnedFd::from(file)))?;
-    assert_eq!(command(&mut control)?, Command::Cancel { stream: 7 });
+    assert_eq!(command(&mut control)?, Command::Cancel { stream: TOKEN });
     Ok(())
 }
 
@@ -277,9 +279,9 @@ fn separate_http_requests_share_one_execution() -> anyhow::Result<()> {
     )?;
     assert!(matches!(
         command(&mut control)?,
-        Command::Exec { stream: 7, .. }
+        Command::Exec { stream: TOKEN, .. }
     ));
-    control.event(7, Event::Started { stream: 7 })?;
+    control.event(TOKEN, Event::Started { stream: TOKEN })?;
     control.write()?;
     let head = status(&mut reader)?;
     assert!(head.starts_with("HTTP/1.1 200 ") && head.contains("application/x-ndjson"));
@@ -299,11 +301,11 @@ fn separate_http_requests_share_one_execution() -> anyhow::Result<()> {
     assert_eq!(
         command(&mut control)?,
         Command::Data {
-            stream: 7,
+            stream: TOKEN,
             bytes: b"a\0\xff".to_vec()
         }
     );
-    assert_eq!(command(&mut control)?, Command::Eof { stream: 7 });
+    assert_eq!(command(&mut control)?, Command::Eof { stream: TOKEN });
     let (_client, mut response) = request(
         &mut service,
         &format!("/exec/{stream}/cancel"),
@@ -311,7 +313,7 @@ fn separate_http_requests_share_one_execution() -> anyhow::Result<()> {
         b"",
     )?;
     assert!(status(&mut response)?.starts_with("HTTP/1.1 204 "));
-    assert_eq!(command(&mut control)?, Command::Cancel { stream: 7 });
+    assert_eq!(command(&mut control)?, Command::Cancel { stream: TOKEN });
     Ok(())
 }
 
@@ -324,7 +326,7 @@ fn rejected_command_returns_its_http_slot_before_adapter_teardown() -> anyhow::R
     let mut adapter = Adapter {
         shared: service.shared.clone(),
         peer,
-        number: 1,
+        number: ClientStreamId::FIRST,
         cancel: Arc::default(),
         decoder: wire::Decoder::default(),
         buffer: vec![],
@@ -333,7 +335,7 @@ fn rejected_command_returns_its_http_slot_before_adapter_teardown() -> anyhow::R
     send(
         &worker,
         Message::Error {
-            id: Some(1),
+            id: Some(wire::ControlRequestId::from_raw(1)),
             code: -32001,
             message: "Too many concurrent guest commands".into(),
         },
@@ -342,7 +344,7 @@ fn rejected_command_returns_its_http_slot_before_adapter_teardown() -> anyhow::R
         &mut conn,
         Message::Exec {
             options: Default::default(),
-            id: 1,
+            id: wire::ControlRequestId::from_raw(1),
             argv: vec![b"cat".to_vec()],
             tty: None,
         },
@@ -393,8 +395,20 @@ fn http_network_inspections_are_single_responses() -> anyhow::Result<()> {
             "Content-Type: application/json\r\nAccept: application/json",
             params.as_bytes(),
         )?;
-        assert_eq!(command(&mut c)?, Command::Network { stream: 7, query });
-        c.event(7, Event::Network { stream: 7, report })?;
+        assert_eq!(
+            command(&mut c)?,
+            Command::Network {
+                stream: TOKEN,
+                query
+            }
+        );
+        c.event(
+            TOKEN,
+            Event::Network {
+                stream: TOKEN,
+                report,
+            },
+        )?;
         c.write()?;
         let head = status(&mut reader)?;
         assert!(head.starts_with("HTTP/1.1 200 ") && head.contains("application/json"));

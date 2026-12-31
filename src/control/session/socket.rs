@@ -2,15 +2,15 @@
 //! numbers. Only the helper opens sockets. It cannot select a client-side
 //! destination or pass a host descriptor through this protocol.
 use super::super::bridge::socket::{HELPER, Packet};
-use super::super::wire::{Half, MAX_ID, SocketAction};
-use super::{Client, Command, ControlResult, Event, Execution, Fd, Message, bridge};
+use super::super::wire::{ClientStreamId, ControlRequestId, Half, SocketAction};
+use super::{Client, Command, ControlResult, Event, Execution, Fd, Message, WorkerToken, bridge};
 use crate::diagnostic::{Required as _, ensure};
 use std::collections::BTreeMap;
 
 pub(super) struct Sockets {
     action: SocketAction,
     incoming: Vec<u8>,
-    accepted: BTreeMap<u32, u64>,
+    accepted: BTreeMap<u32, ClientStreamId>,
     closed: bool,
 }
 
@@ -38,7 +38,7 @@ impl Sockets {
         )
     }
 
-    fn id(&self, root: u64, stream: u64) -> Option<u32> {
+    fn id(&self, root: ClientStreamId, stream: ClientStreamId) -> Option<u32> {
         if stream == root {
             Some(0)
         } else {
@@ -48,7 +48,7 @@ impl Sockets {
         }
     }
 
-    fn stream(&self, root: u64, id: u32) -> ControlResult<u64> {
+    fn stream(&self, root: ClientStreamId, id: u32) -> ControlResult<ClientStreamId> {
         if id == 0 {
             return Ok(root);
         }
@@ -61,8 +61,8 @@ impl Sockets {
     fn notify(
         &mut self,
         client: &mut Client,
-        stream: u64,
-        request: &mut Option<u64>,
+        stream: ClientStreamId,
+        request: &mut Option<ControlRequestId>,
         packet: Packet,
     ) -> ControlResult<()> {
         if let Some(id) = request.take() {
@@ -86,12 +86,12 @@ impl Sockets {
                 ensure!(
                     self.action == SocketAction::Listen
                         && !self.accepted.contains_key(&id)
-                        && self.accepted.len() < bridge::MAX_CHILDREN
-                        && client.next <= MAX_ID,
+                        && self.accepted.len() < bridge::MAX_CHILDREN,
                     "Invalid socket acceptance"
                 );
-                let number = client.next;
-                client.next += 1;
+                let Some(number) = client.next_stream.issue() else {
+                    crate::diagnostic::bail!("Invalid socket acceptance");
+                };
                 self.accepted.insert(id, number);
                 client.queue(Message::SocketAccepted {
                     listener: stream,
@@ -142,7 +142,11 @@ impl Sockets {
         }
     }
 
-    pub(super) fn failed(&mut self, client: &mut Client, stream: u64) -> ControlResult<()> {
+    pub(super) fn failed(
+        &mut self,
+        client: &mut Client,
+        stream: ClientStreamId,
+    ) -> ControlResult<()> {
         if !self.closed {
             for stream in std::mem::take(&mut self.accepted)
                 .into_values()
@@ -229,7 +233,7 @@ impl Client {
         }
     }
 
-    pub(super) fn socket_event(&mut self, token: u64, event: Event) -> ControlResult<()> {
+    pub(super) fn socket_event(&mut self, token: WorkerToken, event: Event) -> ControlResult<()> {
         let mut exec = self
             .sessions
             .remove(&token)
@@ -246,7 +250,7 @@ impl Client {
 
     fn socket_reply(
         &mut self,
-        token: u64,
+        token: WorkerToken,
         exec: &mut Execution,
         event: Event,
     ) -> ControlResult<()> {

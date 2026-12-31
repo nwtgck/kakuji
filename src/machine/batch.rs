@@ -75,7 +75,7 @@ impl Line {
             }
             let word = u32::from_le_bytes(*word);
             let op = if kernel {
-                let pa = RAM + (physical + offset + 4 * i) as u64;
+                let pa = GuestPhysicalAddress::from_raw(RAM + (physical + offset + 4 * i) as u64);
                 // Linux patches its own text. The same physical version and
                 // byte checks protect both original and replacement words.
                 let op = match translated::site(word, pa) {
@@ -258,14 +258,15 @@ impl Interpreter {
         let mut pc = self.regs.pc;
         let kernel = !self.sys.user;
         while count < Cursor::LIMIT && Cursor::accepts(pc, kernel) {
-            let Ok(pa) = self.page(pc, Access::Execute) else {
+            let Ok(pa) = self.page(GuestVirtualAddress::from_raw(pc), Access::Execute) else {
                 break;
             };
             if kernel {
                 // Each committed iteration ends at the loop head or the
                 // fallthrough PC. On a guard miss, retire nothing and let
                 // ordinary dispatch take any fault at its precise PC.
-                let (retired, delta) = translated::run_loop(self, pa, pc, Cursor::LIMIT - count);
+                let (retired, delta) =
+                    translated::run_loop(self, pa.as_raw(), pc, Cursor::LIMIT - count);
                 if retired != 0 {
                     #[cfg(test)]
                     {
@@ -284,14 +285,14 @@ impl Interpreter {
                 && let Some(dispatch) =
                     translated::path(self, &mut code.path_versions, pa, Cursor::LIMIT - count)
             {
-                self.executing_frame = pa & !PAGE_MASK;
+                self.executing_frame = pa.frame().as_raw();
                 dispatch(self, &mut cursor)
             } else {
-                let offset = (pa & !LINE_MASK).wrapping_sub(RAM) as usize;
+                let offset = (pa.as_raw() & !LINE_MASK).wrapping_sub(RAM) as usize;
                 let Some(line) = code.lookup(pc, kernel, offset, &self.bytes) else {
                     break;
                 };
-                self.executing_frame = pa & !PAGE_MASK;
+                self.executing_frame = pa.frame().as_raw();
                 self.dispatch(line, &mut cursor)
             };
             self.ticks = start + (cursor.count() - bias);

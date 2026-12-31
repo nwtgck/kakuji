@@ -13,7 +13,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 
 use super::Endpoint;
-use super::bridge::{self, Command, Event, Launcher, Notice, Worker};
+use super::bridge::{self, Command, Event, Launcher, Notice, Worker, WorkerToken};
 use super::endpoint::{AcceptError, Listener};
 use super::http;
 use super::observe::SubscriptionGeneration;
@@ -83,7 +83,7 @@ impl Config {
                 lifecycle,
                 http,
                 clients,
-                next_token: 1,
+                next_token: WorkerToken::from_raw(1),
                 generation: SubscriptionGeneration::INACTIVE,
                 filter: None,
                 network: None,
@@ -140,11 +140,11 @@ struct Server {
     lifecycle: Option<Lifecycle>,
     http: Option<http::Service>,
     clients: Vec<Client>,
-    next_token: u64,
+    next_token: WorkerToken,
     generation: SubscriptionGeneration,
     filter: Option<u8>,
     network: Option<Arc<AtomicU64>>,
-    cancel: VecDeque<u64>,
+    cancel: VecDeque<WorkerToken>,
 }
 
 impl Client {
@@ -449,7 +449,13 @@ impl Server {
                 break;
             };
             received = true;
-            if matches!(event, Event::Started { stream: 0 }) && self.listener.is_some() {
+            if matches!(
+                event,
+                Event::Started {
+                    stream: WorkerToken::PRIMARY
+                }
+            ) && self.listener.is_some()
+            {
                 if let Some(lifecycle) = &mut self.lifecycle {
                     lifecycle.started()?;
                 }

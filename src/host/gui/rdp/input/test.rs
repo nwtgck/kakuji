@@ -181,9 +181,10 @@ fn mixed_mouse_paths_preserve_held_buttons_and_fractional_wheel_units() {
         [0x8001, 0x4000, 3, 2],
         [0x8001, 0x0200 | 120, 0, 0],
         [0x8001, 0x0400 | (512 - 30), 0, 0],
+        [0x8001, 0x0200 | 1, 0, 0],
     ]);
     input
-        .handle(false, 6, &events, &mut scene, &mut out)
+        .handle(false, 7, &events, &mut scene, &mut out)
         .unwrap();
     assert_eq!(
         transitions(&out, 11),
@@ -193,7 +194,7 @@ fn mixed_mouse_paths_preserve_held_buttons_and_fractional_wheel_units() {
         .into_iter()
         .map(|b| (word(b, 2), word(b, 3) as i32, word(b, 4) as i32))
         .collect::<Vec<_>>();
-    assert_eq!(axes, [(0, -2560, -120), (1, -640, -30)]);
+    assert_eq!(axes, [(0, -2560, -120), (1, -640, -30), (0, -21, -1)]);
     assert!(calls(&out, 8).is_empty());
 }
 

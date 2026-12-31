@@ -507,7 +507,10 @@ impl Interpreter {
             Op::ZeroCacheLine(reg) => self.store(self.value(reg, Width::Double) & !63, &[0; 64])?,
             Op::CleanDataCache(reg) => {
                 // Guest data is already coherent. Keep the address translation fault.
-                self.page(self.value(reg, Width::Double), Access::Read)?;
+                self.page(
+                    GuestVirtualAddress::from_raw(self.value(reg, Width::Double)),
+                    Access::Read,
+                )?;
             }
             Op::ClearExclusive => self.reservation = None,
             Op::Atomic(atomic) => self.atomic(atomic, pc)?,

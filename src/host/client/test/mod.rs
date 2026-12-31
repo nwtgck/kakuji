@@ -10,11 +10,20 @@ fn early_exit_preserves_buffered_binary_output_without_waiting_for_stdin() -> an
     for format in [Format::Cbor, Format::Json] {
         let (socket, mut peer) = UnixStream::pair()?;
         let socket = File::from(OwnedFd::from(socket));
-        let stream = 9;
+        let stream = ClientStreamId::from_raw(9);
         let bytes = vec![0xff, 0, b'\n'];
-        let mut reply = wire::encode(Format::Json, Message::Selected { id: 1, format })?;
+        let mut reply = wire::encode(
+            Format::Json,
+            Message::Selected {
+                id: HELLO_REQUEST,
+                format,
+            },
+        )?;
         for event in [
-            Message::Started { id: 2, stream },
+            Message::Started {
+                id: EXEC_REQUEST,
+                stream,
+            },
             Message::Data {
                 stream,
                 fd: Fd::Stdout,
@@ -71,13 +80,19 @@ fn early_exit_preserves_buffered_binary_output_without_waiting_for_stdin() -> an
         let mut sent = Vec::new();
         peer.read_to_end(&mut sent)?;
         let (hello, offset) = wire::decode(Format::Json, &sent)?.context("Missing hello")?;
-        assert!(matches!(hello, Message::Hello { id: 1, .. }));
+        assert!(matches!(
+            hello,
+            Message::Hello {
+                id: HELLO_REQUEST,
+                ..
+            }
+        ));
         let (request, used) = wire::decode(format, &sent[offset..])?.context("Missing exec")?;
         assert_eq!(
             request,
             Message::Exec {
                 options: Default::default(),
-                id: 2,
+                id: EXEC_REQUEST,
                 argv,
                 tty: None
             }
@@ -89,7 +104,7 @@ fn early_exit_preserves_buffered_binary_output_without_waiting_for_stdin() -> an
 
 #[test]
 fn incomplete_replies_do_not_succeed() -> anyhow::Result<()> {
-    let stream = 7;
+    let stream = ClientStreamId::from_raw(7);
     for reply in [
         Message::Exit {
             stream,
@@ -101,7 +116,7 @@ fn incomplete_replies_do_not_succeed() -> anyhow::Result<()> {
             fd: Fd::Stdout,
         },
         Message::Eof {
-            stream: stream + 1,
+            stream: ClientStreamId::from_raw(8),
             fd: Fd::Stdout,
         },
     ] {

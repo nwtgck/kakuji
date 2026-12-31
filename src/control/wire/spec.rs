@@ -1,4 +1,5 @@
 use crate::control::{ControlError, ControlResult};
+use crate::guest::network::GuestInterfaceIndex;
 use std::fmt::Write as _;
 
 use serde::Serialize;
@@ -12,6 +13,7 @@ use super::super::bridge::{
 };
 use super::resources::{ControlFileHandle, GuestPid};
 use super::schema::{Fault, Field, Method, Operation};
+use super::{ClientStreamId, ControlRequestId};
 use super::{
     EVENT_NAMES, Fd, FileAction, Format, HandleOp, MAX_ACTIVE, MAX_FRAME, MAX_ID, Message, Outcome,
     Resource, Size, encode,
@@ -138,8 +140,8 @@ fn example(message: Message) -> ControlResult<Value> {
 
 impl Method {
     fn entry(self) -> ControlResult<Entry> {
-        let id = 1;
-        let stream = 7;
+        let id = ControlRequestId::from_raw(1);
+        let stream = ClientStreamId::from_raw(7);
         let binary = [0x00, 0xff];
         let data = |fd, bytes: &[u8]| Message::Data {
             stream,
@@ -161,7 +163,7 @@ impl Method {
             destination: "127.0.0.1/32".into(),
             gateway: None,
             prefsrc: Some("127.0.0.1".into()),
-            oif: Some(1),
+            oif: Some(GuestInterfaceIndex::LOOPBACK),
             oif_name: Some(InterfaceName(b"lo".to_vec())),
             table: 255,
             metric: 0,
@@ -223,7 +225,7 @@ impl Method {
             Self::NetInterfaceList => query(
                 Resource::Network(NetworkQuery::Interfaces),
                 Outcome::Network(NetworkReport::Interfaces(vec![GuestInterface {
-                    ifindex: 1,
+                    ifindex: GuestInterfaceIndex::LOOPBACK,
                     name: InterfaceName(b"lo".to_vec()),
                     mtu: 65536,
                     up: true,
@@ -281,7 +283,7 @@ impl Method {
             Self::SocketBind => socket(SocketAction::Bind, "udp", 0),
             Self::SocketAccepted => vec![Message::SocketAccepted {
                 listener: stream,
-                stream: 8,
+                stream: ClientStreamId::from_raw(8),
                 peer: "127.0.0.1:42002".into(),
             }],
             Self::SocketClose => vec![Message::SocketClose { stream }],
@@ -303,11 +305,11 @@ impl Method {
                 },
                 Message::Started { id, stream },
                 Message::Resource {
-                    id: 2,
+                    id: ControlRequestId::from_raw(2),
                     op: handle(HandleOp::Read(5)),
                 },
                 Message::Outcome {
-                    id: 2,
+                    id: ControlRequestId::from_raw(2),
                     value: Outcome::Read(b"hello".to_vec()),
                 },
             ],
@@ -333,11 +335,11 @@ impl Method {
                 },
                 Message::FileDone { stream, errno: 0 },
                 Message::Resource {
-                    id: 2,
+                    id: ControlRequestId::from_raw(2),
                     op: handle(HandleOp::Write(binary.to_vec())),
                 },
                 Message::Outcome {
-                    id: 2,
+                    id: ControlRequestId::from_raw(2),
                     value: Outcome::Written(binary.len() as u32),
                 },
             ],
@@ -724,7 +726,7 @@ pub(crate) fn spec(path: &[String], all: bool, json: bool) -> ControlResult<Stri
         },
         error: Fault::FIELDS,
         error_example: example(Message::Error {
-            id: Some(1),
+            id: Some(ControlRequestId::from_raw(1)),
             code: -32602,
             message: "Invalid arguments".into(),
         })?,

@@ -377,16 +377,16 @@ fn device_irq_reaches_gic_54_and_partial_ack_keeps_the_other_cause_asserted() {
         g.chain(RX, &[(A, 80)]);
         assert_eq!(g.receive(&[3; 64]).unwrap(), Receive::Delivered);
         g.nic.disconnect();
-        gic.set_line(IRQ, g.nic.irq());
+        gic.set_line(super::FIRST_IRQ, g.nic.irq());
         assert_eq!(g.read(0x60), 3);
         assert_eq!(gic.access(cpu + 12, 4, None, 0).unwrap(), IRQ);
         g.write(0x64, first);
-        gic.set_line(IRQ, g.nic.irq());
+        gic.set_line(super::FIRST_IRQ, g.nic.irq());
         gic.access(cpu + 16, 4, Some(IRQ), 0).unwrap();
         assert_eq!(g.read(0x60), 3 ^ first);
         assert_eq!(gic.pending(0), Some(IRQ));
         g.write(0x64, 3 ^ first);
-        gic.set_line(IRQ, g.nic.irq());
+        gic.set_line(super::FIRST_IRQ, g.nic.irq());
         assert_eq!(gic.pending(0), None);
     }
 }

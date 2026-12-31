@@ -165,11 +165,11 @@ impl Interpreter {
     // an inner stage-1 table must pass the outer stage-2 checks as well.
     pub(super) fn translate_stage2(
         &self,
-        address: u64,
-        ipa: u64,
+        address: GuestVirtualAddress,
+        ipa: Stage1Address,
         access: Access,
         table: bool,
-    ) -> Result<u64, Stop> {
+    ) -> Result<GuestPhysicalAddress, Stop> {
         let hyp = self.hyp.as_deref().expect("stage 2 enabled");
         let fault = |status| {
             Stop::Stage2(Box::new(Stage2Fault {
@@ -180,6 +180,7 @@ impl Interpreter {
                 table,
             }))
         };
+        let ipa = ipa.as_raw();
         let size = 64 - (hyp.vtcr & 63);
         let sl0 = (hyp.vtcr >> 6) & 3;
         if !(32..=48).contains(&size) || sl0 > 2 || hyp.vtcr & (3 << 14) != 0 || ipa >> size != 0 {
@@ -200,7 +201,7 @@ impl Interpreter {
                 } else {
                     511
                 };
-            let descriptor = self.table_word(base + index * 8)?;
+            let descriptor = self.table_word(GuestPhysicalAddress::from_raw(base + index * 8))?;
             if descriptor & 1 == 0 || level == 3 && descriptor & 2 == 0 {
                 return Err(fault(4 + level as u8));
             }
@@ -223,14 +224,21 @@ impl Interpreter {
                 return Err(fault(12 + level as u8));
             }
             let offset = (1 << shift) - 1;
-            return Ok((base & !offset) | (ipa & offset));
+            return Ok(GuestPhysicalAddress::from_raw(
+                (base & !offset) | (ipa & offset),
+            ));
         }
         Err(fault(4))
     }
 
     pub(super) fn at_s1e1r(&mut self, va: u64) {
-        let par = match self.stage1::<true>(&self.sys, va, Access::Read, false) {
-            Ok(translation) => translation.physical & !PAGE_MASK,
+        let par = match self.stage1::<true>(
+            &self.sys,
+            GuestVirtualAddress::from_raw(va),
+            Access::Read,
+            false,
+        ) {
+            Ok(translation) => translation.output.as_raw() & !PAGE_MASK,
             Err(Stop::Stage2(fault)) => 1 | (1 << 9) | (1 << 8) | (u64::from(fault.status) << 1),
             Err(Stop::Fault(_, _, status)) => 1 | (u64::from(status) << 1),
             Err(_) => 1,
@@ -264,8 +272,8 @@ impl Interpreter {
             }
         }
         let hyp = self.hyp.as_deref_mut().expect("stage 2 enabled");
-        hyp.sys.far = fault.address;
-        hyp.hpfar = (fault.ipa & 0x0000_ffff_ffff_f000) >> 8;
+        hyp.sys.far = fault.address.as_raw();
+        hyp.hpfar = (fault.ipa.as_raw() & 0x0000_ffff_ffff_f000) >> 8;
         self.regs.pc = self.el2_entry(pc, Some(syndrome));
     }
 

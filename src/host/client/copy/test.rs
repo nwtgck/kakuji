@@ -7,7 +7,7 @@ use std::os::unix::fs::{PermissionsExt as _, symlink};
 #[test]
 fn directory_target_uses_basename_unless_copying_contents() -> anyhow::Result<()> {
     let directory = Node::Directory(0o755);
-    let path = Argument::new(Path::new("/to"));
+    let (_, path) = Argument::split(Path::new("/to"));
     for (name, child) in [
         ("dir", Some(OsStr::new("dir"))),
         ("dir/", Some(OsStr::new("dir"))),
@@ -16,17 +16,42 @@ fn directory_target_uses_basename_unless_copying_contents() -> anyhow::Result<()
         (".", None),
         ("/", None),
     ] {
-        let source = Argument::new(Path::new(name));
+        let (_, source) = Argument::split(Path::new(name));
         assert_eq!(
             child_name(&source, &path, directory, Some(directory))?,
             child
         );
         assert_eq!(child_name(&source, &path, directory, None)?, None);
     }
-    let slash = Argument::new(Path::new("/missing/"));
+    let (_, slash) = Argument::split(Path::new("/missing/"));
     assert!(child_name(&path, &slash, Node::File(0o600), None).is_err());
     assert!(child_name(&slash, &path, Node::File(0o600), None).is_err());
     Ok(())
+}
+
+#[test]
+fn guest_copy_paths_keep_directory_intent_and_raw_child_names() {
+    for (input, expected, directory, contents) in [
+        ("tmp", "/tmp", false, false),
+        ("/tmp/", "/tmp", true, false),
+        ("tmp/./", "/tmp", true, true),
+        (".", "/", true, true),
+    ] {
+        let root = GuestCopyPathBuf::rooted(OsStr::new(input));
+        let (path, argument) = root.argument();
+        assert_eq!(path.wire_bytes(), expected.as_bytes());
+        assert_eq!(
+            (argument.directory, argument.contents),
+            (directory, contents)
+        );
+        let child = path.child(OsStr::from_bytes(b"child\xff"));
+        let expected_child = if expected == "/" {
+            b"/child\xff".as_slice()
+        } else {
+            b"/tmp/child\xff"
+        };
+        assert_eq!(child.as_path().wire_bytes(), expected_child);
+    }
 }
 
 #[test]
@@ -145,41 +170,43 @@ fn failed_upload_closes_and_unlinks_the_staging_file_without_renaming() -> anyho
     }
     let mut server = File::from(OwnedFd::from(server));
     let format = Format::Cbor;
+    let id = wire::ControlRequestId::from_raw(2);
+    let stream = wire::ClientStreamId::from_raw(9);
     let handle = wire::ControlFileHandle::from_wire(7).expect("valid file handle");
     server.write_all(&wire::encode(
         Format::Json,
-        Message::Selected { id: 1, format },
+        Message::Selected {
+            id: wire::ControlRequestId::from_raw(1),
+            format,
+        },
     )?)?;
     for response in [
         Message::Outcome {
-            id: 2,
+            id,
             value: Outcome::Opened(handle),
         },
         Message::Outcome {
-            id: 2,
+            id,
             value: Outcome::Written(2),
         },
         Message::Outcome {
-            id: 2,
+            id,
             value: Outcome::Status(28),
         }, // Linux ENOSPC
         Message::Outcome {
-            id: 2,
+            id,
             value: Outcome::Status(0),
         },
-        Message::Started { id: 2, stream: 9 },
+        Message::Started { id, stream },
         Message::Eof {
-            stream: 9,
+            stream,
             fd: Fd::Stdout,
         },
         Message::Eof {
-            stream: 9,
+            stream,
             fd: Fd::Stderr,
         },
-        Message::FileDone {
-            stream: 9,
-            errno: 0,
-        },
+        Message::FileDone { stream, errno: 0 },
     ] {
         server.write_all(&wire::encode(format, response)?)?;
     }
@@ -188,7 +215,11 @@ fn failed_upload_closes_and_unlinks_the_staging_file_without_renaming() -> anyho
     let source = root.path().join("file");
     fs::write(&source, b"hello")?;
     let error = guest
-        .upload(Path::new("/tmp/target"), File::open(source)?, 0o640)
+        .upload(
+            GuestCopyPathBuf::rooted(OsStr::new("/tmp/target")).as_path(),
+            File::open(source)?,
+            0o640,
+        )
         .unwrap_err();
     assert!(error.to_string().contains("errno 28"), "{error}");
     let mut incoming = Incoming::default();
@@ -213,7 +244,7 @@ fn failed_upload_closes_and_unlinks_the_staging_file_without_renaming() -> anyho
         assert_eq!(
             incoming.response(&server, format)?,
             Message::Resource {
-                id: 2,
+                id,
                 op: Resource::Handle { handle, op }
             }
         );
@@ -221,7 +252,7 @@ fn failed_upload_closes_and_unlinks_the_staging_file_without_renaming() -> anyho
     assert_eq!(
         incoming.response(&server, format)?,
         Message::File {
-            id: 2,
+            id,
             path,
             action: FileAction::Unlink
         }

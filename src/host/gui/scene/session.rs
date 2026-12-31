@@ -4,9 +4,10 @@
 use crate::host::gui::viewer_call::{Call, call};
 use std::io;
 
+use super::area::{Area, BufferPixels, LogicalPixels};
 use super::{
-    Area, DisplayConnectionId, Id, MAX_PIXELS_BYTES, MAX_RECORD, MAX_RETAINED_BUFFER, Placement,
-    Role, Scene, invalid,
+    DisplayConnectionId, Id, MAX_PIXELS_BYTES, MAX_RECORD, MAX_RETAINED_BUFFER, Placement, Role,
+    Scene, invalid,
 };
 
 const BUFFER: u8 = 2;
@@ -51,13 +52,13 @@ impl<'a> Reader<'a> {
         let n = self.word()? as usize;
         self.take(n)
     }
-    fn area(&mut self) -> io::Result<Area> {
-        Ok(Area {
-            x: self.word()? as i32,
-            y: self.word()? as i32,
-            width: self.word()? as i32,
-            height: self.word()? as i32,
-        })
+    fn area<Space>(&mut self) -> io::Result<Area<Space>> {
+        Ok(Area::new(
+            self.word()? as i32,
+            self.word()? as i32,
+            self.word()? as i32,
+            self.word()? as i32,
+        ))
     }
     fn placement(&mut self) -> io::Result<Placement> {
         let p = Placement {
@@ -70,7 +71,7 @@ impl<'a> Reader<'a> {
             x: self.word()? as i32,
             y: self.word()? as i32,
             z: self.word()? as i32,
-            geometry: self.area()?,
+            geometry: self.area::<LogicalPixels>()?,
         };
         // Keep layout arithmetic and 24.8 pointer coordinates representable.
         let g = p.geometry;
@@ -215,7 +216,11 @@ impl Scene {
                 self.surface(id)?.input = if infinite {
                     None
                 } else {
-                    Some((0..n).map(|_| event.area()).collect::<io::Result<_>>()?)
+                    Some(
+                        (0..n)
+                            .map(|_| event.area::<LogicalPixels>())
+                            .collect::<io::Result<_>>()?,
+                    )
                 };
                 self.layout_changed = true;
             }
@@ -248,7 +253,7 @@ impl Scene {
         let mut areas = Reader(rects);
         let mut len = 0usize;
         while !areas.0.is_empty() {
-            let d = areas.area()?;
+            let d = areas.area::<BufferPixels>()?;
             if d.x < 0
                 || d.y < 0
                 || d.width <= 0
@@ -311,7 +316,7 @@ impl Scene {
         let mut areas = Reader(rects);
         let mut damage = None;
         while !areas.0.is_empty() {
-            let d = areas.area()?;
+            let d = areas.area::<BufferPixels>()?;
             damage = Some(match damage {
                 Some(prior) => d.union(prior),
                 None => d,

@@ -1,4 +1,6 @@
 use super::*;
+use crate::image::offset::ImageDataOffset;
+use crate::image::path::ImageEntryPath;
 use crate::image::rootfs::{DIRECTORY, REGULAR, SYMLINK};
 use std::io::Write as _;
 
@@ -20,21 +22,31 @@ fn node(inode: u32, content: Content) -> ImageNode {
 fn root() -> io::Result<ImageRootfs> {
     Ok(ImageRootfs {
         files: tempfile::tempfile()?,
-        entries: [(b".".to_vec(), node(1, Content::Empty))].into(),
+        data_start: ImageFileOffset::START,
+        entries: [(ImageEntryPath::root(), node(1, Content::Empty))].into(),
     })
 }
 
+fn file(offset: u64, len: u64) -> Content {
+    Content::File {
+        offset: ImageDataOffset::from_raw(offset),
+        len,
+    }
+}
+
 #[test]
-fn cross_extent_reads_zero_padding_without_copying_discarded_layer_data() -> io::Result<()> {
+fn cross_extent_reads_zero_padding_without_copying_discarded_layer_data() -> anyhow::Result<()> {
     let mut tree = root()?;
-    tree.files.write_all(b"oldabcdiscardedxyzprivate")?;
+    tree.files.write_all(b"header:oldabcdiscardedxyzprivate")?;
+    tree.data_start = ImageFileOffset::from_raw(7);
     tree.entries
-        .insert(b"!".to_vec(), node(2, Content::File { offset: 3, len: 3 }));
+        .insert(ImageEntryPath::from_tar(b"!")?, node(2, file(3, 3)));
     tree.entries
-        .insert(b"b".to_vec(), node(3, Content::File { offset: 15, len: 3 }));
+        .insert(ImageEntryPath::from_tar(b"b")?, node(3, file(15, 3)));
     let disk = Disk::new(tree)?;
     let mut bytes = vec![0xff; 2 * BLOCK];
-    disk.read_exact_at(&mut bytes, disk.size() - (2 * BLOCK) as u64)?;
+    let start = disk.size() - (2 * BLOCK) as u64;
+    disk.read_exact_at(&mut bytes, DiskByteOffset::from_raw(start))?;
     assert_eq!(&bytes[..3], b"abc");
     assert_eq!(&bytes[BLOCK..BLOCK + 3], b"xyz");
     assert!(
@@ -43,10 +55,16 @@ fn cross_extent_reads_zero_padding_without_copying_discarded_layer_data() -> io:
             .chain(&bytes[BLOCK + 3..])
             .all(|&x| x == 0)
     );
-    disk.read_exact_at(&mut [], disk.size())?;
+    let mut tail = [0xff; 5];
+    disk.read_exact_at(
+        &mut tail,
+        DiskByteOffset::from_raw(start + BLOCK as u64 - 1),
+    )?;
+    assert_eq!(tail, *b"\0xyz\0");
+    disk.read_exact_at(&mut [], DiskByteOffset::from_raw(disk.size()))?;
     for offset in [disk.size() - 1, u64::MAX] {
         assert_eq!(
-            disk.read_exact_at(&mut bytes[..2], offset)
+            disk.read_exact_at(&mut bytes[..2], DiskByteOffset::from_raw(offset))
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::UnexpectedEof
@@ -56,19 +74,29 @@ fn cross_extent_reads_zero_padding_without_copying_discarded_layer_data() -> io:
 }
 
 #[test]
-fn hard_links_share_one_inode_and_symlinks_keep_their_bytes() -> io::Result<()> {
+fn hard_links_share_one_inode_and_symlinks_keep_their_bytes() -> anyhow::Result<()> {
     let mut tree = root()?;
-    let file = node(2, Content::File { offset: 0, len: 0 });
-    tree.entries.insert(b"init".to_vec(), file.clone());
-    tree.entries.insert(b"other".to_vec(), file);
+    let file = node(2, file(0, 0));
     tree.entries
-        .insert(vec![0xff], node(3, Content::Symlink(b"init".to_vec())));
+        .insert(ImageEntryPath::from_tar(b"init")?, file.clone());
+    tree.entries
+        .insert(ImageEntryPath::from_tar(b"other")?, file);
+    tree.entries.insert(
+        ImageEntryPath::from_tar(&[0xff])?,
+        node(3, Content::Symlink(b"init".to_vec())),
+    );
     let disk = Disk::new(tree)?;
     let mut links = [0; 4];
-    disk.read_exact_at(&mut links, (BLOCK + INODE + 44) as u64)?;
+    disk.read_exact_at(
+        &mut links,
+        DiskByteOffset::from_raw((BLOCK + INODE + 44) as u64),
+    )?;
     assert_eq!(u32::from_le_bytes(links), 2);
     let mut target = [0; 4];
-    disk.read_exact_at(&mut target, disk.size() - BLOCK as u64)?;
+    disk.read_exact_at(
+        &mut target,
+        DiskByteOffset::from_raw(disk.size() - BLOCK as u64),
+    )?;
     assert_eq!(&target, b"init");
     Ok(())
 }
@@ -101,10 +129,13 @@ fn directory_names_restart_on_each_block_and_sort_as_bytes() {
 }
 
 #[test]
-fn invalid_names_and_missing_parents_are_rejected() -> io::Result<()> {
+fn invalid_names_and_missing_parents_are_rejected() -> anyhow::Result<()> {
     for name in [vec![b'x'; 256], b"missing/child".to_vec()] {
         let mut tree = root()?;
-        tree.entries.insert(name, node(2, Content::Empty));
+        tree.entries.insert(
+            ImageEntryPath::from_prepared(name)?,
+            node(2, Content::Empty),
+        );
         assert_eq!(
             Disk::new(tree).err().unwrap().kind(),
             io::ErrorKind::InvalidData
@@ -114,15 +145,14 @@ fn invalid_names_and_missing_parents_are_rejected() -> io::Result<()> {
 }
 
 #[test]
-fn overlapping_file_ranges_must_still_fit_in_erofs() -> io::Result<()> {
+fn overlapping_file_ranges_must_still_fit_in_erofs() -> anyhow::Result<()> {
     let mut tree = root()?;
     for id in 2..=1025 {
-        let data = Content::File {
-            offset: 0,
-            len: 16 << 30,
-        };
-        tree.entries
-            .insert(id.to_string().into_bytes(), node(id, data));
+        let data = file(0, 16 << 30);
+        tree.entries.insert(
+            ImageEntryPath::from_prepared(id.to_string().into_bytes())?,
+            node(id, data),
+        );
     }
     assert_eq!(
         Disk::new(tree).err().unwrap().kind(),

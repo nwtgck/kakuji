@@ -2,6 +2,7 @@
 //! Validate the entire private frame before forwarding any part to a client.
 use super::NetworkQuery;
 use super::protocol::{MAX_ADDRESSES, MAX_INTERFACES, MAX_ROUTES};
+use crate::guest::network::GuestInterfaceIndex;
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 
@@ -69,10 +70,23 @@ impl NetworkReport {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct InterfaceName(pub(crate) Vec<u8>);
 
+// Keep serde on the host side of the shared guest type.
+impl Serialize for GuestInterfaceIndex {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u32(self.as_raw())
+    }
+}
+
+impl<'de> Deserialize<'de> for GuestInterfaceIndex {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        u32::deserialize(deserializer).map(Self::from_raw)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct GuestInterface {
-    pub ifindex: u32,
+    pub ifindex: GuestInterfaceIndex,
     pub name: InterfaceName,
     pub mtu: u32,
     pub up: bool,
@@ -104,7 +118,7 @@ pub(crate) struct GuestRoute {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefsrc: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub oif: Option<u32>,
+    pub oif: Option<GuestInterfaceIndex>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oif_name: Option<InterfaceName>,
     pub table: u32,
@@ -156,7 +170,7 @@ impl Record<'_> {
     }
 
     fn interface(&mut self, budget: &mut usize) -> Option<GuestInterface> {
-        let ifindex = self.number()?;
+        let ifindex = GuestInterfaceIndex::from_raw(self.number()?);
         let mtu = self.number()?;
         let flags = self.octet()?;
         // Above UP, carrier and stats, bit 3 indicates presence and bit 4 the value.
@@ -168,7 +182,7 @@ impl Record<'_> {
         };
         let name = self.name()??;
         let size = usize::from(self.octet()?);
-        if !(1..=i32::MAX as u32).contains(&ifindex) || size > 32 {
+        if !(1..=i32::MAX as u32).contains(&ifindex.as_raw()) || size > 32 {
             return None;
         }
         let link_address = self.0.split_off(..size)?;
@@ -208,16 +222,18 @@ impl Record<'_> {
         let destination = self.prefix()?;
         let gateway = self.ip()?.map(|ip| ip.to_string());
         let prefsrc = self.ip()?.map(|ip| ip.to_string());
-        let index = self.number()?;
+        let index = GuestInterfaceIndex::from_raw(self.number()?);
         let oif_name = self.name()?;
-        if index > i32::MAX as u32 || (index == 0 && oif_name.is_some()) {
+        if index.as_raw() > i32::MAX as u32
+            || (index == GuestInterfaceIndex::UNSPECIFIED && oif_name.is_some())
+        {
             return None;
         }
         Some(GuestRoute {
             destination,
             gateway,
             prefsrc,
-            oif: (index != 0).then_some(index),
+            oif: (index != GuestInterfaceIndex::UNSPECIFIED).then_some(index),
             oif_name,
             table: self.number()?,
             metric: self.number()?,
@@ -259,10 +275,11 @@ pub(super) fn decode(bytes: &[u8]) -> Option<Result<NetworkReport, u8>> {
 #[cfg(test)]
 mod test {
     use super::{NetworkQuery, NetworkReport, decode};
-    use crate::control::bridge::{Command, decode::decode as command};
+    use crate::control::bridge::{Command, WorkerToken, decode::decode as command};
 
     #[test]
     fn private_queries_keep_binary_names_and_both_address_families() -> anyhow::Result<()> {
+        let stream = WorkerToken::from_raw(9);
         for query in [
             NetworkQuery::Interfaces,
             NetworkQuery::Routes,
@@ -280,8 +297,8 @@ mod test {
             },
         ] {
             assert_eq!(
-                command(10, 9, &query.encode())?,
-                Command::Network { stream: 9, query }
+                command(10, stream, &query.encode())?,
+                Command::Network { stream, query }
             );
         }
         for bad in [
@@ -289,7 +306,7 @@ mod test {
             &[2, 4, 0, 127, 0, 0, 1, 0, 0],
             &[1, 0],
         ] {
-            assert!(command(10, 9, bad).is_err());
+            assert!(command(10, stream, bad).is_err());
         }
         Ok(())
     }
@@ -316,6 +333,48 @@ mod test {
             frame[flags] = invalid;
             assert!(decode(&frame).is_none());
         }
+    }
+
+    #[test]
+    fn only_routes_may_omit_the_output_interface() {
+        let mut interface = vec![0, 0, 0, 0, 1, 1, 0];
+        interface.extend(0u32.to_le_bytes());
+        interface.extend(1500u32.to_le_bytes());
+        interface.extend(b"\x03\x02lo\0\0\0");
+        assert!(decode(&interface).is_none());
+        interface[7..11].copy_from_slice(&1u32.to_le_bytes());
+        assert!(matches!(
+            decode(&interface),
+            Some(Ok(NetworkReport::Interfaces(_)))
+        ));
+
+        let route = |index: u32, name: &[u8]| {
+            let mut frame = vec![0, 0, 0, 0, 2, 1, 0, 4, 0, 0, 0, 0, 0, 0, 0];
+            frame.extend(index.to_le_bytes());
+            frame.push(name.len() as u8);
+            frame.extend(name);
+            frame.extend(254u32.to_le_bytes());
+            frame.extend(42u32.to_le_bytes());
+            frame.extend([1, 4, 0]);
+            decode(&frame)
+        };
+        let Some(Ok(NetworkReport::Route(no_device))) = route(0, b"") else {
+            panic!("expected a route without a device");
+        };
+        assert_eq!(no_device.oif, None);
+        assert!(route(0, b"lo").is_none());
+        assert!(route(u32::MAX, b"lo").is_none());
+        let Some(Ok(NetworkReport::Route(via_device))) = route(7, b"wan0") else {
+            panic!("expected an output interface");
+        };
+        let json = serde_json::to_value(&via_device).unwrap();
+        assert_eq!(json["oif"], 7);
+        assert_eq!(json["table"], 254);
+        assert_eq!(json["metric"], 42);
+        assert_eq!(
+            serde_json::from_value::<super::GuestRoute>(json).unwrap(),
+            via_device
+        );
     }
 
     #[test]

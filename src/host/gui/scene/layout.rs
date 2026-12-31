@@ -1,64 +1,9 @@
 use std::io;
 
-use super::{Area, DisplayMode, Id, MAX_WINDOWS, Rect, Role, Scene, Surface, invalid};
+use super::area::{Area, BufferPixels, LogicalPixels, ScreenPixels};
+use super::{DisplayMode, Id, MAX_WINDOWS, Rect, Role, Scene, Surface, invalid};
 use crate::host::gui::viewer_call::{Call, call_for_connection};
 
-impl Area {
-    pub(super) fn union(self, other: Self) -> Self {
-        let x = self.x.min(other.x);
-        let y = self.y.min(other.y);
-        Self {
-            x,
-            y,
-            width: (self.x + self.width).max(other.x + other.width) - x,
-            height: (self.y + self.height).max(other.y + other.height) - y,
-        }
-    }
-    pub(super) fn contains(self, x: i32, y: i32) -> bool {
-        // Region rectangles come from the guest and can span the full i32 range.
-        x >= self.x
-            && x < self.x.saturating_add(self.width)
-            && y >= self.y
-            && y < self.y.saturating_add(self.height)
-    }
-    // Painting samples floor(pixel * source / destination). Each source
-    // edge therefore starts at ceil(edge * destination / source), even for
-    // negative positions. Project both edges so adjacent areas share their
-    // boundary, and the last logical edge reaches the last physical edge.
-    fn project(self, source_width: i32, source_height: i32, target: Self) -> Self {
-        fn span(start: i32, len: i32, source: i32, dest: i32) -> (i32, i32) {
-            if source == dest {
-                return (start, len);
-            }
-            let edge = |x: i32| {
-                let numerator = i64::from(x) * i64::from(dest) + i64::from(source) - 1;
-                numerator.div_euclid(i64::from(source)) as i32
-            };
-            let left = edge(start);
-            (left, edge(start + len) - left)
-        }
-        let (x, width) = span(self.x, self.width, source_width, target.width);
-        let (y, height) = span(self.y, self.height, source_height, target.height);
-        Self {
-            x: target.x + x,
-            y: target.y + y,
-            width,
-            height,
-        }
-    }
-    fn clip(self, bounds: Rect) -> Option<Rect> {
-        let x = self.x.max(i32::from(bounds.x));
-        let y = self.y.max(i32::from(bounds.y));
-        let right = (self.x + self.width).min(i32::from(bounds.x) + i32::from(bounds.width));
-        let bottom = (self.y + self.height).min(i32::from(bounds.y) + i32::from(bounds.height));
-        (x < right && y < bottom).then(|| Rect {
-            x: x as u16,
-            y: y as u16,
-            width: (right - x) as u16,
-            height: (bottom - y) as u16,
-        })
-    }
-}
 fn mark(damage: &mut Option<Rect>, area: Rect) {
     *damage = Some(match *damage {
         None => area,
@@ -119,8 +64,8 @@ impl Window {
 pub(super) struct Layer {
     pub(super) id: Id,
     pub(super) root: Id,
-    pub(super) logical: Area,
-    pub(super) pixels: Area,
+    pub(super) logical: Area<LogicalPixels>,
+    pub(super) pixels: Area<ScreenPixels>,
 }
 
 impl Scene {
@@ -229,21 +174,8 @@ impl Scene {
         let s = &self.surfaces[&id];
         let p = &s.placement;
         let (width, height) = s.size();
-        let logical = Area {
-            x: x + p.x,
-            y: y + p.y,
-            width,
-            height,
-        };
-        let pixels = logical.project(
-            i32::from(self.mode.logical_width),
-            i32::from(self.mode.logical_height),
-            Area {
-                width: i32::from(self.screen.width),
-                height: i32::from(self.screen.height),
-                ..Area::default()
-            },
-        );
+        let logical = Area::<LogicalPixels>::new(x + p.x, y + p.y, width, height);
+        let pixels = logical.on_screen(self.mode);
         let mut children = Vec::new();
         if depth < 32 {
             for (&key, child) in &self.surfaces {
@@ -281,15 +213,14 @@ impl Scene {
         }
     }
 
-    pub(super) fn pixels_changed(&mut self, id: Id, changed: Option<Area>) {
+    pub(super) fn pixels_changed(&mut self, id: Id, changed: Option<Area<BufferPixels>>) {
         let Some(layer) = self.layers.iter().find(|l| l.id == id) else {
             return;
         };
         // Damage arrives in buffer pixels. A round trip through logical
         // coordinates could discard a single updated pixel at high density.
         let bounds = changed.map_or(layer.pixels, |patch| {
-            let surface = &self.surfaces[&id];
-            patch.project(surface.width as i32, surface.height as i32, layer.pixels)
+            patch.in_layer(&self.surfaces[&id], layer.pixels)
         });
         if let Some(rect) = bounds.clip(self.screen) {
             mark(&mut self.dirty, rect);

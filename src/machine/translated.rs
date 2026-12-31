@@ -8,11 +8,11 @@
 use super::super::{LINUX_IMAGE, decode::*};
 #[cfg(not(kakuji_probe))]
 use super::{
-    Access, PAGE_MASK, RAM, batch,
+    Access, GuestVirtualAddress, PAGE_MASK, RAM, batch,
     compact::{self, Cursor},
     condition_holds,
 };
-use super::{ENTRY, Interpreter, Stop};
+use super::{ENTRY, GuestPhysicalAddress, Interpreter, Stop};
 use ::core::prelude::rust_2024::*;
 
 include!(crate::artifacts::artifact_path!("kernel.rs"));
@@ -35,10 +35,10 @@ pub(super) const PATH_COUNT: usize = PATHS.len();
 pub(super) fn path(
     cpu: &Interpreter,
     versions: &mut [u64; PATH_COUNT],
-    pa: u64,
+    pa: GuestPhysicalAddress,
     budget: u64,
 ) -> Option<Dispatch> {
-    let id = path_id(pa.wrapping_sub(ENTRY))?;
+    let id = path_id(pa.as_raw().wrapping_sub(ENTRY))?;
     validate(cpu, versions, pa, budget, id)
 }
 
@@ -47,7 +47,7 @@ pub(super) fn path(
 fn validate(
     cpu: &Interpreter,
     versions: &mut [u64; PATH_COUNT],
-    pa: u64,
+    pa: GuestPhysicalAddress,
     budget: u64,
     id: usize,
 ) -> Option<Dispatch> {
@@ -57,7 +57,7 @@ fn validate(
     }
     // An executable translation has already been obtained for this page.
     // Check every visited instruction, including disjoint branch targets.
-    let version = cpu.bytes.version((pa - RAM) as usize)?;
+    let version = cpu.bytes.version((pa.as_raw() - RAM) as usize)?;
     if versions[id] != version || version == u64::MAX {
         for &(offset, size) in path.chunks {
             if !cpu.original_code(ENTRY + offset, size) {
@@ -71,6 +71,13 @@ fn validate(
 
 #[cfg(not(kakuji_probe))]
 impl Interpreter {
+    // Generated guards compare the translated address with a raw Linux image address.
+    #[inline(always)]
+    fn page_hit(&self, va: u64, access: Access) -> Option<u64> {
+        self.cached_page_hit(GuestVirtualAddress::from_raw(va), access)
+            .map(GuestPhysicalAddress::as_raw)
+    }
+
     // The translator only specializes code contained in one instruction page.
     // The caller has checked execute permission at the entry point.
     fn original_code(&self, pa: u64, len: usize) -> bool {
@@ -85,8 +92,8 @@ impl Interpreter {
         if (va & PAGE_MASK) + 8 > PAGE_MASK + 1 {
             return None;
         }
-        let pa = self.page_hit(va, Access::Read)?;
-        let bytes = self.bytes.window(pa.wrapping_sub(RAM) as usize)?;
+        let pa = self.cached_page_hit(GuestVirtualAddress::from_raw(va), Access::Read)?;
+        let bytes = self.bytes.window(pa.ram_offset())?;
         Some(u64::from_le_bytes(*bytes.first_chunk()?))
     }
 
@@ -102,15 +109,12 @@ impl Interpreter {
         if (src & PAGE_MASK) + N as u64 > PAGE_MASK + 1 {
             return None;
         }
-        let from = self.page_hit(src, Access::Read)?;
-        let to = self.page_hit(dst, Access::Write)?;
-        if from & !PAGE_MASK == to & !PAGE_MASK {
+        let from = self.cached_page_hit(GuestVirtualAddress::from_raw(src), Access::Read)?;
+        let to = self.cached_page_hit(GuestVirtualAddress::from_raw(dst), Access::Write)?;
+        if from.frame() == to.frame() {
             return None;
         }
-        let input = *self
-            .bytes
-            .window(from.wrapping_sub(RAM) as usize)?
-            .first_chunk()?;
+        let input = *self.bytes.window(from.ram_offset())?.first_chunk()?;
         let out = self.loop_output(dst, code)?;
         Some((input, out))
     }
@@ -123,11 +127,11 @@ impl Interpreter {
         if (va & PAGE_MASK) + N as u64 > PAGE_MASK + 1 {
             return None;
         }
-        let pa = self.page_hit(va, Access::Write)?;
-        if pa & !PAGE_MASK == code & !PAGE_MASK {
+        let pa = self.cached_page_hit(GuestVirtualAddress::from_raw(va), Access::Write)?;
+        if pa.frame() == GuestPhysicalAddress::from_raw(code).frame() {
             return None;
         }
-        let out = self.bytes.mapped_mut(pa.wrapping_sub(RAM) as usize)?;
+        let out = self.bytes.mapped_mut(pa.ram_offset())?;
         self.reservation = None;
         Some(out)
     }
@@ -150,7 +154,7 @@ impl Interpreter {
         &mut self,
         pc: u64,
         word: u32,
-        pa: u64,
+        pa: GuestPhysicalAddress,
     ) -> Result<u64, Stop> {
         let op = match site(word, pa) {
             Site::Original(op) => {
@@ -207,10 +211,10 @@ pub(super) enum Site {
 
 // Reconstruct the operation at a linked site only while the original Linux
 // word is still present. Patched text takes the instruction path.
-pub(super) fn site(word: u32, pa: u64) -> Site {
+pub(super) fn site(word: u32, pa: GuestPhysicalAddress) -> Site {
     const SITES: &[u8] = crate::artifacts::bytes!("sites.bin");
     const OPERANDS: &[u8] = crate::artifacts::bytes!("operands.bin");
-    let offset = pa.wrapping_sub(ENTRY) as usize;
+    let offset = pa.as_raw().wrapping_sub(ENTRY) as usize;
     if let Some(site) = SITES.get(offset..).and_then(|s| s.first_chunk()) {
         let entry = u32::from_le_bytes(*site);
         if LINUX_IMAGE[offset..offset + 4] != word.to_le_bytes() {
@@ -253,17 +257,27 @@ mod test {
         let leaf = set_leaf(&mut cpu, 0);
         assert_eq!(cpu.loop_load(0), None);
         assert!(cpu.loop_output::<16>(0, ENTRY).is_none());
-        assert_eq!(cpu.table_word(RAM + 0x3000).unwrap(), leaf);
+        assert_eq!(
+            cpu.table_word(GuestPhysicalAddress::from_raw(RAM + 0x3000))
+                .unwrap(),
+            leaf
+        );
 
-        let frame = cpu.page(0, Access::Read).unwrap();
+        let frame = cpu
+            .page(GuestVirtualAddress::from_raw(0), Access::Read)
+            .unwrap();
         assert_eq!(cpu.loop_load(4088), Some(0));
         assert_eq!(cpu.loop_load(4089), None);
         assert!(cpu.loop_output::<16>(0, ENTRY).is_none());
-        assert_eq!(cpu.page(0, Access::Write).unwrap(), frame);
+        assert_eq!(
+            cpu.page(GuestVirtualAddress::from_raw(0), Access::Write)
+                .unwrap(),
+            frame
+        );
         let version = cpu.bytes.version(0).unwrap();
         cpu.reservation = Some((0, 8));
         assert!(cpu.loop_output::<16>(4081, ENTRY).is_none());
-        assert!(cpu.loop_output::<16>(0, frame + 128).is_none());
+        assert!(cpu.loop_output::<16>(0, frame.as_raw() + 128).is_none());
         assert_eq!(cpu.reservation, Some((0, 8)));
         assert_eq!(cpu.bytes.version(0), Some(version));
 
@@ -284,11 +298,14 @@ mod test {
     fn skip_devices_and_leave_unallocated_ram_to_the_first_store() {
         let mut cpu = Interpreter::new(&[], &[], &[]);
         let device = 0x0800_0000;
-        cpu.page(device, Access::Read).unwrap();
-        cpu.page(device, Access::Write).unwrap();
+        cpu.page(GuestVirtualAddress::from_raw(device), Access::Read)
+            .unwrap();
+        cpu.page(GuestVirtualAddress::from_raw(device), Access::Write)
+            .unwrap();
         assert!(cpu.loop_load(device).is_none());
         assert!(cpu.loop_output::<16>(device, ENTRY).is_none());
-        cpu.page(RAM, Access::Write).unwrap();
+        cpu.page(GuestVirtualAddress::from_raw(RAM), Access::Write)
+            .unwrap();
         assert!(cpu.loop_output::<16>(RAM, ENTRY).is_none());
         assert_eq!(cpu.bytes.version(0), Some(0));
     }
@@ -303,14 +320,21 @@ mod test {
         for mode in [Access::Read, Access::Write] {
             assert_eq!(cpu.loop_word(0, mode), None);
         }
-        assert_eq!(cpu.table_word(RAM + 0x3000).unwrap(), pte);
+        assert_eq!(
+            cpu.table_word(GuestPhysicalAddress::from_raw(RAM + 0x3000))
+                .unwrap(),
+            pte
+        );
         assert_eq!(cpu.reservation, Some((0, 8)));
 
-        let frame = cpu.page(0, Access::Read).unwrap();
-        let last = (frame - RAM) as usize + 4088;
+        let frame = cpu
+            .page(GuestVirtualAddress::from_raw(0), Access::Read)
+            .unwrap();
+        let last = frame.ram_offset() + 4088;
         assert_eq!(cpu.loop_word(4088, Access::Read), Some(last));
         assert_eq!(cpu.loop_word(4088, Access::Write), None);
-        cpu.page(0, Access::Write).unwrap();
+        cpu.page(GuestVirtualAddress::from_raw(0), Access::Write)
+            .unwrap();
         for mode in [Access::Read, Access::Write] {
             assert_eq!(cpu.loop_word(4088, mode), Some(last));
             for offset in 1..8 {
@@ -323,7 +347,8 @@ mod test {
         cpu.cache.clear_pages();
         for mode in [Access::Read, Access::Write] {
             let device = 0x0800_0000;
-            cpu.page(device, mode).unwrap();
+            cpu.page(GuestVirtualAddress::from_raw(device), mode)
+                .unwrap();
             assert_eq!(cpu.loop_word(device, mode), None);
         }
     }
@@ -343,7 +368,8 @@ mod test {
             let alias = frame | PTE_AF | 3;
             cpu.bytes.write(0x3008, &alias.to_le_bytes()).unwrap();
             cpu.store(0, &[0xaa; 16]).unwrap();
-            cpu.page(4096, Access::Write).unwrap();
+            cpu.page(GuestVirtualAddress::from_raw(4096), Access::Write)
+                .unwrap();
             let first = cpu.loop_word(0, Access::Write).unwrap();
             let last = cpu.loop_word(4096 + 88, Access::Write).unwrap();
             let before = cpu.bytes.version(REGION);
@@ -362,8 +388,10 @@ mod test {
         cpu.sys.user = false;
         let pte = set_leaf(&mut cpu, PTE_AF);
         cpu.bytes.write(0x3008, &pte.to_le_bytes()).unwrap();
-        cpu.page(0, Access::Write).unwrap();
-        cpu.page(4096, Access::Write).unwrap();
+        cpu.page(GuestVirtualAddress::from_raw(0), Access::Write)
+            .unwrap();
+        cpu.page(GuestVirtualAddress::from_raw(4096), Access::Write)
+            .unwrap();
         let a = cpu.loop_word(16, Access::Write).unwrap();
         let alias = cpu.loop_word(4096 + 16, Access::Write).unwrap();
         assert_eq!(a, alias);
@@ -382,8 +410,10 @@ mod test {
         cpu.sys.user = false;
         let leaf = set_leaf(&mut cpu, PTE_AF);
         cpu.bytes.write(0x3008, &leaf.to_le_bytes()).unwrap();
-        cpu.page(0, Access::Read).unwrap();
-        cpu.page(4096, Access::Write).unwrap();
+        cpu.page(GuestVirtualAddress::from_raw(0), Access::Read)
+            .unwrap();
+        cpu.page(GuestVirtualAddress::from_raw(4096), Access::Write)
+            .unwrap();
         cpu.reservation = Some((RAM, 8));
         let version = cpu.bytes.version(0);
         assert!(cpu.loop_copy::<64>(0, 4096, ENTRY).is_none());
@@ -398,15 +428,19 @@ mod test {
         let dst = RAM + 4096;
         let device = 0x0800_0000;
         cpu.store(src + 4032, &[0x7a; 64]).unwrap();
-        cpu.page(src, Access::Read).unwrap();
+        cpu.page(GuestVirtualAddress::from_raw(src), Access::Read)
+            .unwrap();
         assert!(cpu.loop_copy::<64>(src, dst, ENTRY).is_none());
-        cpu.page(dst, Access::Write).unwrap();
+        cpu.page(GuestVirtualAddress::from_raw(dst), Access::Write)
+            .unwrap();
         cpu.reservation = Some((RAM, 8));
         let version = cpu.bytes.version(0).unwrap();
-        cpu.page(device, Access::Read).unwrap();
+        cpu.page(GuestVirtualAddress::from_raw(device), Access::Read)
+            .unwrap();
         assert!(cpu.loop_copy::<64>(device, dst, ENTRY).is_none());
         // The device can evict the source from the read TLB.
-        cpu.page(src, Access::Read).unwrap();
+        cpu.page(GuestVirtualAddress::from_raw(src), Access::Read)
+            .unwrap();
         assert!(cpu.loop_copy::<64>(src + 4033, dst, ENTRY).is_none());
         assert!(cpu.loop_copy::<64>(src, dst + 4033, ENTRY).is_none());
         assert!(cpu.loop_copy::<64>(src, dst, dst + 128).is_none());
@@ -431,8 +465,8 @@ impl Interpreter {
         if address & 7 != 0 {
             return None;
         }
-        let physical = self.page_hit(address, mode)?;
-        let offset = physical.wrapping_sub(RAM) as usize;
+        let physical = self.cached_page_hit(GuestVirtualAddress::from_raw(address), mode)?;
+        let offset = physical.ram_offset();
         (offset < self.bytes.len()).then_some(offset)
     }
 

@@ -25,6 +25,8 @@ mod display;
 mod display_env;
 #[path = "../../../src/framed.rs"]
 mod framed;
+#[path = "../../../src/guest/network.rs"]
+mod guest_network;
 mod layer;
 #[path = "../../../src/guest/layer.rs"]
 mod layer_format;

@@ -1,13 +1,11 @@
 //! The ordinary Linux local and main tables take priority over the uplink.
 //! Only TCP and UDP have an uplink. Destination policy lives in the launcher.
 use super::GATEWAY;
-use super::netlink::{CREATE, Message, Netlink};
+use super::netlink::{Message, Netlink};
+use crate::guest_network::GuestInterfaceIndex;
+use crate::outbound::netlink::header::{ACK, CREATE, RTM_NEWADDR, RTM_NEWROUTE, RTM_NEWRULE};
 use std::io;
 
-const ADD_ADDRESS: u16 = 20;
-const ADD_ROUTE: u16 = 24;
-const ADD_RULE: u16 = 32;
-const LOOPBACK: u32 = 1;
 const UPLINK: u8 = 200;
 const IPV4: u8 = 2;
 const LOOKUP: u8 = 1;
@@ -17,16 +15,16 @@ pub(super) fn install() -> io::Result<()> {
     let net = Netlink::new(None)?;
     let mut addr = Message::default();
     let mut header = [IPV4, 32, 0, 0, 0, 0, 0, 0];
-    header[4..].copy_from_slice(&LOOPBACK.to_ne_bytes());
-    addr.push(ADD_ADDRESS, CREATE, true, &header, |msg| {
+    header[4..].copy_from_slice(&GuestInterfaceIndex::LOOPBACK.as_raw().to_ne_bytes());
+    addr.push(RTM_NEWADDR, CREATE | ACK, &header, |msg| {
         msg.attr(2, &GATEWAY.octets()); // IFA_LOCAL
     });
     net.send(addr)?;
     let mut route = Message::default();
     // Table 200, RTPROT_STATIC, RT_SCOPE_LINK, RTN_UNICAST.
     let header = [IPV4, 0, 0, 0, UPLINK, 4, 253, 1, 0, 0, 0, 0];
-    route.push(ADD_ROUTE, CREATE, true, &header, |msg| {
-        msg.attr(4, &LOOPBACK.to_ne_bytes()); // RTA_OIF
+    route.push(RTM_NEWROUTE, CREATE | ACK, &header, |msg| {
+        msg.attr(4, &GuestInterfaceIndex::LOOPBACK.as_raw().to_ne_bytes()); // RTA_OIF
         msg.attr(7, &GATEWAY.octets()); // RTA_PREFSRC
     });
     net.send(route)?;
@@ -43,7 +41,7 @@ fn rule(net: &Netlink, priority: u32, protocol: Option<u8>) -> io::Result<()> {
         (PROHIBIT, 0)
     };
     let header = [IPV4, 0, 0, 0, table, 0, 0, action, 0, 0, 0, 0];
-    rule.push(ADD_RULE, CREATE, true, &header, |msg| {
+    rule.push(RTM_NEWRULE, CREATE | ACK, &header, |msg| {
         msg.attr(6, &priority.to_ne_bytes()); // FRA_PRIORITY
         if let Some(protocol) = protocol {
             msg.attr(22, &[protocol]); // FRA_IP_PROTO

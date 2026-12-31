@@ -4,6 +4,8 @@ pub(crate) mod diagnostic;
 mod display;
 #[cfg(unix)]
 pub(crate) mod layer;
+#[cfg(unix)]
+pub(crate) mod network;
 pub(crate) mod streams;
 #[cfg(test)]
 mod test;

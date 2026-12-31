@@ -1,6 +1,7 @@
 //! Copy between the caller's filesystem and a running container. Only the
 //! client opens host paths. Control receives guest paths and file contents.
 mod guest;
+mod guest_path;
 mod local;
 #[cfg(test)]
 mod test;
@@ -14,19 +15,20 @@ use crate::diagnostic::{bail, ensure};
 use crate::host::policy::session::SessionCopyHostPolicy;
 use crate::host::{HostResult, sessions};
 use guest::Guest;
+use guest_path::GuestCopyPath;
+pub(crate) use guest_path::GuestCopyPathBuf;
 use local::{Anchor, CopyRoot, Destination, Local, Source};
 
 pub(crate) fn transfer(
     execution: &ExecutionPermit,
     host_policy: SessionCopyHostPolicy<'_>,
-    guest_path: &Path,
+    guest_path: &GuestCopyPathBuf,
 ) -> HostResult<()> {
     let socket = sessions::connect(host_policy.session, execution)?;
     let mut guest = Guest::new(socket)?;
-    let remote = Argument::new(guest_path);
     match local::open(host_policy.host)? {
-        CopyRoot::Source(source) => upload(&mut guest, source, remote),
-        CopyRoot::Destination(destination) => download(&mut guest, destination, remote),
+        CopyRoot::Source(source) => upload(&mut guest, source, guest_path),
+        CopyRoot::Destination(destination) => download(&mut guest, destination, guest_path),
     }
 }
 
@@ -52,15 +54,16 @@ impl Node {
 // Preserve the caller's trailing slash and /. semantics separately. In
 // particular a trailing slash must not cause lstat to follow a final link.
 struct Argument<'a> {
-    path: &'a Path,
+    name: Option<&'a OsStr>,
     directory: bool,
     contents: bool,
 }
 
 impl<'a> Argument<'a> {
-    fn new(path: &'a Path) -> Self {
+    fn split(path: &'a Path) -> (&'a Path, Self) {
         let mut bytes = path.as_os_str().as_bytes();
-        let mut contents = path.file_name().is_none();
+        let name = path.file_name();
+        let mut contents = name.is_none();
         while bytes.len() > 1 {
             if let Some(rest) = bytes.strip_suffix(b"/") {
                 bytes = rest;
@@ -71,11 +74,12 @@ impl<'a> Argument<'a> {
                 break;
             }
         }
-        Self {
-            path: Path::new(OsStr::from_bytes(bytes)),
+        let argument = Self {
+            name,
             directory: contents || bytes.len() != path.as_os_str().len(),
             contents,
-        }
+        };
+        (Path::new(OsStr::from_bytes(bytes)), argument)
     }
 }
 
@@ -93,44 +97,50 @@ fn child_name<'a>(
         );
     }
     if !source.contents && matches!(to, Some(Node::Directory(_))) {
-        return Ok(source.path.file_name());
+        return Ok(source.name);
     }
     Ok(None)
 }
 
-fn upload(guest: &mut Guest, anchor: Anchor<'_, Source>, remote: Argument<'_>) -> HostResult<()> {
+fn upload(
+    guest: &mut Guest,
+    anchor: Anchor<'_, Source>,
+    guest_path: &GuestCopyPathBuf,
+) -> HostResult<()> {
+    let (path, remote) = guest_path.argument();
     let entry = anchor.entry();
     let Some(from) = entry.stat()? else {
         bail!("Local source does not exist");
     };
-    let container = guest.stat(remote.path)?;
+    let container = guest.stat(path)?;
     match child_name(&anchor.argument, &remote, from, container)? {
         Some(child) => {
-            let dest = remote.path.join(child);
-            let to = guest.stat(&dest)?;
-            upload_entry(guest, entry, from, &dest, to, 0)
+            let dest = path.child(child);
+            let to = guest.stat(dest.as_path())?;
+            upload_entry(guest, entry, from, dest.as_path(), to, 0)
         }
-        None => upload_entry(guest, entry, from, remote.path, container, 0),
+        None => upload_entry(guest, entry, from, path, container, 0),
     }
 }
 
 fn download(
     guest: &mut Guest,
     anchor: Anchor<'_, Destination>,
-    remote: Argument<'_>,
+    guest_path: &GuestCopyPathBuf,
 ) -> HostResult<()> {
+    let (path, remote) = guest_path.argument();
     let entry = anchor.entry();
     let host = entry.stat()?;
-    let Some(from) = guest.stat(remote.path)? else {
+    let Some(from) = guest.stat(path)? else {
         bail!("Container source does not exist");
     };
     match child_name(&remote, &anchor.argument, from, host)? {
         Some(child) => {
             let dir = entry.open_directory()?;
             let dest = dir.child(child)?;
-            download_entry(guest, remote.path, from, dest, dest.stat()?, 0, 0)
+            download_entry(guest, path, from, dest, dest.stat()?, 0, 0)
         }
-        None => download_entry(guest, remote.path, from, entry, host, 0, 0),
+        None => download_entry(guest, path, from, entry, host, 0, 0),
     }
 }
 
@@ -148,7 +158,7 @@ fn upload_entry(
     guest: &mut Guest,
     source: Local<'_, Source>,
     from: Node,
-    destination: &Path,
+    destination: GuestCopyPath<'_>,
     to: Option<Node>,
     depth: usize,
 ) -> HostResult<()> {
@@ -173,9 +183,9 @@ fn upload_entry(
                 let Some(from) = child.stat()? else {
                     bail!("Local source disappeared");
                 };
-                let dest = destination.join(name);
-                let to = guest.stat(&dest)?;
-                upload_entry(guest, child, from, &dest, to, depth + 1)?;
+                let dest = destination.child(name);
+                let to = guest.stat(dest.as_path())?;
+                upload_entry(guest, child, from, dest.as_path(), to, depth + 1)?;
             }
             if to.is_none() {
                 guest.chmod(destination, mode)?;
@@ -188,7 +198,7 @@ fn upload_entry(
 
 fn download_entry(
     guest: &mut Guest,
-    source: &Path,
+    source: GuestCopyPath<'_>,
     from: Node,
     destination: Local<'_, Destination>,
     to: Option<Node>,
@@ -208,13 +218,13 @@ fn download_entry(
             let dir = destination.open_directory()?;
             for record in listing.split_inclusive(|&b| b == 0) {
                 let dest = dir.listed(record)?;
-                let child = source.join(dest.name());
-                let Some(from) = guest.stat(&child)? else {
+                let child = source.child(dest.name());
+                let Some(from) = guest.stat(child.as_path())? else {
                     bail!("Container source disappeared");
                 };
                 download_entry(
                     guest,
-                    &child,
+                    child.as_path(),
                     from,
                     dest,
                     dest.stat()?,

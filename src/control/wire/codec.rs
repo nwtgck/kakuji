@@ -1,6 +1,6 @@
 mod resources;
 use super::resources::GuestPid;
-use super::{ControlFileHandle, FLAGS, HandleOp, Resource};
+use super::{ClientStreamId, ControlFileHandle, ControlRequestId, FLAGS, HandleOp, Resource};
 use crate::control::ControlResult;
 use crate::diagnostic::{DiagnosticError, bail, ensure};
 use std::borrow::Cow;
@@ -30,7 +30,7 @@ struct Frame<T = Value, R = Value, E = Value> {
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
-    id: Option<Option<u64>>,
+    id: Option<Option<ControlRequestId>>,
     #[serde(
         default,
         deserialize_with = "present",
@@ -57,12 +57,17 @@ struct Frame<T = Value, R = Value, E = Value> {
     error: Option<E>,
 }
 
-fn safe(value: u64) -> Result<u64, DiagnosticError> {
+fn safe(value: u64) -> Result<(), DiagnosticError> {
     ensure!(
         value <= MAX_ID,
         "IDs and stream numbers must be safe integers"
     );
-    Ok(value)
+    Ok(())
+}
+
+fn safe_stream(stream: ClientStreamId) -> Result<ClientStreamId, DiagnosticError> {
+    safe(stream.as_raw())?;
+    Ok(stream)
 }
 
 fn size(rows: u16, cols: u16) -> Result<Size, DiagnosticError> {
@@ -131,7 +136,7 @@ replies! {
 type Outgoing = Frame<Params, Reply, Fault>;
 
 impl Outgoing {
-    fn new(id: Option<u64>) -> Self {
+    fn new(id: Option<ControlRequestId>) -> Self {
         Self {
             jsonrpc: "2.0".into(),
             id: id.map(Some),
@@ -142,7 +147,7 @@ impl Outgoing {
         }
     }
 
-    fn call(id: Option<u64>, params: impl Into<Params>) -> Self {
+    fn call(id: Option<ControlRequestId>, params: impl Into<Params>) -> Self {
         let params = params.into();
         Self {
             method: Some(params.name().into()),
@@ -151,7 +156,7 @@ impl Outgoing {
         }
     }
 
-    fn reply(id: u64, result: impl Into<Reply>) -> Self {
+    fn reply(id: ControlRequestId, result: impl Into<Reply>) -> Self {
         Self {
             result: Some(result.into()),
             ..Self::new(Some(id))
@@ -212,7 +217,7 @@ impl Outgoing {
             Message::FileDone { stream, errno } => Self::call(
                 None,
                 FileDone {
-                    stream: safe(stream)?,
+                    stream: safe_stream(stream)?,
                     errno,
                 },
             ),
@@ -263,11 +268,14 @@ impl Outgoing {
                 )
             }
             Message::Started { id, stream } => {
-                ensure!(stream != 0, "Stream 0 is reserved for the main command");
+                ensure!(
+                    stream != ClientStreamId::PRIMARY,
+                    "Stream 0 is reserved for the main command"
+                );
                 Self::reply(
                     id,
                     Started {
-                        stream: safe(stream)?,
+                        stream: safe_stream(stream)?,
                     },
                 )
             }
@@ -291,7 +299,7 @@ impl Outgoing {
                 Self::call(
                     None,
                     Data {
-                        stream: safe(stream)?,
+                        stream: safe_stream(stream)?,
                         fd,
                         encoding,
                         data,
@@ -301,7 +309,7 @@ impl Outgoing {
             Message::Eof { stream, fd } => Self::call(
                 None,
                 Eof {
-                    stream: safe(stream)?,
+                    stream: safe_stream(stream)?,
                     fd,
                 },
             ),
@@ -313,7 +321,7 @@ impl Outgoing {
                 Self::call(
                     None,
                     Resize {
-                        stream: safe(stream)?,
+                        stream: safe_stream(stream)?,
                         rows,
                         cols,
                     },
@@ -322,7 +330,7 @@ impl Outgoing {
             Message::Cancel { stream } => Self::call(
                 None,
                 Cancel {
-                    stream: safe(stream)?,
+                    stream: safe_stream(stream)?,
                 },
             ),
             Message::Exit {
@@ -337,7 +345,7 @@ impl Outgoing {
                 Self::call(
                     None,
                     Exit {
-                        stream: safe(stream)?,
+                        stream: safe_stream(stream)?,
                         code: signal.is_none().then_some(code),
                         signal,
                     },
@@ -346,7 +354,7 @@ impl Outgoing {
             Message::Failed { stream, message } => Self::call(
                 None,
                 Failed {
-                    stream: safe(stream)?,
+                    stream: safe_stream(stream)?,
                     message,
                 },
             ),
@@ -361,11 +369,11 @@ impl Frame {
         let err = |code, description: &str| RequestError {
             consumed: Some(consumed),
             reply: !notification,
-            id: id.filter(|&v| v <= MAX_ID),
+            id: id.filter(|v| v.as_raw() <= MAX_ID),
             code,
             message: description.chars().take(256).collect(),
         };
-        if self.jsonrpc != "2.0" || id.is_some_and(|v| v > MAX_ID) {
+        if self.jsonrpc != "2.0" || id.is_some_and(|v| v.as_raw() > MAX_ID) {
             return Err(err(-32600, "Invalid control request"));
         }
         match (self.id, self.method, self.params, self.result, self.error) {
@@ -416,7 +424,7 @@ impl Frame {
 
 // Select one result shape before consuming its fields. Serde still checks
 // all keys, types and required fields, including contradictory combinations.
-fn decode_reply(format: Format, id: u64, result: Value) -> Option<Message> {
+fn decode_reply(format: Format, id: ControlRequestId, result: Value) -> Option<Message> {
     let Value::Map(fields) = &result else {
         return None;
     };
@@ -428,13 +436,13 @@ fn decode_reply(format: Format, id: u64, result: Value) -> Option<Message> {
         }
     } else if has("local") {
         let SocketReady { stream, local } = result.deserialized().ok()?;
-        if !(1..=MAX_ID).contains(&stream) {
+        if !(1..=MAX_ID).contains(&stream.as_raw()) {
             return None;
         }
         Message::SocketReady { id, stream, local }
     } else if has("stream") {
         let Started { stream } = result.deserialized().ok()?;
-        if !(1..=MAX_ID).contains(&stream) {
+        if !(1..=MAX_ID).contains(&stream.as_raw()) {
             return None;
         }
         Message::Started { id, stream }
@@ -532,7 +540,7 @@ pub(in crate::control) fn http_call(
         };
         upload = enabled;
     }
-    match decode_call(format, method, Some(1), params) {
+    match decode_call(format, method, Some(ControlRequestId::from_raw(1)), params) {
         Ok(Message::Resource {
             op: Resource::Handle { .. },
             ..
@@ -550,7 +558,7 @@ pub(in crate::control) fn http_call(
 fn decode_call(
     format: Format,
     method: Method,
-    id: Option<u64>,
+    id: Option<ControlRequestId>,
     params: Value,
 ) -> Result<Message, CallError> {
     let path_bytes = |value| resources::path(format, value);
@@ -574,8 +582,11 @@ fn decode_call(
         resource(Resource::Handle { handle, op })
     };
     let socket_stream = |stream| {
-        ensure!(stream != 0, "Socket streams are positive");
-        safe(stream)
+        ensure!(
+            stream != ClientStreamId::PRIMARY,
+            "Socket streams are positive"
+        );
+        safe_stream(stream)
     };
     let open_socket = |action, kind: String, address: String| {
         ensure!(
@@ -855,9 +866,12 @@ fn decode_call(
         }
         Method::FileDone => {
             let FileDone { stream, errno } = params.deserialized()?;
-            ensure!(stream != 0 && errno != 255, "Invalid file result");
+            ensure!(
+                stream != ClientStreamId::PRIMARY && errno != 255,
+                "Invalid file result"
+            );
             Message::FileDone {
-                stream: safe(stream)?,
+                stream: safe_stream(stream)?,
                 errno,
             }
         }
@@ -955,7 +969,7 @@ fn decode_call(
             };
             ensure!(bytes.len() <= CHUNK, "Control data exceeds {CHUNK} bytes");
             Message::Data {
-                stream: safe(stream)?,
+                stream: safe_stream(stream)?,
                 fd,
                 bytes,
             }
@@ -963,21 +977,21 @@ fn decode_call(
         Method::Eof => {
             let Eof { stream, fd } = params.deserialized()?;
             Message::Eof {
-                stream: safe(stream)?,
+                stream: safe_stream(stream)?,
                 fd,
             }
         }
         Method::Resize => {
             let Resize { stream, rows, cols } = params.deserialized()?;
             Message::Resize {
-                stream: safe(stream)?,
+                stream: safe_stream(stream)?,
                 size: size(rows, cols)?,
             }
         }
         Method::Cancel => {
             let Cancel { stream } = params.deserialized()?;
             Message::Cancel {
-                stream: safe(stream)?,
+                stream: safe_stream(stream)?,
             }
         }
         Method::Exit => {
@@ -992,7 +1006,7 @@ fn decode_call(
                 _ => bail!("Expected an exit code or signal"),
             };
             Message::Exit {
-                stream: safe(stream)?,
+                stream: safe_stream(stream)?,
                 code,
                 signal,
             }
@@ -1000,7 +1014,7 @@ fn decode_call(
         Method::Failed => {
             let Failed { stream, message } = params.deserialized()?;
             Message::Failed {
-                stream: safe(stream)?,
+                stream: safe_stream(stream)?,
                 message,
             }
         }
@@ -1016,7 +1030,7 @@ pub(crate) fn encode(format: Format, message: Message) -> ControlResult<Vec<u8>>
     };
     let frame = Frame::from_message(format, message)?;
     if let Some(Some(id)) = frame.id {
-        safe(id)?;
+        safe(id.as_raw())?;
     }
     let mut out = Vec::with_capacity(capacity);
     match format {

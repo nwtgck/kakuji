@@ -1,7 +1,10 @@
 //! Linux nftables owns the packet decisions, including conntrack and NAT.
 //! Install one atomic inet table before raising any managed interface.
 use super::{Link, Links};
-use crate::outbound::netlink::{CREATE, Message, Netlink};
+use crate::outbound::netlink::header::{
+    ACK, APPEND, BATCH_BEGIN, BATCH_END, CREATE, NEW_CHAIN, NEW_RULE, NEW_TABLE, NO_FLAGS,
+};
+use crate::outbound::netlink::{Message, Netlink};
 use rustix::net::netlink;
 use std::io;
 use std::net::Ipv4Addr;
@@ -16,9 +19,6 @@ const DNS: &[u8] = b"dns\0";
 
 const BATCH: &[u8] = &[0, 0, 0, 10];
 const INET: &[u8] = &[1, 0, 0, 0];
-const NEW_TABLE: u16 = 10 << 8;
-const NEW_CHAIN: u16 = NEW_TABLE | 3;
-const NEW_RULE: u16 = NEW_TABLE | 6;
 const REGISTER: u32 = 1;
 const DROP: i32 = 0;
 const ACCEPT: i32 = 1;
@@ -33,7 +33,7 @@ const L4PROTO: u32 = 16;
 const IPV4: u8 = 2;
 
 fn chain(batch: &mut Message, name: &[u8], base: Option<(&[u8], u32, i32)>) {
-    batch.push(NEW_CHAIN, CREATE, false, INET, |chain| {
+    batch.push(NEW_CHAIN, CREATE, INET, |chain| {
         chain.attr(1, TABLE);
         chain.attr(3, name);
         if let Some((kind, hook, priority)) = base {
@@ -47,8 +47,7 @@ fn chain(batch: &mut Message, name: &[u8], base: Option<(&[u8], u32, i32)>) {
 }
 
 fn rule(batch: &mut Message, chain: &[u8], expressions: impl FnOnce(&mut Message)) {
-    const APPEND: u16 = 0x800;
-    batch.push(NEW_RULE, CREATE | APPEND, false, INET, |rule| {
+    batch.push(NEW_RULE, CREATE | APPEND, INET, |rule| {
         rule.attr(1, TABLE);
         rule.attr(2, chain);
         rule.nested(4, expressions);
@@ -125,7 +124,7 @@ impl Message {
 }
 
 fn outgoing(batch: &mut Message, lower: &Link) {
-    let index = lower.index.to_ne_bytes();
+    let index = lower.index.as_raw().to_ne_bytes();
     // Reject spoofed addresses before they reach conntrack.
     rule(batch, GUARD, |r| {
         r.meta(IIF, &index, false);
@@ -144,7 +143,7 @@ fn outgoing(batch: &mut Message, lower: &Link) {
 }
 
 fn incoming(batch: &mut Message, lower: &Link, uplink: Option<&str>) {
-    let index = lower.index.to_ne_bytes();
+    let index = lower.index.as_raw().to_ne_bytes();
     rule(batch, FORWARD, |r| {
         r.meta(OIF, &index, false);
         if let Some(name) = uplink {
@@ -168,7 +167,7 @@ fn nat(batch: &mut Message, links: &Links<'_>, uplink: &str) {
         chain(batch, DNS, Some((b"nat\0", 0, -100)));
     }
     for lower in links.downstream() {
-        let index = lower.index.to_ne_bytes();
+        let index = lower.index.as_raw().to_ne_bytes();
         rule(batch, POST, |r| {
             r.meta(IIF, &index, false);
             r.device_name(OIFNAME, uplink, false);
@@ -200,14 +199,14 @@ fn nat(batch: &mut Message, links: &Links<'_>, uplink: &str) {
 
 pub(super) fn install(links: &Links<'_>) -> io::Result<()> {
     let mut batch = Message::default();
-    batch.push(16, 0, false, BATCH, |_| {});
-    batch.push(NEW_TABLE, CREATE, false, INET, |table| table.attr(1, TABLE));
+    batch.push(BATCH_BEGIN, NO_FLAGS, BATCH, |_| {});
+    batch.push(NEW_TABLE, CREATE, INET, |table| table.attr(1, TABLE));
     chain(&mut batch, GUARD, Some((b"filter\0", 0, -225)));
     chain(&mut batch, INPUT, Some((b"filter\0", 1, 0)));
     chain(&mut batch, FORWARD, Some((b"filter\0", 2, 0)));
     chain(&mut batch, DOWNSTREAM, None);
     for link in &links.devices {
-        let index = link.index.to_ne_bytes();
+        let index = link.index.as_raw().to_ne_bytes();
         rule(&mut batch, GUARD, |r| {
             r.meta(IIF, &index, false);
             r.meta(NFPROTO, &[IPV4], true);
@@ -242,10 +241,10 @@ pub(super) fn install(links: &Links<'_>) -> io::Result<()> {
     }
     if let Some(wan) = links.upstream() {
         rule(&mut batch, FORWARD, |r| {
-            r.meta(IIF, &wan.index.to_ne_bytes(), false);
+            r.meta(IIF, &wan.index.as_raw().to_ne_bytes(), false);
             r.verdict(DROP);
         });
     }
-    batch.push(17, 0, true, BATCH, |_| {});
+    batch.push(BATCH_END, ACK, BATCH, |_| {});
     Netlink::new(Some(netlink::NETFILTER))?.send(batch)
 }

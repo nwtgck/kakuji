@@ -39,7 +39,7 @@ fn all_chunks_are_checked_again_after_a_write() {
     for (offset, body) in entries() {
         let mut cpu = mapped(offset);
         let mut versions = [u64::MAX; PATH_COUNT];
-        let pa = ENTRY + offset;
+        let pa = GuestPhysicalAddress::from_raw(ENTRY + offset);
         assert!(path(&cpu, &mut versions, pa, body.length - 1).is_none());
         for &(at, size) in body.chunks {
             assert!(path(&cpu, &mut versions, pa, body.length).is_some());

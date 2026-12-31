@@ -2,8 +2,9 @@
 //! between calls to run(). The helper thread can only interrupt the vCPU.
 use super::wake::{IO_INTERVAL, Wake};
 use super::{Psci, SetupError, Transfer, Trap, debug_lock_resume_pc, idle_wait, psci, trap};
-use crate::machine::aarch64::{Diagnostics, ENTRY, Interpreter, RAM};
+use crate::machine::aarch64::{Diagnostics, ENTRY, GuestPhysicalAddress, Interpreter, RAM};
 use crate::machine::console::Console;
+use crate::machine::interrupt::SpiIndex;
 use crate::machine::{LINUX_IMAGE, MachineError, Stop, boot, console, ram::Ram, shares};
 use applevisor::error::HypervisorError;
 use applevisor::gic::{GicConfig, GicIntId, GicRedistributorReg};
@@ -107,7 +108,7 @@ pub(in crate::machine) fn create(
     if virtual_timer != VIRTUAL_TIMER
         || physical_timer != 30
         || base > 48
-        || base.saturating_add(count) < crate::machine::net::FIRST_IRQ + links as u32
+        || base.saturating_add(count) < crate::machine::net::FIRST_IRQ.as_raw() + links as u32
     {
         return Err(SetupError::Unavailable(MachineError::Hvf(
             "Incompatible GIC interrupt numbers".into(),
@@ -210,10 +211,9 @@ impl Cpu {
 
     fn interrupts(&mut self, levels: u32) -> Result<(), Stop> {
         let mut changed = self.lines ^ levels;
-        while changed != 0 {
-            let bit = changed.trailing_zeros();
+        while let Some(spi) = SpiIndex::first_set(changed) {
             self.vm
-                .gic_set_spi(32 + bit, levels & (1 << bit) != 0)
+                .gic_set_spi(spi.interrupt_id().as_raw(), levels & spi.mask() != 0)
                 .map_err(runtime("Updating a device interrupt"))?;
             changed &= changed - 1;
         }
@@ -290,7 +290,7 @@ impl Cpu {
         } else {
             None
         };
-        let value = machine.device(address, access.bytes, write)?;
+        let value = machine.device(GuestPhysicalAddress::from_raw(address), access.bytes, write)?;
         if !access.write
             && let Some(r) = Self::x_register(access.register)
         {

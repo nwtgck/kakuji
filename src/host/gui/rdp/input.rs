@@ -2,6 +2,7 @@
 //! viewer. Physical keys use the guest keymap, never the host's layout.
 use crate::host::gui::evdev::EvdevKeyCode;
 use crate::host::gui::scene::{MAX_COMMAND_BATCH, Scene};
+use crate::host::gui::wheel::WheelDelta120;
 use std::io;
 
 #[derive(Default)]
@@ -211,9 +212,17 @@ impl Input {
                     // coordinates are unspecified, so preserve the hover.
                     let delta = i32::from(((flags << 7) as i16) >> 7);
                     if flags & 0x0200 != 0 {
-                        scene.wheel_120(0, -delta, commands);
+                        scene.wheel(
+                            WheelDelta120::ZERO,
+                            WheelDelta120::from_raw(-delta),
+                            commands,
+                        );
                     } else {
-                        scene.wheel_120(delta, 0, commands);
+                        scene.wheel(
+                            WheelDelta120::from_raw(delta),
+                            WheelDelta120::ZERO,
+                            commands,
+                        );
                     }
                 } else {
                     // The scene consumes a complete mask in left, middle,

@@ -31,7 +31,12 @@ impl<'de> Deserialize<'de> for InterfaceName {
     }
 }
 
-pub(super) fn path_call(format: Format, id: u64, path: Vec<u8>, action: FileAction) -> Outgoing {
+pub(super) fn path_call(
+    format: Format,
+    id: ControlRequestId,
+    path: Vec<u8>,
+    action: FileAction,
+) -> Outgoing {
     let id = Some(id);
     let path = encode_arg(format, path);
     match action {
@@ -96,7 +101,7 @@ pub(super) fn path_call(format: Format, id: u64, path: Vec<u8>, action: FileActi
     }
 }
 
-pub(super) fn call(format: Format, id: u64, op: Resource) -> Outgoing {
+pub(super) fn call(format: Format, id: ControlRequestId, op: Resource) -> Outgoing {
     let id = Some(id);
     match op {
         Resource::Open { path, flags, mode } => Frame::call(
@@ -176,7 +181,7 @@ pub(super) fn call(format: Format, id: u64, op: Resource) -> Outgoing {
     }
 }
 
-pub(super) fn reply(format: Format, id: u64, value: Outcome) -> Outgoing {
+pub(super) fn reply(format: Format, id: ControlRequestId, value: Outcome) -> Outgoing {
     match value {
         Outcome::Network(report) => match report {
             NetworkReport::Interfaces(interfaces) => Frame::reply(

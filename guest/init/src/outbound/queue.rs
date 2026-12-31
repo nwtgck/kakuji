@@ -1,6 +1,7 @@
 //! Linux holds a TCP SYN until the host approves the connection. A separate
 //! queue copies complete UDP datagrams, which need no handshake.
 use super::netlink::{Message, Netlink};
+use crate::outbound::netlink::header::{ACK, NO_FLAGS, QUEUE_CONFIG, QUEUE_PACKET, QUEUE_VERDICT};
 use crate::relay::handshake::{Flow, NfQueuePacketId, Redirect};
 use rustix::net::netlink::SocketAddrNetlink;
 use rustix::net::{RecvFlags, SendFlags, netlink, recv, sendto};
@@ -8,9 +9,6 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
 use std::os::fd::{AsFd, BorrowedFd};
 
-const QUEUE: u16 = 3 << 8;
-const VERDICT: u16 = QUEUE | 1;
-const CONFIG: u16 = QUEUE | 2;
 pub(super) const SYN: u16 = 0;
 pub(super) const DATAGRAMS: u16 = 1;
 pub(super) const DENIED: u32 = 0x4b414b55;
@@ -26,7 +24,7 @@ impl PacketQueue {
         let [hi, lo] = number.to_be_bytes();
         let header = [0, 0, hi, lo];
         let mut request = Message::default();
-        request.push(CONFIG, 0, true, &header, |cfg| {
+        request.push(QUEUE_CONFIG, ACK, &header, |cfg| {
             cfg.attr(1, &[1, 0, 0, 2]); // NFQNL_CFG_CMD_BIND IPv4
             let [a, b, c, d] = copy_range.to_be_bytes();
             cfg.attr(2, &[a, b, c, d, 2]); // NFQNL_COPY_PACKET
@@ -37,14 +35,14 @@ impl PacketQueue {
     }
 
     pub(super) fn socket(&self) -> BorrowedFd<'_> {
-        self.net.0.as_fd()
+        self.net.as_fd()
     }
 
     pub(super) fn next<'a>(
         &self,
         bytes: &'a mut [u8],
     ) -> io::Result<Option<(NfQueuePacketId, &'a [u8])>> {
-        let n = match recv(&self.net.0, &mut *bytes, RecvFlags::DONTWAIT) {
+        let n = match recv(&self.net, &mut *bytes, RecvFlags::DONTWAIT) {
             Ok((n, _)) => n,
             Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => return Ok(None),
             Err(e) => return Err(e.into()),
@@ -58,7 +56,7 @@ impl PacketQueue {
 
     fn verdict(&self, token: NfQueuePacketId, action: u32) -> io::Result<()> {
         let mut request = Message::default();
-        request.push(VERDICT, 0, false, &self.header, |attrs| {
+        request.push(QUEUE_VERDICT, NO_FLAGS, &self.header, |attrs| {
             let mut verdict = [0; 8];
             verdict[..4].copy_from_slice(&action.to_be_bytes());
             verdict[4..].copy_from_slice(&token.as_raw().to_be_bytes());
@@ -68,8 +66,8 @@ impl PacketQueue {
             }
         });
         sendto(
-            &self.net.0,
-            &request.0,
+            &self.net,
+            request.as_bytes(),
             SendFlags::DONTWAIT,
             &SocketAddrNetlink::new(0, 0),
         )?;
@@ -137,7 +135,7 @@ impl Redirect for Queue {
 
 fn parse(bytes: &[u8]) -> Option<(NfQueuePacketId, &[u8])> {
     let (header, mut tail) = bytes.split_first_chunk::<20>()?;
-    if header[4..6] != QUEUE.to_ne_bytes() {
+    if header[4..6] != QUEUE_PACKET.as_raw().to_ne_bytes() {
         return None;
     }
     let mut token = None;
@@ -186,19 +184,19 @@ pub(super) fn tuple(packet: &[u8], protocol: u8) -> Option<(Flow, &[u8])> {
 #[test]
 fn final_payload_does_not_need_netlink_padding() {
     let mut message = Message::default();
-    message.push(QUEUE, 0, false, &[0, 0, 0, 1], |attrs| {
+    message.push(QUEUE_PACKET, NO_FLAGS, &[0, 0, 0, 1], |attrs| {
         attrs.attr(1, &42u32.to_be_bytes());
         attrs.attr(10, b"abc");
     });
+    let bytes = message.as_bytes();
     assert_eq!(
-        parse(&message.0),
+        parse(bytes),
         Some((NfQueuePacketId::from_raw(42), &b"abc"[..]))
     );
-    message.0.pop(); // Last attribute ends exactly at the last byte.
+    let unpadded = &bytes[..bytes.len() - 1]; // Last attribute ends exactly at the last byte.
     assert_eq!(
-        parse(&message.0),
+        parse(unpadded),
         Some((NfQueuePacketId::from_raw(42), &b"abc"[..]))
     );
-    message.0.pop();
-    assert!(parse(&message.0).is_none());
+    assert!(parse(&unpadded[..unpadded.len() - 1]).is_none());
 }

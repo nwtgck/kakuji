@@ -1,8 +1,11 @@
+use super::offset::{ImageDataOffset, ImageFileOffset};
+use super::path::ImageEntryPath;
 use crate::diagnostic::ensure;
 use crate::image::{ImageError, ImageResult};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, BufRead as _, BufReader, BufWriter, Read, Seek as _, SeekFrom};
+use std::ops::Bound::{Included, Unbounded};
 
 use anyhow::Context as _;
 use flate2::bufread::MultiGzDecoder;
@@ -47,9 +50,9 @@ pub(super) const MAX_CONTENT_BYTES: u64 = 2 * MAX_LAYER_BYTES;
 const IO_BUFFER_SIZE: usize = 128 * 1024;
 
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) enum Content {
+pub(super) enum Content {
     Empty,
-    File { offset: u64, len: u64 },
+    File { offset: ImageDataOffset, len: u64 },
     Symlink(Vec<u8>),
 }
 
@@ -63,27 +66,32 @@ impl Content {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct ImageNode {
-    pub(crate) inode: u32,
-    pub(crate) mode: u16,
-    pub(crate) owner: (u32, u32),
-    pub(crate) modified: Timespec,
-    pub(crate) content: Content,
+pub(super) struct ImageNode {
+    pub(super) inode: u32,
+    pub(super) mode: u16,
+    pub(super) owner: (u32, u32),
+    pub(super) modified: Timespec,
+    pub(super) content: Content,
 }
 
+pub(super) type ImageEntries = BTreeMap<ImageEntryPath, ImageNode>;
+
 pub(crate) struct ImageRootfs {
-    pub(crate) files: File,
-    pub(crate) entries: BTreeMap<Vec<u8>, ImageNode>,
+    pub(super) files: File,
+    // Spools start at zero. A prepared image has a metadata prefix. Keep
+    // this origin once per image so entries never change coordinate systems.
+    pub(super) data_start: ImageFileOffset,
+    pub(super) entries: ImageEntries,
 }
 
 enum Update {
     Node(ImageNode),
-    Link(Vec<u8>),
+    Link(ImageEntryPath),
 }
 
 pub(super) struct Rootfs {
     names: NameBytes,
-    entries: BTreeMap<Vec<u8>, ImageNode>,
+    entries: ImageEntries,
     spool: BufWriter<File>,
     written: u64,
     retry_unstaged: bool,
@@ -109,7 +117,7 @@ impl Rootfs {
             let inode = base.inode()?;
             base.names.add(path.len())?;
             base.entries.insert(
-                path.as_bytes().to_vec(),
+                ImageEntryPath::from_tar(path.as_bytes())?,
                 ImageNode {
                     inode,
                     mode: DIRECTORY | permissions,
@@ -159,8 +167,8 @@ impl Rootfs {
         for (index, entry) in headers.entries(archive.entries()?).enumerate() {
             ensure!(index < MAX_ENTRIES, "Layer has too many entries");
             let mut entry = entry?;
-            let path = guest_path(&entry.path_bytes())?;
-            let (parent, name) = parent_and_name(&path);
+            let path = ImageEntryPath::from_tar(&entry.path_bytes())?;
+            let (parent, name) = path.parent_and_name();
             if name == b".wh..wh..opq" {
                 self.remove_tree(parent, true);
                 continue;
@@ -174,7 +182,7 @@ impl Rootfs {
                 self.remove_tree(&removed, false);
                 continue;
             }
-            names.add(path.len())?;
+            names.add(path.as_bytes().len())?;
             let header = entry.header();
             let kind = header.entry_type();
             if kind.is_hard_link() {
@@ -183,7 +191,7 @@ impl Rootfs {
                     .context("Hard link has no target")
                     .map_err(ImageError::Anyhow)?;
                 names.add(target.len())?;
-                updates.insert(path, Update::Link(guest_path(&target)?));
+                updates.insert(path, Update::Link(ImageEntryPath::from_tar(&target)?));
                 continue;
             }
             let mode = (header.mode()? & 0o7777) as u16;
@@ -204,9 +212,9 @@ impl Rootfs {
             } else if kind.is_file() {
                 let len = entry.size();
                 let content = if let Some(bytes) = staged {
-                    let offset = entry.raw_file_position();
+                    let offset = ImageDataOffset::from_raw(entry.raw_file_position());
                     ensure!(
-                        offset.checked_add(len).is_some_and(|n| n <= bytes),
+                        offset.checked_end(len).is_some_and(|n| n.as_raw() <= bytes),
                         "Truncated layer file"
                     );
                     // Only regular, contiguous tar entries reach this branch.
@@ -225,7 +233,7 @@ impl Rootfs {
             } else {
                 crate::diagnostic::bail!(
                     "Unsupported tar entry type at {}",
-                    String::from_utf8_lossy(&path)
+                    String::from_utf8_lossy(path.as_bytes())
                 );
             };
             updates.insert(
@@ -265,9 +273,9 @@ impl Rootfs {
                 crate::diagnostic::bail!("Unresolved layer hard link");
             };
             if node.mode & TYPE_MASK != DIRECTORY {
-                self.remove_tree(&path, true);
+                self.remove_tree(path.as_bytes(), true);
             }
-            let name_bytes = path.len();
+            let name_bytes = path.as_bytes().len();
             let link_bytes = node.content.link_bytes();
             if let Some(old) = self.entries.insert(path, node) {
                 self.names.0 -= old.content.link_bytes();
@@ -296,16 +304,19 @@ impl Rootfs {
             [path, b"/"].concat()
         };
         let mut descendants = Vec::new();
-        for (key, _) in self.entries.range(prefix.clone()..) {
-            if !key.starts_with(&prefix) {
+        for (key, _) in self
+            .entries
+            .range::<[u8], _>((Included(prefix.as_slice()), Unbounded))
+        {
+            if !key.as_bytes().starts_with(&prefix) {
                 break;
             }
-            if key != path {
+            if key.as_bytes() != path {
                 descendants.push(key.clone());
             }
         }
         for key in descendants {
-            self.remove_entry(&key);
+            self.remove_entry(key.as_bytes());
         }
         if !children_only {
             self.remove_entry(path);
@@ -327,7 +338,10 @@ impl Rootfs {
             "Truncated layer file"
         );
         self.written = end;
-        Ok(Content::File { offset, len })
+        Ok(Content::File {
+            offset: ImageDataOffset::from_raw(offset),
+            len,
+        })
     }
 
     fn inode(&mut self) -> ImageResult<u32> {
@@ -352,27 +366,22 @@ impl Rootfs {
                 "Rootfs has too many entries"
             );
             self.names.add(1)?;
-            missing.insert(b".".to_vec());
+            missing.insert(ImageEntryPath::root());
         }
-        for path in self.entries.keys().filter(|path| path.as_slice() != b".") {
-            let mut parent = parent_and_name(path).0;
-            loop {
-                if let Some(node) = self.entries.get(parent) {
+        for path in self.entries.keys() {
+            for parent in path.non_root_parents() {
+                if let Some(node) = self.entries.get(parent.as_bytes()) {
                     ensure!(
                         node.mode & TYPE_MASK == DIRECTORY,
                         "Rootfs entry has a parent that is not a directory"
                     );
-                } else if missing.insert(parent.to_vec()) {
-                    self.names.add(parent.len())?;
+                } else if missing.insert(parent.to_entry()) {
+                    self.names.add(parent.as_bytes().len())?;
                     ensure!(
                         self.entries.len() + missing.len() <= MAX_ENTRIES,
                         "Rootfs has too many entries"
                     );
                 }
-                if parent == b"." {
-                    break;
-                }
-                parent = parent_and_name(parent).0;
             }
         }
 
@@ -390,6 +399,7 @@ impl Rootfs {
             );
         }
         Ok(ImageRootfs {
+            data_start: ImageFileOffset::START,
             files: self
                 .spool
                 .into_inner()
@@ -471,9 +481,9 @@ fn pax_times_are_normalized_to_linux_timespecs() -> anyhow::Result<()> {
 }
 
 fn resolve_hard_link<'a>(
-    updates: &'a BTreeMap<Vec<u8>, Update>,
-    entries: &'a BTreeMap<Vec<u8>, ImageNode>,
-    mut target: &'a [u8],
+    updates: &'a BTreeMap<ImageEntryPath, Update>,
+    entries: &'a ImageEntries,
+    mut target: &'a ImageEntryPath,
 ) -> ImageResult<&'a ImageNode> {
     let mut seen = BTreeSet::new();
     let node = loop {
@@ -498,39 +508,6 @@ fn resolve_hard_link<'a>(
     Ok(node)
 }
 
-pub(super) fn guest_path(path: &[u8]) -> ImageResult<Vec<u8>> {
-    ensure!(
-        path.len() <= MAX_PATH && !path.starts_with(b"/") && !path.contains(&0),
-        "Invalid archive path"
-    );
-    let mut normalized = Vec::with_capacity(path.len());
-    for component in path.split(|&byte| byte == b'/') {
-        match component {
-            b"." | b"" => {}
-            b".." => crate::diagnostic::bail!("Parent directory in archive path"),
-            part => {
-                if !normalized.is_empty() {
-                    normalized.push(b'/');
-                }
-                normalized.extend_from_slice(part);
-            }
-        }
-    }
-    if normalized.is_empty() {
-        normalized.push(b'.');
-    }
-    normalized.shrink_to_fit();
-    Ok(normalized)
-}
-
-pub(super) fn parent_and_name(path: &[u8]) -> (&[u8], &[u8]) {
-    path.iter()
-        .rposition(|&byte| byte == b'/')
-        .map_or((b".".as_slice(), path), |index| {
-            (&path[..index], &path[index + 1..])
-        })
-}
-
 fn joined(parent: &[u8], name: &[u8]) -> Vec<u8> {
     if parent == b"." {
         name.to_vec()
@@ -544,6 +521,36 @@ mod staging_tests {
     use super::*;
 
     #[test]
+    fn hard_links_use_entry_names_and_symlinks_preserve_their_targets() -> anyhow::Result<()> {
+        let mut root = Rootfs::new(tempfile::tempfile()?);
+        let mut layer = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_ustar();
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mode(0o644);
+        header.set_size(2);
+        layer.append_data(&mut header, "a/b/c", &b"ok"[..])?;
+        header.set_size(0);
+        header.set_entry_type(tar::EntryType::Link);
+        layer.append_link(&mut header, "alias", "./a//b/c")?;
+        header.set_entry_type(tar::EntryType::Symlink);
+        layer.append_link(&mut header, "a/bc", "../alias")?;
+        root.apply_layer(&layer.into_inner()?[..])?;
+        assert_eq!(
+            root.entries[b"alias".as_slice()].inode,
+            root.entries[b"a/b/c".as_slice()].inode
+        );
+        root.remove_tree(b"a/b", false);
+        let tree = root.finish()?;
+        assert!(!tree.entries.contains_key(b"a/b/c".as_slice()));
+        assert!(tree.entries.contains_key(b"a".as_slice()));
+        assert!(tree.entries.contains_key(b"alias".as_slice()));
+        assert!(matches!(&tree.entries[b"a/bc".as_slice()].content,
+            Content::Symlink(target) if target == b"../alias"));
+        Ok(())
+    }
+
+    #[test]
     fn an_implicit_root_counts_toward_the_entry_limit() -> anyhow::Result<()> {
         let mut root = Rootfs::new(tempfile::tempfile()?);
         // There are no other missing parents to trigger the limit check.
@@ -555,9 +562,13 @@ mod staging_tests {
                 mode: REGULAR | 0o644,
                 owner: (0, 0),
                 modified: Timespec::default(),
-                content: Content::File { offset: 0, len: 0 },
+                content: Content::File {
+                    offset: ImageDataOffset::from_raw(0),
+                    len: 0,
+                },
             };
-            root.entries.insert(name, node);
+            root.entries
+                .insert(ImageEntryPath::from_prepared(name)?, node);
         }
         let Err(error) = root.finish() else {
             panic!("Published a rootfs with one extra entry");
@@ -598,7 +609,9 @@ mod staging_tests {
         root.written = (1 << 32) + 1;
         root.spool.seek(SeekFrom::Start(root.written))?;
         let item = root.spool_file(&b"ok"[..], 2)?;
-        assert!(matches!(item, Content::File { offset, len: 2 } if offset == (1 << 32) + 1));
+        assert!(
+            matches!(item, Content::File { offset, len: 2 } if offset.as_raw() == (1 << 32) + 1)
+        );
         let files = root.finish()?.files;
         assert_eq!(files.metadata()?.len(), (1 << 32) + 3);
         Ok(())

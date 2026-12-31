@@ -3,6 +3,7 @@
 //! is ever passed to a host filesystem operation.
 use super::BuildImage;
 use crate::guest::account::{self, GuestAccount, GuestAccountIds};
+use crate::image::offset::ImageFileOffset;
 use crate::image::{ImageRootfs, rootfs};
 use rustix::process::{Gid, Uid};
 use std::collections::BTreeMap;
@@ -20,7 +21,7 @@ pub(super) enum Node {
     // tar, so their bodies can also be read by offset, including after links.
     File {
         layer: Option<usize>,
-        offset: u64,
+        offset: ImageFileOffset,
         len: u64,
     },
 }
@@ -30,7 +31,7 @@ pub(super) fn from_base(tree: ImageRootfs) -> (BTreeMap<PathBuf, Node>, File) {
         .entries
         .into_iter()
         .filter_map(|(name, node)| {
-            if name == b"." {
+            if name.as_bytes() == b"." {
                 return None;
             }
             let node = match node.content {
@@ -38,11 +39,11 @@ pub(super) fn from_base(tree: ImageRootfs) -> (BTreeMap<PathBuf, Node>, File) {
                 rootfs::Content::Symlink(link) => Node::Symlink(OsString::from_vec(link).into()),
                 rootfs::Content::File { offset, len } => Node::File {
                     layer: None,
-                    offset,
+                    offset: tree.data_start.resolve(offset),
                     len,
                 },
             };
-            Some((PathBuf::from(OsString::from_vec(name)), node))
+            Some((PathBuf::from(OsString::from_vec(name.into_bytes())), node))
         })
         .collect();
     (entries, tree.files)
@@ -128,7 +129,7 @@ impl BuildImage {
         self.nodes.insert(path.to_owned(), Node::Symlink(target));
     }
 
-    pub(crate) fn record_file(&mut self, path: &Path, offset: u64, len: u64) {
+    pub(in crate::image) fn record_file(&mut self, path: &Path, offset: ImageFileOffset, len: u64) {
         self.nodes.insert(
             path.to_owned(),
             Node::File {
@@ -179,7 +180,7 @@ impl BuildImage {
                 Some(index) => self.layers.get(*index).map(|(_, file)| file),
             }
             .ok_or(io::ErrorKind::InvalidData)?;
-            file.seek(SeekFrom::Start(*offset))?;
+            file.seek(SeekFrom::Start(offset.as_raw()))?;
             Ok(file.take(*len))
         })?;
         Ok(ids)

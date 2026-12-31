@@ -1,5 +1,5 @@
-use super::super::bridge::ProcessInfo;
 use super::super::bridge::{NetworkQuery, network::NetworkReport};
+use super::super::bridge::{ProcessInfo, WorkerToken};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FileAction {
@@ -42,9 +42,13 @@ impl ControlFileHandle {
 
     // The launcher allocates positive tokens and checks MAX_ID before
     // starting a helper. Only a successful open publishes its token.
-    pub(in crate::control) fn from_worker_token(token: u64) -> Self {
-        debug_assert!(Self::from_wire(token).is_some());
-        Self(token)
+    pub(in crate::control) fn from_worker_token(token: WorkerToken) -> Self {
+        debug_assert!(Self::from_wire(token.as_raw()).is_some());
+        Self(token.as_raw())
+    }
+
+    pub(in crate::control) fn worker_token(self) -> WorkerToken {
+        WorkerToken::from_raw(self.as_raw())
     }
 
     pub(in crate::control) fn as_raw(self) -> u64 {

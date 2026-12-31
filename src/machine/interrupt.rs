@@ -1,5 +1,61 @@
 //! One CPU interface, 64 interrupt IDs and the two EL1 architected timers.
 use super::Stop;
+use std::num::NonZeroU32;
+
+// Shared peripheral interrupts have GIC INTIDs 32..64 on this board. The
+// software distributor and the KVM and HVF level masks use bits 0..32.
+const FIRST_SPI_ID: u32 = 32;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SpiInterruptId(u32);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SpiIndex(u32);
+
+impl SpiInterruptId {
+    pub(super) const fn new(id: u32) -> Self {
+        assert!(id >= FIRST_SPI_ID && id < FIRST_SPI_ID + u32::BITS);
+        Self(id)
+    }
+
+    #[cfg(all(unix, not(kakuji_probe)))]
+    pub(super) const fn first_of(id: u32, slots: usize) -> Self {
+        let first = Self::new(id);
+        assert!(slots > 0 && slots <= (FIRST_SPI_ID + u32::BITS - id) as usize);
+        first
+    }
+
+    pub(crate) fn as_raw(self) -> u32 {
+        let Self(id) = self;
+        id
+    }
+
+    #[cfg(all(unix, not(kakuji_probe)))]
+    pub(super) fn offset(self, slot: usize) -> Self {
+        // first_of checks the board layout. The device slice bounds the slot.
+        Self(self.as_raw() + slot as u32)
+    }
+
+    fn index(self) -> SpiIndex {
+        SpiIndex(self.as_raw() - FIRST_SPI_ID)
+    }
+}
+
+impl SpiIndex {
+    pub(crate) fn first_set(bits: u32) -> Option<Self> {
+        NonZeroU32::new(bits).map(|bits| Self(bits.trailing_zeros()))
+    }
+
+    pub(crate) fn interrupt_id(self) -> SpiInterruptId {
+        let Self(index) = self;
+        SpiInterruptId(FIRST_SPI_ID + index)
+    }
+
+    pub(crate) fn mask(self) -> u32 {
+        let Self(index) = self;
+        1 << index
+    }
+}
 
 #[derive(Default)]
 #[cfg_attr(test, derive(Debug, Eq, PartialEq))]
@@ -46,8 +102,8 @@ impl Distributor {
         g
     }
 
-    pub fn set_line(&mut self, id: u32, high: bool) {
-        let bit = 1 << (id - 32);
+    pub fn set_line(&mut self, id: SpiInterruptId, high: bool) {
+        let bit = id.index().mask();
         if high {
             self.lines |= bit;
         } else {
@@ -81,8 +137,8 @@ impl Distributor {
             return Some(software.trailing_zeros());
         }
         let external = self.lines & self.regs[0x104 / 4] & !self.regs[0x304 / 4];
-        if external != 0 {
-            let id = 32 + external.trailing_zeros();
+        if let Some(spi) = SpiIndex::first_set(external) {
+            let id = spi.interrupt_id().as_raw();
             let prio = (self.regs[0x400 / 4 + (id / 4) as usize] >> ((id % 4) * 8)) & 255;
             if prio < self.cpu[1] {
                 return Some(id);
@@ -175,5 +231,21 @@ impl Distributor {
             }
             _ => Err(Stop::Device(pa)),
         }
+    }
+}
+
+#[test]
+fn spi_line_bits_round_trip_to_gic_interrupt_ids() {
+    assert_eq!(SpiIndex::first_set(0), None);
+    for (id, mask) in [(32, 1), (48, 1 << 16), (63, 1 << 31)] {
+        let interrupt = SpiInterruptId::new(id);
+        let mut gic = Distributor::new();
+        gic.set_line(interrupt, true);
+        assert_eq!(gic.lines, mask);
+        let spi = SpiIndex::first_set(gic.lines).unwrap();
+        assert_eq!(spi.interrupt_id(), interrupt);
+        assert_eq!(spi.mask(), mask);
+        gic.set_line(interrupt, false);
+        assert_eq!(gic.lines, 0);
     }
 }

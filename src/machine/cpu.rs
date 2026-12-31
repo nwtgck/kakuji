@@ -49,8 +49,8 @@ enum Access {
 
 #[derive(Debug)]
 struct Stage2Fault {
-    address: u64,
-    ipa: u64,
+    address: aarch64::GuestVirtualAddress,
+    ipa: aarch64::Stage1Address,
     access: Access,
     status: u8,
     table: bool,
