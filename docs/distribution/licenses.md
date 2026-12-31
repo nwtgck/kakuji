@@ -57,7 +57,7 @@ The [pending report](../../tools/check-licenses/pending.txt) records unresolved 
 
 The Linux arm64 executable uses [crosvm](https://github.com/google/crosvm) under BSD-3-Clause. The source archive includes the required files from the pinned revision and [the manifests and patches used by Kakuji](../../third-party/crosvm-kvm/KAKUJI.md). The build uses crosvm's KVM and interrupt controller code. It omits the CBOR snapshot dependency.
 
-The ZIPs include `LICENSES/third-party/crosvm/LICENSE` and the separate notice at `LICENSES/third-party/crosvm/common/data_model/LICENSE`. When updating the submodule, check the notices in all selected modules and the release dependency graph.
+The ZIPs include `LICENSES/third-party/crosvm/LICENSE`. When updating the submodule, check the notices in all selected modules and the release dependency graph.
 
 ## Zstandard
 

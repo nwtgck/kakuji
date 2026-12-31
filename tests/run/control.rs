@@ -433,12 +433,8 @@ while data:
 
 #[test]
 fn exec_uses_a_shared_terminal_unless_disabled() -> anyhow::Result<()> {
-    use rustix::fs::{Mode, OFlags, open};
     let (mut main, addr) = controlled_shell()?;
-    let pair = portable_pty::native_pty_system().openpty(Default::default())?;
-    let path = pair.master.tty_name().context("Missing PTY path")?;
-    let flags = OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC;
-    let tty = std::fs::File::from(open(path, flags, Mode::empty())?);
+    let (_master, tty) = super::test_pty()?;
     for (option, checks) in [
         (None, "test -t 0 && test -t 1 && test -t 2"),
         (

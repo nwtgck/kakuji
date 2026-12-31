@@ -24,8 +24,8 @@ use crate::host::terminal::{RawInput, window_size};
 
 fn terminal_size() -> Option<Size> {
     window_size().map(|size| Size {
-        rows: size.rows,
-        cols: size.cols,
+        rows: size.ws_row,
+        cols: size.ws_col,
     })
 }
 

@@ -9,7 +9,15 @@
 
  mod alloc;
  mod clock;
-@@ -27,7 +27,6 @@
+@@ -17,7 +17,6 @@
+ mod notifiers;
+ mod periodic_logger;
+ mod shm;
+-pub mod syslog;
+ pub mod test_utils;
+ mod timer;
+ mod tube;
+@@ -27,7 +26,6 @@
  mod worker_thread;
  mod write_zeroes;
 
@@ -17,7 +25,7 @@
  pub use alloc::LayoutAllocation;
 
  pub use clock::Clock;
-@@ -107,7 +106,7 @@
+@@ -107,7 +105,7 @@
          };
 
          pub use linux::{
@@ -26,9 +34,33 @@
          };
          pub use linux::{enable_core_scheduling, set_rt_prio_limit, set_rt_round_robin};
          pub use linux::{flock, FlockOperation};
+@@ -202,7 +200,6 @@
+ pub use platform::RawDescriptor;
+ pub use platform::StreamChannel;
+ pub use platform::INVALID_DESCRIPTOR;
+-use uuid::Uuid;
+
+ pub use crate::descriptor::AsRawDescriptor;
+ pub use crate::descriptor::AsRawDescriptors;
+@@ -215,15 +212,6 @@
+ // TODO(b:232103460): Maybe this needs to be thought through.
+ pub trait EnabledHighResTimer {}
+
+-/// Creates a UUID.
+-pub fn generate_uuid() -> String {
+-    let mut buf = Uuid::encode_buffer();
+-    Uuid::new_v4()
+-        .as_hyphenated()
+-        .encode_lower(&mut buf)
+-        .to_owned()
+-}
+-
+ use serde::Deserialize;
+ use serde::Serialize;
+ #[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
 --- a/sys/linux/mod.rs
 +++ b/sys/linux/mod.rs
-@@ -2,7 +2,7 @@
+@@ -2,23 +2,13 @@
  // Use of this source code is governed by a BSD-style license that can be
  // found in the LICENSE file.
 
@@ -37,18 +69,23 @@
 
  #[cfg(target_os = "android")]
  mod android;
-@@ -15,10 +15,7 @@
- use linux as target_os;
+ #[cfg(target_os = "android")]
+ use android as target_os;
+-#[cfg(target_os = "linux")]
+-#[allow(clippy::module_inception)]
+-mod linux;
+-#[cfg(target_os = "linux")]
+-use linux as target_os;
  use log::warn;
- #[macro_use]
+-#[macro_use]
 -pub mod ioctl;
 -#[macro_use]
- pub mod syslog;
+-pub mod syslog;
 -mod capabilities;
  mod descriptor;
  mod event;
  mod file;
-@@ -59,7 +56,6 @@
+@@ -59,7 +49,6 @@
  use std::sync::OnceLock;
  use std::time::Duration;
 

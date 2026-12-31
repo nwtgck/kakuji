@@ -7,7 +7,7 @@ publish.workspace = true
 
 [workspace]
 resolver = "2"
-members = ["base", "bit_field", "bit_field_derive", "hypervisor", "kvm_sys", "resources", "snapshot", "sync", "vm_memory"]
+members = ["base", "hypervisor", "kvm_sys", "resources", "snapshot", "sync", "vm_memory"]
 
 [workspace.package]
 version = "0.1.0"

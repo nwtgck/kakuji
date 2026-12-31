@@ -271,13 +271,7 @@ fn exec_reuses_the_running_guest_and_preserves_stdio_and_status() -> anyhow::Res
             ])
             .output()?,
     )?;
-    let pair = portable_pty::native_pty_system().openpty(Default::default())?;
-    let path = pair.master.tty_name().context("Missing PTY path")?;
-    let tty = std::fs::File::from(rustix::fs::open(
-        path,
-        rustix::fs::OFlags::RDWR | rustix::fs::OFlags::NOCTTY | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    )?);
+    let (_master, tty) = super::test_pty()?;
     success(
         fixture
             .cli()

@@ -1,4 +1,3 @@
-use crate::diagnostic::Required as _;
 use crate::diagnostic::ensure;
 use crate::host::policy::{StdioHostPolicy, TerminalHostPolicy};
 use crate::host::process::{self, Startup};
@@ -6,14 +5,12 @@ use crate::host::{HostError, HostResult};
 use std::fs::File;
 use std::io::IsTerminal as _;
 use std::io::{self, Write as _};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::OwnedFd;
 use std::process::Command;
 
-use filedescriptor::OwnedHandle;
-use portable_pty::{PtySize, native_pty_system};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::fs::{Mode, OFlags};
-use rustix::io::{Errno, retry_on_intr};
+use rustix::fs::OFlags;
+use rustix::io::{Errno, FdFlags, fcntl_setfd, retry_on_intr};
 use rustix::termios::{self, OptionalActions, Termios};
 
 // The caller must not probe or change a terminal while explaining a command.
@@ -32,47 +29,31 @@ pub(crate) fn use_tty(host_policy: &StdioHostPolicy) -> HostResult<bool> {
 }
 
 pub(super) struct Terminal {
-    master: OwnedHandle,
-    size: PtySize,
+    master: OwnedFd,
+    size: termios::Winsize,
     pub(super) slave: File,
-}
-
-struct MasterFd(RawFd);
-
-impl AsRawFd for MasterFd {
-    fn as_raw_fd(&self) -> RawFd {
-        self.0
-    }
 }
 
 impl Terminal {
     pub(super) fn open() -> HostResult<Self> {
-        let size = window_size().unwrap_or(PtySize {
-            rows: 24,
-            cols: 80,
-            pixel_width: 0,
-            pixel_height: 0,
+        let size = window_size().unwrap_or(termios::Winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
         });
-        // portable-pty owns allocation and reports failures as anyhow::Error.
-        // The relay uses the duplicated descriptor so ioctl errors retain errno.
-        let pair = native_pty_system()
-            .openpty(size)
-            .map_err(HostError::Anyhow)?;
-        let master = pair
-            .master
-            .as_raw_fd()
-            .or_invariant("PTY master has no Unix descriptor")?;
-        let master = OwnedHandle::dup(&MasterFd(master))?;
+        let window = nix::pty::Winsize {
+            ws_row: size.ws_row,
+            ws_col: size.ws_col,
+            ws_xpixel: size.ws_xpixel,
+            ws_ypixel: size.ws_ypixel,
+        };
+        let nix::pty::OpenptyResult { master, slave } =
+            nix::pty::openpty(&window, None).map_err(io::Error::from)?;
+        fcntl_setfd(&master, FdFlags::CLOEXEC)?;
+        fcntl_setfd(&slave, FdFlags::CLOEXEC)?;
         rustix::fs::fcntl_setfl(&master, OFlags::NONBLOCK)?;
-        let path = pair
-            .master
-            .tty_name()
-            .or_invariant("PTY slave has no device path")?;
-        let slave = File::from(rustix::fs::open(
-            path,
-            OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?);
+        let slave = File::from(slave);
         // Linux in the guest owns echo, editing, newline conversion and signals.
         let mut modes = termios::tcgetattr(&slave)?;
         modes.make_raw();
@@ -132,13 +113,7 @@ impl Terminal {
                 Err(error) => return Err(error.into()),
             }
             if let Some(size) = window_size().filter(|size| *size != last_size) {
-                let window = termios::Winsize {
-                    ws_row: size.rows,
-                    ws_col: size.cols,
-                    ws_xpixel: size.pixel_width,
-                    ws_ypixel: size.pixel_height,
-                };
-                match termios::tcsetwinsize(&master, window) {
+                match termios::tcsetwinsize(&master, size) {
                     Ok(()) => last_size = size,
                     // A closing slave can still have readable output.
                     Err(Errno::INTR | Errno::AGAIN | Errno::IO) => {}
@@ -199,19 +174,14 @@ impl Terminal {
     }
 }
 
-pub(crate) fn window_size() -> Option<PtySize> {
+pub(crate) fn window_size() -> Option<termios::Winsize> {
     let size = termios::tcgetwinsize(io::stdout())
         .or_else(|_| termios::tcgetwinsize(io::stdin()))
         .ok()?;
     if size.ws_row == 0 || size.ws_col == 0 {
         return None;
     }
-    Some(PtySize {
-        rows: size.ws_row,
-        cols: size.ws_col,
-        pixel_width: size.ws_xpixel,
-        pixel_height: size.ws_ypixel,
-    })
+    Some(size)
 }
 
 pub(crate) struct RawInput(Option<Termios>);

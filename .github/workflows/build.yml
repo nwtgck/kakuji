@@ -142,8 +142,8 @@ jobs:
               git -C kernel/linux archive "$linux" | tar -xf - -C "$dir/kernel/linux"
               # Include the source of the Linux ARM64 backend and its build dependencies.
               git -C third-party/crosvm archive --prefix=third-party/crosvm/ "$crosvm" -- \
-                Cargo.toml LICENSE aarch64_sys_reg base/{src,base_event_token_derive} bit_field \
-                common/{data_model,sync} cros_fdt/{Cargo.toml,src} \
+                Cargo.toml LICENSE aarch64_sys_reg base/{src,base_event_token_derive} \
+                common/sync cros_fdt/{Cargo.toml,src} \
                 devices/src/irqchip/{aarch64.rs,kvm/aarch64.rs} \
                 hypervisor/src/{aarch64.rs,caps.rs,kvm,lib.rs} kvm_sys/src/{lib.rs,aarch64} \
                 resources/src snapshot/src/any_snapshot.rs vm_memory/src | tar -xf - -C "$dir"
@@ -182,7 +182,7 @@ jobs:
               cp --parents -t "$notices" vendor/graviola-0.4.6/README.md
               cp --parents -t "$notices/LICENSES" third-party/rustls-graviola/{Cargo.toml,KAKUJI.md} \
                 third-party/graviola/LICENSE third-party/graviola/rustls-graviola/{Cargo.toml,README.md} \
-                third-party/crosvm/{LICENSE,common/data_model/LICENSE} third-party/crosvm-kvm/KAKUJI.md
+                third-party/crosvm/LICENSE third-party/crosvm-kvm/KAKUJI.md
               mv "$notices/vendor" "$notices/LICENSES/crates"
               # The generated bindings also carry the protocol authors' notices.
               python3 - <<'PY' > "$notices/LICENSES/wayland-protocols.txt"
@@ -204,14 +204,14 @@ jobs:
               roots=webpki-roots-1.0.12/LICENSE
               test -s "vendor/$roots"
               cmp "vendor/$roots" "$notices/LICENSES/crates/$roots"
-              zstd=zstd-sys-2.2.0+zstd.1.6.0
+              zstd=zstd-sys-2.2.1+zstd.1.6.0
               test -s "vendor/$zstd/zstd/lib/decompress/zstd_decompress.c"
               for file in LICENSE LICENSE.BSD-2-Clause LICENSE.BSD-3-Clause zstd/LICENSE zstd/COPYING; do
                 test -s "vendor/$zstd/$file"
                 cmp "vendor/$zstd/$file" "$notices/LICENSES/crates/$zstd/$file"
               done
               for file in graviola-ISC.txt musl-COPYRIGHT rust/COPYRIGHT-library.html linux/COPYING \
-                third-party/crosvm/LICENSE third-party/crosvm/common/data_model/LICENSE \
+                third-party/crosvm/LICENSE \
                 windows/LLVM.txt windows/MinGW-w64-COPYING windows/COPYING.MinGW-w64-runtime.txt \
                 linux/LICENSES/preferred/GPL-2.0 linux/LICENSES/exceptions/Linux-syscall-note \
                 wayland-protocols.txt; do

@@ -102,6 +102,20 @@ mod vnc;
 
 const KAKUJI_BIN: &str = env!("CARGO_BIN_EXE_kakuji");
 
+fn test_pty() -> anyhow::Result<(std::fs::File, std::fs::File)> {
+    use rustix::io::{FdFlags, fcntl_setfd};
+    let size = nix::pty::Winsize {
+        ws_row: 24,
+        ws_col: 80,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let pair = nix::pty::openpty(&size, None)?;
+    fcntl_setfd(&pair.master, FdFlags::CLOEXEC)?;
+    fcntl_setfd(&pair.slave, FdFlags::CLOEXEC)?;
+    Ok((pair.master.into(), pair.slave.into()))
+}
+
 fn runner() -> Command {
     let mut command = Command::new(KAKUJI_BIN);
     command.arg("run");

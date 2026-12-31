@@ -1,8 +1,5 @@
 use std::fs::{self, File};
-use std::io::Read as _;
 use std::process::Command;
-
-use anyhow::Context as _;
 
 use super::KAKUJI_BIN;
 
@@ -174,14 +171,7 @@ fn prepare_preserves_input_even_through_aliases_and_redirection() -> anyhow::Res
 
 #[test]
 fn prepare_explains_how_to_save_binary_output_on_a_terminal() -> anyhow::Result<()> {
-    let pair = portable_pty::native_pty_system().openpty(Default::default())?;
-    let mut reader = pair.master.try_clone_reader()?;
-    let path = pair.master.tty_name().context("Missing PTY path")?;
-    let tty = File::from(rustix::fs::open(
-        path,
-        rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::NOCTTY | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    )?);
+    let (master, tty) = super::test_pty()?;
     let status = Command::new(KAKUJI_BIN)
         .arg("prepare")
         .stdin(std::process::Stdio::null())
@@ -189,9 +179,16 @@ fn prepare_explains_how_to_save_binary_output_on_a_terminal() -> anyhow::Result<
         .stderr(tty)
         .status()?;
     assert!(!status.success());
-    drop(pair.slave);
-    let mut message = String::new();
-    reader.read_to_string(&mut message)?;
+    let mut bytes = Vec::new();
+    let mut buf = [0; 1024];
+    loop {
+        match rustix::io::retry_on_intr(|| rustix::io::read(&master, &mut buf)) {
+            Ok(0) | Err(rustix::io::Errno::IO) => break,
+            Ok(n) => bytes.extend_from_slice(&buf[..n]),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let message = String::from_utf8(bytes)?;
     assert!(
         message.contains("-o") && message.contains("redirect"),
         "{message:?}"

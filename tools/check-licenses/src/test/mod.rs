@@ -60,10 +60,11 @@ fn missing_or_unrecognized_licenses_require_review() {
 
 #[test]
 fn zstd_requires_the_reviewed_library_and_notices() {
-    let data = "1|zstd-sys v2.2.0+zstd.1.6.0|BSD-3-Clause AND BSD-2-Clause|std";
+    let data = "1|zstd-sys v2.2.1+zstd.1.6.0|BSD-3-Clause AND BSD-2-Clause|std";
     assert!(runtime(data).is_empty());
     for changed in [
         data.replace("zstd-sys", "other"),
+        data.replace("2.2.1", "2.2.2"),
         data.replace("1.6.0", "1.6.1"),
         data.replace(" AND BSD-2-Clause", ""),
         data.replace("|std", "|legacy,std"),

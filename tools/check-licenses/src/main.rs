@@ -50,7 +50,7 @@ impl Package {
             // The source archive includes the C library and legacy decoders.
             // Keep their notices even though we build without legacy formats.
             Some(("zstd-sys", version)) => {
-                version == "2.2.0+zstd.1.6.0"
+                version == "2.2.1+zstd.1.6.0"
                     && self.expression == "BSD-3-Clause AND BSD-2-Clause"
                     && self.features == "std"
             }

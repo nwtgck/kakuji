@@ -12,12 +12,8 @@ path = "../../crosvm/hypervisor/src/lib.rs"
 aarch64_sys_reg.workspace = true
 anyhow.workspace = true
 base.workspace = true
-bit_field = { path = "../bit_field" }
-bitflags.workspace = true
 cfg-if.workspace = true
 cros_fdt = { path = "../../crosvm/cros_fdt" }
-data_model = { path = "../../crosvm/common/data_model" }
-enumn = "0.1"
 kvm_sys.workspace = true
 libc.workspace = true
 resources.workspace = true

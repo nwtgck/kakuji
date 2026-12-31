@@ -22,9 +22,6 @@ pub(crate) enum HostError {
     #[cfg(unix)]
     #[error(transparent)]
     Control(ControlError),
-    #[cfg(unix)]
-    #[error(transparent)]
-    Descriptor(#[from] filedescriptor::Error),
     #[error(transparent)]
     Range(#[from] std::num::TryFromIntError),
     #[error(transparent)]
@@ -64,10 +61,7 @@ impl HostError {
                 .diagnostic_trace()
                 .or_else(|| Trace::from_diagnostic(context)),
             #[cfg(unix)]
-            Self::Descriptor(_)
-            | Self::Os(_)
-            | Self::MissingDataDirectory
-            | Self::DescriptorCount => None,
+            Self::Os(_) | Self::MissingDataDirectory | Self::DescriptorCount => None,
             Self::Range(_) | Self::Json(_) | Self::Io(_) => None,
         }
     }
